@@ -1,0 +1,185 @@
+fn expand_half(mut l: Lower, x: ir.ValueId) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let pair = vector_call(mut l, "expand_f16", [x, zero], 2)
+    truncate(mut l, pair[0], types.U32)
+}
+
+fn round_half(mut l: Lower, x: ir.ValueId) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let pair = vector_call(mut l, "round_f16", [x, zero], 2)
+    truncate(mut l, pair[0], types.U16)
+}
+
+// Truncate to an odd binary32 significand before the final nearest-even
+// rounding. No discarded tail can turn a non-tie into a binary16 midpoint.
+fn half_from_double(mut l: Lower, x: ir.ValueId) -> ir.ValueId {
+    let tail = constant(mut l, 0x1fffffff)
+    let rest = wrap(mut l, ir.BitAnd, x, tail)
+    let zero = constant(mut l, 0)
+    let sticky = compare(mut l, ir.Ne, types.U64, rest, zero)
+    let low = constant(mut l, 0x20000000)
+    let jam = select(mut l, sticky, low, zero)
+    let top = constant(mut l, 0xffffffffe0000000)
+    let high = wrap(mut l, ir.BitAnd, x, top)
+    let odd = wrap(mut l, ir.BitOr, high, jam)
+    let single = scalar_float(mut l, types.F64, "narrow", [odd])
+    round_half(mut l, single)
+}
+
+fn resize_float(mut l: Lower, from: u32, to: u32, x: ir.ValueId) -> ir.ValueId {
+    if from == types.F16 {
+        let single = expand_half(mut l, x)
+        if to == types.F32 {
+            return single
+        }
+        return scalar_float(mut l, types.F32, "widen", [single])
+    }
+    if to == types.F16 {
+        if from == types.F64 {
+            return half_from_double(mut l, x)
+        }
+        return round_half(mut l, x)
+    }
+    if from == types.F32 {
+        scalar_float(mut l, from, "widen", [x])
+    } else {
+        scalar_float(mut l, from, "narrow", [x])
+    }
+}
+
+fn half_scalar(mut l: Lower, op: String, args: List[ir.ValueId]) -> ir.ValueId {
+    if op == "canonical" {
+        let magnitude = unsigned_part(mut l, types.F16, args[0])
+        let infinity = constant(mut l, 0x7c00)
+        let nan = constant(mut l, 0x7e00)
+        let test = compare(mut l, ir.Gt, types.U64, magnitude, infinity)
+        return select(mut l, test, nan, args[0])
+    }
+    if op == "from_i64" || op == "from_u64" {
+        let single = scalar_float(mut l, types.F32, op, [args[0]])
+        return round_half(mut l, single)
+    }
+    if op == "mul_add" {
+        let a = resize_float(mut l, types.F16, types.F64, args[0])
+        let b = resize_float(mut l, types.F16, types.F64, args[1])
+        let c = resize_float(mut l, types.F16, types.F64, args[2])
+        let product = scalar_float(mut l, types.F64, "mul", [a, b])
+        let sum = scalar_float(mut l, types.F64, "add", [product, c])
+        return half_from_double(mut l, sum)
+    }
+    let mut operands: List[ir.ValueId] = ir.empty_list()
+    for x in args {
+        ir.push(mut operands, expand_half(mut l, x))
+    }
+    let value = scalar_float(mut l, types.F32, op, take operands)
+    if op == "eq" || op == "lt" || op == "le" {
+        value
+    } else {
+        round_half(mut l, value)
+    }
+}
+
+fn half_expand_words(mut l: Lower, words: List[ir.ValueId]) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    let zero = constant(mut l, 0)
+    for word in words {
+        ir.extend(mut out, vector_call(mut l, "expand_f16", [word, zero], 2))
+    }
+    out
+}
+
+fn half_round_words(mut l: Lower, words: List[ir.ValueId]) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(words) / 2 {
+        let pair = vector_call(mut l, "round_f16", [words[2 * i], words[2 * i + 1]], 2)
+        ir.push(mut out, pair[0])
+    }
+    out
+}
+
+fn half_packet(
+    mut l: Lower,
+    op: String,
+    shape: types.VectorLayout,
+    args: List[List[ir.ValueId]],
+) -> List[ir.ValueId] {
+    let xs = view args[0]
+    if op == "widen" {
+        return half_expand_words(mut l, xs)
+    }
+    if op == "widen_low" || op == "widen_high" {
+        let n = list.len(xs) / 2
+        let first = if op == "widen_low" { 0u64 } else { n }
+        return half_expand_words(mut l, slice(xs, first, n))
+    }
+    if op == "narrow" || op == "narrow_pair" {
+        let mut out = half_round_words(mut l, xs)
+        if op == "narrow_pair" {
+            ir.extend(mut out, half_round_words(mut l, args[1]))
+        }
+        return out
+    }
+    if op == "from_bits" || op == "neg" {
+        let mask = vector_each(mut l, shape, 0x7fff)
+        let size = vector2(mut l, "and", xs, mask)
+        let bound = vector_each(mut l, shape, 0x7c00)
+        let nan = vector2(mut l, "gt_i16", size, bound)
+        let canonical = vector_each(mut l, shape, 0x7e00)
+        let good = if op == "neg" {
+            let sign = vector_each(mut l, shape, 0x8000)
+            vector2(mut l, "xor", xs, sign)
+        } else {
+            ir.dup(xs)
+        }
+        let a = vector2(mut l, "and", nan, canonical)
+        let b = vector2(mut l, "andnot", nan, good)
+        return vector2(mut l, "or", a, b)
+    }
+    if op == "mul_add" {
+        let mut result: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. shape.count {
+            let a = extract_lane(mut l, shape, xs, i)
+            let b = extract_lane(mut l, shape, args[1], i)
+            let c = extract_lane(mut l, shape, args[2], i)
+            ir.push(mut result, half_scalar(mut l, op, [a, b, c]))
+        }
+        return pack_lanes(mut l, shape, result)
+    }
+    if op == "sum" || op == "dot" || op == "reduce_min" || op == "reduce_max" {
+        let v = if op == "dot" {
+            half_packet(mut l, "mul", shape, args)
+        } else {
+            ir.dup(xs)
+        }
+        let mut lanes = unpack_lanes(mut l, shape, v)
+        let mut n = shape.count
+        while n > 1 {
+            n /= 2
+            for i in 0u64 .. n {
+                let left = lanes[i * 2]
+                let right = lanes[i * 2 + 1]
+                lanes[i] = if op == "sum" || op == "dot" {
+                    half_scalar(mut l, "add", [left, right])
+                } else {
+                    float_extreme(mut l, types.F16, if op == "reduce_min" { 12u8 } else { 13u8 }, left, right)
+                }
+            }
+        }
+        return [lanes[0]]
+    }
+    let mut expanded: List[List[ir.ValueId]] = ir.empty_list()
+    for packet in args {
+        ir.push(mut expanded, half_expand_words(mut l, packet))
+    }
+    let wide = types.vector_layout(types.F32, shape.count)
+    let result = vector_operation(mut l, op, types.F32, wide, expanded)
+    if op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge"
+        || op == "is_nan" || op == "is_finite" {
+        let mut out: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. list.len(result) / 4 {
+            ir.extend(mut out, vector_call(mut l, "packss_i32", slice(result, i * 4, 4), 2))
+        }
+        return out
+    }
+    half_round_words(mut l, result)
+}
