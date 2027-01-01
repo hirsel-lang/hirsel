@@ -9,7 +9,8 @@ fn reader_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
     let Some(f) = view known.flow else {
         return None
     }
-    let mut owned: Option[ir.Body] = None
+    let mut owned = cast_inputs(b)
+    let mut changed = option.is_some(view owned)
     for q in loops {
         let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[q.head].term else {
             continue
@@ -50,7 +51,6 @@ fn reader_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
     }
     let _ = pr_same_params(mut w, flow, PR_NONE)
     let s = body_sums(follow_word_sums(w, flow), call_memory(w))
-    let mut changed = false
     for q in turning_loops(w, flow, s, true, true) {
         if !natural_loop(flow, q) {
             continue
@@ -226,17 +226,52 @@ fn search_word(mut w: ir.Body, mut g: Front, address: u64) -> u64 {
     ir.value_name(x)
 }
 
+fn cast_inputs(b: ir.Body) -> Option[ir.Body] {
+    if !string.contains(b.spelling, "_trunc") || !string.contains(b.spelling, "_to_int") {
+        return None
+    }
+    let def = room_defs(b)
+    let mut owned: Option[ir.Body] = None
+    for i in 0u64 .. list.len(b.insts) {
+        let ir.Call(call: id) = b.insts[i] else {
+            continue
+        }
+        let Some(op) = machine.fixed_words(b, i) else {
+            continue
+        }
+        if op != machine.F32ToInt && op != machine.F64ToInt {
+            continue
+        }
+        let row = b.calls[int.widen(id.id)]
+        let at = def[pk_arg(b, row, 0)]
+        if at == PR_NONE
+            || straight_float(b, at) != Some((machine.FTrunc, op == machine.F64ToInt)) {
+            continue
+        }
+        let ir.Call(call: trunc) = b.insts[at] else {
+            continue
+        }
+        let source = b.calls[int.widen(trunc.id)]
+        if option.is_none(view owned) {
+            owned = Some(ir.dup(b))
+        }
+        if let Some(mut w) = owned {
+            w.args[int.widen(row.args.start)] = b.args[int.widen(source.args.start)]
+        }
+    }
+    take owned
+}
+
 type LaneConversion: plain {
     call: u64,
     input: u64,
     output: u64,
-    success: u64
+    success: u64,
+    ty: ir.Int,
+    clipped: bool
 }
 
-fn conversion_exit(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option[LaneConversion] {
-    if t == q.head || b.task_base != 0 || b.blocks[q.head].params.len != 1 {
-        return None
-    }
+fn checked_cast(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option[LaneConversion] {
     let ir.Branch(condition: failed, yes: yes, no: no) = b.blocks[t].term else {
         return None
     }
@@ -252,10 +287,13 @@ fn conversion_exit(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option
     }
     let row = b.calls[int.widen(id.id)]
     let start: u64 = int.widen(row.results.start)
-    let (lo, hi) = float_int_bounds(types.I32)
-    if b.pool[start + 1] != failed
-        || !word_is(words_of(s), pk_arg(b, row, 1), lo)
-        || !word_is(words_of(s), pk_arg(b, row, 2), hi) {
+    let lo = pk_arg(b, row, 1)
+    let hi = pk_arg(b, row, 2)
+    if b.pool[start + 1] != failed || s.root[lo] != PR_NONE || s.root[hi] != PR_NONE {
+        return None
+    }
+    let ty = narrow_float_target(s.offset[lo], s.offset[hi])?
+    if ty == ir.U32 {
         return None
     }
     Some(LaneConversion(
@@ -263,7 +301,134 @@ fn conversion_exit(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option
         input: pk_arg(b, row, 0),
         output: ir.value_name(b.pool[start]),
         success: int.widen(no.id),
+        ty: ty,
+        clipped: false,
     ))
+}
+
+fn clip_arm(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    from: u64,
+    source: u64,
+    bits: u64,
+) -> Option[(u64, u64)] {
+    let mut edge = from
+    let mut value = source
+    for _ in 0u64 .. TREE_NODES {
+        let t: u64 = int.widen(b.edges[edge].target.id)
+        if !q.inside[t] || t == q.head {
+            return None
+        }
+        if b.edges[edge].args.len != 0 {
+            if b.edges[edge].args.len != 1 {
+                return None
+            }
+            let arg = block_arg(b, edge, 0)
+            if value == PR_NONE {
+                if !word_is(words_of(s), arg, bits) {
+                    return None
+                }
+            } else if arg != value {
+                return None
+            }
+            value = ir.value_name(ir.param(b, t, 0))
+        }
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            if let ir.Const(..) = b.insts[k] {
+                continue
+            }
+            if let ir.Place(..)
+                | ir.Store(..) = b.insts[k] && value != PR_NONE && b.edges[edge].args.len == 1 {
+                return Some((edge, value))
+            }
+            return None
+        }
+        let ir.Jump(e) = b.blocks[t].term else {
+            return None
+        }
+        edge = int.widen(e.id)
+    }
+    None
+}
+
+fn conversion_exit(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option[LaneConversion] {
+    if t == q.head || b.task_base != 0 || b.blocks[q.head].params.len != 1 {
+        return None
+    }
+    if let Some(cast) = checked_cast(b, s, q, u, t) {
+        return Some(cast)
+    }
+    let ir.Branch(condition: low, yes: floor, no: other) = b.blocks[t].term else {
+        return None
+    }
+    let next = lane_target(b, other)
+    let ir.Branch(condition: high, yes: ceil, no: middle) = b.blocks[next].term else {
+        return None
+    }
+    let at = lane_target(b, middle)
+    if !q.inside[next] || !q.inside[at] || next == q.head || at == q.head {
+        return None
+    }
+    let mut cast = checked_cast(b, s, q, u, at)?
+    if cast.ty != ir.U8 && cast.ty != ir.U16 {
+        return None
+    }
+    let max = if cast.ty == ir.U8 {
+        255u64
+    } else {
+        65535u64
+    }
+    for (v, upper) in [(low, false), (high, true)] {
+        let k = def_in(u, ir.value_name(v))
+        if k == PR_NONE || machine.inline_float(b, k) != Some((machine.FLt, false)) {
+            return None
+        }
+        let ir.Call(call: id) = b.insts[k] else {
+            return None
+        }
+        let row = b.calls[int.widen(id.id)]
+        let bound = if upper {
+            if max == 255 {
+                0x437f0000u64
+            } else {
+                0x477fff00u64
+            }
+        } else {
+            0u64
+        }
+        let index = if upper {
+            1u64
+        } else {
+            0u64
+        }
+        if pk_arg(b, row, index) != cast.input
+            || !word_is(words_of(s), pk_arg(b, row, 1 - index), bound) {
+            return None
+        }
+    }
+    for block in [next, at] {
+        let span = b.blocks[block].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            if let ir.Const(..) = b.insts[k] {
+                continue
+            }
+            if k != cast.call && straight_float(b, k) == None {
+                return None
+            }
+        }
+    }
+    let (edge, value) = clip_arm(b, s, q, cast.success, cast.output, 0)?
+    if clip_arm(b, s, q, int.widen(floor.id), PR_NONE, 0)?.1 != value
+        || clip_arm(b, s, q, int.widen(ceil.id), PR_NONE, max)?.1 != value {
+        return None
+    }
+    cast.success = edge
+    cast.output = value
+    cast.clipped = true
+    Some(cast)
 }
 
 fn merge_lane_checks(

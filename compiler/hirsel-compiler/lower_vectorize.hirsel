@@ -45,6 +45,7 @@ type LaneSearch: plain {
     floating: Option[(machine.FloatOp, bool)],
     both_and: Option[u64],
     consumed: Option[(u64, u64)],
+    copied_to: Option[LaneStream],
     stop: u64,
     first_or: u64
 }
@@ -78,7 +79,7 @@ type LaneMade: plain + key =
     | SaturatedLane(ir.BinaryOp, u64, u64)
     | UnaryLane(machine.FloatOp, u64)
     | SwappedLane(u64)
-    | CheckedI32(u64)
+    | CheckedI32(u64, ir.Int, bool)
     | ComparedLane(test: ir.CompareOp, ty: ir.Int, float: bool, left: u64, right: u64)
     | ChosenLane(u64, u64, u64)
     | LaneMath(math: LaneMap, left: u64, right: u64, checked: bool)
@@ -1164,6 +1165,7 @@ fn prefix_count(
 ) -> Option[(LaneStream, LaneWork)] {
     let mut reads: List[(LaneStream, u64)] = []
     let mut signed = false
+    let mut written: Option[(LaneStream, u64)] = None
     for t in q.blocks {
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
@@ -1192,8 +1194,16 @@ fn prefix_count(
                 ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
                 ir.Call(..) if machine.inline_float(b, k) != None => {}
-                ir.Store(..)
-                    | ir.Call(..)
+                ir.Store(address: a, value: v) => {
+                    if !walked[t] || t == q.head || written != None {
+                        return None
+                    }
+                    let Ok(dst) = lane_source(b, s, u, c, g, a) else {
+                        return None
+                    }
+                    written = Some((dst, ir.value_name(v)))
+                }
+                ir.Call(..)
                     | ir.Drop(..)
                     | ir.Tick(..)
                     | ir.Literal(..)
@@ -1205,6 +1215,14 @@ fn prefix_count(
         return None
     }
     let (stream, read) = reads[0]
+    let destination = if let Some((dst, value)) = written {
+        if list.len(reads) != 1 || dst.width != stream.width || read != value {
+            return None
+        }
+        Some(dst)
+    } else {
+        None
+    }
     let mut scan = LaneSearch(
         needles: [PR_NONE; 3],
         other: None,
@@ -1213,6 +1231,7 @@ fn prefix_count(
         floating: None,
         both_and: None,
         consumed: None,
+        copied_to: destination,
         stop: PR_NONE,
         first_or: 0,
     )
@@ -1457,6 +1476,7 @@ fn stopped_prefixes(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             continue
         }
         if scan.stop == PR_NONE
+            || scan.copied_to != None
             || stream.width != 1
             || s.root[c.limit] == PR_NONE && s.offset[c.limit] < 16
             || !steady(b, s, u, g, c.limit, LOOP_DEPTH) {
@@ -2191,9 +2211,10 @@ fn lane_tree(
         } else if let Some(inner) = lane_swap(b, s, u, v, width) && !float {
             SwappedLane(lane_tree(b, s, u, c, g, width, false, inner, depth - 1, mut nodes)?)
         } else {
-            let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, float)?
-            let left = lane_tree(b, s, u, c, g, width, float, l, depth - 1, mut nodes)?
-            let right = lane_tree(b, s, u, c, g, width, float, r, depth - 1, mut nodes)?
+            let floating = float || machine.inline_float(b, def_in(u, v)) != None
+            let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, floating)?
+            let left = lane_tree(b, s, u, c, g, width, floating, l, depth - 1, mut nodes)?
+            let right = lane_tree(b, s, u, c, g, width, floating, r, depth - 1, mut nodes)?
             LaneMath(math: math, left: left, right: right, checked: ir.fail_of(b, inst) != None)
         }
     }
@@ -2260,7 +2281,9 @@ fn uses_output(nodes: List[LaneNode], i: u64, other: LaneStream) -> bool {
     match nodes[i].made {
         LoadedLane(source) => source == other,
         HeldLane | IndexLane => false,
-        UnaryLane(_, source) | SwappedLane(source) | CheckedI32(source) => uses_output(nodes, source, other),
+        UnaryLane(_, source)
+            | SwappedLane(source)
+            | CheckedI32(source, _, _) => uses_output(nodes, source, other),
         ChosenLane(
             test,
             l,
@@ -2431,9 +2454,17 @@ fn tree_plan(
                         return None
                     }
                     if let Some(cast) = conversion {
+                        let value = ir.value_name(x)
+                        let source_value = option.unwrap_or(
+                            lane_narrowing(b, s, u, value, found.width),
+                            value,
+                        )
                         if !list.is_empty(stores)
-                            || found.width != 4
-                            || ir.value_name(x) != cast.output && ir.value_name(x) != converted {
+                            || found.width > 4
+                            || found.width < 4 && !map_simple(found, found.width)
+                            || cast.clipped && found.width * 8 != rw_width(cast.ty)
+                            || found.width * 8 > rw_width(cast.ty)
+                            || source_value != cast.output && source_value != converted {
                             return None
                         }
                         let source = lane_tree(
@@ -2449,7 +2480,13 @@ fn tree_plan(
                             mut nodes,
                         )?
                         ir.push(mut stores, (found, list.len(nodes)))
-                        ir.push(mut nodes, LaneNode(value: cast.output, made: CheckedI32(source)))
+                        ir.push(
+                            mut nodes,
+                            LaneNode(
+                                value: cast.output,
+                                made: CheckedI32(source, cast.ty, cast.clipped),
+                            ),
+                        )
                         ir.push(mut checks, cast.output)
                         trailing_read = false
                         continue
@@ -2645,7 +2682,7 @@ fn tree_plan(
                 | ChosenLane(..) => {
                 maths += 1
             }
-            CheckedI32(_) => {
+            CheckedI32(..) => {
                 guarded += 1
                 maths += 1
             }
@@ -3714,6 +3751,13 @@ fn search_prefix(
         stop = ir.value_name(end)
     }
     let base = lane_base(b, s, u, stream, stride, c.at, mut g, mut w)
+    let output = if let Some(dst) = scan.copied_to {
+        let out = lane_base(b, s, u, dst, stride, c.at, mut g, mut w)
+        lanes_apart(mut w, mut g, start, stride, stream.width, out, [base], 1, None)
+        out
+    } else {
+        PR_NONE
+    }
     let mut other = PR_NONE
     let mut targets: List[LanePair] = []
     if let Some(source) = scan.other {
@@ -3764,6 +3808,7 @@ fn search_prefix(
         front_word(mut w, mut g, ir.Mul, cursor, stride)
     }
     let address = front_word(mut w, mut g, ir.Add, base, byte_index)
+    let mut copied: Option[LanePair] = None
     let mask = if half {
         let right = front_word(mut w, mut g, ir.Add, other, byte_index)
         let x = search_word(mut w, mut g, address)
@@ -3778,6 +3823,9 @@ fn search_prefix(
     } else {
         let x = lane_pair(mut w)
         lane_memory(mut w, mut g, address, 0, x, false)
+        if output != PR_NONE {
+            copied = Some(x)
+        }
         let mut right = if other != PR_NONE {
             let address = front_word(mut w, mut g, ir.Add, other, byte_index)
             let y = lane_pair(mut w)
@@ -3838,27 +3886,34 @@ fn search_prefix(
     let found = fresh_edge(mut w, turn + 1, [])
     let advance = fresh_edge(mut w, turn + 2, [])
     close_block(mut w, mut g, ir.Branch(condition: value_of(mask), yes: found, no: advance))
-    let ctz = intrinsic_name(mut w, "u64_trailing_zeros")
-    let offset = fresh_value(mut w)
-    let call = pk_call(mut w, ctz, [value_of(mask)], offset)
-    ir.push(mut g.insts, call)
-    let index = if half {
-        let three = front_constant(mut w, mut g, 3)
-        front_word(mut w, mut g, ir.Shr, ir.value_name(offset), three)
+    if let Some(x) = copied {
+        let replay = search_resume(mut w, mut g, c.at, cursor)
+        close_block(mut w, mut g, ir.Jump(replay))
+        let dst = front_word(mut w, mut g, ir.Add, output, byte_index)
+        lane_memory(mut w, mut g, dst, 0, x, true)
     } else {
-        ir.value_name(offset)
+        let ctz = intrinsic_name(mut w, "u64_trailing_zeros")
+        let offset = fresh_value(mut w)
+        let call = pk_call(mut w, ctz, [value_of(mask)], offset)
+        ir.push(mut g.insts, call)
+        let index = if half {
+            let three = front_constant(mut w, mut g, 3)
+            front_word(mut w, mut g, ir.Shr, ir.value_name(offset), three)
+        } else {
+            ir.value_name(offset)
+        }
+        let first = front_word(mut w, mut g, ir.Add, cursor, index)
+        let resume = if let Some((target, at)) = scan.consumed {
+            let one = front_constant(mut w, mut g, 1)
+            let after = front_word(mut w, mut g, ir.Add, first, one)
+            let mut args = clone(g.params)
+            advance_rising(mut w, mut g, mut args, start, after)
+            fresh_edge(mut w, target, [args[at]])
+        } else {
+            search_resume(mut w, mut g, c.at, first)
+        }
+        close_block(mut w, mut g, ir.Jump(resume))
     }
-    let first = front_word(mut w, mut g, ir.Add, cursor, index)
-    let resume = if let Some((target, at)) = scan.consumed {
-        let one = front_constant(mut w, mut g, 1)
-        let after = front_word(mut w, mut g, ir.Add, first, one)
-        let mut args = clone(g.params)
-        advance_rising(mut w, mut g, mut args, start, after)
-        fresh_edge(mut w, target, [args[at]])
-    } else {
-        search_resume(mut w, mut g, c.at, first)
-    }
-    close_block(mut w, mut g, ir.Jump(resume))
     let next = front_word(mut w, mut g, ir.Add, cursor, size)
     let mut more = PR_NONE
     front_less(mut w, mut g, next, stop, mut more)
@@ -3882,12 +3937,31 @@ fn guard_lane_checks(
     // Keep corresponding low and high halves independent until the final zero test.
     let mut bad: Inline[Option[LanePair], 2] = [None, None]
     for j in 0u64 .. list.len(nodes) {
-        if let CheckedI32(_) = nodes[j].made {
-            let least = front_constant(mut w, mut g, 0x80000000)
-            let sentinel = lane_broadcast(mut w, mut g, least, 4)
+        if let CheckedI32(_, ty, clipped) = nodes[j].made {
+            let bits = rw_width(ty)
+            let limit = if clipped || bits == 32 {
+                None
+            } else {
+                let bias = if rw_signed(ty) {
+                    1u64 << (bits - 1)
+                } else {
+                    0u64
+                }
+                Some((
+                    width_splat(mut w, mut g, int.wrapping_sub(0u64, bias) & 0xffffffff),
+                    width_splat(mut w, mut g, (1u64 << bits) - 1 - bias),
+                ))
+            }
+            let sentinel = width_splat(mut w, mut g, 0x80000000)
             for i in 0u64 .. pairs {
                 let x = lanes[j * pairs + i]
-                let v = lane_binary(mut w, mut g, "eq_i32", x, sentinel)
+                let v = if let Some((lo, hi)) = limit {
+                    let below = lane_binary(mut w, mut g, "gt_i32", lo, x)
+                    let above = lane_binary(mut w, mut g, "gt_i32", x, hi)
+                    lane_binary(mut w, mut g, "or", below, above)
+                } else {
+                    lane_binary(mut w, mut g, "eq_i32", x, sentinel)
+                }
                 merge_lane_checks(mut w, mut g, mut bad, i, v)
             }
             continue
@@ -4234,15 +4308,20 @@ fn vector_prefix(
     }
     // Two pairs of independently checked halves amortize the overflow
     // branch. Keep larger trees short so their operands fit in registers.
+    let mut narrow = false
+    let mut saturate = false
     let mut group_checks = false
     let mut swap_copy = false
-    if let TreeLanes(
-        nodes: nodes,
-        stores: stores,
-        ..,
-    ) = work && list.len(stores) == 1 && list.len(nodes) <= 5 {
+    if let TreeLanes(nodes: nodes, stores: stores, ..) = work && list.len(stores) == 1 {
         for node in nodes {
-            if let LaneMath(checked: true, ..) | CheckedI32(_) = node.made {
+            if let CheckedI32(_, _, clip) = node.made && stream.width < 4 {
+                narrow = true
+                saturate = clip
+            }
+            if list.len(nodes) > 5 {
+                continue
+            }
+            if let LaneMath(checked: true, ..) | CheckedI32(..) = node.made {
                 group_checks = true
             }
             if let SwappedLane(_) = node.made && list.len(nodes) == 2 {
@@ -4252,7 +4331,7 @@ fn vector_prefix(
     }
     let mut pairs = if swap_copy {
         8u64
-    } else if group_checks {
+    } else if group_checks || narrow {
         4u64
     } else if expand {
         1u64
@@ -4276,23 +4355,28 @@ fn vector_prefix(
     } else {
         2u64
     }
+    let width = if narrow {
+        4u64
+    } else {
+        stream.width
+    }
     let mut padded = 0u64
     let mut irregular = false
     let mut columns = 1u64
     if let TreeLanes(nodes: plan, batch: batch, ..) = work {
         columns = batch
-        irregular = !map_simple(stream, stream.width)
+        irregular = !map_simple(stream, width)
         for node in plan {
             if let LoadedLane(src) = node.made {
-                irregular = irregular || !map_simple(src, stream.width)
-                pairs = order.max(pairs, stream.width / src.width)
-                if src.step > 1 && src.step <= 4 && src.step * src.width <= 4 * stream.width {
+                irregular = irregular || !map_simple(src, width)
+                pairs = order.max(pairs, width / src.width)
+                if src.step > 1 && src.step <= 4 && src.step * src.width <= 4 * width {
                     padded = 1
                 }
             }
         }
     }
-    let turns = pairs * 16 / stream.width
+    let turns = pairs * 16 / width
     let group = turns / columns
     let size = front_constant(mut w, mut g, group)
     let short = front_constant(mut w, mut g, group + padded - 1)
@@ -4492,7 +4576,7 @@ fn vector_prefix(
                     continue
                 }
                 let word = carry(b, s, u, mut g, mut w, node.value)
-                pair = lane_broadcast(mut w, mut g, word, stream.width)
+                pair = lane_broadcast(mut w, mut g, word, width)
             }
             for _ in 0u64 .. pairs {
                 ir.push(mut lanes, pair)
@@ -4673,17 +4757,13 @@ fn vector_prefix(
             let at = k * pairs + i
             match nodes[k].made {
                 LoadedLane(src) => {
-                    lanes[
-                        at
-                    ] = map_load(mut w, mut g, bases[k].0, bases[k].1, src, stream.width, i, pairs)
+                    lanes[at] = map_load(mut w, mut g, bases[k].0, bases[k].1, src, width, i, pairs)
                 }
                 IndexLane => {
-                    lanes[at] = map_ramp(mut w, mut g, stream.width, index, i)
+                    lanes[at] = map_ramp(mut w, mut g, width, index, i)
                 }
                 UnaryLane(op, arg) => {
-                    lanes[
-                        at
-                    ] = map_transform(mut w, mut g, op, stream.width, lanes[arg * pairs + i])
+                    lanes[at] = map_transform(mut w, mut g, op, width, lanes[arg * pairs + i])
                 }
                 ComparedLane(test: test, ty: ty, float: float, left: l, right: r) => {
                     lanes[
@@ -4705,7 +4785,7 @@ fn vector_prefix(
                         mut w,
                         mut g,
                         op,
-                        stream.width,
+                        width,
                         lanes[l * pairs + i],
                         lanes[r * pairs + i],
                     )
@@ -4721,25 +4801,25 @@ fn vector_prefix(
                         lanes[r * pairs + i],
                     )
                 }
-                CheckedI32(source) => {
+                CheckedI32(source, _, _) => {
                     let x = lanes[source * pairs + i]
                     lanes[at] = lane_op2(mut w, mut g, "to_i32_f32", [x.lo, x.hi])
                 }
                 SwappedLane(source) => {
                     let x = lanes[source * pairs + i]
-                    let pick = swap_table(mut w, mut g, stream.width)
+                    let pick = swap_table(mut w, mut g, width)
                     lanes[at] = lane_binary(mut w, mut g, "pick_i8", x, pick)
                 }
                 LaneMath(math: math, left: l, right: r, ..) => {
                     let x = lanes[l * pairs + i]
                     let y = lanes[r * pairs + i]
-                    lanes[at] = lane_apply(mut w, mut g, math, stream.width, x, y)
+                    lanes[at] = lane_apply(mut w, mut g, math, width, x, y)
                 }
                 HeldLane => {}
             }
         }
     }
-    guard_lane_checks(s, mut w, mut g, nodes, lanes, pairs, stream.width, k)
+    guard_lane_checks(s, mut w, mut g, nodes, lanes, pairs, width, k)
     for i in 0u64 .. pairs {
         let off: u32 = ir.narrow(i * 16)
         if !list.is_empty(nodes) {
@@ -4825,6 +4905,23 @@ fn vector_prefix(
     // Each map is in place or has passed the overlap guards.
     if list.is_empty(outputs) && !list.is_empty(results) {
         ir.push(mut outputs, (base, PR_NONE, 0))
+    }
+    if narrow {
+        if !saturate {
+            let mask = width_splat(mut w, mut g, (1u64 << (stream.width * 8)) - 1)
+            for i in 0u64 .. pairs {
+                results[i] = lane_binary(mut w, mut g, "and", results[i], mask)
+            }
+        }
+        results = width_pack(
+            mut w,
+            mut g,
+            take results,
+            stream.width,
+            saturate && stream.width == 1,
+            false,
+        )
+        pairs = list.len(results)
     }
     if output.step > 1 && list.len(outputs) > 1 {
         map_interleave(mut w, mut g, address, output, results, pairs)
