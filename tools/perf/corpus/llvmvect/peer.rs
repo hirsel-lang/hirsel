@@ -9304,6 +9304,1184 @@ fn lanes16_uitofp_u8_to_f32(a: &[u8], out: &mut [f32]) {
     }
 }
 
+fn increment_5_u8(a: &[u8], b: &mut [u8]) {
+    for i in 0..5 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_5_u8(rounds: usize) -> (u128, u64) {
+    let a = small_u8(5, 35);
+    let mut b = small_u8(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_5_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn increment_5_u16(a: &[u16], b: &mut [u16]) {
+    for i in 0..5 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_5_u16(rounds: usize) -> (u128, u64) {
+    let a = small_u16(5, 35);
+    let mut b = small_u16(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_5_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn increment_5_u32(a: &[u32], b: &mut [u32]) {
+    for i in 0..5 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_5_u32(rounds: usize) -> (u128, u64) {
+    let a = small_u32(5, 35);
+    let mut b = small_u32(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_5_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn increment_5_u64(a: &[u64], b: &mut [u64]) {
+    for i in 0..5 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_5_u64(rounds: usize) -> (u128, u64) {
+    let a = small_u64(5, 35);
+    let mut b = small_u64(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_5_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn divide_5_u64(a: &[u64], b: &mut [u64]) {
+    for i in 0..5 {
+        b[i] = a[i].wrapping_mul(13) / ((a[i] & 15) + 1);
+    }
+}
+fn time_divide_5_u64(rounds: usize) -> (u128, u64) {
+    let a = small_u64(5, 35);
+    let mut b = small_u64(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        divide_5_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn increment_3_u8(a: &[u8], b: &mut [u8]) {
+    for i in 0..3 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_3_u8(rounds: usize) -> (u128, u64) {
+    let a = small_u8(3, 35);
+    let mut b = small_u8(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_3_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn increment_3_u16(a: &[u16], b: &mut [u16]) {
+    for i in 0..3 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_3_u16(rounds: usize) -> (u128, u64) {
+    let a = small_u16(3, 35);
+    let mut b = small_u16(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_3_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn increment_3_u32(a: &[u32], b: &mut [u32]) {
+    for i in 0..3 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_3_u32(rounds: usize) -> (u128, u64) {
+    let a = small_u32(3, 35);
+    let mut b = small_u32(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_3_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn increment_3_u64(a: &[u64], b: &mut [u64]) {
+    for i in 0..3 {
+        b[i] = a[i].wrapping_add(1);
+    }
+}
+fn time_increment_3_u64(rounds: usize) -> (u128, u64) {
+    let a = small_u64(3, 35);
+    let mut b = small_u64(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        increment_3_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn minimum_3_i8(a: &[i8], b: &mut [i8]) {
+    for i in 0..3 {
+        b[i] = b[i].min(a[i]);
+    }
+}
+fn time_minimum_3_i8(rounds: usize) -> (u128, u64) {
+    let a = small_i8(3, 35);
+    let mut b = small_i8(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        minimum_3_i8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_i8(&b, 14695981039346656037),
+    )
+}
+
+fn minimum_3_i16(a: &[i16], b: &mut [i16]) {
+    for i in 0..3 {
+        b[i] = b[i].min(a[i]);
+    }
+}
+fn time_minimum_3_i16(rounds: usize) -> (u128, u64) {
+    let a = small_i16(3, 35);
+    let mut b = small_i16(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        minimum_3_i16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_i16(&b, 14695981039346656037),
+    )
+}
+
+fn minimum_5_i8(a: &[i8], b: &mut [i8]) {
+    for i in 0..5 {
+        b[i] = b[i].min(a[i]);
+    }
+}
+fn time_minimum_5_i8(rounds: usize) -> (u128, u64) {
+    let a = small_i8(5, 35);
+    let mut b = small_i8(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        minimum_5_i8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_i8(&b, 14695981039346656037),
+    )
+}
+
+fn minimum_5_i16(a: &[i16], b: &mut [i16]) {
+    for i in 0..5 {
+        b[i] = b[i].min(a[i]);
+    }
+}
+fn time_minimum_5_i16(rounds: usize) -> (u128, u64) {
+    let a = small_i16(5, 35);
+    let mut b = small_i16(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        minimum_5_i16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_i16(&b, 14695981039346656037),
+    )
+}
+
+fn xor_3_i8(a: &[i8], b: &mut [i8]) {
+    for i in 0..3 {
+        b[i] = b[i] ^ a[i];
+    }
+}
+fn time_xor_3_i8(rounds: usize) -> (u128, u64) {
+    let a = small_i8(3, 35);
+    let mut b = small_i8(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_3_i8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_i8(&b, 14695981039346656037),
+    )
+}
+
+fn xor_3_i16(a: &[i16], b: &mut [i16]) {
+    for i in 0..3 {
+        b[i] = b[i] ^ a[i];
+    }
+}
+fn time_xor_3_i16(rounds: usize) -> (u128, u64) {
+    let a = small_i16(3, 35);
+    let mut b = small_i16(3, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_3_i16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3) as u128,
+        hash_i16(&b, 14695981039346656037),
+    )
+}
+
+fn xor_5_i8(a: &[i8], b: &mut [i8]) {
+    for i in 0..5 {
+        b[i] = b[i] ^ a[i];
+    }
+}
+fn time_xor_5_i8(rounds: usize) -> (u128, u64) {
+    let a = small_i8(5, 35);
+    let mut b = small_i8(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_5_i8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_i8(&b, 14695981039346656037),
+    )
+}
+
+fn xor_5_i16(a: &[i16], b: &mut [i16]) {
+    for i in 0..5 {
+        b[i] = b[i] ^ a[i];
+    }
+}
+fn time_xor_5_i16(rounds: usize) -> (u128, u64) {
+    let a = small_i16(5, 35);
+    let mut b = small_i16(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        xor_5_i16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_i16(&b, 14695981039346656037),
+    )
+}
+
+fn remainder_5_i32(a: &[i32], b: &mut [i32]) {
+    for i in 0..5 {
+        b[i] = b[i] % (a[i] | 1);
+    }
+}
+fn time_remainder_5_i32(rounds: usize) -> (u128, u64) {
+    let a = small_i32(5, 35);
+    let mut b = small_i32(5, 65);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        remainder_5_i32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 5) as u128,
+        hash_i32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u16_to_u8(a: &[u16], b: &mut [u8]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u8;
+    }
+}
+fn time_convert_u16_to_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u16(10000, 31);
+    let mut b = full_u8(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u16_to_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u16_to_u8(a: &[u16], b: &mut [u8]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u8);
+    }
+}
+fn time_convert_add_u16_to_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u16(10000, 31);
+    let mut b = full_u8(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u16_to_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u32_to_u8(a: &[u32], b: &mut [u8]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u8;
+    }
+}
+fn time_convert_u32_to_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u32(10000, 31);
+    let mut b = full_u8(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u32_to_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u32_to_u8(a: &[u32], b: &mut [u8]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u8);
+    }
+}
+fn time_convert_add_u32_to_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u32(10000, 31);
+    let mut b = full_u8(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u32_to_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u64_to_u8(a: &[u64], b: &mut [u8]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u8;
+    }
+}
+fn time_convert_u64_to_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u64(10000, 31);
+    let mut b = full_u8(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u64_to_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u64_to_u8(a: &[u64], b: &mut [u8]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u8);
+    }
+}
+fn time_convert_add_u64_to_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u64(10000, 31);
+    let mut b = full_u8(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u64_to_u8(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u8(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u32_to_u16(a: &[u32], b: &mut [u16]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u16;
+    }
+}
+fn time_convert_u32_to_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u32(10000, 31);
+    let mut b = full_u16(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u32_to_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u32_to_u16(a: &[u32], b: &mut [u16]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u16);
+    }
+}
+fn time_convert_add_u32_to_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u32(10000, 31);
+    let mut b = full_u16(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u32_to_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u64_to_u16(a: &[u64], b: &mut [u16]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u16;
+    }
+}
+fn time_convert_u64_to_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u64(10000, 31);
+    let mut b = full_u16(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u64_to_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u64_to_u16(a: &[u64], b: &mut [u16]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u16);
+    }
+}
+fn time_convert_add_u64_to_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u64(10000, 31);
+    let mut b = full_u16(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u64_to_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u64_to_u32(a: &[u64], b: &mut [u32]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u32;
+    }
+}
+fn time_convert_u64_to_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u64(10000, 31);
+    let mut b = full_u32(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u64_to_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u64_to_u32(a: &[u64], b: &mut [u32]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u32);
+    }
+}
+fn time_convert_add_u64_to_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u64(10000, 31);
+    let mut b = full_u32(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u64_to_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u8_to_u16(a: &[u8], b: &mut [u16]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u16;
+    }
+}
+fn time_convert_u8_to_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u8(10000, 31);
+    let mut b = full_u16(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u8_to_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u8_to_u16(a: &[u8], b: &mut [u16]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u16);
+    }
+}
+fn time_convert_add_u8_to_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u8(10000, 31);
+    let mut b = full_u16(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u8_to_u16(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u16(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u8_to_u32(a: &[u8], b: &mut [u32]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u32;
+    }
+}
+fn time_convert_u8_to_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u8(10000, 31);
+    let mut b = full_u32(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u8_to_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u8_to_u32(a: &[u8], b: &mut [u32]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u32);
+    }
+}
+fn time_convert_add_u8_to_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u8(10000, 31);
+    let mut b = full_u32(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u8_to_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u8_to_u64(a: &[u8], b: &mut [u64]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u64;
+    }
+}
+fn time_convert_u8_to_u64(rounds: usize) -> (u128, u64) {
+    let a = full_u8(10000, 31);
+    let mut b = full_u64(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u8_to_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u8_to_u64(a: &[u8], b: &mut [u64]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u64);
+    }
+}
+fn time_convert_add_u8_to_u64(rounds: usize) -> (u128, u64) {
+    let a = full_u8(10000, 31);
+    let mut b = full_u64(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u8_to_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u16_to_u32(a: &[u16], b: &mut [u32]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u32;
+    }
+}
+fn time_convert_u16_to_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u16(10000, 31);
+    let mut b = full_u32(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u16_to_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u16_to_u32(a: &[u16], b: &mut [u32]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u32);
+    }
+}
+fn time_convert_add_u16_to_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u16(10000, 31);
+    let mut b = full_u32(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u16_to_u32(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u16_to_u64(a: &[u16], b: &mut [u64]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u64;
+    }
+}
+fn time_convert_u16_to_u64(rounds: usize) -> (u128, u64) {
+    let a = full_u16(10000, 31);
+    let mut b = full_u64(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u16_to_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u16_to_u64(a: &[u16], b: &mut [u64]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u64);
+    }
+}
+fn time_convert_add_u16_to_u64(rounds: usize) -> (u128, u64) {
+    let a = full_u16(10000, 31);
+    let mut b = full_u64(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u16_to_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn convert_u32_to_u64(a: &[u32], b: &mut [u64]) {
+    for i in 0..a.len() {
+        b[i] = a[i] as u64;
+    }
+}
+fn time_convert_u32_to_u64(rounds: usize) -> (u128, u64) {
+    let a = full_u32(10000, 31);
+    let mut b = full_u64(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_u32_to_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn convert_add_u32_to_u64(a: &[u32], b: &mut [u64]) {
+    for i in 0..a.len() {
+        b[i] = b[i].wrapping_add(a[i] as u64);
+    }
+}
+fn time_convert_add_u32_to_u64(rounds: usize) -> (u128, u64) {
+    let a = full_u32(10000, 31);
+    let mut b = full_u64(10000, 39);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        convert_add_u32_to_u64(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 10000) as u128,
+        hash_u64(&b, 14695981039346656037),
+    )
+}
+
+fn full_u8(n: usize, mut state: u64) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            state = next(state);
+            state as u8
+        })
+        .collect()
+}
+
+fn tails_add_u8(a: &[u8], b: &[u8], out: &mut [u8], offset: usize, n: usize) {
+    for j in 0..n {
+        let i = offset + j;
+        out[i] = a[i].wrapping_add(b[i]);
+    }
+}
+fn time_tails_add_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u8(6048, 37);
+    let b = full_u8(6048, 41);
+    let mut out = vec![0u8; 6048];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut offset = 0;
+        for n in 65..128 {
+            tails_add_u8(black_box(&a), black_box(&b), black_box(&mut out), offset, n);
+            offset += n;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 6048) as u128,
+        hash_u8(&out, 14695981039346656037),
+    )
+}
+
+fn tails_sum_u8(a: &[u8]) -> u64 {
+    a.iter().map(|&x| u64::from(x)).sum()
+}
+fn time_tails_sum_u8(rounds: usize) -> (u128, u64) {
+    let a = full_u8(6048, 37);
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut offset = 0;
+        for n in 65..128 {
+            digest = digest.wrapping_add(tails_sum_u8(black_box(&a[offset..offset + n])));
+            offset += n;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    (ns * 1000 / (rounds * 6048) as u128, digest)
+}
+
+fn full_u16(n: usize, mut state: u64) -> Vec<u16> {
+    (0..n)
+        .map(|_| {
+            state = next(state);
+            state as u16
+        })
+        .collect()
+}
+
+fn tails_add_u16(a: &[u16], b: &[u16], out: &mut [u16], offset: usize, n: usize) {
+    for j in 0..n {
+        let i = offset + j;
+        out[i] = a[i].wrapping_add(b[i]);
+    }
+}
+fn time_tails_add_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u16(6048, 37);
+    let b = full_u16(6048, 41);
+    let mut out = vec![0u16; 6048];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut offset = 0;
+        for n in 65..128 {
+            tails_add_u16(black_box(&a), black_box(&b), black_box(&mut out), offset, n);
+            offset += n;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 6048) as u128,
+        hash_u16(&out, 14695981039346656037),
+    )
+}
+
+fn tails_sum_u16(a: &[u16]) -> u64 {
+    a.iter().map(|&x| u64::from(x)).sum()
+}
+fn time_tails_sum_u16(rounds: usize) -> (u128, u64) {
+    let a = full_u16(6048, 37);
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut offset = 0;
+        for n in 65..128 {
+            digest = digest.wrapping_add(tails_sum_u16(black_box(&a[offset..offset + n])));
+            offset += n;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    (ns * 1000 / (rounds * 6048) as u128, digest)
+}
+
+fn full_u32(n: usize, mut state: u64) -> Vec<u32> {
+    (0..n)
+        .map(|_| {
+            state = next(state);
+            state as u32
+        })
+        .collect()
+}
+
+fn tails_add_u32(a: &[u32], b: &[u32], out: &mut [u32], offset: usize, n: usize) {
+    for j in 0..n {
+        let i = offset + j;
+        out[i] = a[i].wrapping_add(b[i]);
+    }
+}
+fn time_tails_add_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u32(6048, 37);
+    let b = full_u32(6048, 41);
+    let mut out = vec![0u32; 6048];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut offset = 0;
+        for n in 65..128 {
+            tails_add_u32(black_box(&a), black_box(&b), black_box(&mut out), offset, n);
+            offset += n;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 6048) as u128,
+        hash_u32(&out, 14695981039346656037),
+    )
+}
+
+fn tails_sum_u32(a: &[u32]) -> u64 {
+    a.iter().map(|&x| u64::from(x)).sum()
+}
+fn time_tails_sum_u32(rounds: usize) -> (u128, u64) {
+    let a = full_u32(6048, 37);
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut offset = 0;
+        for n in 65..128 {
+            digest = digest.wrapping_add(tails_sum_u32(black_box(&a[offset..offset + n])));
+            offset += n;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    (ns * 1000 / (rounds * 6048) as u128, digest)
+}
+
+fn full_u64(n: usize, mut state: u64) -> Vec<u64> {
+    (0..n)
+        .map(|_| {
+            state = next(state);
+            state as u64
+        })
+        .collect()
+}
+
+fn interleave_add(a: &[i32], b: &[i32], out: &mut [i32], offset: usize, n: usize) -> u32 {
+    for j in 0..n {
+        let i = offset + j;
+        out[i] = a[i] + b[i];
+    }
+    0
+}
+
+fn time_interleave_add(rounds: usize, lo: usize, end: usize, size: usize) -> (u128, u64) {
+    let a = small_i32(size, 47);
+    let b = small_i32(size, 48);
+    let mut out = small_i32(size, 49);
+    let mut digest = 0u64;
+    let mut ns = 0u128;
+    for _ in 0..rounds {
+        let start = Instant::now();
+        let mut offset = 0;
+        for n in lo..end {
+            let part = interleave_add(black_box(&a), black_box(&b), black_box(&mut out), offset, n);
+            digest = digest.wrapping_add(u64::from(part));
+            offset += n;
+        }
+        ns += start.elapsed().as_nanos();
+    }
+    (ns * 1000 / (rounds * size) as u128, hash_i32(&out, digest))
+}
+
+fn interleave_total(a: &[i32], offset: usize, n: usize) -> u32 {
+    let mut total = 0u32;
+    for j in 0..n {
+        let i = offset + j;
+        total = total.wrapping_add(a[i] as u32);
+    }
+    total
+}
+
+fn time_interleave_total(rounds: usize, lo: usize, end: usize, size: usize) -> (u128, u64) {
+    let a = small_i32(size, 47);
+    let mut digest = 0u64;
+    let mut ns = 0u128;
+    for _ in 0..rounds {
+        let start = Instant::now();
+        let mut offset = 0;
+        for n in lo..end {
+            let part = interleave_total(black_box(&a), offset, n);
+            digest = digest.wrapping_add(u64::from(part));
+            offset += n;
+        }
+        ns += start.elapsed().as_nanos();
+    }
+    (ns * 1000 / (rounds * size) as u128, digest)
+}
+
+fn interleave_mixed_add(
+    a: &[i32],
+    b: &[i32],
+    out: &mut [i32],
+    d: &mut [i32],
+    e: &mut [i32],
+    f: &mut [i32],
+    offset: usize,
+    n: usize,
+) -> u32 {
+    for j in 0..n {
+        let i = offset + j;
+        out[i] = a[i] + b[i];
+        d[i] += 1;
+        e[i] *= 2;
+        f[i] /= 5;
+    }
+    0
+}
+
+fn time_interleave_mixed_add(rounds: usize, lo: usize, end: usize, size: usize) -> (u128, u64) {
+    let a = small_i32(size, 47);
+    let b = small_i32(size, 48);
+    let mut out = small_i32(size, 49);
+    let mut d = small_i32(size, 50);
+    let mut e = small_i32(size, 51);
+    let mut f = small_i32(size, 52);
+    let original = e.clone();
+    let mut digest = 0u64;
+    let mut ns = 0u128;
+    for _ in 0..rounds {
+        e.copy_from_slice(&original);
+        let start = Instant::now();
+        let mut offset = 0;
+        for n in lo..end {
+            let part = interleave_mixed_add(
+                black_box(&a),
+                black_box(&b),
+                black_box(&mut out),
+                black_box(&mut d),
+                black_box(&mut e),
+                black_box(&mut f),
+                offset,
+                n,
+            );
+            digest = digest.wrapping_add(u64::from(part));
+            offset += n;
+        }
+        ns += start.elapsed().as_nanos();
+    }
+    (
+        ns * 1000 / (rounds * size) as u128,
+        hash_i32(&f, hash_i32(&e, hash_i32(&d, hash_i32(&out, digest)))),
+    )
+}
+
+fn interleave_mixed_total(
+    a: &[i32],
+    d: &mut [i32],
+    e: &mut [i32],
+    f: &mut [i32],
+    offset: usize,
+    n: usize,
+) -> u32 {
+    let mut total = 0u32;
+    for j in 0..n {
+        let i = offset + j;
+        total = total.wrapping_add(a[i] as u32);
+        d[i] += 1;
+        e[i] *= 2;
+        f[i] /= 5;
+    }
+    total
+}
+
+fn time_interleave_mixed_total(rounds: usize, lo: usize, end: usize, size: usize) -> (u128, u64) {
+    let a = small_i32(size, 47);
+    let mut d = small_i32(size, 48);
+    let mut e = small_i32(size, 49);
+    let mut f = small_i32(size, 50);
+    let original = e.clone();
+    let mut digest = 0u64;
+    let mut ns = 0u128;
+    for _ in 0..rounds {
+        e.copy_from_slice(&original);
+        let start = Instant::now();
+        let mut offset = 0;
+        for n in lo..end {
+            let part = interleave_mixed_total(
+                black_box(&a),
+                black_box(&mut d),
+                black_box(&mut e),
+                black_box(&mut f),
+                offset,
+                n,
+            );
+            digest = digest.wrapping_add(u64::from(part));
+            offset += n;
+        }
+        ns += start.elapsed().as_nanos();
+    }
+    (
+        ns * 1000 / (rounds * size) as u128,
+        hash_i32(&f, hash_i32(&e, hash_i32(&d, digest))),
+    )
+}
+
+fn slide_sum(data: &mut [u32], width: usize, target: usize, a: usize, b: usize, c: usize) {
+    for row in 0..1000 {
+        for j in 0..width {
+            let i = row + j;
+            data[target + i] = data[a + i]
+                .wrapping_add(data[b + i])
+                .wrapping_add(data[c + i]);
+        }
+    }
+}
+fn time_slide(
+    rounds: usize,
+    width: usize,
+    target: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> (u128, u64) {
+    let mut data = full_u32(4 * width + 1000, 147);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        slide_sum(black_box(&mut data), width, target, a, b, c);
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * width * 1000) as u128,
+        hash_u32(&data, 14695981039346656037),
+    )
+}
+
+fn row_increment_sum(data: &mut [u32]) -> u32 {
+    let mut sum = 0u32;
+    for row in data.chunks_exact_mut(128) {
+        sum = 0;
+        for x in row {
+            *x = x.wrapping_add(1);
+            sum = sum.wrapping_add(*x);
+        }
+    }
+    sum
+}
+fn time_row_increment_sum(rounds: usize) -> (u128, u64) {
+    let mut data = full_u32(16384, 19);
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        digest = digest.wrapping_add(u64::from(row_increment_sum(black_box(&mut data))));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 16384) as u128,
+        hash_u32(&data, digest),
+    )
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args[1] == "list" {
@@ -9700,6 +10878,31 @@ fn main() {
             "bytes_less8_last\t982\n",
             "bytes_less8_mid\t1317\n",
             "bytes_less8_none\t1628\n",
+            "convert_add_u16_to_u32\t852\n",
+            "convert_add_u16_to_u64\t758\n",
+            "convert_add_u16_to_u8\t741\n",
+            "convert_add_u32_to_u16\t671\n",
+            "convert_add_u32_to_u64\t831\n",
+            "convert_add_u32_to_u8\t736\n",
+            "convert_add_u64_to_u16\t797\n",
+            "convert_add_u64_to_u32\t823\n",
+            "convert_add_u64_to_u8\t797\n",
+            "convert_add_u8_to_u16\t733\n",
+            "convert_add_u8_to_u32\t847\n",
+            "convert_add_u8_to_u64\t756\n",
+            "convert_u16_to_u32\t826\n",
+            "convert_u16_to_u64\t835\n",
+            "convert_u16_to_u8\t863\n",
+            "convert_u32_to_u16\t855\n",
+            "convert_u32_to_u64\t835\n",
+            "convert_u32_to_u8\t858\n",
+            "convert_u64_to_u16\t852\n",
+            "convert_u64_to_u32\t846\n",
+            "convert_u64_to_u8\t783\n",
+            "convert_u8_to_u16\t755\n",
+            "convert_u8_to_u32\t822\n",
+            "convert_u8_to_u64\t816\n",
+            "divide_5_u64\t152080\n",
             "dot_i16_i16_to_i32\t456\n",
             "dot_i16_i16_to_i32_1024\t3626\n",
             "dot_i16_i16_to_i64\t538\n",
@@ -9947,6 +11150,30 @@ fn main() {
             "first_unit_product_u8_none_28\t84671\n",
             "first_unit_product_u8_none_51\t50406\n",
             "first_unit_product_u8_none_999\t2984\n",
+            "increment_3_u16\t1286505\n",
+            "increment_3_u32\t1556178\n",
+            "increment_3_u64\t1556905\n",
+            "increment_3_u8\t1240541\n",
+            "increment_5_u16\t1064396\n",
+            "increment_5_u32\t999001\n",
+            "increment_5_u64\t999500\n",
+            "increment_5_u8\t1057082\n",
+            "interleave_add_1_8\t38527\n",
+            "interleave_add_33_64\t2164\n",
+            "interleave_add_65_128\t632\n",
+            "interleave_add_9_32\t5455\n",
+            "interleave_mixed_add_1_8\t20512\n",
+            "interleave_mixed_add_33_64\t603\n",
+            "interleave_mixed_add_65_128\t155\n",
+            "interleave_mixed_add_9_32\t1807\n",
+            "interleave_mixed_total_1_8\t26019\n",
+            "interleave_mixed_total_33_64\t791\n",
+            "interleave_mixed_total_65_128\t203\n",
+            "interleave_mixed_total_9_32\t2380\n",
+            "interleave_total_1_8\t56805\n",
+            "interleave_total_33_64\t3107\n",
+            "interleave_total_65_128\t830\n",
+            "interleave_total_9_32\t7285\n",
             "lanes16_abs_f32\t632\n",
             "lanes16_add_f32_f32\t359\n",
             "lanes16_ceil_f32\t621\n",
@@ -10133,12 +11360,28 @@ fn main() {
             "min_from_seed_i32_1024\t3342\n",
             "min_from_seed_u32\t729\n",
             "min_from_seed_u32_1024\t5789\n",
+            "minimum_3_i16\t933445\n",
+            "minimum_3_i8\t873057\n",
+            "minimum_5_i16\t755002\n",
+            "minimum_5_i8\t754717\n",
+            "remainder_5_i32\t166085\n",
+            "row_increment_sum\t281\n",
             "scaled_add_disjoint_2\t954381\n",
             "scaled_add_disjoint_3\t843028\n",
             "scaled_add_disjoint_4\t665247\n",
             "self_scaled_add_disjoint_2\t717257\n",
             "self_scaled_add_disjoint_3\t786535\n",
             "self_scaled_add_disjoint_4\t564079\n",
+            "slide_backward_1000\t2\n",
+            "slide_backward_32\t63\n",
+            "slide_forward_1000\t2\n",
+            "slide_forward_32\t63\n",
+            "slide_in_place_1000\t2\n",
+            "slide_in_place_32\t63\n",
+            "slide_lag_1000\t2\n",
+            "slide_lag_32\t63\n",
+            "slide_lead_1000\t2\n",
+            "slide_lead_32\t63\n",
             "stream_add_1_i32_4\t815129\n",
             "stream_add_1_i32_5\t805153\n",
             "stream_add_1_i64_5\t835422\n",
@@ -10329,6 +11572,16 @@ fn main() {
             "sum_wrap_u8_to_i64\t2872\n",
             "sum_wrap_u8_to_i64_1024\t22764\n",
             "sum_wrap_u8_to_i64_1025\t20241\n",
+            "tails_add_u16\t2085\n",
+            "tails_add_u32\t1303\n",
+            "tails_add_u8\t2096\n",
+            "tails_sum_u16\t1119\n",
+            "tails_sum_u32\t1119\n",
+            "tails_sum_u8\t2697\n",
+            "xor_3_i16\t1265983\n",
+            "xor_3_i8\t1243781\n",
+            "xor_5_i16\t1135074\n",
+            "xor_5_i8\t1137656\n",
             "xor_disjoint_16\t395319\n",
             "xor_disjoint_4\t841751\n",
             "xor_overlap_16\t237012\n",
@@ -10736,6 +11989,31 @@ fn main() {
         "bytes_less8_last" => compare_blocks(rounds, 8, 7, bytes_less8),
         "bytes_less8_mid" => compare_blocks(rounds, 8, 4, bytes_less8),
         "bytes_less8_none" => compare_blocks(rounds, 8, 8, bytes_less8),
+        "convert_add_u16_to_u32" => time_convert_add_u16_to_u32(rounds),
+        "convert_add_u16_to_u64" => time_convert_add_u16_to_u64(rounds),
+        "convert_add_u16_to_u8" => time_convert_add_u16_to_u8(rounds),
+        "convert_add_u32_to_u16" => time_convert_add_u32_to_u16(rounds),
+        "convert_add_u32_to_u64" => time_convert_add_u32_to_u64(rounds),
+        "convert_add_u32_to_u8" => time_convert_add_u32_to_u8(rounds),
+        "convert_add_u64_to_u16" => time_convert_add_u64_to_u16(rounds),
+        "convert_add_u64_to_u32" => time_convert_add_u64_to_u32(rounds),
+        "convert_add_u64_to_u8" => time_convert_add_u64_to_u8(rounds),
+        "convert_add_u8_to_u16" => time_convert_add_u8_to_u16(rounds),
+        "convert_add_u8_to_u32" => time_convert_add_u8_to_u32(rounds),
+        "convert_add_u8_to_u64" => time_convert_add_u8_to_u64(rounds),
+        "convert_u16_to_u32" => time_convert_u16_to_u32(rounds),
+        "convert_u16_to_u64" => time_convert_u16_to_u64(rounds),
+        "convert_u16_to_u8" => time_convert_u16_to_u8(rounds),
+        "convert_u32_to_u16" => time_convert_u32_to_u16(rounds),
+        "convert_u32_to_u64" => time_convert_u32_to_u64(rounds),
+        "convert_u32_to_u8" => time_convert_u32_to_u8(rounds),
+        "convert_u64_to_u16" => time_convert_u64_to_u16(rounds),
+        "convert_u64_to_u32" => time_convert_u64_to_u32(rounds),
+        "convert_u64_to_u8" => time_convert_u64_to_u8(rounds),
+        "convert_u8_to_u16" => time_convert_u8_to_u16(rounds),
+        "convert_u8_to_u32" => time_convert_u8_to_u32(rounds),
+        "convert_u8_to_u64" => time_convert_u8_to_u64(rounds),
+        "divide_5_u64" => time_divide_5_u64(rounds),
         "dot_i16_i16_to_i32" => fold_i16_i16_to_i32(rounds, 8192, dot_i16_i16_to_i32),
         "dot_i16_i16_to_i32_1024" => fold_i16_i16_to_i32(rounds, 1024, dot_i16_i16_to_i32_1024),
         "dot_i16_i16_to_i64" => fold_i16_i16_to_i64(rounds, 8192, dot_i16_i16_to_i64),
@@ -10997,6 +12275,30 @@ fn main() {
         "first_unit_product_u8_none_28" => scan3_u8(rounds, 28, 28, first_unit_product_u8),
         "first_unit_product_u8_none_51" => scan3_u8(rounds, 51, 51, first_unit_product_u8),
         "first_unit_product_u8_none_999" => scan3_u8(rounds, 999, 999, first_unit_product_u8),
+        "increment_3_u16" => time_increment_3_u16(rounds),
+        "increment_3_u32" => time_increment_3_u32(rounds),
+        "increment_3_u64" => time_increment_3_u64(rounds),
+        "increment_3_u8" => time_increment_3_u8(rounds),
+        "increment_5_u16" => time_increment_5_u16(rounds),
+        "increment_5_u32" => time_increment_5_u32(rounds),
+        "increment_5_u64" => time_increment_5_u64(rounds),
+        "increment_5_u8" => time_increment_5_u8(rounds),
+        "interleave_add_1_8" => time_interleave_add(rounds, 1, 9, 36),
+        "interleave_add_33_64" => time_interleave_add(rounds, 33, 65, 1552),
+        "interleave_add_65_128" => time_interleave_add(rounds, 65, 129, 6176),
+        "interleave_add_9_32" => time_interleave_add(rounds, 9, 33, 492),
+        "interleave_mixed_add_1_8" => time_interleave_mixed_add(rounds, 1, 9, 36),
+        "interleave_mixed_add_33_64" => time_interleave_mixed_add(rounds, 33, 65, 1552),
+        "interleave_mixed_add_65_128" => time_interleave_mixed_add(rounds, 65, 129, 6176),
+        "interleave_mixed_add_9_32" => time_interleave_mixed_add(rounds, 9, 33, 492),
+        "interleave_mixed_total_1_8" => time_interleave_mixed_total(rounds, 1, 9, 36),
+        "interleave_mixed_total_33_64" => time_interleave_mixed_total(rounds, 33, 65, 1552),
+        "interleave_mixed_total_65_128" => time_interleave_mixed_total(rounds, 65, 129, 6176),
+        "interleave_mixed_total_9_32" => time_interleave_mixed_total(rounds, 9, 33, 492),
+        "interleave_total_1_8" => time_interleave_total(rounds, 1, 9, 36),
+        "interleave_total_33_64" => time_interleave_total(rounds, 33, 65, 1552),
+        "interleave_total_65_128" => time_interleave_total(rounds, 65, 129, 6176),
+        "interleave_total_9_32" => time_interleave_total(rounds, 9, 33, 492),
         "lanes16_abs_f32" => lanes_f32_to_f32(rounds, 8192, lanes16_abs_f32),
         "lanes16_add_f32_f32" => lanes_f32_f32_to_f32(rounds, 8192, lanes16_add_f32_f32),
         "lanes16_ceil_f32" => lanes_f32_to_f32(rounds, 8192, lanes16_ceil_f32),
@@ -11189,12 +12491,28 @@ fn main() {
         "min_from_seed_i32_1024" => fold_i32_to_i32(rounds, 1024, min_from_seed_i32_1024),
         "min_from_seed_u32" => fold_u32_to_u32(rounds, 8192, min_from_seed_u32),
         "min_from_seed_u32_1024" => fold_u32_to_u32(rounds, 1024, min_from_seed_u32_1024),
+        "minimum_3_i16" => time_minimum_3_i16(rounds),
+        "minimum_3_i8" => time_minimum_3_i8(rounds),
+        "minimum_5_i16" => time_minimum_5_i16(rounds),
+        "minimum_5_i8" => time_minimum_5_i8(rounds),
+        "remainder_5_i32" => time_remainder_5_i32(rounds),
+        "row_increment_sum" => time_row_increment_sum(rounds),
         "scaled_add_disjoint_2" => time_scaled_add_disjoint_2(rounds),
         "scaled_add_disjoint_3" => time_scaled_add_disjoint_3(rounds),
         "scaled_add_disjoint_4" => time_scaled_add_disjoint_4(rounds),
         "self_scaled_add_disjoint_2" => time_self_scaled_add_disjoint_2(rounds),
         "self_scaled_add_disjoint_3" => time_self_scaled_add_disjoint_3(rounds),
         "self_scaled_add_disjoint_4" => time_self_scaled_add_disjoint_4(rounds),
+        "slide_backward_1000" => time_slide(rounds, 1000, 3000, 2000, 1000, 0),
+        "slide_backward_32" => time_slide(rounds, 32, 96, 64, 32, 0),
+        "slide_forward_1000" => time_slide(rounds, 1000, 0, 1000, 2000, 3000),
+        "slide_forward_32" => time_slide(rounds, 32, 0, 32, 64, 96),
+        "slide_in_place_1000" => time_slide(rounds, 1000, 0, 1000, 2000, 0),
+        "slide_in_place_32" => time_slide(rounds, 32, 0, 32, 64, 0),
+        "slide_lag_1000" => time_slide(rounds, 1000, 2, 2000, 3000, 0),
+        "slide_lag_32" => time_slide(rounds, 32, 2, 64, 96, 0),
+        "slide_lead_1000" => time_slide(rounds, 1000, 0, 2000, 3000, 2),
+        "slide_lead_32" => time_slide(rounds, 32, 0, 64, 96, 2),
         "stream_add_1_i32_4" => write_i32_to_i32(rounds, 4, stream_add_1_i32_4),
         "stream_add_1_i32_5" => write_i32_to_i32(rounds, 5, stream_add_1_i32_5),
         "stream_add_1_i64_5" => write_i64_to_i64(rounds, 5, stream_add_1_i64_5),
@@ -11411,6 +12729,16 @@ fn main() {
         "sum_wrap_u8_to_i64" => fold_u8_to_i64(rounds, 8192, sum_wrap_u8_to_i64),
         "sum_wrap_u8_to_i64_1024" => fold_u8_to_i64(rounds, 1024, sum_wrap_u8_to_i64_1024),
         "sum_wrap_u8_to_i64_1025" => fold_u8_to_i64(rounds, 1025, sum_wrap_u8_to_i64_1025),
+        "tails_add_u16" => time_tails_add_u16(rounds),
+        "tails_add_u32" => time_tails_add_u32(rounds),
+        "tails_add_u8" => time_tails_add_u8(rounds),
+        "tails_sum_u16" => time_tails_sum_u16(rounds),
+        "tails_sum_u32" => time_tails_sum_u32(rounds),
+        "tails_sum_u8" => time_tails_sum_u8(rounds),
+        "xor_3_i16" => time_xor_3_i16(rounds),
+        "xor_3_i8" => time_xor_3_i8(rounds),
+        "xor_5_i16" => time_xor_5_i16(rounds),
+        "xor_5_i8" => time_xor_5_i8(rounds),
         "xor_disjoint_16" => time_xor_disjoint_16(rounds),
         "xor_disjoint_4" => time_xor_disjoint_4(rounds),
         "xor_overlap_16" => time_xor_overlap_16(rounds),
