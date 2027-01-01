@@ -8,13 +8,16 @@ Hirsel compiles to native code with no garbage collector, no lifetime annotation
 
 ## Install
 
+<!-- bootstrap -->
 ```sh
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
 Hirsel is in pre-release. `v0.5.2-pre` targets Linux x86-64 (`x86-64-v2` baseline) and ARM64 with glibc 2.28 or later; musl is unsupported, and the installer verifies the release signature by default. On Apple Silicon with macOS 26 or later, use the [`v0.4.2-pre` installer](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow; on Windows 11, see [Ubuntu on WSL2](docs/FAQ.md#ubuntu-on-wsl2).
 
-Open a new terminal and run a standalone project:
+Open a new terminal to pick up the installer’s changes.
+<!-- /bootstrap -->
+Run `hirsel version` to check your installation. Then start a standalone project.
 
 ```sh
 hirsel new hello && cd hello
@@ -209,13 +212,13 @@ The test saves a note and waits until it is on disk, cuts power to a simulated d
 
 ### Know what a dependency can reach
 
-`hirsel audit` reports the authority each non-toolchain dependency carries and reaches. For `hirsel.ai/decimal@1.0.3`, no export carries a capability (`carried authority` has no rows beneath it) and every export's `reached kinds` list is empty, so the verdict is `pure`:
+`hirsel audit` reports the authority each non-toolchain dependency carries and reaches. The [first-day library](docs/FIRST-DAY.md#add-a-library) carries no authority and reaches no capabilities. Look for these lines in its audit report.
 
 ```text
-hirsel.ai/decimal@1 1.0.3 (registry)
   carried authority
   reached kinds
-    decimal/Fixed: []
+    lib/answer: []
+    main/main: []
   verdict: pure
 ```
 

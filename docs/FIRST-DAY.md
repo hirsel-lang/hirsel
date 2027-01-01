@@ -1,11 +1,12 @@
 # First day with Hirsel
 
 Run a program, give it read-only access to a directory, then test it in a
-separate writable directory. Everything through [Read a file](#read-a-file)
+separate writable directory. Everything through [Add a library](#add-a-library)
 works offline after installation. See `hirsel explain index` for the [task map](index.md).
 
 ## Install
 
+<!-- bootstrap -->
 Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28 or later. Musl is unsupported. On macOS or Windows 11 WSL2, follow [Which release do I install?](FAQ.md#which-release-do-i-install).
 
 ```sh
@@ -15,6 +16,11 @@ curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/in
 Open a new terminal and run `hirsel version`. Follow the guide shipped with
 your compiler using `hirsel docs show guide/first-day`. Examples here use
 the current toolchain. The published installer above may be an earlier version.
+
+Open a new terminal to pick up the installer’s changes.
+<!-- /bootstrap -->
+Run `hirsel version` to confirm which compiler your shell selected. Use
+`hirsel docs show guide/first-day` to read the guide for that compiler.
 
 ## Run an application
 
@@ -84,21 +90,26 @@ The program prints `hello` and the test passes. If the test reports
 
 ## Add a library
 
-Search installed modules and locked packages with `hirsel search decimal --local`.
-To add the registry library online, review its card first.
+In `hello`, create a library in a sibling directory and pack it for offline use.
+The resulting archive goes into the application directory, where you can review
+its public API before you add it.
 
 ```sh
-hirsel info hirsel.ai/decimal@1/1.0.3 --interface
-hirsel add hirsel.ai/decimal@1.0.3
-hirsel inspect decimal --interface
+cd ..
+hirsel new example.com/bytesize --lib
+cd bytesize
+hirsel pack . -o ../hello/bytesize.hpkg
+cd ../hello
+hirsel inspect ./bytesize.hpkg --interface
+hirsel add ./bytesize.hpkg --offline
+hirsel inspect bytesize --interface
 hirsel audit
-hirsel test --all
+hirsel check --frozen
 ```
 
-The card uses `@1/1.0.3` for the major and exact release. The add command
-takes `@1.0.3`. Inspect the installed module by its alias, `decimal`. Check the
-audit for the expected pure verdict and commit `hirsel.hdata` and `hirsel.lock`
-together. For test-only packages, see [Test-only dependencies](packages.md#test-only-dependencies).
+The two interface listings expose `lib/answer` and `main/main`. The audit reports
+`verdict: pure`. Commit `bytesize.hpkg`, `hirsel.hdata` and `hirsel.lock` together.
+For published libraries, see [Packages and registry](packages.md).
 
 ## Develop a Place
 

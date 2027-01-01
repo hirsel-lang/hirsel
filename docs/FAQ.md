@@ -2,15 +2,21 @@
 
 ## Which release do I install?
 
+<!-- bootstrap -->
 Install [`v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2` CPU baseline) or ARM64 with glibc 2.28 or later (musl is unsupported; the host supplies standard runtime libraries such as `libc`, `libstdc++`, and `libz`). Host-built Linux prereleases carry the release signature and no GitHub attestation; the installer verifies the release signature (`--verify signature`). The Apple Silicon asset is still in qualification; on macOS 26 or later, install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
 
 ```sh
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
+Open a new terminal to pick up the installer’s changes.
+<!-- /bootstrap -->
+Check your installation with `hirsel version`. For another machine, use the
+[install selector](https://hirsel.ai/docs/install/) to choose a matching build.
+
 On Linux, check your architecture with `uname -m` (`x86_64` or `aarch64`) and glibc with `getconf GNU_LIBC_VERSION`. On macOS, check the OS version with `sw_vers -productVersion`.
 
-Open a fresh terminal and confirm your selection with `hirsel version`. For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day`.
+For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day`.
 
 ## Ubuntu on WSL2
 
@@ -30,14 +36,19 @@ wsl -l -v
 
 For an existing version `1` distribution, follow [Microsoft's conversion instructions](https://learn.microsoft.com/en-us/windows/wsl/install#upgrade-version-from-wsl-1-to-wsl-2).
 
-In Ubuntu, as your normal user, install the matching Linux release. Keep your project, any local issuer key and the writable Store on Ubuntu's disk under `~/src`. Windows-mounted paths such as `/mnt/c` use a different filesystem.
+In Ubuntu, use the [install selector](https://hirsel.ai/docs/install/) to install the matching Linux release as your normal user. Keep your project, any local issuer key and the writable Store on Ubuntu's disk under `~/src`. Windows-mounted paths such as `/mnt/c` use a different filesystem.
 
 ```sh
 uname -m
 mkdir -p ~/src
 cd ~/src
+```
+
+<!-- bootstrap -->
+```sh
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
+<!-- /bootstrap -->
 
 Open a new Ubuntu terminal after installation.
 
