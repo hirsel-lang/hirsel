@@ -12302,6 +12302,1010 @@ fn time_start_loaded_f32(rounds: usize, n: usize) -> (u128, u64) {
     (ns * 1000 / (rounds * size) as u128, digest)
 }
 
+fn lanes4_divide_i32_i32_at(a: &[i32], b: &[i32], out: &mut [i32], i: usize) {
+    out[i] = a[i] / b[i];
+    out[i + 1] = a[i + 1] / b[i + 1];
+    out[i + 2] = a[i + 2] / b[i + 2];
+    out[i + 3] = a[i + 3] / b[i + 3];
+}
+
+fn lanes4_divide_i32_i32(a: &[i32], b: &[i32], out: &mut [i32]) {
+    for block in 0..out.len() / 4 {
+        lanes4_divide_i32_i32_at(a, b, out, block * 4);
+    }
+}
+
+fn lanes_i32_i32_to_i32(
+    rounds: usize,
+    n: usize,
+    apply: fn(&[i32], &[i32], &mut [i32]),
+) -> (u128, u64) {
+    let mut state = 37u64;
+    let a: Vec<i32> = (0..n)
+        .map(|_| {
+            state = next(state);
+            (state | 16) as i32
+        })
+        .collect();
+    let mut state = 45u64;
+    let b: Vec<i32> = (0..n)
+        .map(|_| {
+            state = next(state);
+            (state | 16) as i32
+        })
+        .collect();
+    let mut out = vec![0i32; n];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        apply(black_box(&a), black_box(&b), black_box(&mut out));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * n) as u128,
+        hash_i32(&out, 14695981039346656037),
+    )
+}
+
+fn lanes4_divide_u32_u32_at(a: &[u32], b: &[u32], out: &mut [u32], i: usize) {
+    out[i] = a[i] / b[i];
+    out[i + 1] = a[i + 1] / b[i + 1];
+    out[i + 2] = a[i + 2] / b[i + 2];
+    out[i + 3] = a[i + 3] / b[i + 3];
+}
+
+fn lanes4_divide_u32_u32(a: &[u32], b: &[u32], out: &mut [u32]) {
+    for block in 0..out.len() / 4 {
+        lanes4_divide_u32_u32_at(a, b, out, block * 4);
+    }
+}
+
+fn lanes_u32_u32_to_u32(
+    rounds: usize,
+    n: usize,
+    apply: fn(&[u32], &[u32], &mut [u32]),
+) -> (u128, u64) {
+    let mut state = 37u64;
+    let a: Vec<u32> = (0..n)
+        .map(|_| {
+            state = next(state);
+            (state | 16) as u32
+        })
+        .collect();
+    let mut state = 45u64;
+    let b: Vec<u32> = (0..n)
+        .map(|_| {
+            state = next(state);
+            (state | 16) as u32
+        })
+        .collect();
+    let mut out = vec![0u32; n];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        apply(black_box(&a), black_box(&b), black_box(&mut out));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * n) as u128,
+        hash_u32(&out, 14695981039346656037),
+    )
+}
+
+fn column_sums_f32(values: &[f32], sums: &mut [f32]) {
+    sums.fill(0.0);
+    for row in values.chunks_exact(4) {
+        for j in 0..4 {
+            sums[j] += row[j];
+        }
+    }
+}
+fn time_column_sums_f32(rounds: usize) -> (u128, u64) {
+    let values = samples_f32(400, 19, 0);
+    let mut sums = vec![0.0f32; 4];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        column_sums_f32(black_box(&values), black_box(&mut sums));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 400) as u128,
+        hash_f32(&sums, 14695981039346656037),
+    )
+}
+
+fn column_sums_f64(values: &[f64], sums: &mut [f64]) {
+    sums.fill(0.0);
+    for row in values.chunks_exact(8) {
+        for j in 0..8 {
+            sums[j] += row[j];
+        }
+    }
+}
+fn time_column_sums_f64(rounds: usize) -> (u128, u64) {
+    let values = samples_f64(800, 19, 0);
+    let mut sums = vec![0.0f64; 8];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        column_sums_f64(black_box(&values), black_box(&mut sums));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 800) as u128,
+        hash_f64(&sums, 14695981039346656037),
+    )
+}
+
+fn spread_0001_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = 0.0;
+    out[i + 2] = 0.0;
+    out[i + 3] = 0.0;
+}
+
+fn spread_0001(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0001_at(a, out, block * 4);
+    }
+}
+
+fn spread_0010_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = a[i + 0];
+    out[i + 2] = 0.0;
+    out[i + 3] = 0.0;
+}
+
+fn spread_0010(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0010_at(a, out, block * 4);
+    }
+}
+
+fn spread_0011_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = a[i + 1];
+    out[i + 2] = 0.0;
+    out[i + 3] = 0.0;
+}
+
+fn spread_0011(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0011_at(a, out, block * 4);
+    }
+}
+
+fn spread_0100_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = 0.0;
+    out[i + 2] = a[i + 0];
+    out[i + 3] = 0.0;
+}
+
+fn spread_0100(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0100_at(a, out, block * 4);
+    }
+}
+
+fn spread_0101_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = 0.0;
+    out[i + 2] = a[i + 1];
+    out[i + 3] = 0.0;
+}
+
+fn spread_0101(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0101_at(a, out, block * 4);
+    }
+}
+
+fn spread_0110_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = a[i + 0];
+    out[i + 2] = a[i + 1];
+    out[i + 3] = 0.0;
+}
+
+fn spread_0110(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0110_at(a, out, block * 4);
+    }
+}
+
+fn spread_0111_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = a[i + 1];
+    out[i + 2] = a[i + 2];
+    out[i + 3] = 0.0;
+}
+
+fn spread_0111(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_0111_at(a, out, block * 4);
+    }
+}
+
+fn spread_1000_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = 0.0;
+    out[i + 2] = 0.0;
+    out[i + 3] = a[i + 0];
+}
+
+fn spread_1000(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1000_at(a, out, block * 4);
+    }
+}
+
+fn spread_1001_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = 0.0;
+    out[i + 2] = 0.0;
+    out[i + 3] = a[i + 1];
+}
+
+fn spread_1001(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1001_at(a, out, block * 4);
+    }
+}
+
+fn spread_1010_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = a[i + 0];
+    out[i + 2] = 0.0;
+    out[i + 3] = a[i + 1];
+}
+
+fn spread_1010(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1010_at(a, out, block * 4);
+    }
+}
+
+fn spread_1011_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = a[i + 1];
+    out[i + 2] = 0.0;
+    out[i + 3] = a[i + 2];
+}
+
+fn spread_1011(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1011_at(a, out, block * 4);
+    }
+}
+
+fn spread_1100_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = 0.0;
+    out[i + 2] = a[i + 0];
+    out[i + 3] = a[i + 1];
+}
+
+fn spread_1100(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1100_at(a, out, block * 4);
+    }
+}
+
+fn spread_1101_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = a[i + 0];
+    out[i + 1] = 0.0;
+    out[i + 2] = a[i + 1];
+    out[i + 3] = a[i + 2];
+}
+
+fn spread_1101(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1101_at(a, out, block * 4);
+    }
+}
+
+fn spread_1110_at(a: &[f32], out: &mut [f32], i: usize) {
+    out[i + 0] = 0.0;
+    out[i + 1] = a[i + 0];
+    out[i + 2] = a[i + 1];
+    out[i + 3] = a[i + 2];
+}
+
+fn spread_1110(a: &[f32], out: &mut [f32]) {
+    for block in 0..out.len() / 4 {
+        spread_1110_at(a, out, block * 4);
+    }
+}
+
+fn splat_square(a: &[f32], out: &mut [f32]) {
+    for i in 0..1024 {
+        let x = a[3 * i];
+        out[16 * i + 0] = x;
+        out[16 * i + 1] = x;
+        out[16 * i + 2] = x;
+        out[16 * i + 3] = x;
+        out[16 * i + 4] = x * x;
+        out[16 * i + 5] = x * x;
+        out[16 * i + 6] = x * x;
+        out[16 * i + 7] = x * x;
+        out[16 * i + 8] = x;
+        out[16 * i + 9] = x;
+        out[16 * i + 10] = 0.0;
+        out[16 * i + 11] = 0.0;
+        out[16 * i + 12] = x + x;
+        out[16 * i + 13] = x + x;
+        out[16 * i + 14] = 0.0;
+        out[16 * i + 15] = 0.0;
+    }
+}
+fn time_splat_square(rounds: usize) -> (u128, u64) {
+    let a = samples_f32(3072, 55, 0);
+    let mut out = vec![0.0f32; 16384];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        splat_square(black_box(&a), black_box(&mut out));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 1024) as u128,
+        hash_f32(&out, 14695981039346656037),
+    )
+}
+
+fn mixed_splats(a: &[f32], out: &mut [f32], b: &[f64], wide: &mut [f64]) {
+    for i in 0..1024 {
+        let x = a[3 * i];
+        let y = a[3 * i + 1];
+        let z = a[3 * i + 2];
+        let u = b[2 * i];
+        let v = b[2 * i + 1];
+        out[16 * i + 0] = x * x;
+        out[16 * i + 1] = x * x;
+        out[16 * i + 2] = x * x;
+        out[16 * i + 3] = x * x;
+        out[16 * i + 4] = x + x;
+        out[16 * i + 5] = x + x;
+        out[16 * i + 6] = 0.0;
+        out[16 * i + 7] = 0.0;
+        out[16 * i + 8] = x + x;
+        out[16 * i + 9] = x + x;
+        out[16 * i + 10] = y + y;
+        out[16 * i + 11] = y + y;
+        out[16 * i + 12] = y + y;
+        out[16 * i + 13] = y + y;
+        out[16 * i + 14] = z + z;
+        out[16 * i + 15] = z + z;
+        wide[4 * i + 0] = u + u;
+        wide[4 * i + 1] = u + u;
+        wide[4 * i + 2] = u + u;
+        wide[4 * i + 3] = v + v;
+    }
+}
+fn time_mixed_splats(rounds: usize) -> (u128, u64) {
+    let a = samples_f32(3072, 55, 0);
+    let mut out = vec![0.0f32; 16384];
+    let b = samples_f64(2048, 39, 0);
+    let mut wide = vec![0.0f64; 4096];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        mixed_splats(
+            black_box(&a),
+            black_box(&mut out),
+            black_box(&b),
+            black_box(&mut wide),
+        );
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 1024) as u128,
+        hash_f64(&wide, hash_f32(&out, 14695981039346656037)),
+    )
+}
+
+fn lag_sum_1(b: &mut [u32]) {
+    let mut x = 33u32;
+    for i in 0..b.len() {
+        let j: u32 = i as u32;
+        b[i] = x + j;
+        x = j;
+    }
+}
+fn time_lag_sum_1(rounds: usize) -> (u128, u64) {
+    let mut b = vec![0u32; 8192];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        lag_sum_1(black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 8192) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn lag_sum_2(a: &[u32], b: &mut [u32]) {
+    let mut x = 33u32;
+    let mut y = 22u32;
+    for i in 0..b.len() {
+        b[i] = x + y;
+        y = x;
+        x = a[i];
+    }
+}
+fn time_lag_sum_2(rounds: usize) -> (u128, u64) {
+    let a = small_u32(8192, 71);
+    let mut b = vec![0u32; 8192];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        lag_sum_2(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 8192) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn lag_sum_3(a: &[u32], b: &mut [u32]) {
+    let mut x = 33u32;
+    let mut y = 22u32;
+    let mut z = 11u32;
+    for i in 0..b.len() {
+        b[i] = x + y + z;
+        z = y;
+        y = x;
+        x = a[i];
+    }
+}
+fn time_lag_sum_3(rounds: usize) -> (u128, u64) {
+    let a = small_u32(8192, 71);
+    let mut b = vec![0u32; 8192];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        lag_sum_3(black_box(&a), black_box(&mut b));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 8192) as u128,
+        hash_u32(&b, 14695981039346656037),
+    )
+}
+
+fn pixels(n: usize, mut state: u64) -> Vec<i32> {
+    (0..n)
+        .map(|_| {
+            state = next(state);
+            ((state >> 32) & 255) as i32
+        })
+        .collect()
+}
+
+fn box_mean(src: &[i32], dst: &mut [i32]) {
+    for y in 4..60 {
+        for x in 4..60 {
+            let mut sum = 0;
+            for row in y - 4..y + 4 {
+                for column in x - 4..x + 4 {
+                    sum += src[row * 64 + column];
+                }
+            }
+            dst[y * 64 + x] = sum / 81;
+        }
+    }
+}
+fn time_box_mean(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        box_mean(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3136) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn gaussian_mean(src: &[i32], dst: &mut [i32]) {
+    let mut weights = [0.0f32; 81];
+    let mut norm = 0.0f32;
+    for (i, w) in weights.iter_mut().enumerate() {
+        let x = (i % 9) as i32 - 4;
+        let y = (i / 9) as i32 - 4;
+        *w = ((-f64::from(x * x + y * y) / 162.0).exp() / (162.0 * std::f64::consts::PI)) as f32;
+        norm += *w;
+    }
+    for y in 4..60 {
+        for x in 4..60 {
+            let mut total = 0.0f32;
+            for row in 0..9 {
+                for column in 0..9 {
+                    total +=
+                        src[(y + row - 4) * 64 + x + column - 4] as f32 * weights[row * 9 + column];
+                }
+            }
+            dst[y * 64 + x] = (total / norm) as i32;
+        }
+    }
+}
+fn time_gaussian_mean(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        gaussian_mean(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3136) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn dilate_square(src: &[i32], dst: &mut [i32], temp: &mut [i32]) {
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = y * 64 + x;
+            let mut best = if x > 0 { src[i] } else { 0 };
+            if x > 1 {
+                best = best.max(src[i - 1]);
+            }
+            if x < 63 {
+                best = best.max(src[i + 1]);
+            }
+            temp[i] = best;
+        }
+    }
+    for y in 0..64 {
+        for x in 0..64 {
+            let i = y * 64 + x;
+            let mut best = if y > 0 { temp[i] } else { 0 };
+            if y > 1 {
+                best = best.max(temp[i - 64]);
+            }
+            if y < 63 {
+                best = best.max(temp[i + 64]);
+            }
+            dst[i] = best;
+        }
+    }
+}
+fn time_dilate_square(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+    let mut temp = vec![0i32; 4096];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        dilate_square(black_box(&src), black_box(&mut dst), black_box(&mut temp));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4096) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn diffuse_error(src: &[i32], dst: &mut [i32]) {
+    dst.copy_from_slice(src);
+    for y in 1..63 {
+        for x in 1..63 {
+            let i = y * 64 + x;
+            let v = dst[i];
+            dst[i] = if v > 127 { 255 } else { 0 };
+            let error = v - dst[i];
+            for (delta, weight) in [(1, 7), (63, 3), (64, 5), (65, 1)] {
+                dst[i + delta] = (dst[i + delta] + error * weight / 16).clamp(0, 255);
+            }
+        }
+    }
+}
+fn time_diffuse_error(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        diffuse_error(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3844) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn interpolate_linear(src: &[i32], dst: &mut [i32]) {
+    for y in 0..256 {
+        let v = (y % 4) as f32 * 0.25;
+        for x in 0..256 {
+            let u = (x % 4) as f32 * 0.25;
+            let i = y / 4 * 64 + x / 4;
+            let mut value = src[i] as f32 * (1.0 - u) * (1.0 - v);
+            if x < 252 {
+                value += src[i + 1] as f32 * u * (1.0 - v);
+                if y < 252 {
+                    value += src[i + 64] as f32 * (1.0 - u) * v + src[i + 65] as f32 * u * v;
+                }
+            }
+            dst[y * 256 + x] = value as i32;
+        }
+    }
+}
+fn time_interpolate_linear(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 65536];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        interpolate_linear(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 65536) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn spline(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let left = (c - a) * 0.5;
+    let right = (d - b) * 0.5;
+    let bend = 3.0 * (c - b) - 2.0 * left - right;
+    let twist = left + right - 2.0 * (c - b);
+    b + t * (left + t * (bend + t * twist))
+}
+
+fn interpolate_cubic(src: &[i32], dst: &mut [i32]) {
+    for y in 0..244 {
+        for x in 0..244 {
+            let mut lines = [0.0; 4];
+            for (j, z) in lines.iter_mut().enumerate() {
+                let i = (y / 4 + j) * 64 + x / 4;
+                *z = spline(
+                    src[i] as f64,
+                    src[i + 1] as f64,
+                    src[i + 2] as f64,
+                    src[i + 3] as f64,
+                    (x % 4) as f64 * 0.25,
+                );
+            }
+            dst[y * 256 + x] = spline(
+                lines[0],
+                lines[1],
+                lines[2],
+                lines[3],
+                (y % 4) as f64 * 0.25,
+            ) as i32;
+        }
+    }
+}
+fn time_interpolate_cubic(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 65536];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        interpolate_cubic(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 59536) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn flux(src: &[i32], center: usize, neighbor: usize) -> f32 {
+    let g = src[neighbor + 1] - src[neighbor - 1] + src[neighbor + 64] - src[neighbor - 64];
+    let delta = (src[neighbor] - src[center]) as f64;
+    (delta * (-f64::from(g * g)).exp()) as f32
+}
+
+fn anisotropic_step(src: &[i32], dst: &mut [i32]) {
+    for y in 2..62 {
+        for x in 2..62 {
+            let i = y * 64 + x;
+            let change = flux(src, i, i + 1)
+                + flux(src, i, i - 1)
+                + flux(src, i, i - 64)
+                + flux(src, i, i + 64);
+            dst[i] = (src[i] as f64 + change as f64 / 8.0) as i32;
+        }
+    }
+}
+fn time_anisotropic_step(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        anisotropic_step(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3600) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn bilateral_2(src: &[i32], dst: &mut [i32]) {
+    for y in 1..63 {
+        for x in 1..63 {
+            let i = 64 * y + x;
+            let mut total = 0.0;
+            let mut mass = 0.0;
+            for row in y - 1..y + 1 {
+                for col in x - 1..x + 1 {
+                    let j = 64 * row + col;
+                    let dy = row as f64 - y as f64;
+                    let dx = col as f64 - x as f64;
+                    let diff = (src[i] - src[j]) as f64;
+                    let distance = (dx * dx + dy * dy).sqrt() as f32 as f64;
+                    let w = (-diff * diff / 288.0).exp() * (-distance * distance / 512.0).exp();
+                    total += w * src[j] as f64;
+                    mass += w;
+                }
+            }
+            dst[i] = (total / mass) as i32;
+        }
+    }
+}
+fn time_bilateral_2(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        bilateral_2(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3844) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn bilateral_4(src: &[i32], dst: &mut [i32]) {
+    for y in 2..62 {
+        for x in 2..62 {
+            let i = 64 * y + x;
+            let mut total = 0.0;
+            let mut mass = 0.0;
+            for row in y - 2..y + 2 {
+                for col in x - 2..x + 2 {
+                    let j = 64 * row + col;
+                    let dy = row as f64 - y as f64;
+                    let dx = col as f64 - x as f64;
+                    let diff = (src[i] - src[j]) as f64;
+                    let distance = (dx * dx + dy * dy).sqrt() as f32 as f64;
+                    let w = (-diff * diff / 288.0).exp() * (-distance * distance / 512.0).exp();
+                    total += w * src[j] as f64;
+                    mass += w;
+                }
+            }
+            dst[i] = (total / mass) as i32;
+        }
+    }
+}
+fn time_bilateral_4(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        bilateral_4(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 3600) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn ordered_2(src: &[i32], dst: &mut [i32]) {
+    let mut threshold = vec![0i32; 4];
+    for y in 0..2 {
+        for x in 0..2 {
+            let mut value = 0;
+            for bit in 0..1 {
+                value = 4 * value + (2 * (((x ^ y) >> bit) & 1) + ((x >> bit) & 1)) as i32;
+            }
+            threshold[y * 2 + x] = value;
+        }
+    }
+    for i in 0..src.len() {
+        let level = ((src[i] as f64 / 255.0).powf(2.0) * 255.0) as i32;
+        dst[i] = level / 64;
+    }
+    for y in 0..64 {
+        for x in 0..64 {
+            let t = threshold[(y % 2) * 2 + x % 2];
+            let i = y * 64 + x;
+            dst[i] = if dst[i] > t { 255 } else { 0 };
+        }
+    }
+}
+fn time_ordered_2(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        ordered_2(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4096) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn ordered_3(src: &[i32], dst: &mut [i32]) {
+    let mut threshold = vec![0i32; 9];
+    for y in 0..3 {
+        for x in 0..3 {
+            let dx = x as i32;
+            let dy = y as i32;
+            let r = (dx - 1) * (dx - 1) + (dy - 1) * (dy - 1);
+            let value = if r == 0 {
+                0
+            } else if r == 1 {
+                1 + (dx + 2 * dy + 3) % 4
+            } else {
+                5 + dx + dy / 2
+            };
+            threshold[y * 3 + x] = value;
+        }
+    }
+    for i in 0..src.len() {
+        let level = ((src[i] as f64 / 255.0).powf(2.0) * 255.0) as i32;
+        dst[i] = level / 28;
+    }
+    for y in 0..64 {
+        for x in 0..64 {
+            let t = threshold[(y % 3) * 3 + x % 3];
+            let i = y * 64 + x;
+            dst[i] = if dst[i] > t { 255 } else { 0 };
+        }
+    }
+}
+fn time_ordered_3(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        ordered_3(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4096) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn ordered_4(src: &[i32], dst: &mut [i32]) {
+    let mut threshold = vec![0i32; 16];
+    for y in 0..4 {
+        for x in 0..4 {
+            let mut value = 0;
+            for bit in 0..2 {
+                value = 4 * value + (2 * (((x ^ y) >> bit) & 1) + ((x >> bit) & 1)) as i32;
+            }
+            threshold[y * 4 + x] = value;
+        }
+    }
+    for i in 0..src.len() {
+        let level = ((src[i] as f64 / 255.0).powf(2.0) * 255.0) as i32;
+        dst[i] = level / 16;
+    }
+    for y in 0..64 {
+        for x in 0..64 {
+            let t = threshold[(y % 4) * 4 + x % 4];
+            let i = y * 64 + x;
+            dst[i] = if dst[i] > t { 255 } else { 0 };
+        }
+    }
+}
+fn time_ordered_4(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        ordered_4(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4096) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn ordered_8(src: &[i32], dst: &mut [i32]) {
+    let mut threshold = vec![0i32; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut value = 0;
+            for bit in 0..3 {
+                value = 4 * value + (2 * (((x ^ y) >> bit) & 1) + ((y >> bit) & 1)) as i32;
+            }
+            threshold[y * 8 + x] = value;
+        }
+    }
+    for i in 0..src.len() {
+        let level = ((src[i] as f64 / 255.0).powf(2.0) * 255.0) as i32;
+        dst[i] = level / 4;
+    }
+    for y in 0..64 {
+        for x in 0..64 {
+            let t = threshold[(y % 8) * 8 + x % 8];
+            let i = y * 64 + x;
+            dst[i] = if dst[i] > t { 255 } else { 0 };
+        }
+    }
+}
+fn time_ordered_8(rounds: usize) -> (u128, u64) {
+    let src = pixels(4096, 51);
+    let mut dst = vec![0i32; 4096];
+
+    let start = Instant::now();
+    for _ in 0..rounds {
+        ordered_8(black_box(&src), black_box(&mut dst));
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4096) as u128,
+        hash_i32(&dst, 14695981039346656037),
+    )
+}
+
+fn corner_response(src: &[f32], moments: &mut [(f32, f32, f32)], out: &mut [f32]) {
+    for row in 0..66 {
+        for col in 0..66 {
+            let i = (row + 1) * 68 + col + 1;
+            let rising = src[i + 69] - src[i - 69];
+            let falling = src[i - 67] - src[i + 67];
+            let dx = (rising + falling + 2.0 * (src[i + 1] - src[i - 1])) / 12.0;
+            let dy = (rising - falling + 2.0 * (src[i + 68] - src[i - 68])) / 12.0;
+            moments[row * 66 + col] = (dx * dx, dx * dy, dy * dy);
+        }
+    }
+    for row in 0..64 {
+        for col in 0..64 {
+            let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+            for y in row..row + 3 {
+                for x in col..col + 3 {
+                    let (a, b, c) = moments[y * 66 + x];
+                    xx += a;
+                    xy += b;
+                    yy += c;
+                }
+            }
+            let trace = xx + yy;
+            out[row * 64 + col] = xx * yy - xy * xy - 0.04 * trace * trace;
+        }
+    }
+}
+fn time_corner_response(rounds: usize) -> (u128, u64) {
+    let src = samples_f32(4624, 17, 0);
+    let mut moments = vec![(0.0, 0.0, 0.0); 4356];
+    let mut out = vec![0.0; 4096];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        corner_response(
+            black_box(&src),
+            black_box(&mut moments),
+            black_box(&mut out),
+        );
+    }
+    let ns = start.elapsed().as_nanos();
+    (
+        ns * 1000 / (rounds * 4096) as u128,
+        hash_f32(&out, 14695981039346656037),
+    )
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args[1] == "list" {
@@ -12539,6 +13543,10 @@ fn main() {
             "pair_sinh_f64\t11\n",
             "power_powf_f32\t113\n",
             "power_powf_f64\t135\n",
+            "anisotropic_step\t5\n",
+            "bilateral_2\t4\n",
+            "bilateral_4\t1\n",
+            "box_mean\t6\n",
             "bytes_equal15_first\t2817\n",
             "bytes_equal15_last\t2813\n",
             "bytes_equal15_mid\t1699\n",
@@ -12698,6 +13706,8 @@ fn main() {
             "bytes_less8_last\t982\n",
             "bytes_less8_mid\t1317\n",
             "bytes_less8_none\t1628\n",
+            "column_sums_f32\t8109\n",
+            "column_sums_f64\t8389\n",
             "compact_count_f32\t55\n",
             "compact_count_f64\t55\n",
             "compact_count_i32\t454\n",
@@ -12740,6 +13750,9 @@ fn main() {
             "convert_u8_to_u16\t755\n",
             "convert_u8_to_u32\t822\n",
             "convert_u8_to_u64\t816\n",
+            "corner_response\t53\n",
+            "diffuse_error\t92\n",
+            "dilate_square\t165\n",
             "divide_5_u64\t152080\n",
             "dot_i16_i16_to_i32\t456\n",
             "dot_i16_i16_to_i32_1024\t3626\n",
@@ -13000,6 +14013,7 @@ fn main() {
             "first_unit_product_u8_none_28\t84671\n",
             "first_unit_product_u8_none_51\t50406\n",
             "first_unit_product_u8_none_999\t2984\n",
+            "gaussian_mean\t6\n",
             "increment_3_u16\t1286505\n",
             "increment_3_u32\t1556178\n",
             "increment_3_u64\t1556905\n",
@@ -13024,6 +14038,11 @@ fn main() {
             "interleave_total_33_64\t3107\n",
             "interleave_total_65_128\t830\n",
             "interleave_total_9_32\t7285\n",
+            "interpolate_cubic\t1\n",
+            "interpolate_linear\t2\n",
+            "lag_sum_1\t759\n",
+            "lag_sum_2\t696\n",
+            "lag_sum_3\t486\n",
             "lanes16_abs_f32\t632\n",
             "lanes16_add_f32_f32\t359\n",
             "lanes16_ceil_f32\t621\n",
@@ -13087,6 +14106,8 @@ fn main() {
             "lanes4_count_ones_u64\t734\n",
             "lanes4_div_f32_f32\t314\n",
             "lanes4_div_f64_f64\t321\n",
+            "lanes4_divide_i32_i32\t28\n",
+            "lanes4_divide_u32_u32\t40\n",
             "lanes4_floor_f64\t381\n",
             "lanes4_fptosi_f32_to_i32\t121\n",
             "lanes4_fptosi_f64_to_i32\t132\n",
@@ -13235,6 +14256,11 @@ fn main() {
             "minimum_3_i8\t873057\n",
             "minimum_5_i16\t755002\n",
             "minimum_5_i8\t754717\n",
+            "mixed_splats\t202\n",
+            "ordered_2\t26\n",
+            "ordered_3\t5\n",
+            "ordered_4\t5\n",
+            "ordered_8\t5\n",
             "remainder_5_i32\t166085\n",
             "row_increment_sum\t281\n",
             "scaled_add_disjoint_2\t954381\n",
@@ -13253,12 +14279,27 @@ fn main() {
             "slide_lag_32\t63\n",
             "slide_lead_1000\t2\n",
             "slide_lead_32\t63\n",
+            "splat_square\t713\n",
             "split_filter_f32\t46\n",
             "split_filter_f64\t46\n",
             "split_filter_i32\t47\n",
             "split_filter_i64\t178\n",
             "split_filter_u16\t46\n",
             "split_filter_u8\t50\n",
+            "spread_0001\t1364\n",
+            "spread_0010\t1365\n",
+            "spread_0011\t1367\n",
+            "spread_0100\t1364\n",
+            "spread_0101\t1364\n",
+            "spread_0110\t1358\n",
+            "spread_0111\t1236\n",
+            "spread_1000\t1361\n",
+            "spread_1001\t1364\n",
+            "spread_1010\t1365\n",
+            "spread_1011\t1121\n",
+            "spread_1100\t1239\n",
+            "spread_1101\t1121\n",
+            "spread_1110\t1087\n",
             "start_loaded_f32_1000\t414\n",
             "start_loaded_f32_12\t31590\n",
             "start_loaded_f32_16\t24310\n",
@@ -13815,6 +14856,10 @@ fn main() {
         "pair_sinh_f64" => run_f64_f64_to_f64(rounds, 10000, 0, pair_sinh_f64),
         "power_powf_f32" => run_f32_to_f32(rounds, 1000, 0, power_powf_f32),
         "power_powf_f64" => run_f64_to_f64(rounds, 1000, 0, power_powf_f64),
+        "anisotropic_step" => time_anisotropic_step(rounds),
+        "bilateral_2" => time_bilateral_2(rounds),
+        "bilateral_4" => time_bilateral_4(rounds),
+        "box_mean" => time_box_mean(rounds),
         "bytes_equal15_first" => compare_blocks(rounds, 15, 0, bytes_equal15),
         "bytes_equal15_last" => compare_blocks(rounds, 15, 14, bytes_equal15),
         "bytes_equal15_mid" => compare_blocks(rounds, 15, 7, bytes_equal15),
@@ -13974,6 +15019,8 @@ fn main() {
         "bytes_less8_last" => compare_blocks(rounds, 8, 7, bytes_less8),
         "bytes_less8_mid" => compare_blocks(rounds, 8, 4, bytes_less8),
         "bytes_less8_none" => compare_blocks(rounds, 8, 8, bytes_less8),
+        "column_sums_f32" => time_column_sums_f32(rounds),
+        "column_sums_f64" => time_column_sums_f64(rounds),
         "compact_count_f32" => time_compact_count_f32(rounds),
         "compact_count_f64" => time_compact_count_f64(rounds),
         "compact_count_i32" => time_compact_count_i32(rounds),
@@ -14016,6 +15063,9 @@ fn main() {
         "convert_u8_to_u16" => time_convert_u8_to_u16(rounds),
         "convert_u8_to_u32" => time_convert_u8_to_u32(rounds),
         "convert_u8_to_u64" => time_convert_u8_to_u64(rounds),
+        "corner_response" => time_corner_response(rounds),
+        "diffuse_error" => time_diffuse_error(rounds),
+        "dilate_square" => time_dilate_square(rounds),
         "divide_5_u64" => time_divide_5_u64(rounds),
         "dot_i16_i16_to_i32" => fold_i16_i16_to_i32(rounds, 8192, dot_i16_i16_to_i32),
         "dot_i16_i16_to_i32_1024" => fold_i16_i16_to_i32(rounds, 1024, dot_i16_i16_to_i32_1024),
@@ -14290,6 +15340,7 @@ fn main() {
         "first_unit_product_u8_none_28" => scan3_u8(rounds, 28, 28, first_unit_product_u8),
         "first_unit_product_u8_none_51" => scan3_u8(rounds, 51, 51, first_unit_product_u8),
         "first_unit_product_u8_none_999" => scan3_u8(rounds, 999, 999, first_unit_product_u8),
+        "gaussian_mean" => time_gaussian_mean(rounds),
         "increment_3_u16" => time_increment_3_u16(rounds),
         "increment_3_u32" => time_increment_3_u32(rounds),
         "increment_3_u64" => time_increment_3_u64(rounds),
@@ -14314,6 +15365,11 @@ fn main() {
         "interleave_total_33_64" => time_interleave_total(rounds, 33, 65, 1552),
         "interleave_total_65_128" => time_interleave_total(rounds, 65, 129, 6176),
         "interleave_total_9_32" => time_interleave_total(rounds, 9, 33, 492),
+        "interpolate_cubic" => time_interpolate_cubic(rounds),
+        "interpolate_linear" => time_interpolate_linear(rounds),
+        "lag_sum_1" => time_lag_sum_1(rounds),
+        "lag_sum_2" => time_lag_sum_2(rounds),
+        "lag_sum_3" => time_lag_sum_3(rounds),
         "lanes16_abs_f32" => lanes_f32_to_f32(rounds, 8192, lanes16_abs_f32),
         "lanes16_add_f32_f32" => lanes_f32_f32_to_f32(rounds, 8192, lanes16_add_f32_f32),
         "lanes16_ceil_f32" => lanes_f32_to_f32(rounds, 8192, lanes16_ceil_f32),
@@ -14379,6 +15435,8 @@ fn main() {
         "lanes4_count_ones_u64" => lanes_u64_to_u64(rounds, 8192, lanes4_count_ones_u64),
         "lanes4_div_f32_f32" => lanes_f32_f32_to_f32(rounds, 8192, lanes4_div_f32_f32),
         "lanes4_div_f64_f64" => lanes_f64_f64_to_f64(rounds, 8192, lanes4_div_f64_f64),
+        "lanes4_divide_i32_i32" => lanes_i32_i32_to_i32(rounds, 8192, lanes4_divide_i32_i32),
+        "lanes4_divide_u32_u32" => lanes_u32_u32_to_u32(rounds, 8192, lanes4_divide_u32_u32),
         "lanes4_floor_f64" => lanes_f64_to_f64(rounds, 8192, lanes4_floor_f64),
         "lanes4_fptosi_f32_to_i32" => lanes_f32_to_i32(rounds, 8192, lanes4_fptosi_f32_to_i32),
         "lanes4_fptosi_f64_to_i32" => lanes_f64_to_i32(rounds, 8192, lanes4_fptosi_f64_to_i32),
@@ -14531,6 +15589,11 @@ fn main() {
         "minimum_3_i8" => time_minimum_3_i8(rounds),
         "minimum_5_i16" => time_minimum_5_i16(rounds),
         "minimum_5_i8" => time_minimum_5_i8(rounds),
+        "mixed_splats" => time_mixed_splats(rounds),
+        "ordered_2" => time_ordered_2(rounds),
+        "ordered_3" => time_ordered_3(rounds),
+        "ordered_4" => time_ordered_4(rounds),
+        "ordered_8" => time_ordered_8(rounds),
         "remainder_5_i32" => time_remainder_5_i32(rounds),
         "row_increment_sum" => time_row_increment_sum(rounds),
         "scaled_add_disjoint_2" => time_scaled_add_disjoint_2(rounds),
@@ -14549,12 +15612,27 @@ fn main() {
         "slide_lag_32" => time_slide(rounds, 32, 2, 64, 96, 0),
         "slide_lead_1000" => time_slide(rounds, 1000, 0, 2000, 3000, 2),
         "slide_lead_32" => time_slide(rounds, 32, 0, 64, 96, 2),
+        "splat_square" => time_splat_square(rounds),
         "split_filter_f32" => time_split_filter_f32(rounds),
         "split_filter_f64" => time_split_filter_f64(rounds),
         "split_filter_i32" => time_split_filter_i32(rounds),
         "split_filter_i64" => time_split_filter_i64(rounds),
         "split_filter_u16" => time_split_filter_u16(rounds),
         "split_filter_u8" => time_split_filter_u8(rounds),
+        "spread_0001" => lanes_f32_to_f32(rounds, 8192, spread_0001),
+        "spread_0010" => lanes_f32_to_f32(rounds, 8192, spread_0010),
+        "spread_0011" => lanes_f32_to_f32(rounds, 8192, spread_0011),
+        "spread_0100" => lanes_f32_to_f32(rounds, 8192, spread_0100),
+        "spread_0101" => lanes_f32_to_f32(rounds, 8192, spread_0101),
+        "spread_0110" => lanes_f32_to_f32(rounds, 8192, spread_0110),
+        "spread_0111" => lanes_f32_to_f32(rounds, 8192, spread_0111),
+        "spread_1000" => lanes_f32_to_f32(rounds, 8192, spread_1000),
+        "spread_1001" => lanes_f32_to_f32(rounds, 8192, spread_1001),
+        "spread_1010" => lanes_f32_to_f32(rounds, 8192, spread_1010),
+        "spread_1011" => lanes_f32_to_f32(rounds, 8192, spread_1011),
+        "spread_1100" => lanes_f32_to_f32(rounds, 8192, spread_1100),
+        "spread_1101" => lanes_f32_to_f32(rounds, 8192, spread_1101),
+        "spread_1110" => lanes_f32_to_f32(rounds, 8192, spread_1110),
         "start_loaded_f32_1000" => time_start_loaded_f32(rounds, 1000),
         "start_loaded_f32_12" => time_start_loaded_f32(rounds, 12),
         "start_loaded_f32_16" => time_start_loaded_f32(rounds, 16),
