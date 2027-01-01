@@ -1616,6 +1616,115 @@ fn require_push_room(
     w.blocks[t].term = ir.Branch(condition: value_of(fits), yes: yes, no: no)
 }
 
+fn unroll_aligned(b: ir.Body, defs: List[u64], v: ir.ValueId, mask: u64) -> bool {
+    let Some(
+        ir.Binary(op: op, ty: ir.I64 | ir.U64, left: a, right: c, ..),
+    ) = crc_def(b, defs, v) else {
+        return false
+    }
+    if let Some((_, n)) = beside_const(b, defs, a, c) && op == ir.Mul {
+        return n & mask == 0
+    }
+    op == ir.Add && a == c && mask == 1
+}
+
+// For an aligned base plus a turn in [0, 2^k), the low k bits are the
+// turn and the high bits are unchanged. Keep all checked arithmetic in place.
+fn unroll_parts(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    plan: UnrollPlan,
+    blocks: List[u64],
+    first: u64,
+    mut w: ir.Body,
+) -> bool {
+    if plan.mode != FixedTurns
+        || plan.start != 0
+        || plan.step != 1
+        || plan.trip < 2
+        || plan.trip & (plan.trip - 1) != 0 {
+        return false
+    }
+    let entry = lane_target(b, ir.EdgeId(id: ir.narrow(plan.stay)))
+    let mut changed = false
+    let mask = plan.trip - 1
+    let shift: u64 = int.widen(int.trailing_zeros(plan.trip))
+    let mut defs: List[u64] = []
+    let stride = list.len(blocks) + 1
+    for j in 0u64 .. list.len(blocks) {
+        let t = blocks[j]
+        if !q.inside[t] {
+            continue
+        }
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            let ir.Binary(op: op, ty: ty, left: x, right: y, fail: None, ..) = b.insts[i] else {
+                continue
+            }
+            if op != ir.BitAnd && !(op == ir.Shr && ty == ir.U64 && t == entry) {
+                continue
+            }
+            if list.is_empty(defs) {
+                defs = all_value_defs(b)
+            }
+            if word_const(b, defs, y)
+                != Some(
+                    if op == ir.Shr {
+                        shift
+                    } else {
+                        mask
+                    },
+                ) {
+                continue
+            }
+            let mut part = x
+            for _ in 0u64 .. LOOP_DEPTH {
+                let Some(
+                    ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: a, right: c, ..),
+                ) = crc_def(b, defs, part) else {
+                    break
+                }
+                let (base, rest) = if unroll_aligned(b, defs, a, mask) {
+                    (a, c)
+                } else if unroll_aligned(b, defs, c, mask) {
+                    (c, a)
+                } else {
+                    break
+                }
+                if op == ir.Shr && made_in(u, ir.value_name(base)) {
+                    break
+                }
+                part = rest
+            }
+            let counter = ir.value_name(part) == plan.count
+            if part == x || !counter && (op == ir.Shr || made_in(u, ir.value_name(part))) {
+                continue
+            }
+            changed = true
+            let offset = i - int.widen(span.start)
+            let mut original = part
+            for turn in 0u64 .. plan.trip {
+                let block = first + turn * stride + 1 + j
+                let start: u64 = int.widen(w.blocks[block].insts.start)
+                let at = start + offset
+                if op == ir.BitAnd && counter {
+                    let ir.Binary(result: r, ..) = w.insts[at] else {
+                        continue
+                    }
+                    w.insts[at] = ir.Const(result: r, bits: turn)
+                } else if let ir.Binary(left: mut left, ..) = w.insts[at] {
+                    if op == ir.Shr && turn == 0 {
+                        original = left
+                    }
+                    left = original
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn unroll_one(
     b: ir.Body,
     q: Turning,
@@ -1623,7 +1732,7 @@ fn unroll_one(
     leaf_exits: List[u64],
     plan: UnrollPlan,
     mut w: ir.Body,
-) {
+) -> bool {
     let mut non_head: List[u64] = ir.empty_list()
     let slow = if let Some(test) = plan.room {
         let ir.Branch(no: no, ..) = b.blocks[test.at].term else {
@@ -1757,11 +1866,11 @@ fn unroll_one(
     let first_head = ir.BlockId(id: ir.narrow(base_block))
     if option.is_some(plan.room) || plan.mode == GuardedTurns {
         w.edges[q.into[0]].target = first_head
-        return
+        return false
     }
     if plan.mode == GroupTurns {
         w.edges[q.back[0]].target = first_head
-        return
+        return false
     }
     w.blocks[q.head].term = ir.Jump(leave_edge)
     for e in 0u64 .. old_edges {
@@ -1769,6 +1878,7 @@ fn unroll_one(
             w.edges[e].target = first_head
         }
     }
+    unroll_parts(b, q, u, plan, non_head, base_block, mut w)
 }
 
 // A loop can run one full period without testing its limit between turns
@@ -2245,6 +2355,7 @@ fn unroll_loops(
     }
     let s = unroll_sums(b, f)
     let mut selected: List[(u64, UnrollPlan, List[u64])] = []
+    let mut parts = false
     let mut merges: List[(u64, u64)] = []
     let mut owned: Option[ir.Body] = None
     let mut u = empty_turn()
@@ -2444,7 +2555,9 @@ fn unroll_loops(
                 )
             }
             scan_turn(source, q, None, mut u)
-            unroll_one(source, q, u, leaf_exits, plan, mut w)
+            if unroll_one(source, q, u, leaf_exits, plan, mut w) {
+                parts = true
+            }
         }
         owned = Some(take w)
     }
@@ -2458,8 +2571,11 @@ fn unroll_loops(
         }
         return unmetered_task_lanes(b, s, mut known)
     }
-    match without_unreached(w, mut known) {
-        Some(take cleaned) => Some(cleaned),
-        None => Some(w),
+    let mut next = option.unwrap_or(without_unreached(w, mut known), take w)
+    if parts {
+        if let Some(flow) = pr_flow(pr_exits(next)) {
+            let _ = pr_same_params(mut next, flow, PR_NONE)
+        }
     }
+    Some(take next)
 }
