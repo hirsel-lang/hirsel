@@ -1870,6 +1870,7 @@ hirsel prof summary <FILE.hprof> [--limit N] [--json]
 hirsel prof tail <FILE.hprof> [--limit N] [--json]
 hirsel prof schema <FILE.hprof> [--json]
 hirsel prof top <FILE.hprof> [--by self|inclusive] [--event NAME] [--group def_path|instance] [--filter GLOB] [--limit N] [--json]
+hirsel prof instructions <FILE.hprof> [--debug PATH] [--limit N] [--json]
 hirsel prof annotate <FILE.hprof> <DEF_PATH|FILE:LINE> [--start-ns NS] [--end-ns NS] [--code [--debug PATH]] [--limit N] [--json]
 hirsel prof peak-mem <FILE.hprof> [--limit N] [--json]
 hirsel prof memory <FILE>
@@ -1881,6 +1882,9 @@ hirsel prof callees <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--limit N] [--base-start-ns NS --base-end-ns NS --head-start-ns NS --head-end-ns NS] [--work-units-base N[:UNIT]] [--work-units-head N[:UNIT]] [--text|--json]
 hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 ```
+
+[`prof instructions`](profiling.md#instructions) breaks down sampled instruction
+periods by source line and purpose. Record with `--pmu instructions`.
 
 [`prof annotate`](profiling.md#annotate) takes absolute timestamps in nanoseconds.
 Either bound selects a window for CPU samples. Machine code (`--code` and `--debug`)

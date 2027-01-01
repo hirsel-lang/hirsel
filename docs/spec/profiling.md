@@ -252,13 +252,20 @@ or starts the program, naming the setting and the ceiling.
 
 The kernel throttles the sampler by stopping the event until the next timer
 tick, and the time in between leaves no sample. It allows each event the
-ceiling divided by its clock rate in samples per tick. So the default rate is
+ceiling divided by its clock rate, rounded up, in samples per tick. So the default rate is
 997 Hz only when the ceiling is at least 4000. Below that it is one below a
 tenth of the ceiling, 99 Hz for a ceiling of 1000. A lower rate loses less, but
 it does not avoid throttling. When the ceiling is no higher than the clock
 rate, as with a ceiling of 1000 and a 1000 Hz clock, each tick allows one
 sample, so every sample stops the event for the rest of its tick. At 99 Hz that
 is about 5% of the time.
+
+Linux captures save the ceiling and the resolution of `CLOCK_MONOTONIC_COARSE`
+when available. The resolution gives the kernel tick interval. If the event was
+throttled and the ceiling allows only one sample per tick, the report names the
+minimum ceiling for two. For a 1000 Hz kernel this is 1001. Changing
+`host.prof.cpu_hz` alone cannot raise that limit. Check [coverage](#coverage)
+again on a host with a higher ceiling. Other causes of loss can still apply.
 
 Beside each sampled event, the profiler opens the same event as a plain
 counter, which throttling does not stop. On a machine with two types of core it
@@ -1196,7 +1203,7 @@ do not name allocation sites. Use `hirsel prof run --mem=exact` for those.
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
-Except for `prof costs`, `prof inline` and `prof stages` (which print text) and `prof timeline` (which emits a plain
+Except for `prof costs`, `prof inline`, `prof instructions` and `prof stages` (which print text) and `prof timeline` (which emits a plain
 version-3 timeline object), every profile query emits a JSON object with `quality` and
 `result`. Passing `--json` to any profile query wraps that payload in an
 `{"exit_class":"ok","result":...}` envelope. `quality` contains the
@@ -1303,6 +1310,9 @@ For each event of a Linux capture, whole-capture `coverage` and `quality.cpu_cla
 gives the same totals for each event. When the samples stand for less than 99% of
 the count, `note` says that the total comes from the counter and that the
 sampled total is low. It also says when a count is an estimate or is absent.
+For [one sample per tick](#sampling-and-unwinding) with recorded throttling,
+`sampling` includes `perf_event_max_sample_rate`, `inferred_kernel_hz` and
+`minimum_rate_for_two_samples_per_tick`.
 
 The part that is missing can also shift the percentages of functions. A
 sampler stopped for the rest of a tick misses more instructions in code that
@@ -1318,7 +1328,9 @@ fall evenly on every function. `reason` states the share and what took the rest,
 capture shows. For `cpu-clock` that is the least time in whole sample periods without a sample, in
 what followed a throttle and in unfinished periods at the ends of threads. The remainder is called
 unexplained. A capture holds no CPU time per thread and no time of a throttle, so these are zero for
-threads that mostly wait. `reason` says to lower `host.prof.cpu_hz` or raise the ceiling only if
+threads that mostly wait. When the kernel permits one sample per tick and
+throttling was recorded, `reason` names the required ceiling. Otherwise it
+suggests lowering `host.prof.cpu_hz` or raising the ceiling only if
 throttling took most of the missing time, or, for another event, if it stopped at least half of the
 samples. If most samples are of threads with only one or two, it says to raise the rate. Below 90% the
 ranking is shown and the summary warns with `cpu_sampling_shortfall`. Without a
@@ -1621,7 +1633,8 @@ minimums in the same way. It is absent when every stack is complete.
 
 `truncated.fraction` also uses the event's entire sampled period and is null when that period
 is zero. When `truncated.samples` is positive, `truncated.advice` and the text summary use
-the capture's loss and throttling counters. If either shows a problem, try a lower
+the capture's loss and throttling counters. If the report names a one-sample
+limit, try a host with the indicated ceiling. For other loss or throttling, try a lower
 `host.prof.cpu_hz` first. Keep `host.prof.stack_bytes` unchanged and compare loss,
 throttling and truncation. Otherwise, a larger copy may recover callers if the copy ran
 out and the setting is below 65408 bytes. The profile does not record that setting.
@@ -1761,6 +1774,38 @@ because callsite IDs are local to a capture. It is null when either has no memor
 Rows are sorted by absolute byte delta. A matched site is left out when none of its bytes, count
 and freed count changed by at least `--min-delta-pct` of the base. A changed lifetime alone adds
 no row, because lifetimes vary between runs of the same program.
+
+### Instructions
+
+```sh
+hirsel prof exec BINARY --pmu instructions --out run.hprof
+hirsel prof instructions run.hprof --limit 12
+hirsel prof instructions run.hprof --debug PATH --json
+```
+
+`prof instructions` needs the `instructions` event. It assigns each sampled
+period once, at the recorded leaf address. The address can lag the event.
+Periods measure instructions and give no time estimate. The line comes from
+the stored machine code's line table or, if absent, from the leaf frame.
+Use `--debug` with the matching debug image to resolve lines for captured code.
+
+Compiler ranges for reloads, spills and register copies take precedence.
+The reader infers other purposes from the decoded instruction, including
+frame accesses and register moves. It identifies comparisons and branches
+within compiler check ranges, and recognizes Hirsel failure paths and step
+accounting on x86-64. `work` is the decoded remainder and can include missed
+checks. Missing or undecodable instructions without a compiler range are
+`unknown`. Use [annotate](#annotate) with `--code` to inspect a line.
+
+In JSON, `result.result` gives `samples` and `period` for the whole capture
+and for each source line. The entries in `purposes` sum to `total`.
+`compiler_moves` is the subset backed by compiler ranges.
+`compiler_remarks_available` says whether the capture contains remarks.
+The sum of the displayed `lines`, `unlocated.total` (no source line) and
+`omitted_lines` equals the whole total, even when `--limit` cuts the table.
+The line ranking follows the [coverage](#coverage) rules of `prof top` and
+also requires source lines for at least half the sampled period. When it
+is withheld, `lines` is empty and `coverage.reason` explains why.
 
 ### Annotate
 

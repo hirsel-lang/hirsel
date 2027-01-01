@@ -465,3 +465,237 @@ fn queries_refuse_a_function_the_capture_does_not_name() {
         assert(why == "the capture has no function or source line \"\(target)\"")
     }
 }
+
+fn sampled_instructions(arch: String, code: Bytes, sample: List[(u64, u64)]) -> hprof_format.Hprof {
+    let mut b = prof_import.new_builder(100)
+    let tid = prof_import.intern_thread(mut b, 100, "main", 0)
+    let mapping = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+    let outer = prof_import.intern_function(mut b, Some("app/outer"), "o", "app/outer", "hirsel")
+    let inner = prof_import.intern_function(mut b, Some("app/inner"), "i", "app/inner", "hirsel")
+    let parent = prof_import.intern_frame(
+        mut b,
+        Some(mapping),
+        Some(5),
+        Some(outer),
+        Some("caller.hirsel"),
+        Some(1),
+        None,
+        false,
+    )
+    let caller = prof_import.intern_callsite(mut b, None, parent)
+    for _ in 0u64 .. 4 {
+        for (offset, period) in sample {
+            let frame = prof_import.intern_frame(
+                mut b,
+                Some(mapping),
+                Some(offset),
+                Some(inner),
+                None,
+                None,
+                None,
+                true,
+            )
+            let site = prof_import.intern_callsite(mut b, Some(caller), frame)
+            let id = list.len(b.hprof.cpu_samples) + 1
+            list.push(
+                mut b.hprof.cpu_samples,
+                hprof_format.CpuSampleRow(
+                    id: id,
+                    ts_ns: id,
+                    thread_id: tid,
+                    cpu: Some(0),
+                    task_id: None,
+                    callsite_id: site,
+                    raw_pc: 0x7000000 + offset,
+                    event: "instructions",
+                    period: period,
+                    stack_root: "host",
+                    unwind_status: "ok",
+                    class: hprof_format.UserClass,
+                    evidence: hprof_format.ModeEvidence,
+                ),
+            )
+        }
+    }
+    let mut other = clone(b.hprof.cpu_samples[0])
+    other.id = list.len(b.hprof.cpu_samples) + 1
+    other.event = "cycles"
+    other.period = 99999
+    list.push(mut b.hprof.cpu_samples, take other)
+    let mut p = result.unwrap(prof_import.finalize(take b, run_meta(1000)))
+    let mut lines: List[hprof_format.CodeLine] = [code_line(0, "app/inner", 10)]
+    if list.len(code) > 20 {
+        list.push(mut lines, code_line(20, "app/inner", 11))
+    }
+    p
+        .code = hprof_format.CodeSection(
+        arch: clone(arch),
+        bases: [hprof_format.CodeBase(mapping_id: mapping, address: 0x401000)],
+        rows: [
+            hprof_format.CodeRow(
+                function_id: outer,
+                address: 0x401000,
+                code: clone(code),
+                lines: take lines,
+            ),
+        ],
+        omitted: 1,
+    )
+    take p
+}
+
+fn instruction_report(p: hprof_format.Hprof, limit: u64) -> String {
+    let spec = result
+        .unwrap(supervisor.parse_query_spec(
+        "instructions",
+        "test.hprof",
+        ["--json", "--limit", "\(limit)"],
+        true,
+    ))
+    answer_text(result.unwrap(prof_query.query_json(p, spec)))
+}
+
+@test
+fn instruction_periods_are_exclusive_and_keep_unknown_and_omitted_mass() {
+    // The branch at 3 targets a packed Bounds status at 42. The arithmetic at
+    // 27 and its overflow branch share one expression. Decoding stops at 57.
+    let mut code = clone(
+        b"\x48\x39\xc8\x73\x25\x48\x8b\x45\xf8\x48\x89\x45\xf0\x48\x89\xd8\x48\x03\x45\xf0",
+    )
+    list.append(
+        mut code,
+        b"\x49\x83\x6e\x10\x01\x7e\x00\x48\x01\xd8\x70\x00\x48\x85\xc0\x74\x00\x48\x8d\x45\xd0\xc3",
+    )
+    list.append(mut code, b"\x48\xb8\x03\x01\x00\x00\x00\x00\x00\x00\x48\x89\x45\xf8\xc3\x06\x90")
+    let mut p = sampled_instructions(
+        "x86_64",
+        code,
+        [
+            (0, 2),
+            (3, 2),
+            (5, 3),
+            (9, 4),
+            (13, 5),
+            (16, 6),
+            (20, 7),
+            (25, 1),
+            (27, 8),
+            (30, 9),
+            (32, 10),
+            (35, 2),
+            (37, 11),
+            (1, 12),
+            (58, 13),
+            (0x1200, 14),
+        ],
+    )
+    let ranges: List[
+        (String, String, u64, u64),
+    ] = [
+        ("direct_reload", "frame_to_register", 5u64, 9u64),
+        ("direct_reload", "frame_to_register", 5, 9),
+        ("direct_spill", "register_to_frame", 9, 13),
+        ("direct_register_copy", "register_move", 13, 16),
+        ("direct_check", "overflow", 27, 32),
+        ("direct_check", "divisor", 32, 37),
+    ]
+    for (kind, mechanism, start, end) in ranges {
+        list.push(
+            mut p.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: p.code.rows[0].function_id,
+                file: "origin.hirsel",
+                line: 42,
+                col: 7,
+                kind: clone(kind),
+                outcome: "required",
+                evidence_level: "source_remark",
+                count: 100,
+                details: "{\"scope\":\"static\",\"cost\":{\"mechanism\":\"\(mechanism)\",\"in_loop\":true},\"emitted\":[\(0x401000 + start),\(0x401000 + end)]}",
+            ),
+        )
+    }
+    let mut saved = result.unwrap(hprof_format.decode(hprof_format.encode(p)))
+    for limit in [1u64, 2u64] {
+        let doc = instruction_report(saved, limit)
+        assert(json_bool_at(doc, "/result/compiler_remarks_available", true))
+        assert(json_number_at(doc, "/result/total/samples", 64.0), doc)
+        assert(json_number_at(doc, "/result/total/period", 436.0))
+        assert(json_number_at(doc, "/result/compiler_moves/period", 48.0))
+        let expected: List[
+            (String, f64),
+        ] = [
+            ("bounds_checks", 16.0),
+            ("overflow_checks", 36.0),
+            ("other_checks", 48.0),
+            ("steps", 32.0),
+            ("reloads", 12.0),
+            ("spills", 16.0),
+            ("register_moves", 20.0),
+            ("frame_operands", 24.0),
+            ("work", 76.0),
+            ("unknown", 156.0),
+        ]
+        for (name, period) in expected {
+            assert(json_number_at(doc, "/result/purposes/\(name)/period", period), doc)
+        }
+        assert(json_number_at(doc, "/result/unlocated/total/period", 156.0))
+        assert(json_array_len_at(doc, "/result/lines", limit))
+        assert(json_text_at(doc, "/result/lines/0/file", "src/app.hirsel"))
+        assert(json_number_at(doc, "/result/lines/0/line", 11.0))
+        assert(json_number_at(doc, "/result/lines/0/total/period", 192.0))
+        if limit == 1 {
+            assert(json_number_at(doc, "/result/omitted_lines/period", 88.0))
+        } else {
+            assert(json_number_at(doc, "/result/omitted_lines/period", 0.0))
+            assert(json_number_at(doc, "/result/lines/1/total/period", 88.0))
+        }
+    }
+    let mut conflicting = clone(saved.codegen_remarks[2])
+    conflicting
+        .details =
+        "{\"scope\":\"static\",\"cost\":{\"mechanism\":\"register_to_frame\"},\"emitted\":[4198405,4198409]}"
+    list.push(mut saved.codegen_remarks, take conflicting)
+    let ambiguous = instruction_report(saved, 2)
+    assert(json_number_at(ambiguous, "/result/compiler_moves/period", 36.0))
+    assert(json_number_at(ambiguous, "/result/purposes/unknown/period", 168.0))
+    saved.codegen_remarks = []
+    let inferred = instruction_report(saved, 2)
+    assert(json_bool_at(inferred, "/result/compiler_remarks_available", false))
+    assert(json_number_at(inferred, "/result/compiler_moves/period", 0.0))
+    assert(json_number_at(inferred, "/result/purposes/reloads/period", 12.0))
+    assert(json_number_at(inferred, "/result/purposes/spills/period", 16.0))
+    assert(json_number_at(inferred, "/result/purposes/register_moves/period", 20.0))
+    saved.functions[0].module_kind = "foreign"
+    let foreign_code = instruction_report(saved, 2)
+    assert(json_number_at(foreign_code, "/result/purposes/steps/period", 0.0))
+    assert(json_number_at(foreign_code, "/result/purposes/bounds_checks/period", 0.0))
+    saved.code.rows = []
+    let missing = instruction_report(saved, 2)
+    assert(json_number_at(missing, "/result/purposes/unknown/period", 436.0))
+    assert(json_text_at(missing, "/result/coverage/ranking", "withheld"))
+    assert(json_array_len_at(missing, "/result/lines", 0))
+}
+
+@test
+fn arm_instruction_samples_skip_data_words_and_withhold_short_captures() {
+    let code = b"\xe0\x07\x40\xf9\xe0\x07\x00\xf9\xe0\x03\x01\xaa\xff\xff\xff\xff\xc0\x03\x5f\xd6"
+    let mut p = sampled_instructions("aarch64", code, [(0, 1), (4, 1), (8, 1), (12, 1), (16, 1)])
+    let report = instruction_report(p, 20)
+    for name in ["reloads", "spills", "register_moves", "unknown", "work"] {
+        assert(json_number_at(report, "/result/purposes/\(name)/period", 4.0), report)
+    }
+    assert(json_number_at(report, "/result/lines/0/total/period", 20.0))
+    hprof_format.meta_set(mut p.meta, "cpu_period_sampled.instructions", "20", true)
+    hprof_format.meta_set(mut p.meta, "cpu_period_counted.instructions", "40", true)
+    let withheld = instruction_report(p, 20)
+    assert(json_text_at(withheld, "/result/coverage/ranking", "withheld"))
+    assert(json_array_len_at(withheld, "/result/lines", 0))
+    assert(json_number_at(withheld, "/result/omitted_lines/period", 20.0))
+    let spec = result.unwrap(supervisor.parse_query_spec("instructions", "test.hprof", [], true))
+    assert(string.contains(
+        refusal(prof_query.query_json(cost_capture(None), spec)),
+        "--pmu instructions",
+    ))
+}

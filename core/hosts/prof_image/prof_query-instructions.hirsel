@@ -1,0 +1,600 @@
+type Purpose: key =
+    BoundsCheck
+    | OverflowCheck
+    | OtherCheck
+    | Reload
+    | Spill
+    | FrameOperand
+    | RegisterMove
+    | Steps
+    | Work
+    | Unclassified
+
+fn purposes() -> List[(Purpose, String)] {
+    [
+        (BoundsCheck, "bounds_checks"),
+        (OverflowCheck, "overflow_checks"),
+        (OtherCheck, "other_checks"),
+        (Reload, "reloads"),
+        (Spill, "spills"),
+        (FrameOperand, "frame_operands"),
+        (RegisterMove, "register_moves"),
+        (Steps, "steps"),
+        (Work, "work"),
+        (Unclassified, "unknown"),
+    ]
+}
+
+type PurposeCounts {
+    total: ClassWeight,
+    compiler: ClassWeight,
+    parts: Map[Purpose, ClassWeight],
+}
+
+type InstructionLine {
+    file: String,
+    line: u32,
+    counts: PurposeCounts,
+}
+
+type Instructions {
+    arch: String,
+    compiler_remarks: bool,
+    coverage: EventClasses,
+    counts: PurposeCounts,
+    unlocated: PurposeCounts,
+    omitted: ClassWeight,
+    lines: prof_export.Table[InstructionLine],
+}
+
+fn empty_weight() -> ClassWeight {
+    ClassWeight(samples: 0, period: 0)
+}
+
+fn empty_counts() -> PurposeCounts {
+    PurposeCounts(total: empty_weight(), compiler: empty_weight(), parts: map.new())
+}
+
+fn add_instruction(
+    mut counts: PurposeCounts,
+    purpose: Purpose,
+    compiler: bool,
+    period: u64,
+) -> Result[(), String] {
+    add_class(mut counts.total, period)?
+    if compiler {
+        add_class(mut counts.compiler, period)?
+    }
+    let mut weight = option.unwrap_or(map.remove(mut counts.parts, purpose), empty_weight())
+    add_class(mut weight, period)?
+    map.insert(mut counts.parts, purpose, take weight)
+    Ok(())
+}
+
+type InstructionSite {
+    precise: Option[Purpose],
+    check: Option[Purpose],
+    decoded: Purpose,
+    source: Option[(String, u32)],
+}
+
+fn new_instruction_site() -> InstructionSite {
+    InstructionSite(precise: None, check: None, decoded: Unclassified, source: None)
+}
+
+// Only the register allocator's move ranges name individual instructions. A check's
+// ranges cover its whole expression, including the work the test protects.
+fn remark_purpose(kind: String, parsed: image.RemarkDetails) -> Option[Purpose] {
+    if parsed.scope != Some("static") {
+        return None
+    }
+    let Some(cost) = view parsed.cost else {
+        return None
+    }
+    match (kind, cost.mechanism) {
+        ("direct_reload", "frame_to_register") => Some(Reload),
+        ("direct_spill", "register_to_frame") => Some(Spill),
+        ("direct_register_copy", "register_move") => Some(RegisterMove),
+        ("direct_check", "bounds") => Some(BoundsCheck),
+        ("direct_check", "overflow") => Some(OverflowCheck),
+        ("direct_check", "divisor" | "shift" | "conversion") => Some(OtherCheck),
+        _ => None,
+    }
+}
+
+fn merge_purpose(had: Option[Purpose], next: Purpose) -> Option[Purpose] {
+    if let Some(old) = had && old != next {
+        Some(Unclassified)
+    } else {
+        Some(next)
+    }
+}
+
+fn instruction_remarks(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    pcs: List[u64],
+    mut sites: List[InstructionSite],
+) -> Result[(), String] {
+    if !cache.available || list.is_empty(pcs) {
+        return Ok(())
+    }
+    for i in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, i)?
+        if r.kind != "direct_reload"
+            && r.kind != "direct_spill"
+            && r.kind != "direct_register_copy"
+            && r.kind != "direct_check" {
+            continue
+        }
+        let parsed = remark_details(mut cache, r.details)?
+        let Some(purpose) = remark_purpose(r.kind, parsed) else {
+            continue
+        }
+        let Some(ranges) = view parsed.emitted else {
+            continue
+        }
+        for (start, end) in ranges {
+            let mut j = match std.list.binary_search(pcs, start) {
+                Ok(at) | Error(at) => at,
+            }
+            while j < list.len(pcs) && pcs[j] < end {
+                if r.kind == "direct_check" {
+                    sites[j].check = merge_purpose(sites[j].check, purpose)
+                } else {
+                    sites[j].precise = merge_purpose(sites[j].precise, purpose)
+                }
+                j += 1
+            }
+        }
+    }
+    Ok(())
+}
+
+fn jump_destination(insns: List[disasm.Insn], start: u64, index: u64) -> Option[u64] {
+    let (_, address) = string.split_once(insns[index].text, " 0x")?
+    let pc = result.ok(int.parse_uint(address, 16))?
+    if pc < start {
+        return None
+    }
+    result.ok(std.list.binary_search_by(
+        insns,
+        scoped fn(insn: disasm.Insn) -> Order {
+            order.compare(insn.offset, pc - start)
+        },
+    ))
+}
+
+// Hirsel's x86-64 failure stubs store a site and a low-byte status. A task site
+// arrives packed. An ordinary site may jump to a shared status tail.
+fn failure_check(
+    row: hprof_format.CodeRow,
+    insns: List[disasm.Insn],
+    branch: u64,
+) -> Option[Purpose] {
+    let at = jump_destination(insns, row.address, branch)?
+    let n = list.len(insns)
+    if at + 1 >= n {
+        return None
+    }
+    let mut store = at + 1
+    let code: u64 = if string.starts_with(insns[at].text, "movabs rax, ") {
+        int.widen(row.code[insns[at].offset + 2])
+    } else if string.starts_with(insns[at].text, "lea rax, [rip") {
+        let tail = if string.starts_with(insns[store].text, "jmp ") {
+            jump_destination(insns, row.address, store)?
+        } else {
+            store
+        }
+        if tail + 2 >= n || insns[tail].text != "shl rax, 0x8" {
+            return None
+        }
+        store = tail + 2
+        let cause = string.strip_prefix(insns[tail + 1].text, "or rax, 0x")?
+        result.ok(int.parse_uint(cause, 16))?
+    } else {
+        return None
+    }
+    if !string.starts_with(insns[store].text, "mov qword ptr [rbp - ")
+        || !string.ends_with(insns[store].text, "], rax") {
+        return None
+    }
+    match code {
+        1 => Some(OverflowCheck),
+        2 => Some(Steps),
+        3 => Some(BoundsCheck),
+        4 | 5 | 6 | 7 | 8 | 9 => Some(OtherCheck),
+        _ => None,
+    }
+}
+
+fn frame_operand(text: String) -> bool noalloc {
+    string.contains(text, "[rbp - ")
+        || string.contains(text, "[rbp + ")
+        || string.contains(text, "[rbp]")
+        || string.contains(text, "[rsp + ")
+        || string.contains(text, "[rsp - ")
+        || string.contains(text, "[rsp]")
+}
+
+fn instruction_purpose(
+    arch: String,
+    hirsel_body: bool,
+    row: hprof_format.CodeRow,
+    insns: List[disasm.Insn],
+    i: u64,
+    hint: Option[Purpose],
+) -> Purpose {
+    let text = view insns[i].text
+    if string.starts_with(text, ".inst ") {
+        return Unclassified
+    }
+    let Some((op, operands)) = string.split_once(text, " ") else {
+        return Work
+    }
+    let arm = arch == "aarch64"
+    let branch = if arm {
+        string.starts_with(op, "b.") || op == "cbz" || op == "cbnz"
+    } else {
+        string.starts_with(op, "j") && op != "jmp"
+    }
+    let test = op == "cmp" || op == "test" || op == "tst" || op == "cmn"
+    if hirsel_body && !arm && string.contains(operands, "[r14 + 0x10]") && op != "lea" {
+        return Steps
+    }
+    if hirsel_body && !arm && text == "cmp rsp, qword ptr [r14 + 0x18]" {
+        return OtherCheck
+    }
+    if hirsel_body && branch && i > 0 {
+        let prev = view insns[i - 1].text
+        if op == "jle" && prev == "sub qword ptr [r14 + 0x10], 0x1" {
+            return Steps
+        }
+        if op == "jb" && prev == "cmp rsp, qword ptr [r14 + 0x18]" {
+            return OtherCheck
+        }
+    }
+    if branch || (test && i + 1 < list.len(insns)) {
+        let j = if branch {
+            i
+        } else {
+            i + 1
+        }
+        let next = view insns[j].text
+        if branch
+            || (string.starts_with(next, "j") && !string.starts_with(next, "jmp "))
+            || string.starts_with(next, "b.") {
+            if hirsel_body && !arm {
+                if let Some(cause) = failure_check(row, insns, j) {
+                    return cause
+                }
+            }
+            if let Some(check) = hint {
+                return check
+            }
+        }
+    }
+    if arm {
+        if string.contains(operands, "[sp,")
+            || string.contains(operands, "[sp]")
+            || string.contains(operands, "[x29,")
+            || string.contains(operands, "[x29]") {
+            if string.starts_with(op, "ld") {
+                return Reload
+            }
+            if string.starts_with(op, "st") {
+                return Spill
+            }
+        }
+        if (op == "mov" || op == "fmov") && !string.contains(operands, "#") {
+            return RegisterMove
+        }
+        return Work
+    }
+    let transfer = string.starts_with(op, "mov") || string.starts_with(op, "vmov")
+    if op != "lea" && op != "nop" && frame_operand(operands) {
+        if transfer {
+            if let Some((dst, _)) = string.split_once(operands, ", ") {
+                if frame_operand(dst) {
+                    return Spill
+                }
+                return Reload
+            }
+        }
+        return FrameOperand
+    }
+    if transfer
+        && op != "movabs"
+        && op != "movzx"
+        && op != "movsx"
+        && op != "movsxd"
+        && !string.contains(operands, "[")
+        && !string.contains(operands, "0x")
+        && string.contains(operands, ", ") {
+        return RegisterMove
+    }
+    Work
+}
+
+fn sampled_frame(p: hprof_format.Hprof, s: hprof_format.CpuSampleRow) -> Option[u64] {
+    if s.class != hprof_format.UserClass {
+        return None
+    }
+    let site = prof_export.callsite_row(p, s.callsite_id)?
+    hprof_format.frame_index(p, site.frame_id)
+}
+
+fn sampled_pc(p: hprof_format.Hprof, bases: Map[u64, u64], frame: u64) -> Option[u64] {
+    let (mapping, rel) = direct_pc(p, p.frames[frame])?
+    int.checked_add(map.get(bases, mapping)?, rel)
+}
+
+fn source_line(file: Option[String], line: Option[u32]) -> Option[(String, u32)] {
+    let Some(name) = file else {
+        return None
+    }
+    let n = line?
+    if n == 0 || string.is_empty(name) {
+        return None
+    }
+    Some((clone(name), n))
+}
+
+fn decode_sites(
+    p: hprof_format.Hprof,
+    pcs: List[u64],
+    indices: Map[u64, u64],
+    mut sites: List[InstructionSite],
+) {
+    let code = view p.code
+    for row in code.rows {
+        if !has_pc_in_range(pcs, row.address, row.address + list.len(row.code)) {
+            continue
+        }
+        let Some(listing) = code_listing(code.arch, row) else {
+            continue
+        }
+        let hirsel_body = match prof_export.function_row(p, row.function_id) {
+            Some(f) => f.module_kind == "hirsel",
+            None => false,
+        }
+        let mut line = 0u64
+        for i in 0u64 .. list.len(listing.insns) {
+            let insn = view listing.insns[i]
+            let Some(at) = map.get(indices, row.address + insn.offset) else {
+                continue
+            }
+            while line < list.len(row.lines) && int.widen(row.lines[line].offset) <= insn.offset {
+                line += 1
+            }
+            if line > 0 {
+                let place = view row.lines[line - 1]
+                sites[at].source = source_line(place.file, place.line)
+            }
+            if option.is_none(sites[at].precise) {
+                sites[at]
+                    .decoded = instruction_purpose(
+                    code.arch,
+                    hirsel_body,
+                    row,
+                    listing.insns,
+                    i,
+                    sites[at].check,
+                )
+            }
+        }
+    }
+}
+
+fn instructions_for(
+    p: hprof_format.Hprof,
+    mut ctx: QueryContext,
+    limit: u64,
+) -> Result[Instructions, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let Ok(mut coverage) = coverage_for(ctx.quality, "instructions") else {
+        let why = option.unwrap_or(
+            meta_get(ctx.joins.meta, "cpu_pmu_unavailable.instructions"),
+            "No instructions event in this profile",
+        )
+        return Error(
+            "\(why). Record with hirsel prof exec BINARY --pmu instructions --out FILE.hprof",
+        )
+    }
+    let bases = code_bases(p)
+    let mut pcs: List[u64] = []
+    for s in p.cpu_samples {
+        if s.event == "instructions" {
+            if let Some(frame) = sampled_frame(p, s) {
+                if let Some(pc) = sampled_pc(p, bases, frame) {
+                    list.push(mut pcs, pc)
+                }
+            }
+        }
+    }
+    sort_unique_u64(mut pcs)
+    let mut indices: Map[u64, u64] = map.new()
+    let mut sites: List[InstructionSite] = list.with_capacity(list.len(pcs))
+    for i in 0u64 .. list.len(pcs) {
+        map.insert(mut indices, pcs[i], i)
+        list.push(mut sites, new_instruction_site())
+    }
+    instruction_remarks(p, mut ctx.remarks, pcs, mut sites)?
+    decode_sites(p, pcs, indices, mut sites)
+
+    let mut by_line: Map[(String, u32), u64] = map.new()
+    let mut rows: List[InstructionLine] = []
+    let mut counts = empty_counts()
+    let mut unlocated = empty_counts()
+    for s in p.cpu_samples {
+        if s.event != "instructions" {
+            continue
+        }
+        let mut place: Option[(String, u32)] = None
+        let mut purpose = Unclassified
+        let mut compiler = false
+        if let Some(frame) = sampled_frame(p, s) {
+            if let Some(pc) = sampled_pc(p, bases, frame) {
+                let site = view sites[option.unwrap(option.copied(map.get(indices, pc)))]
+                place = clone(site.source)
+                purpose = option.unwrap_or(site.precise, site.decoded)
+                compiler = option.is_some(site.precise) && purpose != Unclassified
+            }
+            if option.is_none(place) {
+                place = source_line(p.frames[frame].file, p.frames[frame].line)
+            }
+        }
+        add_instruction(mut counts, purpose, compiler, s.period)?
+        let Some(take key) = take place else {
+            add_instruction(mut unlocated, purpose, compiler, s.period)?
+            continue
+        }
+        let at = match map.get(by_line, key) {
+            Some(id) => id,
+            None => {
+                let id = list.len(rows)
+                list.push(
+                    mut rows,
+                    InstructionLine(file: clone(key.0), line: key.1, counts: empty_counts()),
+                )
+                map.insert(mut by_line, take key, id)
+                id
+            },
+        }
+        add_instruction(mut rows[at].counts, purpose, compiler, s.period)?
+    }
+    if option.is_none(coverage.unranked) && unlocated.total.period > counts.total.period / 2 {
+        coverage
+            .unranked = Some(
+            "Less than half the sampled instruction period has a source line. Supply --debug with the matching debug image",
+        )
+    }
+    let total = list.len(rows)
+    let mut omitted = ClassWeight(
+        samples: counts.total.samples - unlocated.total.samples,
+        period: counts.total.period - unlocated.total.period,
+    )
+    if option.is_some(coverage.unranked) {
+        rows = []
+    } else {
+        std.list.sort_stable(
+            mut rows,
+            scoped fn(a: InstructionLine, b: InstructionLine) -> Order {
+                std.order.then(
+                    order.compare(b.counts.total.period, a.counts.total.period),
+                    std.order.then(order.compare(a.file, b.file), order.compare(a.line, b.line)),
+                )
+            },
+        )
+        list.truncate(mut rows, std.order.min(total, limit))
+        for row in rows {
+            omitted.samples -= row.counts.total.samples
+            omitted.period -= row.counts.total.period
+        }
+    }
+    Ok(Instructions(
+        arch: clone(p.code.arch),
+        compiler_remarks: ctx.remarks.available,
+        coverage: take coverage,
+        counts: take counts,
+        unlocated: take unlocated,
+        omitted: take omitted,
+        lines: prof_export.Table(rows: take rows, total: total, limit: limit),
+    ))
+}
+
+const INSTRUCTIONS_NOTE: String =
+    "Periods measure sampled instructions, never elapsed time. The recorded address can lag the event. Compiler move ranges take precedence. Other purposes are inferred from decoded code. Work includes any unrecognized checks. Unknown includes missing code."
+
+fn write_purposes(mut b: std.json.Builder, counts: PurposeCounts, names: List[(Purpose, String)]) {
+    write_weight(mut b, "total", counts.total)
+    write_weight(mut b, "compiler_moves", counts.compiler)
+    std.json.builder_field_object(mut b, "purposes")
+    for (purpose, name) in names {
+        match map.get(counts.parts, purpose) {
+            Some(weight) => write_weight(mut b, name, weight),
+            None => write_weight(mut b, name, empty_weight()),
+        }
+    }
+    std.json.end_object(mut b)
+}
+
+fn write_instructions(mut b: std.json.Builder, report: Instructions) {
+    let names = purposes()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "event", "instructions")
+    std.json.builder_field_bool(mut b, "compiler_remarks_available", report.compiler_remarks)
+    std.json.builder_field_str(mut b, "arch", report.arch)
+    std.json.builder_field_str(mut b, "note", INSTRUCTIONS_NOTE)
+    std.json.builder_key(mut b, "coverage")
+    write_coverage(mut b, report.coverage)
+    write_purposes(mut b, report.counts, names)
+    std.json.builder_field_object(mut b, "unlocated")
+    write_purposes(mut b, report.unlocated, names)
+    std.json.end_object(mut b)
+    write_weight(mut b, "omitted_lines", report.omitted)
+    std.json.builder_field_array(mut b, "lines")
+    for row in report.lines.rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "file", row.file)
+        std.json.builder_field_u64(mut b, "line", int.widen(row.line))
+        write_purposes(mut b, row.counts, names)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    prof_export.write_table_cap(mut b, report.lines)
+    std.json.end_object(mut b)
+}
+
+fn purpose_text(mut out: String, counts: PurposeCounts, names: List[(Purpose, String)]) {
+    for (purpose, name) in names {
+        if let Some(w) = map.get(counts.parts, purpose) {
+            string.push(mut out, "  \(name) \(share_text(w.period, counts.total.period))")
+        }
+    }
+    string.push_char(mut out, '\n')
+}
+
+fn instructions_text(report: Instructions) -> String {
+    let total = view report.counts.total
+    let mut out = "Sampled instructions\n\(INSTRUCTIONS_NOTE)\n"
+    if let Some(t) = report.coverage.totals {
+        string.push(mut out, totals_text(t))
+    }
+    let names = purposes()
+    string.push(mut out, "All \(total.samples) samples, period \(total.period). ")
+    if report.compiler_remarks {
+        string.push(
+            mut out, "Compiler-confirmed moves account for \(report.counts.compiler.period).\n",
+        )
+    } else {
+        string.push(mut out, "No compiler remarks in this capture.\n")
+    }
+    purpose_text(mut out, report.counts, names)
+    if report.unlocated.total.samples != 0 {
+        string.push(mut out, "Without a source line, period \(report.unlocated.total.period).\n")
+    }
+    if let Some(reason) = report.coverage.unranked {
+        string.push(mut out, "Line ranking withheld. \(reason).\n")
+    } else {
+        string.push(
+            mut out,
+            "Share of all sampled instructions, period, samples and purpose shares within each line\n",
+        )
+        for r in report.lines.rows {
+            let w = view r.counts.total
+            string.push(
+                mut out, "\(share_text(w.period, total.period))  \(w.period)  \(w.samples)  \(r.file):\(r.line)",
+            )
+            purpose_text(mut out, r.counts, names)
+        }
+        if report.omitted.samples > 0 {
+            string.push(
+                mut out, "Remaining lines, period \(report.omitted.period). Increase --limit to show more.\n",
+            )
+        }
+    }
+    take out
+}
