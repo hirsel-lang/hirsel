@@ -439,34 +439,6 @@ type ExprBases: plain {
     type_args: Option[u32]
 }
 
-fn local_word(buf: Bytes, mut pos: u64) -> u32 {
-    let v: u32 = list.word_le(buf, pos)
-    pos += 4
-    v
-}
-
-fn local_expr(buf: Bytes, mut pos: u64) -> Expr {
-    let mut ok = true
-    let base = absolute_words()
-    let e = decode_expr(buf, mut pos, base, mut ok)
-    assert(ok)
-    e
-}
-
-fn absolute_words() -> ExprBases {
-    ExprBases(
-        tokens: 0,
-        exprs: 0,
-        args: 0,
-        stmts: 0,
-        patterns: 0,
-        arms: 0,
-        params: 0,
-        types: 0,
-        type_args: None,
-    )
-}
-
 fn decode_expr(buf: Bytes, mut pos: u64, now: ExprBases, mut ok: bool) -> Expr {
     let tag = r_u8(buf, mut pos, mut ok)
     match tag {
@@ -1812,10 +1784,19 @@ pub fn source_buffer(r: Reads, text: Bytes) -> Bytes {
     take out
 }
 
+// Saved expressions have one 12-byte head each. Bits hold the tag (6),
+// flags (12), payload layout (2) and span length (12, with 4095 escaping
+// to a full word). Spill offsets are implicit in the ordered side stream.
+type PackedHead: plain + key {
+    start: u32,
+    bits: u32,
+    first: u32,
+}
+
 type PackedExprs: key {
-    count: u64,
-    words: u64,
-    data: Bytes,
+    heads: List[PackedHead],
+    extra: List[u32],
+    side: List[u32],
 }
 
 type WireRows {
@@ -1967,112 +1948,96 @@ fn worker_rows(r: Reads, u: u64, dirty: List[bool]) -> Option[(Held, View[WireRo
 
 fn save_wire(t: ExprTable, from: u64) -> PackedExprs {
     let count = t.len - from
-    let mut out: Bytes = list.with_capacity(20 * count)
-    append_expr_rows(mut out, t, from)
-    PackedExprs(count: count, words: list.len(t.side) - side_start(t, from), data: take out)
+    let mut heads: List[PackedHead] = list.with_capacity(count)
+    let mut extra: List[u32] = list.with_capacity(count * 3 / 4)
+    let first = side_start(t, from)
+    for i in from .. t.len {
+        let r = t.rows[i]
+        assert(r.tag < 64 && r.flags < 4096)
+        let mut bits = int.widen::[u16, u32](r.tag) | (int.widen::[u16, u32](r.flags) << 6)
+        if r.span_len >= 4095 {
+            bits = bits | (4095 << 20)
+            list.push(mut extra, r.span_len)
+        } else {
+            bits = bits | (r.span_len << 20)
+        }
+        let mut a = r.a
+        if spills(r.tag) {
+            a = r.c
+            bits = bits | (3 << 18)
+            list.push(mut extra, r.b)
+        } else if r.c != 0 {
+            bits = bits | (2 << 18)
+            list.push(mut extra, r.b)
+            list.push(mut extra, r.c)
+        } else if r.b != 0 {
+            bits = bits | (1 << 18)
+            list.push(mut extra, r.b)
+        }
+        list.push(mut heads, PackedHead(start: r.span_start, bits: bits, first: a))
+    }
+    PackedExprs(
+        heads: take heads,
+        extra: take extra,
+        side: clone(list.slice(t.side, first, list.len(t.side))),
+    )
 }
 
-// Only save_wire constructs PackedExprs. These are absolute IDs, so when
-// the tables stayed in place the short rows need only their span moved.
-// Worker input still goes through read_expr_rows before it can be saved.
-fn replay_aligned(mut t: ExprTable, saved: PackedExprs, by: u32) {
-    let buf = view saved.data
-    let end = t.len + saved.count
-    let side = list.len(t.side) + saved.words
-    let mut pos = 0u64
-    while pos < list.len(buf) {
-        let start: u32 = list.word_le(buf, pos)
-        let len: u32 = list.word_le(buf, pos + 4)
-        let tag = buf[pos + 8]
-        pos += 9
-        let mut flags = 0u16
-        let mut a = 0u32
+fn replay_packed(mut t: ExprTable, saved: PackedExprs, old: u32, start: u32) {
+    let end = t.len + list.len(saved.heads)
+    let mut at = 0u64
+    let mut side = list.len(t.side)
+    list.append(mut t.side, saved.side)
+    for h in saved.heads {
+        let mut len = h.bits >> 20
+        if len == 4095 {
+            len = saved.extra[at]
+            at += 1
+        }
+        let layout = (h.bits >> 18) & 3
+        let mut a = h.first
         let mut b = 0u32
         let mut c = 0u32
-        if tag <= 2 {
-            a = list.word_le(buf, pos)
-            pos += 4
-        } else if tag == FIELD_TAG || tag == 17 {
-            a = list.word_le(buf, pos)
-            b = list.word_le(buf, pos + 4)
-            pos += 8
-        } else if tag == CALL_TAG {
-            a = int.narrow(list.len(t.side))
-            b = 3
-            c = list.word_le(buf, pos)
-            push_side(
-                mut t,
-                list.word_le(buf, pos + 4),
-                list.word_le(buf, pos + 8),
-                list.word_le(buf, pos + 12),
-            )
-            pos += 16
-        } else if tag == 3 || tag == BINARY_TAG || tag == INDEX_TAG {
-            if tag != INDEX_TAG {
-                flags = int.widen(buf[pos])
-                pos += 1
+        if layout != 0 {
+            b = saved.extra[at]
+            at += 1
+            if layout == 2 {
+                c = saved.extra[at]
+                at += 1
+            } else if layout == 3 {
+                a = int.narrow(side)
+                side += int.widen(b)
+                c = h.first
             }
-            a = list.word_le(buf, pos)
-            b = list.word_le(buf, pos + 4)
-            pos += 8
-            if tag != 3 {
-                c = list.word_le(buf, pos)
-                pos += 4
-            }
-        } else if tag == 8 || tag == 9 {
-            a = int.narrow(list.len(t.side))
-            b = 3
-            c = list.word_le(buf, pos)
-            let next: u32 = list.word_le(buf, pos + 4)
-            let present = buf[pos + 8] != 0
-            pos += 9
-            let mut last = NO_BODY
-            if present {
-                flags = PRESENT
-                last = list.word_le(buf, pos)
-                pos += 4
-            }
-            push_side(mut t, next, last, list.word_le(buf, pos))
-            pos += 4
-        } else {
-            pos -= 1
-            let e = local_expr(buf, mut pos)
-            t.len = list.len(t.rows)
-            let _ = add_expr(mut t, e, lex.Span(start: start + by, len: len))
-            continue
         }
-        list.push(
-            mut t.rows,
-            ExprRow(
-                tag: int.widen(tag),
-                flags: flags,
-                span_start: start + by,
-                span_len: len,
-                a: a,
-                b: b,
-                c: c,
-            ),
+        let r = ExprRow(
+            tag: int.narrow(h.bits & 63),
+            flags: int.narrow((h.bits >> 6) & 4095),
+            span_start: h.start - old + start,
+            span_len: len,
+            a,
+            b,
+            c,
         )
+        list.push(mut t.rows, r)
     }
     t.len = list.len(t.rows)
-    assert(pos == list.len(buf) && t.len == end && list.len(t.side) == side)
+    assert(at == list.len(saved.extra) && t.len == end && list.len(t.side) == side)
 }
 
 fn replay_wire(mut t: ExprTable, saved: PackedExprs, d: Shift, old: u32, start: u32) {
-    if d.old == d.now && start >= old {
-        replay_aligned(mut t, saved, start - old)
+    if d.old == d.now {
+        replay_packed(mut t, saved, old, start)
         return
     }
-    let end = t.len + saved.count
-    let words = list.len(t.side) + saved.words
-    let exprs = view saved.data
-    let mut pos = 0u64
-    while pos < list.len(exprs) {
-        let at = local_word(exprs, mut pos)
-        let len = local_word(exprs, mut pos)
-        replay_expr(mut t, exprs, mut pos, d, lex.Span(start: at - old + start, len: len))
+    let mut unit = sized_exprs(list.len(saved.heads), list.len(saved.side))
+    replay_packed(mut unit, saved, old, start)
+    let end = t.len + unit.len
+    let words = list.len(t.side) + list.len(unit.side)
+    for i in 0u64 .. unit.len {
+        replay_row(mut t, unit, i, d, expr_span_row(unit, i))
     }
-    assert(pos == list.len(exprs) && t.len == end && list.len(t.side) == words)
+    assert(t.len == end && list.len(t.side) == words)
 }
 
 fn replay_facts(held: UnitFacts, old: Bases, now: Bases) -> UnitFacts {
@@ -2189,8 +2154,8 @@ pub fn assemble_prefix(
     for u in 0u64 .. order.max(pre_count, saved_count(next)) {
         if let Some((row, w)) = worker_rows(next, u, dirty) {
             n_tok += list.len(row.tokens)
-            saved_ex += w.exprs.count
-            saved_words += w.exprs.words
+            saved_ex += list.len(w.exprs.heads)
+            saved_words += list.len(w.exprs.side)
             n_st += list.len(row.stmts)
             n_ar += list.len(row.args)
             n_ge += list.len(row.generics)
