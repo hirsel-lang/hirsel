@@ -2343,3 +2343,219 @@ fn proved_copy_tail(
     let _ = copy_loop(b, q, u, c, g, settled, None, mut w)
     g.home = tail
 }
+
+fn window_initial(b: ir.Body, f: PrFlow, q: RoomFacts, turn: Turning, i: u64) -> u64 {
+    let v = block_arg(b, turn.into[0], i)
+    let t = q.home[v]
+    if t != PR_NONE && t != 0 && !f.exc[t] && list.len(f.preds[t]) == 1 {
+        let j = pr_param_index(b, t, value_of(v))
+        if let ir.Jump(e) = b.blocks[f.preds[t][0]].term && j != PR_NONE {
+            return block_arg(b, int.widen(e.id), j)
+        }
+    }
+    v
+}
+
+fn window_floor(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    t: u64,
+    next: u64,
+    initial: u64,
+) -> bool {
+    let mut d = t
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some((c, yes)) = entry_condition(b, f, d) {
+            if let Some(ir.Compare(op: op, ty: ir.I64, left: l, right: r, ..)) =
+                mask_inst(b, q.defs, c) && op != ir.Ne && op != ir.Eq {
+                if let Some(o) = ordered_words(b, q.defs, op, l, r, yes)
+                    && o.high == next
+                    && (o.low == initial || most_made(b, q.defs, o.low, 3) <= 9223372036854775807) {
+                    return true
+                }
+            }
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE { break }
+        d = q.dom[d * 2] / 2
+    }
+    false
+}
+
+fn window_step_top(b: ir.Body, f: PrFlow, q: RoomFacts, turn: Turning, x: u64) -> u64 {
+    let i = pr_param_index(b, turn.head, value_of(x))
+    if i == PR_NONE { return most_made(b, q.defs, x, 4) }
+    more(
+        most_made(b, q.defs, window_initial(b, f, q, turn, i), 4),
+        most_made(b, q.defs, block_arg(b, turn.back[0], i), 4),
+    )
+}
+
+fn window_room(b: ir.Body, f: PrFlow, q: RoomFacts, x: u64, key: RowKey, t: u64) -> bool {
+    let mut total = key.limit
+    let mut need = key.furthest
+    if let Some(parts) = word_binary(b, q.defs, value_of(total), ir.Sub) {
+        if let Some(n) = word_const(b, q.defs, parts.right) && n <= LOOP_REACH {
+            need += n
+            total = ir.value_name(parts.left)
+        }
+    }
+    let (base, offset) = row_index(b, q.defs, x)
+    let mut claims: List[RoomClaim] = []
+    let mut left = ROOM_STEPS
+    has_room(b, f, q, base, total, need + offset, t, mut claims, mut left)
+}
+
+// The entry guard puts every cursor in the lower half of the word. A test of
+// the advanced cursor (possibly plus a margin) is useful only if neither sum wraps.
+fn window_advance(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    turn: Turning,
+    bases: List[u64],
+    key: RowKey,
+    x: u64,
+) -> bool {
+    if list.contains(bases, x) { return true }
+    let t = f.src[turn.back[0]]
+    if window_room(b, f, q, x, key, t) { return true }
+    let Some(parts) = word_binary(b, q.defs, value_of(x), ir.Add) else { return false }
+    let base = ir.value_name(parts.left)
+    let add = ir.value_name(parts.right)
+    if !list.contains(bases, base)
+        || window_step_top(b, f, q, turn, add) > 9223372036854775807 - LOOP_REACH {
+        return false
+    }
+    let mut d = t
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some(o) = entry_order(b, f, q.defs, d) {
+            let guarded = match constant_sum(b, q, o.low) {
+                Some((v, margin)) => v == x && margin <= LOOP_REACH,
+                None => false,
+            }
+            if (o.low == x || guarded) && window_room(b, f, q, o.high, key, t) { return true }
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE { break }
+        d = q.dom[d * 2] / 2
+    }
+    false
+}
+
+// A subtraction of a lower-half word that underflows has its sign bit set.
+// The signed floor has to hold for the selected value on the way back.
+fn window_repeats(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    turn: Turning,
+    bases: List[u64],
+    key: RowKey,
+) -> bool {
+    let i = pr_param_index(b, turn.head, value_of(key.base))
+    let next = block_arg(b, turn.back[0], i)
+    let mut arms: List[u64] = [next]
+    if let Some((_, yes, no)) = rw_select(b, q.defs[next]) {
+        arms = [ir.value_name(yes), ir.value_name(no)]
+    }
+    for x in arms {
+        if window_advance(b, f, q, turn, bases, key, x) { continue }
+        let Some(parts) = word_binary(b, q.defs, value_of(x), ir.Sub) else { return false }
+        let by = ir.value_name(parts.right)
+        if most_made(b, q.defs, by, 4) > 9223372036854775807
+            || !window_floor(b, f, q, f.src[turn.back[0]], next, window_initial(b, f, q, turn, i))
+            || !window_advance(b, f, q, turn, bases, key, ir.value_name(parts.left)) {
+            return false
+        }
+    }
+    true
+}
+
+fn guarded_windows(b: ir.Body, f: PrFlow, q: RoomFacts, turn: Turning) -> Option[ir.Body] {
+    if list.len(turn.into) != 1
+        || list.len(turn.back) != 1
+        || turn.blocks[0] != turn.head
+        || list.len(turn.blocks) < 4
+        || list.len(turn.blocks) > PICK_COPIES {
+        return None
+    }
+    let mut bases: List[u64] = []
+    let mut settled: List[(u64, ir.EdgeId)] = []
+    let mut limit = PR_NONE
+    let mut furthest = 0u64
+    for t in turn.blocks {
+        if f.exc[t] || t != turn.head && f.headers[t] { return None }
+        let Some((c, pass)) = row_branch(b, t) else { continue }
+        let Some(o) = order_when(b, q.defs, c, true) else { continue }
+        if q.home[o.high] == PR_NONE || turn.inside[q.home[o.high]] { continue }
+        let (base, offset) = row_index(b, q.defs, o.low)
+        if pr_param_index(b, turn.head, value_of(base)) == PR_NONE { continue }
+        if limit != PR_NONE && limit != o.high { return None }
+        limit = o.high
+        furthest = more(furthest, offset + step_over(o.strict))
+        if !list.contains(bases, base) { list.push(mut bases, base) }
+        list.push(mut settled, (t, pass))
+    }
+    if list.len(settled) <= ROW_SAVED
+        || list.len(bases) > ROW_KEYS
+        || list.len(settled) < 2 * list.len(bases)
+        || furthest == 0
+        || !room_value_dominates_block(q, limit, f.src[turn.into[0]])
+        || !natural_loop(f, turn)
+        || !head_repeats(b, f, turn)
+        || pick_cost(b, turn)? > PICK_COPIES {
+        return None
+    }
+    let mut starts: List[u64] = []
+    for base in bases {
+        let key = RowKey(base: base, limit: limit, furthest: furthest, tests: list.len(settled))
+        if !window_repeats(b, f, q, turn, bases, key) { return None }
+        let i = pr_param_index(b, turn.head, value_of(base))
+        list.push(mut starts, block_arg(b, turn.into[0], i))
+    }
+    let u = turn_defs(b, turn, None)
+    if !calls_copy(b, turn, u) { return None }
+    let mut skip: List[bool] = []
+    ir.fill(mut skip, list.len(b.blocks), false)
+    let merges = unroll_exits(b, f, turn, u, skip, true)?
+    let closed = unroll_bind_exits(b, f, merges)
+    let (at, pass) = settled[0]
+    let ir.Branch(condition: c, ..) = closed.blocks[at].term else { return None }
+    let mut pick = empty_pick(turn, at, c)
+    pick.entry = false
+    pick.settled = take settled
+    list.push(mut pick.arms, PickArm(edge: pass, key: None, keep: []))
+    keep_arm(closed, turn, mut pick, 0)
+    let mut w = ir.dup(closed)
+    let start = list.len(w.blocks)
+    copy_arm(closed, turn, turn_defs(closed, turn, None), pick, 0, mut w)
+    let mut g = fresh_front(b, turn)
+    let past = front_constant(mut w, mut g, furthest)
+    let room = front_word(mut w, mut g, ir.Sub, limit, past)
+    // A wrapped subtraction also exceeds this ceiling.
+    let top = front_constant(mut w, mut g, 9223372036854775807 - furthest)
+    let mut fits = PR_NONE
+    front_less(mut w, mut g, room, top, mut fits)
+    for x in starts {
+        front_less(mut w, mut g, x, room, mut fits)
+    }
+    let edge = turn.into[0]
+    let mut args: List[ir.ValueId] = []
+    let ins = closed.edges[edge].args
+    for i in int.widen(ins.start) .. ir.end(ins) { list.push(mut args, closed.pool[i]) }
+    let yes = fresh_edge(mut w, start, args)
+    let no = fresh_edge(mut w, turn.head, args)
+    w.edges[edge] = ir.Edge(target: ir.BlockId(id: ir.narrow(list.len(w.blocks))), args: g.opening)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(fits), yes: yes, no: no))
+    Some(take w)
+}
+
+fn loop_windows(b: ir.Body, f: PrFlow, q: RoomFacts) -> Option[ir.Body] {
+    if b.task_base != 0 || b.packed.len != 0 { return None }
+    for turn in q.loops {
+        if let Some(take w) = guarded_windows(b, f, q, turn) {
+            return Some(take w)
+        }
+    }
+    None
+}
