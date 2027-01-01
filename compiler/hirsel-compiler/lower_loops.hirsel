@@ -1413,6 +1413,7 @@ fn loop_counts(b: ir.Body, mut input: LoopInput) {
 type LoopPass: key = AfterReuse | AfterCounts | ClampOnly
 
 type LoopRounds {
+    before_packing: bool,
     clamp: u64,
     multiply: u64,
     promote: u64,
@@ -1431,6 +1432,7 @@ fn finish_loops(
     mut input: LoopInput,
 ) -> Option[ir.Body] {
     let mut rounds = LoopRounds(
+        before_packing: pass == AfterReuse,
         clamp: if pass == AfterCounts {
             0
         } else {
@@ -1556,7 +1558,186 @@ fn next_loop_edit(
         rounds.fold -= 1
         return Some(apply_fold_iv_base(b, p))
     }
+    if b.packed.len == 0 {
+        for row in view strides {
+            let q = view groups[row.group]
+            let args = b.edges[q.back[0]].args
+            for slot in 0u64 .. int.widen(args.len) {
+                let next = b.pool[int.widen(args.start) + slot]
+                if let Some((x, mask)) = masked_word(b, defs, next) {
+                    if let Some(
+                        take w,
+                    ) = delay_loop_mask(b, f, defs, uses, q, slot, x, mask, rounds.before_packing) {
+                        rounds.fold -= 1
+                        return Some(take w)
+                    }
+                }
+            }
+        }
+    }
     None
+}
+
+// Trace a private chain whose low bits depend only on the same low bits of its
+// operands. A checked operation, shift to the right or another reader stops it.
+fn low_bit_step(
+    b: ir.Body,
+    defs: List[u64],
+    uses: List[u64],
+    carried: ir.ValueId,
+    x: ir.ValueId,
+    depth: u64,
+) -> Option[u64] {
+    let i = defs[ir.value_name(x)]
+    if depth == 0 || i == PR_NONE || uses[ir.value_name(x)] != 1 {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add | ir.Sub | ir.Mul | ir.BitAnd | ir.BitOr | ir.BitXor,
+        ty: ir.I64 | ir.U64,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = b.insts[i] else {
+        return None
+    }
+    if l == carried || r == carried {
+        return Some(i)
+    }
+    if let Some(j) = low_bit_step(b, defs, uses, carried, l, depth - 1) {
+        return Some(j)
+    }
+    low_bit_step(b, defs, uses, carried, r, depth - 1)
+}
+
+// Keep every update, but project to the low bits only on the loop's sole exit.
+// The initial value must already fit, including when the loop takes no turns.
+fn delay_loop_mask(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    q: Turning,
+    slot: u64,
+    x: ir.ValueId,
+    mask: u64,
+    before_packing: bool,
+) -> Option[ir.Body] {
+    if mask == 0 || mask == int.U64_MAX || mask & (mask + 1) != 0 {
+        return None
+    }
+    let head = b.blocks[q.head]
+    let back = q.back[0]
+    let carried = ir.param(b, q.head, slot)
+    let next = b.pool[int.widen(b.edges[back].args.start) + slot]
+    let at = defs[ir.value_name(next)]
+    let ir.Binary(ty: ir.I64 | ir.U64, fail: None, ..) = b.insts[at] else {
+        return None
+    }
+    if uses[ir.value_name(next)] != 1 {
+        return None
+    }
+    let first = low_bit_step(b, defs, uses, carried, x, LOOP_DEPTH)?
+    for e in q.into {
+        if slot >= int.widen(b.edges[e].args.len) {
+            return None
+        }
+        let init = b.pool[int.widen(b.edges[e].args.start) + slot]
+        if option.unwrap_or(word_const(b, defs, init), int.U64_MAX) > mask {
+            return None
+        }
+    }
+    let ir.Branch(condition: test, yes: y, no: n) = head.term else {
+        return None
+    }
+    let yes: u64 = int.widen(y.id)
+    let no: u64 = int.widen(n.id)
+    let (stay, leave) = if q.inside[int.widen(b.edges[yes].target.id)] {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    if test == carried
+        || !q.inside[int.widen(b.edges[stay].target.id)]
+        || q.inside[int.widen(b.edges[leave].target.id)]
+        || leaves_aside(f, q) {
+        return None
+    }
+    let stay_args = b.edges[stay].args
+    for i in int.widen(stay_args.start) .. ir.end(stay_args) {
+        if b.pool[i] == carried {
+            return None
+        }
+    }
+    let mut reads: List[u64] = []
+    let mut made: List[u64] = []
+    let mut saw_mask = false
+    let mut saw_step = false
+    for t in q.blocks {
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            if let ir.Tick(..) = b.insts[i] {
+                return None
+            }
+            // A reduction's mask gives the vectorizer its lane width. Retry
+            // after packing, but keep scalar recurrences available to unroll.
+            if let ir.Read(..) = b.insts[i] && before_packing {
+                return None
+            }
+            if ir.fail_of(b, b.insts[i]) != None {
+                return None
+            }
+            if i != first {
+                ir.operands(b, b.insts[i], mut reads, mut made)
+            } else {
+                saw_step = true
+            }
+            if i == at {
+                saw_mask = true
+            }
+        }
+        if t != q.head {
+            ir.terminator_uses(b, t, mut reads)
+        }
+    }
+    if !saw_step || !saw_mask || list.contains(reads, ir.value_name(carried)) {
+        return None
+    }
+    // Reuse the old mask result for the full-width parameter. Its original name
+    // now belongs to the exit projection, so all outside users see a masked word.
+    let mut w = ir.dup(b)
+    let params = pr_append(mut w, head.params, None)
+    let args = pr_append(mut w, b.edges[back].args, None)
+    w.blocks[q.head].params = params
+    w.pool[int.widen(params.start) + slot] = next
+    w.edges[back].args = args
+    w.pool[int.widen(args.start) + slot] = x
+    let mut to: List[u64] = []
+    pr_grow(mut to, ir.names(b))
+    to[ir.value_name(carried)] = ir.value_name(next)
+    w.insts[first] = pr_rename_inst(b.insts[first], to)
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(w.insts), false)
+    gone[at] = true
+    pr_remove(mut w, [], gone)
+    let exit = ir.EdgeId(id: ir.narrow(list.len(w.edges)))
+    ir.push(mut w.edges, b.edges[leave])
+    let target = ir.BlockId(id: ir.narrow(list.len(w.blocks)))
+    let empty = ir.Range(start: 0, len: 0)
+    w.edges[leave] = ir.Edge(target: target, args: empty)
+    let begin = list.len(w.insts)
+    let bits = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: bits, bits: mask))
+    ir.push(mut w.insts, word_op(ir.BitAnd, carried, next, bits))
+    ir.push(mut w.origins, b.origins[at])
+    ir.push(mut w.origins, b.origins[at])
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: empty, insts: pk_range(begin, begin + 2), term: ir.Jump(exit)),
+    )
+    ir.push(mut w.raises, 0)
+    Some(take w)
 }
 
 const MUL_BOUND_ROUNDS: u64 = 4
