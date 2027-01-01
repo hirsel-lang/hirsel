@@ -2175,8 +2175,317 @@ fn interleave_column(mask: (u64, u64)) -> Option[(u64, u64, u64)] {
     None
 }
 
-fn join_picks(b: ir.Body, mut p: machine.Plan, mut columns: Map[u64, (u64, u64, u64)]) {
+type Widening: plain {
+    width: u64,
+    signed: bool,
+    part: u64,
+}
+
+fn widening_mask(mask: (u64, u64)) -> Option[Widening] {
+    for width in [1u64, 2u64] {
+        for signed in [true, false] {
+            let skip = if signed {
+                4 - width
+            } else {
+                0u64
+            }
+            let start = (mask.0 >> (skip * 8)) & 255
+            if start >= 16 || start % (width * 4) != 0 {
+                continue
+            }
+            let mut ok = true
+            for i in 0u64 .. 16 {
+                let word = if i < 8 {
+                    mask.0
+                } else {
+                    mask.1
+                }
+                let byte = (word >> (8 * (i % 8))) & 255
+                if i % 4 < skip || i % 4 >= skip + width {
+                    ok = ok && byte & 128 != 0
+                } else {
+                    ok = ok && byte == start + (i / 4) * width + (i % 4) - skip
+                }
+            }
+            if ok {
+                return Some(Widening(width: width, signed: signed, part: start / (width * 4)))
+            }
+        }
+    }
+    None
+}
+
+fn widening_picks(
+    b: ir.Body,
+    p: machine.Plan,
+    consts: direct.Consts,
+    mut tables: List[(u64, Widening)],
+) {
+    let mut seen: List[u64] = []
+    for blk in view p.blocks {
+        let mut converts = false
+        for o in view blk.ops {
+            if let machine.Pack(op: machine.PackFromI32F32, ..) = o {
+                converts = true
+                break
+            }
+        }
+        if !converts {
+            continue
+        }
+        for j in 1u64 .. list.len(blk.ops) {
+            let machine.Pack(op: machine.PackPickI8, count: None, right: r, ..) = blk.ops[j] else {
+                continue
+            }
+            let machine.Expect(loc: machine.Reg(t), name: name) = blk.ops[j - 1] else {
+                continue
+            }
+            if t != r || list.contains(seen, name) {
+                continue
+            }
+            if list.len(seen) == 32 {
+                return
+            }
+            list.push(mut seen, name)
+            let Some(mask) = direct.pick_mask(b, consts, name) else {
+                continue
+            }
+            if let Some(shape) = widening_mask(mask) {
+                list.push(mut tables, (name, shape))
+            }
+        }
+    }
+}
+
+type WidenValue: key =
+    OtherValue
+    | NarrowInput
+    | PickedHigh(u64)
+    | ExtendedWord(u64)
+    | ConvertedFloat(u64)
+
+type WidenedBlock: plain {
+    src: machine.Sum,
+    dst: machine.Sum,
+    second: machine.Sum,
+    width: u64,
+    signed: bool,
+    first: u8,
+    other: u8,
+    dead: u64,
+    end: u64,
+}
+
+fn widened_block(
+    ops: List[machine.Op],
+    j: u64,
+    tables: List[(u64, Widening)],
+) -> Option[WidenedBlock] {
+    let (
+        machine.LoadAt(dst: input, at: src, width: 16, ..),
+        after,
+    ) = ymm_access(ops, j, false)? else {
+        return None
+    }
+    if input < 16 || !valid_scalar_sum(src) || after > j + 1 && past(ops, j + 1) != after - 1 {
+        return None
+    }
+    let mut width = 0u64
+    let mut signed = false
+    let mut dead = reg_bit(input)
+    if after > j + 1 {
+        dead |= reg_bit(machine.R10)
+    }
+    let mut next = 0u64
+    let mut values: Inline[WidenValue, 32] = [OtherValue; 32]
+    values[int.widen(input)] = NarrowInput
+    let mut k = past(ops, after)
+    while k < list.len(ops) {
+        let machine.Pack(op: op, count: count, dst: d, left: l, right: r) = ops[k] else {
+            break
+        }
+        if d < 16 || l < 16 {
+            return None
+        }
+        let from = values[int.widen(l)]
+        let y: u64 = int.widen(d)
+        if op == machine.PackPickI8
+            && count == None
+            && from == NarrowInput
+            && dead & reg_bit(r) == 0 {
+            let machine.Expect(loc: machine.Reg(t), name: name) = ops[k - 1] else {
+                return None
+            }
+            if t != r {
+                return None
+            }
+            let mut shape: Option[Widening] = None
+            for (id, value) in tables {
+                if id == name {
+                    shape = Some(value)
+                }
+            }
+            let part = shape?
+            if next == 0 {
+                width = part.width
+                signed = part.signed
+            }
+            if part.width != width || part.signed != signed || part.part != next {
+                return None
+            }
+            values[y] = if signed {
+                PickedHigh(next)
+            } else {
+                ExtendedWord(next)
+            }
+            next += 1
+        } else if op == machine.PackSarI32 && signed && count == Some(32 - width * 8) {
+            let PickedHigh(part) = from else {
+                return None
+            }
+            values[y] = ExtendedWord(part)
+        } else if op == machine.PackFromI32F32 && count == None {
+            let ExtendedWord(part) = from else {
+                return None
+            }
+            values[y] = ConvertedFloat(part)
+        } else {
+            return None
+        }
+        dead |= reg_bit(d)
+        k = past(ops, k + 1)
+    }
+    if next * width != 4 || k >= list.len(ops) {
+        return None
+    }
+    let (machine.StoreAt(at: dst, src: first, width: 16), _) = ymm_access(ops, k, false)? else {
+        return None
+    }
+    if !valid_scalar_sum(dst) {
+        return None
+    }
+    let mut other = first
+    for part in 0u64 .. next {
+        if k >= list.len(ops) {
+            return None
+        }
+        let (machine.StoreAt(at: addr, src: r, width: 16), end) = ymm_access(ops, k, false)? else {
+            return None
+        }
+        if values[int.widen(r)] != ConvertedFloat(part)
+            || shifted(dst, int.truncate(16 * part)) != Some(addr)
+            || sum_regs(addr) & dead != 0 {
+            return None
+        }
+        if end > k + 1 {
+            if past(ops, k + 1) != end - 1 {
+                return None
+            }
+            dead |= reg_bit(machine.R10)
+        }
+        other = r
+        k = end
+        if part + 1 < next {
+            k = past(ops, k)
+        }
+    }
+    let second = if width == 1 {
+        shifted(src, 8)?
+    } else {
+        src
+    }
+    Some(WidenedBlock(
+        src: src,
+        dst: dst,
+        second: second,
+        width: width,
+        signed: signed,
+        first: first - 16,
+        other: other - 16,
+        end: k,
+        dead: dead,
+    ))
+}
+
+fn widening_loop(
+    p: machine.Plan,
+    blocks: List[u64],
+    ins: List[u64],
+    tables: List[(u64, Widening)],
+) -> bool {
+    let mut tail = no_live_tail()
+    let mut found = false
+    for i in blocks {
+        let ops = view p.blocks[i].ops
+        let mut j = 0u64
+        while j < list.len(ops) {
+            if let Some(block) = widened_block(ops, j, tables) {
+                if live_at(p, ins, mut tail, i, block.end) & block.dead != 0 {
+                    return false
+                }
+                found = true
+                j = block.end
+            } else {
+                if let machine.Pack(..) = ops[j] {
+                    return false
+                }
+                j += 1
+            }
+        }
+    }
+    found
+}
+
+fn widened_run(frame: u64, j: u64, b: WidenedBlock, looped: bool) -> Result[YmmRun, EncodeFault] {
+    let mut a = assembler(frame, Cached, true)
+    let code: u8 = if b.signed {
+        0x21
+    } else {
+        0x31
+    }
+    let op = if b.width == 1 {
+        code
+    } else {
+        code + 2
+    }
+    ymm_memory(mut a, 2, op, b.first, 0x7d, b.src)?
+    if b.width == 1 {
+        ymm_memory(mut a, 2, op, b.other, 0x7d, b.second)?
+    }
+    vex_rr(mut a, 4, 1, false, 0x5b, b.first, 0, b.first, None)?
+    if b.width == 1 {
+        vex_rr(mut a, 4, 1, false, 0x5b, b.other, 0, b.other, None)?
+    }
+    ymm_memory(mut a, 1, 0x7f, b.first, 0x7e, b.dst)?
+    if b.width == 1 {
+        let Some(next) = shifted(b.dst, 32) else {
+            return Error(Full)
+        }
+        ymm_memory(mut a, 1, 0x7f, b.other, 0x7e, next)?
+    }
+    if !looped {
+        vzeroupper(mut a)?
+    }
+    Ok(YmmRun(
+        first: j,
+        end: b.end,
+        bytes: replace(mut a.bytes, []),
+        insns: replace(mut a.insns, []),
+        pool: [],
+    ))
+}
+
+fn join_picks(
+    b: ir.Body,
+    mut p: machine.Plan,
+    mut columns: Map[u64, (u64, u64, u64)],
+    mut tables: List[(u64, Widening)],
+    v3: bool,
+) {
     let consts = direct.body_consts(b)
+    if v3 {
+        widening_picks(b, p, consts, mut tables)
+    }
     let mut ins: List[u64] = []
     let mut tail = no_live_tail()
     for i in 0u64 .. list.len(p.blocks) {
@@ -7485,6 +7794,20 @@ fn scan_ymm(
             j += 1
             continue
         }
+        if v3 && !list.is_empty(scratch.widen) {
+            if let Some(block) = widened_block(ops, j, scratch.widen) {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                if live_at(p, ins, mut tail, i, block.end) & block.dead == 0 {
+                    let run = widened_run(p.frame, j, block, looped)?
+                    ir.push(mut runs, take run)
+                    j = block.end
+                    free = j
+                    continue
+                }
+            }
+        }
         let first = j
         // The region stops after its last operation on a vector.
         let mut end = j
@@ -7505,6 +7828,12 @@ fn scan_ymm(
         let mut frame = true
         let mut shuffle = true
         while j < list.len(ops) {
+            if j != first
+                && v3
+                && !list.is_empty(scratch.widen)
+                && option.is_some(widened_block(ops, j, scratch.widen)) {
+                break
+            }
             if let Some((o, next)) = ymm_access(ops, j, words) {
                 if let machine.Lea(dst: d, ..) = ops[j] && d == machine.R10 {
                     r10_lea = true

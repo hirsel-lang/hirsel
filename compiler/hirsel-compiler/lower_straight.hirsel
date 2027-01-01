@@ -1239,6 +1239,45 @@ fn straight_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup, pair: bool) 
         }
         return
     }
+    if pair
+        && width == 4
+        && list.len(p.tree.ops) == 2
+        && p.tree.ops[0] == StraightRead(0)
+        && p.tree.reads[0].width < 4
+        && p.count * p.tree.reads[0].width % 16 == 0
+        && (
+            p.tree.ops[1] == StraightFloat(machine.FFromI64, 0)
+                || p.tree.ops[1] == StraightFloat(machine.FFromU64, 0)
+        ) {
+        let input = p.tree.reads[0]
+        let stream = unit_stream(input.base, PR_NONE, input.width)
+        let src = straight_base(mut w, mut g, input)
+        let skip = if input.signed {
+            4 - input.width
+        } else {
+            0u64
+        }
+        let parts = 4 / input.width
+        for i in 0u64 .. p.count * input.width / 16 {
+            let x = lane_pair(mut w)
+            lane_memory(mut w, mut g, src, ir.narrow(i * 16), x, false)
+            let mut results: List[LanePair] = []
+            for part in 0u64 .. parts {
+                let pick = map_pick(mut w, mut g, stream, 4, part, 0, 0, skip, false)
+                let mut lanes = lane_binary(mut w, mut g, "pick_i8", x, pick)
+                if skip != 0 {
+                    lanes = width_shifted(mut w, mut g, "sar_i32", lanes, skip * 8)
+                }
+                let value = lane_op2(mut w, mut g, "from_i32_f32", [lanes.lo, lanes.hi])
+                list.push(mut results, value)
+            }
+            for j in 0u64 .. parts {
+                let offset: u32 = ir.narrow((i * parts + j) * 16)
+                lane_memory(mut w, mut g, base, offset, results[j], true)
+            }
+        }
+        return
+    }
     let mut pending: List[LanePair] = []
     let batch = if !pair {
         1u64
@@ -1597,14 +1636,28 @@ fn straight_batch(
         p.tree.reads[j].base = straight_stream(b, f.def, u, a, axis, group.count)?
     }
     let width = p.out.width
-    let space = if f.call != None {
+    let mut linear = f.call == None
+        && !list.is_empty(p.tree.ops)
+        && width >= 4
+        && (list.len(p.tree.reads) == 1 || width == 4)
+        && list.len(p.tree.ops) <= 4
+    for src in p.tree.reads {
+        linear = linear && src.width == width
+    }
+    let expanding = f.call == None
+        && width == 4
+        && list.len(p.tree.reads) == 1
+        && p.tree.reads[0].width < 4
+        && list.len(p.tree.ops) == 2
+    let space = if linear && list.len(p.tree.reads) == 1 {
+        256u64
+    } else if f.call != None {
         16u64
     } else if list.is_empty(p.tree.ops) {
         width * group.count
     } else if straight_signed_cast(p) {
         32 * width
-    } else if list.len(p.tree.ops) <= 4 && width >= 4
-        && p.tree.reads[0].width <= width {
+    } else if list.len(p.tree.ops) <= 4 && width >= 4 && p.tree.reads[0].width <= width {
         128u64
     } else {
         64u64
@@ -1656,16 +1709,34 @@ fn straight_batch(
         w.edges[q.back[0]].target = ir.BlockId(id: ir.narrow(entry))
     }
     front_test(mut w, mut g, safe)
-    let stop = front_word(mut w, mut g, ir.Sub, axis.limit, size)
+    let scale = if linear {
+        group.count * width
+    } else if expanding {
+        group.count
+    } else {
+        1u64
+    }
+    let unit = front_constant(mut w, mut g, scale)
+    let step = front_constant(mut w, mut g, batch * scale)
+    let end = front_word(mut w, mut g, ir.Mul, axis.limit, unit)
+    let stop = front_word(mut w, mut g, ir.Sub, end, step)
     let body = list.len(w.blocks) + 1
     let begin = fresh_edge(mut w, body, [start])
     close_block(mut w, mut g, ir.Jump(begin))
     let index = fresh_value(mut w)
     g.opening = pk_pool(mut w, [index])
     let count = ir.value_name(index)
-    let at = front_word(mut w, mut g, ir.Mul, count, stride)
-    let element = front_constant(mut w, mut g, width)
-    let offset = front_word(mut w, mut g, ir.Mul, at, element)
+    let at = if expanding || linear {
+        count
+    } else {
+        front_word(mut w, mut g, ir.Mul, count, stride)
+    }
+    let offset = if linear {
+        count
+    } else {
+        let element = front_constant(mut w, mut g, width)
+        front_word(mut w, mut g, ir.Mul, at, element)
+    }
     p.out.base = front_word(mut w, mut g, ir.Add, p.out.base, offset)
     for j in 0u64 .. list.len(p.tree.reads) {
         let a = p.tree.reads[j]
@@ -1684,12 +1755,25 @@ fn straight_batch(
     } else {
         straight_vectors(mut w, mut g, p, true)
     }
-    let next = front_word(mut w, mut g, ir.Add, count, size)
+    let next = front_word(mut w, mut g, ir.Add, count, step)
     let mut more = PR_NONE
     front_less(mut w, mut g, next, stop, mut more)
     let repeat = fresh_edge(mut w, body, [value_of(next)])
-    let tail = fresh_edge(mut w, q.head, [value_of(next)])
+    let exit = if linear || expanding {
+        body + 1
+    } else {
+        q.head
+    }
+    let tail = fresh_edge(mut w, exit, [value_of(next)])
     close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: repeat, no: tail))
+    if linear || expanding {
+        let covered = fresh_value(mut w)
+        g.opening = pk_pool(mut w, [covered])
+        let by = front_constant(mut w, mut g, int.widen(int.trailing_zeros(scale)))
+        let done = front_word(mut w, mut g, ir.Shr, ir.value_name(covered), by)
+        let resume = fresh_edge(mut w, q.head, [value_of(done)])
+        close_block(mut w, mut g, ir.Jump(resume))
+    }
     w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(entry))
     Some(true)
 }
@@ -2252,13 +2336,31 @@ fn straight_packets(
             }
         }
     }
-    if list.is_empty(groups) && list.is_empty(calls) {
+    let mut fixed = false
+    if !list.is_empty(flow.headers) && list.is_empty(groups) && call == None {
+        fixed = fixed_candidate(b, calls)
+    }
+    if !fixed && list.is_empty(groups) && list.is_empty(calls) {
         return None
     }
     let mut w = ir.dup(b)
-    if !list.is_empty(groups) {
+    if fixed || !list.is_empty(groups) {
         let s = unroll_sums(b, flow)
         let loops = turning_loops(b, flow, s, true, false)
+        if fixed {
+            for q in loops {
+                let from = body_sizes(w)
+                let nargs = list.len(w.args)
+                let ncalls = list.len(w.calls)
+                let spelling = string.byte_len(w.spelling)
+                if fixed_prefix(b, s, q, flow, facts, mut w) == None {
+                    discard_front(mut w, from)
+                    ir.truncate(mut w.args, nargs)
+                    ir.truncate(mut w.calls, ncalls)
+                    string.truncate(mut w.spelling, spelling)
+                }
+            }
+        }
         for p in groups {
             let mut batched = false
             for q in loops {

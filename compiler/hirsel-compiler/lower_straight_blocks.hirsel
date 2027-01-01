@@ -1,0 +1,1203 @@
+type FixedBlock {
+    axis: BlockAxis,
+    tests: List[(u64, u64, u64)],
+    headers: List[(u64, u64)],
+    inputs: List[LaneStream],
+    values: List[u64],
+    stores: List[(LaneStream, u64)],
+    checks: List[u64],
+    equal: u64,
+    nodes: List[WidthNode],
+    results: List[u64],
+    ranges: List[(i64, i64)],
+    aliases: List[(u64, u64)],
+    guards: List[(u64, List[u64])]
+}
+
+fn fixed_line(b: ir.Body, s: Sums, u: Turned, axis: u64, v: u64, depth: u64) -> Option[(u64, u64)] {
+    if v == axis {
+        return Some((1, 0))
+    }
+    if s.root[v] == PR_NONE && s.offset[v] <= 1048576 {
+        if let Some(
+            ir.Binary(op: op, ty: ty, left: l, right: r, fail: Some(_), ..),
+        ) = lane_def(b, u, v) {
+            let _ = known_word(words_of(s), op, ty, true, l, r)?
+        }
+        return Some((0, s.offset[v]))
+    }
+    if depth == 0 {
+        return None
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = lane_def(b, u, v)? else {
+        return None
+    }
+    if ty != ir.U64 && (ty != ir.I64 || fail != None) || op != ir.Mul && op != ir.Add {
+        return None
+    }
+    let (a, x) = fixed_line(b, s, u, axis, ir.value_name(l), depth - 1)?
+    let (d, y) = fixed_line(b, s, u, axis, ir.value_name(r), depth - 1)?
+    let (step, offset) = if op == ir.Add {
+        (a + d, x + y)
+    } else if a == 0 || d == 0 {
+        (a * y + d * x, x * y)
+    } else {
+        return None
+    }
+    if step > 256 || offset > 1048576 {
+        return None
+    }
+    Some((step, offset))
+}
+
+fn fixed_pointer(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    axis: u64,
+    root: u64,
+    width: u64,
+    g: Front,
+) -> Option[LaneStream] {
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64 | ir.U64,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, root)? else {
+        return None
+    }
+    for (ptr, index) in [(l, r), (r, l)] {
+        let base = ir.value_name(ptr)
+        if made_in(u, base) && g.moved[base] == PR_NONE {
+            continue
+        }
+        let (step, bias) = fixed_line(b, s, u, axis, ir.value_name(index), 8)?
+        if step == 0 || step % width != 0 || bias % width != 0 {
+            return None
+        }
+        let mut src = unit_stream(front_name(u, g, base), PR_NONE, width)
+        src.step = step / width
+        src.offset = rw_si(bias / width)
+        return Some(src)
+    }
+    None
+}
+
+fn fixed_access(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    axis: u64,
+    a: ir.AddressId,
+    g: Front,
+) -> Option[LaneStream] {
+    let at = address_word(b, None, a)?
+    if at.root >= SLOT_ROOTS
+        || !at.packed
+        || at.offset != 0
+        || at.index != PR_NONE && !word_is(words_of(s), at.index, 0)
+        || at.width != 1 && at.width != 2 {
+        return None
+    }
+    let mut src = fixed_pointer(b, s, u, axis, at.root, at.width, g)?
+    src.signed = at.signed
+    Some(src)
+}
+
+fn fixed_scan(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    q: Turning,
+    f: StraightFacts,
+    mut p: FixedBlock,
+    mut w: ir.Body,
+    mut g: Front,
+    mut safe: u64,
+) -> Option[bool] {
+    let mut t = q.head
+    let index = p.axis.count
+    let mut join = PR_NONE
+    let mut gates: List[u64] = []
+    for _ in q.blocks {
+        if !q.inside[t] {
+            return None
+        }
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            let inst = b.insts[k]
+            if t == q.head {
+                let ir.Compare(..) | ir.Const(..) = inst else {
+                    return None
+                }
+            }
+            match inst {
+                ir.Read(result: x, address: a) => {
+                    if join != PR_NONE {
+                        return None
+                    }
+                    let at = address_word(b, None, a)?
+                    if at.root < SLOT_ROOTS
+                        && at.width == 8
+                        && !at.packed
+                        && at.offset <= 8
+                        && !made_in(u, at.root)
+                        && list.is_empty(p.stores) {
+                        fixed_bounds(mut w, mut g, p.tests, mut safe)
+                        list.clear(mut p.tests)
+                        front_test(mut w, mut g, safe)
+                        safe = PR_NONE
+                        g.moved[
+                            ir.value_name(x)
+                        ] = fresh_read(mut w, at.root, at.offset, mut g.insts)
+                        let n = front_constant(mut w, mut g, at.offset + 8)
+                        let end = front_word(mut w, mut g, ir.Add, at.root, n)
+                        front_less(mut w, mut g, at.root, end, mut safe)
+                        list.push(mut p.headers, (at.root, end))
+                        continue
+                    }
+                    let src = fixed_access(b, s, u, index, a, g)?
+                    list.push(mut p.inputs, src)
+                    list.push(mut p.values, ir.value_name(x))
+                }
+                ir.Store(address: a, value: v) => {
+                    if join != PR_NONE {
+                        return None
+                    }
+                    let dst = fixed_access(b, s, u, index, a, g)?
+                    if dst.offset != rw_si(list.len(p.stores)) || dst.step > 16 {
+                        return None
+                    }
+                    if !list.is_empty(p.stores)
+                        && !next_stream(p.stores[0].0, dst, list.len(p.stores)) {
+                        return None
+                    }
+                    list.push(mut p.stores, (dst, ir.value_name(v)))
+                }
+                ir.Call(..) => {
+                    if machine.inline_select(b, k) {
+                        continue
+                    }
+                    let (a, d, n, v) = straight_equal_call(b, f.def, k)?
+                    if p.equal != PR_NONE || n != 4 && n != 8 && n != 16 {
+                        return None
+                    }
+                    for base in [a, d] {
+                        let src = fixed_pointer(b, s, u, index, base, n, g)?
+                        if src.step != 1 || src.offset != 0 {
+                            return None
+                        }
+                        list.push(mut p.inputs, src)
+                    }
+                    p.equal = ir.value_name(v)
+                }
+                ir.Binary(op: ir.Mul | ir.Add, ty: ir.U64, fail: Some(_), result: v, ..) => {
+                    let _ = fixed_line(b, s, u, index, ir.value_name(v), 8)?
+                }
+                ir.Binary(
+                    op: ir.Add | ir.Mul | ir.Sub,
+                    ty: ir.I32,
+                    fail: Some(_),
+                    result: v,
+                    ..,
+                ) => {
+                    list.push(mut p.checks, ir.value_name(v))
+                }
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Binary(fail: None, ..)
+                    | ir.Place(fail: None, ..)
+                    | ir.Compare(..)
+                    | ir.Const(..) => {}
+                ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return None,
+            }
+        }
+        let e = match b.blocks[t].term {
+            ir.Jump(edge) => edge,
+            ir.Branch(yes: yes, no: no, condition: test) => {
+                if q.inside[lane_target(b, no)] {
+                    let other = lane_target(b, no)
+                    let edge = if b.blocks[other].params.len == 0 {
+                        let ir.Jump(out) = b.blocks[other].term else {
+                            return None
+                        }
+                        let r = b.blocks[other].insts
+                        for i in int.widen(r.start) .. ir.end(r) {
+                            let ir.Const(..) = b.insts[i] else {
+                                return None
+                            }
+                        }
+                        out
+                    } else {
+                        no
+                    }
+                    let target = lane_target(b, edge)
+                    if target == q.head
+                        || b.blocks[target].params.len != 1
+                        || !word_is(words_of(s), block_arg(b, int.widen(edge.id), 0), 0)
+                        || join != PR_NONE && join != target {
+                        return None
+                    }
+                    join = target
+                    list.push(mut gates, ir.value_name(test))
+                } else if t != q.head {
+                    if join != PR_NONE {
+                        return None
+                    }
+                    let ir.Compare(
+                        op: op,
+                        ty: ir.U64,
+                        left: l,
+                        right: r,
+                        ..,
+                    ) = lane_def(b, u, ir.value_name(test))? else {
+                        return None
+                    }
+                    if op != ir.Lt && op != ir.Le
+                        || made_in(u, ir.value_name(r)) && g.moved[ir.value_name(r)] == PR_NONE {
+                        return None
+                    }
+                    let (step, bias) = fixed_line(b, s, u, index, ir.value_name(l), 8)?
+                    let end = bias
+                        + if op == ir.Lt {
+                            1u64
+                        } else {
+                            0u64
+                        }
+                    let limit = front_name(u, g, ir.value_name(r))
+                    let mut found = false
+                    for j in 0u64 .. list.len(p.tests) {
+                        let (x, y, z) = p.tests[j]
+                        if x == limit && y == step {
+                            p.tests[j] = (x, y, order.max(z, end))
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        list.push(mut p.tests, (limit, step, end))
+                    }
+                }
+                yes
+            }
+            ir.Switch(..)
+                | ir.Return(..)
+                | ir.Raise(..)
+                | ir.Propagate
+                | ir.Unreachable => return None,
+        }
+        t = lane_target(b, e)
+        if t == q.head {
+            if join != PR_NONE || int.widen(e.id) != q.back[0] {
+                return None
+            }
+            break
+        }
+        if b.blocks[t].params.len != 0 {
+            if b.blocks[t].params.len != 1 || join != PR_NONE && t != join {
+                return None
+            }
+            let x = block_arg(b, int.widen(e.id), 0)
+            let param = ir.value_name(ir.param(b, t, 0))
+            list.push(mut p.aliases, (param, x))
+            if t == join {
+                if list.is_empty(f.uses) || f.uses[x] != 1 || def_in(u, x) == PR_NONE {
+                    return None
+                }
+                list.push(mut p.guards, (x, take gates))
+                gates = []
+                join = PR_NONE
+            }
+        }
+    }
+    if t != q.head
+        || list.is_empty(p.inputs)
+        || list.is_empty(p.stores)
+        || list.len(p.stores) != p.stores[0].0.step {
+        return None
+    }
+    if p.equal != PR_NONE {
+        if !list.is_empty(p.values)
+            || !list.is_empty(p.aliases)
+            || list.len(p.stores) != 1
+            || !list.is_empty(p.checks)
+            || p.stores[0].0.width != 1 {
+            return None
+        }
+        let value = p.stores[0].1
+        if value != p.equal {
+            let k = def_in(u, value)
+            if k == PR_NONE || !machine.inline_select(b, k) {
+                return None
+            }
+            let (test, a, d, _) = select_picked(b, k)
+            if ir.value_name(test) != p.equal
+                || !word_is(words_of(s), ir.value_name(a), 1)
+                || !word_is(words_of(s), ir.value_name(d), 0) {
+                return None
+            }
+        }
+        return Some(true)
+    }
+    Some(false)
+}
+
+fn fixed_math(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    q: Turning,
+    g: Front,
+    mut p: FixedBlock,
+) -> Option[bool] {
+    let c = counted(b, s, q, u)?
+    let mut nodes: List[WidthNode] = []
+    for j in 0u64 .. list.len(p.inputs) {
+        let src = p.inputs[j]
+        list.push(mut nodes, WidthNode(value: p.values[j], op: WidthRead(src, src.signed)))
+    }
+    if !list.is_empty(p.aliases) && list.len(p.stores) != 2 {
+        return None
+    }
+    let mut masks: List[(u64, List[u64])] = []
+    for (x, conditions) in p.guards {
+        let mut gates: List[u64] = []
+        for v in conditions {
+            let at = width_tree(b, s, u, c, g, p.aliases, v, 32, mut nodes)?
+            let WidthCompare(ir.Gt, _, _) = nodes[at].op else {
+                return None
+            }
+            list.push(mut gates, at)
+        }
+        let count = list.len(nodes)
+        let at = width_tree(b, s, u, c, g, p.aliases, x, 32, mut nodes)?
+        if at < count {
+            return None
+        }
+        list.push(mut masks, (at, take gates))
+    }
+    let mut outputs: List[WidthResult] = []
+    for (dst, value) in p.stores {
+        let mut out = width_result(b, s, u, value, dst.width, ir.I32)?
+        out.root = width_tree(b, s, u, c, g, p.aliases, out.root, 32, mut nodes)?
+        list.push(mut outputs, out)
+    }
+    for i in list.len(p.inputs) .. list.len(nodes) {
+        let WidthInput
+            | WidthBinary(..)
+            | WidthCompare(ir.Gt, _, _)
+            | WidthShift(ir.I32, _, _) = nodes[i].op else {
+            return None
+        }
+    }
+    let (0, take ranges) = width_proof(b, s, u, nodes, p.checks, ir.I32)? else {
+        return None
+    }
+    if list.is_empty(ranges) {
+        return None
+    }
+    let kind = if p.stores[0].0.width == 1 {
+        ir.U8
+    } else {
+        ir.I16
+    }
+    for out in outputs {
+        if !width_saturates(out, ranges, kind) {
+            return None
+        }
+        list.push(mut p.results, out.root)
+    }
+    for (at, _) in masks {
+        if ranges[at].0 > 0 || ranges[at].1 < 0 {
+            return None
+        }
+    }
+    p.guards = take masks
+    p.nodes = take nodes
+    p.ranges = take ranges
+    Some(true)
+}
+
+fn fixed_equal_lanes(mut w: ir.Body, mut g: Front, p: FixedBlock, at: u64, base: u64, turns: u64) {
+    let n = p.inputs[0].width
+    let x = map_pointer(mut w, mut g, p.inputs[0].base, at, p.inputs[0])
+    let y = map_pointer(mut w, mut g, p.inputs[1].base, at, p.inputs[1])
+    let mut parts: List[LanePair] = []
+    for j in 0u64 .. turns * n / 16 {
+        let a = lane_pair(mut w)
+        let d = lane_pair(mut w)
+        lane_memory(mut w, mut g, x, ir.narrow(j * 16), a, false)
+        lane_memory(mut w, mut g, y, ir.narrow(j * 16), d, false)
+        let op = if n == 4 {
+            "eq_i32"
+        } else {
+            "eq_i64"
+        }
+        list.push(mut parts, lane_binary(mut w, mut g, op, a, d))
+    }
+    let mut width = n
+    while width > 1 {
+        let mut next: List[LanePair] = []
+        let op = if width >= 4 {
+            "packss_i32"
+        } else {
+            "packss_i16"
+        }
+        for j in 0u64 .. int.div_ceil(list.len(parts), 2) {
+            let r = order.min(j * 2 + 1, list.len(parts) - 1)
+            let pair = lane_binary(mut w, mut g, op, parts[j * 2], parts[r])
+            if width == 16 {
+                let ones = straight_const(mut w, mut g, int.U64_MAX)
+                list.push(mut next, lane_binary(mut w, mut g, "eq_i64", pair, ones))
+            } else {
+                list.push(mut next, pair)
+            }
+        }
+        parts = take next
+        width /= 2
+    }
+    let mask = straight_const(mut w, mut g, 0x0101010101010101)
+    let flags = lane_binary(mut w, mut g, "and", parts[0], mask)
+    fixed_store(mut w, mut g, base, turns, flags)
+}
+
+fn fixed_store(mut w: ir.Body, mut g: Front, base: u64, size: u64, x: LanePair) {
+    if size == 16 {
+        lane_memory(mut w, mut g, base, 0, x, true)
+    } else {
+        let a = lane_place(mut w, base, 0, ir.narrow(size))
+        ir.push(mut g.insts, ir.Place(address: a, fail: None))
+        ir.push(mut g.insts, ir.Store(address: a, value: x.lo))
+    }
+}
+
+fn fixed_prefix(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    f: PrFlow,
+    facts: StraightFacts,
+    mut w: ir.Body,
+) -> Option[bool] {
+    if b.blocks[q.head].params.len != 1 || list.len(q.blocks) > 128 || loop_size(b, q) > 512 {
+        return None
+    }
+    let mut u = empty_turn()
+    scan_turn(b, q, None, mut u)
+    let axis = block_axis(b, f, s, q, u)?
+    if made_in(u, axis.limit) {
+        return None
+    }
+    let mut p = FixedBlock(
+        axis: axis,
+        tests: [],
+        headers: [],
+        inputs: [],
+        values: [],
+        stores: [],
+        checks: [],
+        equal: PR_NONE,
+        nodes: [],
+        results: [],
+        ranges: [],
+        aliases: [],
+        guards: [],
+    )
+    let mut g = fresh_front(b, q)
+    let entry = list.len(w.blocks)
+    let start = fresh_value(mut w)
+    g.params = [start]
+    g.opening = pk_pool(mut w, g.params)
+    let one = front_constant(mut w, mut g, 1)
+    let upper = front_constant(mut w, mut g, (int.U64_MAX - 2097152) / 256)
+    let mut safe = PR_NONE
+    front_less(mut w, mut g, one, axis.limit, mut safe)
+    front_less(mut w, mut g, axis.limit, upper, mut safe)
+    let last = front_word(mut w, mut g, ir.Sub, axis.limit, one)
+    g.last = last
+    let equal = fixed_scan(b, s, u, q, facts, mut p, mut w, mut g, mut safe)?
+    let turns = if equal {
+        if p.inputs[0].width == 16 {
+            8u64
+        } else {
+            16u64
+        }
+    } else {
+        if list.len(p.stores) < 2 {
+            return None
+        }
+        let _ = fixed_math(b, s, u, q, g, mut p)?
+        fixed_batch_size(p)?
+    }
+    let size = front_constant(mut w, mut g, turns)
+    if turns > 1 {
+        front_less(mut w, mut g, size, axis.limit, mut safe)
+    }
+    fixed_bounds(mut w, mut g, p.tests, mut safe)
+    let dst = p.stores[0].0
+    let end = map_pointer(mut w, mut g, dst.base, axis.limit, dst)
+    front_less(mut w, mut g, dst.base, end, mut safe)
+    let mut spans: List[(u64, u64, u64)] = []
+    for src in p.inputs {
+        let step = src.step * src.width
+        let bias = (int.truncate::[i64, u64](src.offset) + 1) * src.width
+        let mut found = false
+        for j in 0u64 .. list.len(spans) {
+            let (a, x, y) = spans[j]
+            if a == src.base && step == x {
+                spans[j] = (a, x, order.max(bias, y))
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(mut spans, (src.base, step, bias))
+        }
+    }
+    let mut reads = clone(p.headers)
+    for (base, step, bias) in spans {
+        let scale = front_constant(mut w, mut g, step)
+        let delta = front_constant(mut w, mut g, bias)
+        let pos = front_word(mut w, mut g, ir.Mul, last, scale)
+        let limit = front_word(mut w, mut g, ir.Add, pos, delta)
+        let stop = front_word(mut w, mut g, ir.Add, base, limit)
+        front_less(mut w, mut g, base, stop, mut safe)
+        list.push(mut reads, (base, stop))
+    }
+    front_test(mut w, mut g, safe)
+    for src in reads {
+        map_independent(mut w, mut g, (dst.base, end), src)
+    }
+    let stop = front_word(mut w, mut g, ir.Sub, axis.limit, size)
+    let body = list.len(w.blocks) + 1
+    let begin = fresh_edge(mut w, body, [start])
+    close_block(mut w, mut g, ir.Jump(begin))
+    let index = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [index])
+    let count = ir.value_name(index)
+    let base = map_pointer(mut w, mut g, dst.base, count, dst)
+    if equal {
+        fixed_equal_lanes(mut w, mut g, p, count, base, turns)
+    } else {
+        let _ = fixed_rows(mut w, mut g, p, count, base, turns)?
+    }
+    let next = front_word(mut w, mut g, ir.Add, count, size)
+    let mut more = PR_NONE
+    front_less(mut w, mut g, next, stop, mut more)
+    let repeat = fresh_edge(mut w, body, [value_of(next)])
+    let tail = fresh_edge(mut w, q.head, [value_of(next)])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: repeat, no: tail))
+    w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(entry))
+    Some(true)
+}
+
+type FixedDot {
+    terms: List[(u64, i64)],
+    bias: i64,
+    shift: u64,
+    budget: u64
+}
+
+fn fixed_terms(p: FixedBlock, id: u64, sign: i64, mut row: FixedDot) -> Option[bool] {
+    if row.budget == 0 || sign < -32768 || sign > 32767 {
+        return None
+    }
+    row.budget -= 1
+    match p.nodes[id].op {
+        WidthRead(..) | WidthShift(..) => list.push(mut row.terms, (id, sign)),
+        WidthInput => {
+            row.bias += sign * p.ranges[id].0
+        }
+        WidthBinary(ir.Add, a, d) => {
+            let _ = fixed_terms(p, a, sign, mut row)?
+            let _ = fixed_terms(p, d, sign, mut row)?
+        }
+        WidthBinary(ir.Sub, a, d) => {
+            let _ = fixed_terms(p, a, sign, mut row)?
+            let _ = fixed_terms(p, d, -sign, mut row)?
+        }
+        WidthBinary(ir.Mul, a, d) => {
+            for (x, y) in [(a, d), (d, a)] {
+                if let WidthInput = p.nodes[x].op {
+                    return fixed_terms(p, y, sign * p.ranges[x].0, mut row)
+                }
+            }
+            return None
+        }
+        WidthBinary(..)
+            | WidthProduct(..)
+            | WidthPower(..)
+            | WidthShiftBy(..)
+            | WidthCompare(..) | WidthIndex(..) | WidthChoice(..) => return None,
+    }
+    Some(true)
+}
+
+fn fixed_dot(p: FixedBlock, id: u64) -> Option[FixedDot] {
+    let (root, shift) = if let WidthShift(ir.I32, l, by) = p.nodes[id].op {
+        (l, by)
+    } else {
+        (id, 0u64)
+    }
+    let mut row = FixedDot(terms: [], bias: 0, shift: shift, budget: 64)
+    let _ = fixed_terms(p, root, 1, mut row)?
+    Some(take row)
+}
+
+fn fixed_coeff(x: i64, y: i64) -> u64 {
+    (int.truncate::[i64, u64](x) & 65535) | ((int.truncate::[i64, u64](y) & 65535) << 16)
+}
+
+fn fixed_round(mut w: ir.Body, mut g: Front, x: LanePair, row: FixedDot) -> LanePair {
+    let mut result = x
+    if row.bias != 0 {
+        let bias = width_splat(mut w, mut g, int.truncate(row.bias))
+        result = lane_binary(mut w, mut g, "add_i32", x, bias)
+    }
+    if row.shift != 0 {
+        result = width_shifted(mut w, mut g, "sar_i32", result, row.shift)
+    }
+    result
+}
+
+fn fixed_inner(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    row: FixedDot,
+    count: u64,
+) -> Option[LanePair] {
+    if list.len(row.terms) != 4 {
+        return None
+    }
+    let first = fixed_dot(p, row.terms[0].0)?
+    if list.len(first.terms) != 4 || first.terms[0].0 >= list.len(p.inputs) {
+        return None
+    }
+    let src = p.inputs[first.terms[0].0]
+    if src.width != 2 || !src.signed || src.offset != 0 || src.step != 16 {
+        return None
+    }
+    for i in 0u64 .. 4 {
+        let inner = fixed_dot(p, row.terms[i].0)?
+        if inner.shift != first.shift || inner.bias != first.bias || list.len(inner.terms) != 4 {
+            return None
+        }
+        for j in 0u64 .. 4 {
+            let (id, factor) = inner.terms[j]
+            if factor != first.terms[j].1
+                || id >= list.len(p.inputs)
+                || !next_stream(src, p.inputs[id], i * 4 + j) {
+                return None
+            }
+        }
+    }
+    let a = fixed_coeff(first.terms[0].1, first.terms[1].1)
+    let d = fixed_coeff(first.terms[2].1, first.terms[3].1)
+    let coeff = straight_const(mut w, mut g, a | (d << 32))
+    let base = map_pointer(mut w, mut g, src.base, count, src)
+    let mut parts: List[LanePair] = []
+    for i in 0u64 .. 2 {
+        let data = lane_pair(mut w)
+        lane_memory(mut w, mut g, base, ir.narrow(i * 16), data, false)
+        list.push(mut parts, lane_binary(mut w, mut g, "madd_i16", data, coeff))
+    }
+    let even = lane_binary(mut w, mut g, "even_i32", parts[0], parts[1])
+    let odd = lane_binary(mut w, mut g, "odd_i32", parts[0], parts[1])
+    let sum = lane_binary(mut w, mut g, "add_i32", even, odd)
+    Some(fixed_round(mut w, mut g, sum, first))
+}
+
+fn fixed_matrix(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    rows: List[FixedDot],
+    count: u64,
+) -> Option[LanePair] {
+    let n = list.len(rows[0].terms)
+    if n < 2 || n > 16 || n % 2 != 0 {
+        return None
+    }
+    for row in rows {
+        if row.bias != rows[0].bias || row.shift != rows[0].shift || list.len(row.terms) != n {
+            return None
+        }
+        for j in 0u64 .. n {
+            if row.terms[j].0 != rows[0].terms[j].0 {
+                return None
+            }
+        }
+    }
+    let mut parts: List[LanePair] = []
+    let first = rows[0].terms[0].0
+    if first >= list.len(p.inputs) {
+        let inner = fixed_inner(mut w, mut g, p, rows[0], count)?
+        for j in 0u64 .. 4 {
+            let word = (0x03020100 + j * 0x04040404) * 0x100000001
+            let pick = straight_const(mut w, mut g, word)
+            let x = lane_binary(mut w, mut g, "pick_i8", inner, pick)
+            let mut factors: List[u64] = []
+            for row in rows {
+                list.push(mut factors, int.truncate::[i64, u64](row.terms[j].1) & 0xffffffff)
+            }
+            let coeff = lane_table(
+                mut w,
+                mut g,
+                factors[0] | (factors[1] << 32),
+                factors[2] | (factors[3] << 32),
+            )
+            list.push(mut parts, lane_binary(mut w, mut g, "mul_i32", x, coeff))
+        }
+    } else {
+        let src = p.inputs[first]
+        if src.offset != 0 || src.width == 2 && !src.signed {
+            return None
+        }
+        for j in 0u64 .. n {
+            let id = rows[0].terms[j].0
+            if id >= list.len(p.inputs) {
+                return None
+            }
+            let mut other = p.inputs[id]
+            other.offset = 0
+            if other != src {
+                return None
+            }
+        }
+        let base = map_pointer(mut w, mut g, src.base, count, src)
+        for i in 0u64 .. n / 2 {
+            let k = 2 * i
+            let l: u64 = int.truncate(p.inputs[rows[0].terms[k].0].offset)
+            let r: u64 = int.truncate(p.inputs[rows[0].terms[k + 1].0].offset)
+            let x = if r == l + 1 {
+                straight_load(mut w, mut g, base, l * src.width, 2 * src.width)
+            } else {
+                let lo = straight_load(mut w, mut g, base, l * src.width, src.width)
+                let hi = straight_load(mut w, mut g, base, r * src.width, src.width)
+                let by = front_constant(mut w, mut g, 8 * src.width)
+                let upper = front_word(mut w, mut g, ir.Shl, ir.value_name(hi), by)
+                value_of(front_word(mut w, mut g, ir.BitOr, ir.value_name(lo), upper))
+            }
+            let mut pair = lane_broadcast(mut w, mut g, ir.value_name(x), 2 * src.width)
+            if src.width == 1 {
+                let skip = if src.signed {
+                    1u64
+                } else {
+                    0u64
+                }
+                let table = map_pick(
+                    mut w,
+                    mut g,
+                    unit_stream(base, PR_NONE, 1),
+                    2,
+                    0,
+                    0,
+                    0,
+                    skip,
+                    false,
+                )
+                pair = lane_binary(mut w, mut g, "pick_i8", pair, table)
+                if src.signed {
+                    pair = width_shifted(mut w, mut g, "sar_i16", pair, 8)
+                }
+            }
+            let mut factors: List[u64] = []
+            for row in rows {
+                list.push(mut factors, fixed_coeff(row.terms[k].1, row.terms[k + 1].1))
+            }
+            let coeff = lane_table(
+                mut w,
+                mut g,
+                factors[0] | (factors[1] << 32),
+                factors[2] | (factors[3] << 32),
+            )
+            list.push(mut parts, lane_binary(mut w, mut g, "madd_i16", pair, coeff))
+        }
+    }
+    let mut sum = parts[0]
+    for i in 1u64 .. list.len(parts) {
+        sum = lane_binary(mut w, mut g, "add_i32", sum, parts[i])
+    }
+    Some(fixed_round(mut w, mut g, sum, rows[0]))
+}
+
+fn fixed_batch_size(p: FixedBlock) -> Option[u64] {
+    let n = list.len(p.results)
+    if n == 2 && p.stores[0].0.width == 1 {
+        for src in p.inputs {
+            if src.width != 1 || src.step != 1 || src.signed {
+                return None
+            }
+        }
+        for span in p.ranges {
+            if !within(span, ir.I16) {
+                return None
+            }
+        }
+        return Some(16)
+    }
+    if n == 4
+        && list.len(p.inputs) == 4
+        && p.inputs[0].width == 1
+        && p.inputs[0].step == 4
+        && !p.inputs[0].signed
+        && p.stores[0].0.width == 2 {
+        return Some(4)
+    }
+    let src = p.inputs[0]
+    if (n == 4 || n == 8)
+        && src.width == 2
+        && src.step == 1
+        && src.offset == 0
+        && p.stores[0].0.width == 1
+        && list.len(p.inputs) == n + 1 {
+        return Some(4)
+    }
+    if n == 4 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn fixed_rows(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    count: u64,
+    base: u64,
+    turns: u64,
+) -> Option[bool] {
+    if turns == 4 && p.stores[0].0.width == 1 {
+        return fixed_repeat(mut w, mut g, p, count, base)
+    }
+    if turns == 16 {
+        return fixed_channels(mut w, mut g, p, count, base)
+    }
+    let mut rows: List[FixedDot] = []
+    let mut add: List[u64] = []
+    for root in p.results {
+        let mut id = root
+        if let WidthBinary(ir.Add, a, d) = p.nodes[root].op {
+            for (x, y) in [(a, d), (d, a)] {
+                if let WidthShift(..) = p.nodes[y].op {
+                    list.push(mut add, x)
+                    id = y
+                    break
+                }
+            }
+        }
+        let row = fixed_dot(p, id)?
+        list.push(mut rows, take row)
+    }
+    for i in 1u64 .. list.len(rows) {
+        let mut terms: List[(u64, i64)] = []
+        let mut k = 0u64
+        for (x, _) in rows[0].terms {
+            if k < list.len(rows[i].terms) && rows[i].terms[k].0 == x {
+                list.push(mut terms, rows[i].terms[k])
+                k += 1
+            } else {
+                list.push(mut terms, (x, 0))
+            }
+        }
+        if k != list.len(rows[i].terms) {
+            return None
+        }
+        rows[i].terms = take terms
+    }
+    if turns == 4 {
+        if !list.is_empty(add) {
+            return None
+        }
+        return fixed_byte_products(mut w, mut g, p, rows, count, base)
+    }
+    let mut result = fixed_matrix(mut w, mut g, p, rows, count)?
+    if !list.is_empty(add) {
+        if list.len(add) != 4 {
+            return None
+        }
+        let extra = if let WidthInput = p.nodes[add[0]].op {
+            for id in add {
+                let WidthInput = p.nodes[id].op else {
+                    return None
+                }
+                if p.ranges[id] != p.ranges[add[0]] {
+                    return None
+                }
+            }
+            width_splat(mut w, mut g, int.truncate(p.ranges[add[0]].0))
+        } else {
+            if add[0] >= list.len(p.inputs) {
+                return None
+            }
+            let src = p.inputs[add[0]]
+            if src.width != 1 || src.step != 4 || src.offset != 0 || src.signed {
+                return None
+            }
+            for i in 0u64 .. 4 {
+                if add[i] >= list.len(p.inputs) || !next_stream(src, p.inputs[add[i]], i) {
+                    return None
+                }
+            }
+            let ptr = map_pointer(mut w, mut g, src.base, count, src)
+            let input = StraightAccess(base: ptr, width: 1, signed: false, offset: 0)
+            straight_input(mut w, mut g, input, 4, 0)
+        }
+        result = lane_binary(mut w, mut g, "add_i32", result, extra)
+    }
+    let halves = lane_binary(mut w, mut g, "packss_i32", result, result)
+    if p.stores[0].0.width == 2 {
+        fixed_store(mut w, mut g, base, 8, halves)
+    } else {
+        let pixels = lane_binary(mut w, mut g, "packus_i16", halves, halves)
+        fixed_store(mut w, mut g, base, 4, pixels)
+    }
+    Some(true)
+}
+
+fn fixed_arithmetic(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    kind: ir.Int,
+    stop: u64,
+    mut data: List[LanePair],
+) -> Option[bool] {
+    let width = rw_width(kind) / 8
+    for j in list.len(data) .. stop {
+        let mut pair = match p.nodes[j].op {
+            WidthInput => fold_splat(mut w, mut g, int.truncate(p.ranges[j].0), width),
+            WidthBinary(op, a, d) => fold_binary(mut w, mut g, op, kind, data[a], data[d]),
+            WidthShift(
+                _,
+                a,
+                by,
+            ) => width_shifted(mut w, mut g, lane_name(ir.Shr, kind), data[a], by),
+            WidthCompare(ir.Gt, a, d) => {
+                let mask = fold_test(mut w, mut g, ir.Gt, kind, false, data[a], data[d])
+                let unsigned = fold_kind(width, false)
+                width_shifted(mut w, mut g, lane_name(ir.Shr, unsigned), mask, width * 8 - 1)
+            }
+            WidthRead(..) | WidthPower(..) | WidthShiftBy(..) | WidthProduct(..)
+                | WidthCompare(..) | WidthChoice(..) | WidthIndex(..) => return None,
+        }
+        for (root, conditions) in p.guards {
+            if root == j {
+                for k in conditions {
+                    let zero = fold_splat(mut w, mut g, 0, width)
+                    let mask = fold_test(mut w, mut g, ir.Gt, kind, false, data[k], zero)
+                    pair = lane_binary(mut w, mut g, "and", pair, mask)
+                }
+            }
+        }
+        list.push(mut data, pair)
+    }
+    Some(true)
+}
+
+fn fixed_channels(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    count: u64,
+    base: u64,
+) -> Option[bool] {
+    let mut inputs: List[LanePair] = []
+    for src in p.inputs {
+        let x = lane_pair(mut w)
+        let ptr = map_pointer(mut w, mut g, src.base, count, src)
+        let bias = front_constant(mut w, mut g, int.truncate(src.offset))
+        let addr = front_word(mut w, mut g, ir.Add, ptr, bias)
+        lane_memory(mut w, mut g, addr, 0, x, false)
+        list.push(mut inputs, x)
+    }
+    let mut halves: List[LanePair] = []
+    for part in 0u64 .. 2 {
+        let table = map_pick(mut w, mut g, p.inputs[0], 2, part, 0, 0, 0, false)
+        let mut data: List[LanePair] = []
+        for x in inputs {
+            list.push(mut data, lane_binary(mut w, mut g, "pick_i8", x, table))
+        }
+        let _ = fixed_arithmetic(mut w, mut g, p, ir.I16, list.len(p.nodes), mut data)?
+        for root in p.results {
+            list.push(mut halves, data[root])
+        }
+    }
+    let mut pixels: List[LanePair] = []
+    for i in 0u64 .. 2 {
+        list.push(mut pixels, lane_binary(mut w, mut g, "packus_i16", halves[i], halves[i + 2]))
+    }
+    map_interleave(mut w, mut g, base, p.stores[0].0, pixels, [0, 1], 1)
+    Some(true)
+}
+
+fn fixed_repeat(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    count: u64,
+    base: u64,
+) -> Option[bool] {
+    let n = list.len(p.results)
+    let src = p.inputs[0]
+    let pixels = p.inputs[1]
+    if pixels.width != 1 || pixels.signed || pixels.step != n || pixels.offset != 0 {
+        return None
+    }
+    let mut common = PR_NONE
+    for i in 0u64 .. n {
+        if !next_stream(pixels, p.inputs[i + 1], i) {
+            return None
+        }
+        let WidthBinary(ir.Add, a, d) = p.nodes[p.results[i]].op else {
+            return None
+        }
+        let term = if a == i + 1 {
+            d
+        } else if d == i + 1 {
+            a
+        } else {
+            return None
+        }
+        if i != 0 && term != common {
+            return None
+        }
+        common = term
+    }
+    if common > 0 && common <= n {
+        return None
+    }
+    for j in n + 1 .. common + 1 {
+        match p.nodes[j].op {
+            WidthBinary(_, a, d) if (a == 0 || a > n) && (d == 0 || d > n) => {}
+            WidthShift(_, a, _) if a == 0 || a > n => {}
+            WidthInput => {}
+            WidthBinary(..)
+                | WidthShift(..)
+                | WidthRead(..)
+                | WidthPower(..)
+                | WidthShiftBy(..)
+                | WidthProduct(..)
+                | WidthCompare(..) | WidthIndex(..) | WidthChoice(..) => return None,
+        }
+    }
+    let ptr = map_pointer(mut w, mut g, src.base, count, src)
+    let input = StraightAccess(base: ptr, width: 2, signed: src.signed, offset: 0)
+    let first = straight_input(mut w, mut g, input, 4, 0)
+    let mut data: List[LanePair] = []
+    list.fill(mut data, n + 1, first)
+    let _ = fixed_arithmetic(mut w, mut g, p, ir.I32, common + 1, mut data)?
+    let offsets = lane_binary(mut w, mut g, "packss_i32", data[common], data[common])
+    let from = map_pointer(mut w, mut g, pixels.base, count, pixels)
+    let bytes_in = unit_stream(from, PR_NONE, 1)
+    for i in 0u64 .. n / 4 {
+        let x = lane_pair(mut w)
+        lane_memory(mut w, mut g, from, ir.narrow(i * 16), x, false)
+        let mut parts: List[LanePair] = []
+        for j in 0u64 .. 2 {
+            let extend = map_pick(mut w, mut g, bytes_in, 2, j, 0, 0, 0, false)
+            let lanes = lane_binary(mut w, mut g, "pick_i8", x, extend)
+            let mut words = [0u64, 0u64]
+            for k in 0u64 .. 8 {
+                let at = (16 * i + 8 * j + k) / n
+                words[k / 4] |= (0x100 + 0x202 * at) << ((k % 4) * 16)
+            }
+            let table = lane_table(mut w, mut g, words[0], words[1])
+            let repeated = lane_binary(mut w, mut g, "pick_i8", offsets, table)
+            let sum = lane_binary(mut w, mut g, "sadds_i16", lanes, repeated)
+            list.push(mut parts, sum)
+        }
+        let out = lane_binary(mut w, mut g, "packus_i16", parts[0], parts[1])
+        lane_memory(mut w, mut g, base, ir.narrow(i * 16), out, true)
+    }
+    Some(true)
+}
+
+fn fixed_candidate(b: ir.Body, calls: List[u64]) -> bool {
+    if !list.is_empty(calls) {
+        return true
+    }
+    let mut seen = false
+    for inst in view b.insts {
+        let ir.Store(address: a, ..) = inst else {
+            continue
+        }
+        if let Some(at) = address_word(b, None, a) && at.width <= 2 {
+            if seen {
+                return true
+            }
+            seen = true
+        }
+    }
+    false
+}
+
+fn fixed_byte_products(
+    mut w: ir.Body,
+    mut g: Front,
+    p: FixedBlock,
+    rows: List[FixedDot],
+    count: u64,
+    base: u64,
+) -> Option[bool] {
+    let src = p.inputs[0]
+    if src.offset != 0 {
+        return None
+    }
+    let mut weights = [0u64, 0u64]
+    for i in 0u64 .. 4 {
+        let row = view rows[i]
+        if list.len(row.terms) != 4 || row.shift != 0 || row.bias != 0 {
+            return None
+        }
+        let mut magnitude = 0i64
+        for j in 0u64 .. 4 {
+            let (id, factor) = row.terms[j]
+            if id >= 4 || !next_stream(src, p.inputs[id], j) || factor > 127 || factor < -128 {
+                return None
+            }
+            magnitude += order.max(factor, -factor)
+            let bits = int.truncate::[i64, u64](factor) & 255
+            weights[j / 2] |= bits << (16 * i + (j % 2) * 8)
+        }
+        if magnitude * 255 > 32767 {
+            return None
+        }
+    }
+    let ptr = map_pointer(mut w, mut g, src.base, count, src)
+    let x = lane_pair(mut w)
+    lane_memory(mut w, mut g, ptr, 0, x, false)
+    for i in 0u64 .. 2 {
+        let mut terms: List[LanePair] = []
+        for j in 0u64 .. 2 {
+            let lo = 0x0100010001000100 + (i * 8 + j * 2) * lane_repeat(8)
+            let table = lane_table(mut w, mut g, lo, lo + 4 * lane_repeat(8))
+            let pair = lane_binary(mut w, mut g, "pick_i8", x, table)
+            let coeff = straight_const(mut w, mut g, weights[j])
+            list.push(mut terms, lane_binary(mut w, mut g, "madds_i8", pair, coeff))
+        }
+        let total = lane_binary(mut w, mut g, "add_i16", terms[0], terms[1])
+        lane_memory(mut w, mut g, base, ir.narrow(i * 16), total, true)
+    }
+    Some(true)
+}
+
+fn fixed_bounds(mut w: ir.Body, mut g: Front, tests: List[(u64, u64, u64)], mut safe: u64) {
+    let last = g.last
+    for (limit, step, bias) in tests {
+        let scale = front_constant(mut w, mut g, step)
+        let delta = front_constant(mut w, mut g, bias)
+        let pos = front_word(mut w, mut g, ir.Mul, last, scale)
+        let end = front_word(mut w, mut g, ir.Add, pos, delta)
+        front_less(mut w, mut g, end, limit, mut safe)
+    }
+}
