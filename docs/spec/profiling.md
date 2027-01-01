@@ -694,6 +694,34 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
 PY
 ```
 
+### Find one resident build in a CPU capture
+
+Start with a package build and note the resident PID printed on standard
+error. Replace `417` below with that number. Keep both terminals in the
+same directory.
+
+```sh
+HIRSEL_RESIDENT_TRACE=1 hirsel build . --metrics warm.json -o program
+hirsel prof attach 417 --duration 30 --out resident-417.hprof
+```
+
+During the capture, edit the source and run `hirsel build . --metrics edit.json -o program`
+in the other terminal. After capture, run `hirsel prof builds edit.json`.
+Use its `prof timeline` and `prof top` commands with a capture of that same
+process on the same host and boot. Check that the timeline's clock matches
+and that `coverage.capture_start_ns` and `coverage.capture_end_ns` cover the
+entire call. The timeline echoes the requested bounds even if some of the
+call fell outside the capture. If the resident changed or the capture
+missed the call, capture again.
+
+The `resident_call` row of `resident_request` can include a `window` with
+the resident PID, clock and decimal strings `start_ns` and `end_ns`.
+They bracket the compiler call on `CLOCK_MONOTONIC` on Linux or `CLOCK_UPTIME_RAW`
+on macOS. This half-open range measures elapsed time, excluding planning,
+setup and output delivery. CPU samples from the process can include other
+threads and miss short calls. A zero-duration call, a direct build or a
+report without these bounds gives no profile commands.
+
 ### Offline timeline
 
 ```text
@@ -2917,6 +2945,33 @@ direct encodes can occur even when every member was reused. Older reports
 could put an encode count in `hir_lower`. Without the member-hit rows, the
 command leaves the lowering call count unreported.
 
+When reports include stages, `Stage changes` compares each build with the
+previous one for the same program in argument order. It ranks the largest
+absolute changes in each direction, up to three in user instructions and two
+each in summed worker time, self time and inclusive elapsed time. The sign
+shows the direction. Percentages use the previous reading. A rise from zero
+says `from 0`. A change in measurement coverage, a new stage or a removed
+stage appears separately from measured changes.
+
+For example, `hirsel prof builds resume_edit.metrics.json edit.metrics.json`
+can show the following change in user instructions.
+
+```text
+    source_parse/parse_serial  -3800400839 (-99.68%)  count 760 -> 1  instructions/item 5016120.60 -> 11850818
+```
+
+Here the stage did less work overall, even though each item cost more on
+average. An item means one unit of this stage's `count`. For a nested stage
+with two positive, comparable counts, the reader gives instructions or
+nanoseconds per item. It skips rates for two single items and for `hir_lower`,
+whose count changed meaning.
+
+The instruction total uses only matching top-level stages with complete
+readings and a representable sum. For inclusive measures, a changing detail
+takes precedence over its identifiable parent. An elapsed interval that
+repeats self time and a gap that repeats its parent's self time appear only
+once. Worker time can overlap across threads. Keep these measures separate.
+
 The stage tables show up to eight stages per measure, ranked by the largest
 reading across the reports. Each column follows the argument order. The
 parent and stage name together identify a row. Elapsed time, time summed
@@ -2937,7 +2992,7 @@ declarations outside the standard library and the bodies it rechecked, in every 
 the same things: the bodies the check rechecked out of all it rechecked or reused, with the
 reasons and how many times it ran over a body; the call discoveries and probes lowering
 replayed; the functions compiled out of all compiled or reused; and the bodies each compiler
-pass visited and changed. A percentage is always a share of one such whole. A number the
+pass visited and changed. Each reuse percentage is a share of one such whole. A number the
 report lacks prints as `unreported`, never as 0, and a build that restored its executable says
 so and has no such lines. The time of each phase and each kind of work inside the phases
 follows, in total and per reachable body. When two

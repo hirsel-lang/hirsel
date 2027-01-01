@@ -23,11 +23,19 @@ pub type Stage {
 
 pub type Hit: key = NoHit | Executable | SavedCheck | UnknownHit
 
+pub type CallWindow {
+    pid: u64,
+    clock: String,
+    start: u64,
+    end: u64,
+}
+
 // The resident call includes compiler stages. Planning overlaps the client's wait.
 pub type RequestTimes {
     intervals: List[(String, u64)],
     // Time on the resident and whether it recorded fresh inputs.
     plan: Option[(u64, bool)],
+    call: Option[CallWindow],
 }
 
 /// `None` is a number the build did not report, never 0.
@@ -91,8 +99,33 @@ fn push_timed(
     Ok(())
 }
 
+fn window_bound(window: std.json.Json, name: String) -> Result[u64, String] {
+    let text = std.json.text_field(window, name) ?=> |_| "missing or invalid resident \(name)"
+    let Some(n) = build_describe_core.parse_u64_pos(text) else {
+        return Error("invalid resident \(name)")
+    }
+    Ok(n)
+}
+
+fn call_window(window: std.json.Json, ns: u64) -> Result[CallWindow, String] {
+    let pid = std.json.u64_field(window, "pid") ?=> |_| "missing or invalid resident pid"
+    if pid == 0 || pid > 2147483647 {
+        return Error("invalid resident pid")
+    }
+    let clock = std.json.text_field(window, "clock") ?=> |_| "missing or invalid resident clock"
+    if clock != "CLOCK_MONOTONIC" && clock != "CLOCK_UPTIME_RAW" {
+        return Error("unsupported resident clock")
+    }
+    let start = window_bound(window, "start_ns")?
+    let end = window_bound(window, "end_ns")?
+    if end < start || end - start != ns {
+        return Error("resident_call window does not match its duration")
+    }
+    Ok(CallWindow(pid, take clock, start, end))
+}
+
 fn read_request(doc: std.json.Json) -> Result[RequestTimes, String] {
-    let mut out = RequestTimes(intervals: [], plan: None)
+    let mut out = RequestTimes(intervals: [], plan: None, call: None)
     let Some(rows) = std.json.field(doc, "resident_request") else {
         return Ok(take out)
     }
@@ -106,6 +139,12 @@ fn read_request(doc: std.json.Json) -> Result[RequestTimes, String] {
             if prev == name {
                 return Error("repeated request interval \(name)")
             }
+        }
+        if let Some(window) = std.json.field(row, "window") {
+            if name != "resident_call" {
+                return Error("resident window belongs on resident_call")
+            }
+            out.call = Some(call_window(window, ns)?)
         }
         if option.is_some(std.json.field(row, "resident_plan_ns"))
             || option.is_some(std.json.field(row, "inputs_reacquired")) {
@@ -464,18 +503,39 @@ fn hundredths(n: u64) -> String {
     "\(n / 100).\(pad)\(rest)"
 }
 
+// Split before scaling. Even a change from one to U64_MAX has a printable
+// percentage, and a nonzero fraction below display precision stays visible.
+fn ratio(part: u64, whole: u64, as_percent: bool) -> String {
+    let n = part / whole
+    let scale = if as_percent {
+        10000u64
+    } else {
+        100u64
+    }
+    let (hi, lo) = int.mul_wide(part % whole, scale)
+    let (digits, left) = option.unwrap(int.div_wide(hi, lo, whole))
+    if n == 0 && digits == 0 && part != 0 {
+        return "<0.01"
+    }
+    let units = if !as_percent {
+        "\(n)"
+    } else if n == 0 {
+        "\(digits / 100)"
+    } else {
+        "\(n)\(digits / 100:02d)"
+    }
+    if digits % 100 == 0 && left == 0 {
+        units
+    } else {
+        "\(units).\(digits % 100:02d)"
+    }
+}
+
 fn percent(part: u64, whole: u64) -> String {
     if whole == 0 {
-        return "-"
-    }
-    let (hi, lo) = int.mul_wide(part, 10000)
-    let (points, remainder) = option.unwrap(int.div_wide(hi, lo, whole))
-    if points == 0 && part != 0 {
-        "<0.01%"
-    } else if points % 100 == 0 && remainder == 0 {
-        "\(points / 100)%"
+        "-"
     } else {
-        "\(hundredths(points))%"
+        "\(ratio(part, whole, true))%"
     }
 }
 
@@ -730,13 +790,21 @@ fn request_times(mut out: String, request: RequestTimes) {
             mut out, "  resident planning: \(milliseconds(ns)) ms (overlaps wait), \(action)\n",
         )
     }
+    if let Some(call) = view request.call {
+        string.push(mut out, "  resident call on PID \(call.pid) (\(call.clock), elapsed time)\n")
+        if call.start < call.end {
+            let args = "resident-\(call.pid).hprof --start-ns \(call.start) --end-ns \(call.end)"
+            string.push(mut out, "    hirsel prof timeline \(args)\n    hirsel prof top \(args)\n")
+        }
+    }
 }
 
-type Measure = Elapsed | WorkerSum | Instructions
+type Measure: key = Elapsed | SelfTime | WorkerSum | Instructions
 
 fn measurement(s: Stage, by: Measure) -> Option[u64] {
     match by {
         Elapsed => s.elapsed,
+        SelfTime => s.own,
         WorkerSum => s.workers,
         Instructions => s.instructions,
     }
@@ -772,6 +840,7 @@ fn largest(mut out: String, builds: List[Build], by: Measure) {
     )
     let what = match by {
         Elapsed => "elapsed ms",
+        SelfTime => "self ms",
         WorkerSum => "summed worker ms",
         Instructions => "user instructions",
     }
@@ -791,7 +860,7 @@ fn largest(mut out: String, builds: List[Build], by: Measure) {
                 None => "unreported",
                 Some(n) => match by {
                     Instructions => "\(n)",
-                    Elapsed | WorkerSum => milliseconds(n),
+                    Elapsed | SelfTime | WorkerSum => milliseconds(n),
                 },
             }
             string.push(mut out, "  \(text)")
@@ -800,8 +869,336 @@ fn largest(mut out: String, builds: List[Build], by: Measure) {
     }
 }
 
-/// What each build reused and its phase times, then each phase's growth between the smallest and
-/// largest builds that reused no compiled code.
+type StageChange {
+    key: (String, String),
+    before: u64,
+    after: u64,
+    size: u64,
+}
+
+fn stage_path(key: (String, String)) -> String {
+    if string.is_empty(key.0) {
+        clone(key.1)
+    } else {
+        "\(key.0)/\(key.1)"
+    }
+}
+
+fn reading(value: u64, by: Measure) -> String {
+    match by {
+        Instructions => "\(value)",
+        SelfTime | Elapsed | WorkerSum => std.format.format_duration_ns(value),
+    }
+}
+
+fn change_size(before: u64, after: u64) -> u64 {
+    if after > before {
+        after - before
+    } else {
+        before - after
+    }
+}
+
+fn signed_change(mut out: String, before: u64, after: u64, by: Measure) {
+    let size = change_size(before, after)
+    let sign = if after > before {
+        "+"
+    } else {
+        "-"
+    }
+    string.push(mut out, "\(sign)\(reading(size, by))")
+    if before == 0 {
+        string.push(mut out, " (from 0)")
+    } else {
+        let share = percent(size, before)
+        if string.starts_with(share, "<") {
+            string.push(mut out, " (\(share))")
+        } else {
+            string.push(mut out, " (\(sign)\(share))")
+        }
+    }
+}
+
+fn show_change(mut out: String, row: StageChange, by: Measure, a: Stage, b: Stage) {
+    string.push(mut out, "    \(stage_path(row.key))  ")
+    signed_change(mut out, row.before, row.after, by)
+    // Older hir_lower counts could be encodes rather than lowering calls.
+    if row.key.1 != "hir_lower" {
+        if let (
+            Some(x),
+            Some(y),
+        ) = (
+            a.count,
+            b.count,
+        ) && x > 0 && y > 0 && (x != 1 || y != 1) && !string.is_empty(row.key.0) {
+            let unit = if by == Instructions {
+                "instructions"
+            } else {
+                "ns"
+            }
+            let volume = if x == y {
+                "\(x)"
+            } else {
+                "\(x) -> \(y)"
+            }
+            string.push(
+                mut out, "  count \(volume)  \(unit)/item \(ratio(row.before, x, false)) -> \(ratio(row.after, y, false))",
+            )
+        } else if a.count != b.count {
+            string.push(mut out, "  count \(shown(a.count)) -> \(shown(b.count))")
+        }
+    }
+    string.push(mut out, "\n")
+}
+
+// Compare the same clock on both sides. A parent's instruction and worker
+// readings include its parts. Prefer a changing detail to its container.
+fn rank_changes(
+    mut out: String,
+    a: Build,
+    b: Build,
+    by: Measure,
+    owners: Map[String, Option[String]],
+    mut missing: List[String],
+) {
+    let label = match by {
+        Instructions => "user instructions",
+        SelfTime => "self time",
+        WorkerSum => "summed worker time",
+        Elapsed => "elapsed time (inclusive)",
+    }
+    let mut rows: List[StageChange] = []
+    let mut parents: Map[(String, String), bool] = map.new()
+    for (key, from) in a.stages {
+        let Some(to) = map.get(b.stages, key) else {
+            continue
+        }
+        let x = measurement(from, by)
+        let y = measurement(to, by)
+        let (Some(left), Some(right)) = (x, y) else {
+            if x != y {
+                let value = reading(
+                    if let Some(n) = x {
+                        n
+                    } else {
+                        option.unwrap(y)
+                    },
+                    by,
+                )
+                let pair = if x == None {
+                    "unreported -> \(value)"
+                } else {
+                    "\(value) -> unreported"
+                }
+                list.push(mut missing, "\(stage_path(key)) \(label) \(pair)")
+            }
+            continue
+        }
+        if left == right {
+            continue
+        }
+        if let Some(Some(under)) = map.get(owners, key.0) {
+            let parent = (clone(under), clone(key.0))
+            // A parent's residual may repeat its self interval.
+            if (by == SelfTime || by == Elapsed)
+                && key.1 == "unaccounted"
+                && option.unwrap(map.get(a.stages, parent)).own == x
+                && option.unwrap(map.get(b.stages, parent)).own == y {
+                continue
+            }
+            if by != SelfTime {
+                map.insert(mut parents, take parent, true)
+            }
+        }
+        if by == Elapsed && from.own == x && to.own == y {
+            continue
+        }
+        let size = change_size(left, right)
+        list.push(mut rows, StageChange(key: clone(key), before: left, after: right, size: size))
+    }
+    list.sort_stable(
+        mut rows,
+        fn(x, y) -> Order {
+            if x.size != y.size {
+                return order.compare(y.size, x.size)
+            }
+            if x.key.0 != y.key.0 {
+                return order.compare(x.key.0, y.key.0)
+            }
+            order.compare(x.key.1, y.key.1)
+        },
+    )
+    let limit = if by == Instructions {
+        3u64
+    } else {
+        2u64
+    }
+    let mut rises = 0u64
+    let mut falls = 0u64
+    for row in rows {
+        if map.contains(parents, row.key) {
+            continue
+        }
+        let up = row.after > row.before
+        if up && rises == limit || !up && falls == limit {
+            continue
+        }
+        if rises + falls == 0 {
+            string.push(mut out, "  \(label)\n")
+        }
+        if up {
+            rises += 1
+        } else {
+            falls += 1
+        }
+        show_change(
+            mut out,
+            row,
+            by,
+            option.unwrap(map.get(a.stages, row.key)),
+            option.unwrap(map.get(b.stages, row.key)),
+        )
+    }
+}
+
+fn stage_notes(mut out: String, label: String, names: List[String]) {
+    if list.is_empty(names) {
+        return
+    }
+    let n = order.min(list.len(names), 3u64)
+    string.push(mut out, "  \(label)\n    ")
+    string.join(mut out, list.slice(names, 0, n), "\n    ")
+    if n < list.len(names) {
+        string.push(mut out, "  (+\(list.len(names) - n) more)")
+    }
+    string.push(mut out, "\n")
+}
+
+fn only_in(mut out: String, label: String, a: Build, b: Build) {
+    let mut rows: List[(Option[u64], String)] = []
+    for (key, s) in a.stages {
+        if !map.contains(b.stages, key) {
+            let mut text = stage_path(key)
+            if let Some(n) = s.instructions {
+                string.push(mut text, "  \(n) instructions")
+            } else if let Some(ns) = s.own {
+                string.push(mut text, "  \(reading(ns, SelfTime)) self")
+            } else if let Some(ns) = s.elapsed {
+                string.push(mut text, "  \(reading(ns, Elapsed)) elapsed")
+            } else if let Some(ns) = s.workers {
+                string.push(mut text, "  \(reading(ns, WorkerSum)) summed worker time")
+            }
+            list.push(mut rows, (s.instructions, take text))
+        }
+    }
+    list.sort_stable(
+        mut rows,
+        fn(x, y) -> Order {
+            if x.0 != y.0 {
+                return order.compare(y.0, x.0)
+            }
+            order.compare(x.1, y.1)
+        },
+    )
+    let mut names: List[String] = []
+    for take (_, take name) in take rows {
+        list.push(mut names, take name)
+    }
+    stage_notes(mut out, label, names)
+}
+
+// Only the top-level rows partition the work of a command.
+fn total_work(b: Build, other: Build) -> Option[u64] {
+    let mut sum = 0u64
+    let mut n = 0u64
+    for (key, s) in b.stages {
+        if string.is_empty(key.0) {
+            if !map.contains(other.stages, key) {
+                return None
+            }
+            sum = int.checked_add(sum, s.instructions?)?
+            n += 1
+        }
+    }
+    if n > 1 {
+        Some(sum)
+    } else {
+        None
+    }
+}
+
+// An App contributes a row per program and helper. Only compare like keys.
+fn compare_stages(mut out: String, builds: List[Build]) {
+    let mut last: Map[Option[String], u64] = map.new()
+    for i in 0u64 .. list.len(builds) {
+        let b = view builds[i]
+        let previous = option.copied(map.get(last, b.program))
+        map.insert(mut last, clone(b.program), i)
+        let Some(j) = previous else {
+            continue
+        }
+        let a = view builds[j]
+        if map.is_empty(a.stages) && map.is_empty(b.stages) {
+            continue
+        }
+        string.push(mut out, "Stage changes \(j + 1) -> \(i + 1)")
+        if let Some(name) = view b.program {
+            string.push(mut out, " (\(name))")
+        }
+        string.push(mut out, "\n")
+        if map.is_empty(a.stages) || map.is_empty(b.stages) {
+            string.push(mut out, "  stages unreported in one build\n")
+            continue
+        }
+        let start = string.byte_len(out)
+        if let (Some(x), Some(y)) = (total_work(a, b), total_work(b, a)) && x != y {
+            string.push(mut out, "  total user instructions  ")
+            signed_change(mut out, x, y, Instructions)
+            string.push(mut out, "\n")
+        }
+        // A child only names its immediate parent. An ambiguous name cannot
+        // identify which of several rows to omit from an inclusive ranking.
+        let mut owners: Map[String, Option[String]] = map.new()
+        let mut volumes: List[String] = []
+        for (key, from) in a.stages {
+            let Some(to) = map.get(b.stages, key) else {
+                continue
+            }
+            let under = if map.contains(owners, key.1) {
+                None
+            } else {
+                Some(clone(key.0))
+            }
+            map.insert(mut owners, clone(key.1), take under)
+            if from.count != to.count
+                && key.1 != "hir_lower"
+                && from.instructions == to.instructions
+                && from.own == to.own
+                && from.workers == to.workers
+                && from.elapsed == to.elapsed {
+                list.push(
+                    mut volumes, "\(stage_path(key))  count \(shown(from.count)) -> \(shown(to.count))",
+                )
+            }
+        }
+        let mut missing: List[String] = []
+        for by in [Instructions, WorkerSum, SelfTime, Elapsed] {
+            rank_changes(mut out, a, b, by, owners, mut missing)
+        }
+        list.sort_ordered(mut volumes)
+        stage_notes(mut out, "count only", volumes)
+        only_in(mut out, "new stages", b, a)
+        only_in(mut out, "removed stages", a, b)
+        list.sort_ordered(mut missing)
+        stage_notes(mut out, "coverage", missing)
+        if start == string.byte_len(out) {
+            string.push(mut out, "  no change in comparable measurements\n")
+        }
+    }
+}
+
+/// Changes from the previous build of each program, then reuse, timings and
+/// phase growth between the smallest and largest builds with no compiled code reuse.
 pub fn table(builds: List[Build]) -> String {
     let mut names: List[String] = []
     let mut ends: Option[(u64, u64)] = None
@@ -833,6 +1230,7 @@ pub fn table(builds: List[Build]) -> String {
         ))
     }
     let mut out = ""
+    compare_stages(mut out, builds)
     for i in 0u64 .. list.len(builds) {
         let b = view builds[i]
         let label = match view b.program {
