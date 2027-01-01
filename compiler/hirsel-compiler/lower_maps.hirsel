@@ -1081,13 +1081,45 @@ fn map_join(
     None
 }
 
+fn map_unsigned(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> bool {
+    if s.root[v] == PR_NONE {
+        return s.offset[v] <= greatest(fold_kind(width, false))
+    }
+    let Some(ir.Read(address: address, ..)) = lane_def(b, u, v) else {
+        return false
+    }
+    let Some(at) = held_at(b, s, address) else {
+        return false
+    }
+    at.width <= width && !at.signed
+}
+
+fn map_compare_kind(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    ty: ir.Int,
+    width: u64,
+    l: u64,
+    r: u64,
+) -> Option[ir.Int] {
+    if rw_width(ty) == width * 8 {
+        return Some(ty)
+    }
+    if rw_width(ty) > width * 8
+        && map_unsigned(b, s, u, l, width) && map_unsigned(b, s, u, r, width) {
+        return Some(fold_kind(width, false))
+    }
+    None
+}
+
 fn map_pixel(
     b: ir.Body,
     s: Sums,
     u: Turned,
     width: u64,
     arms: (u64, u64, u64),
-) -> Option[(ir.BinaryOp, u64, u64)] {
+) -> Option[(ir.BinaryOp, u64, u64, bool)] {
     let (test, yes, no) = arms
     let (cmp, ty, x, y, float) = lane_comparison(b, s, u, test)?
     if float || width > 2 {
@@ -1095,7 +1127,22 @@ fn map_pixel(
     }
     let limit = PK_ONES >> (64 - width * 8)
     let words = words_of(s)
-    if (cmp == ir.Eq || cmp == ir.Ne) && rw_width(ty) > 8 * width {
+    if cmp != ir.Eq && cmp != ir.Ne && rw_width(ty) >= width * 8
+        && (!rw_signed(ty) || rw_width(ty) > width * 8) {
+        let below = cmp == ir.Lt || cmp == ir.Le
+        for (a, d, positive, zero) in [(x, y, no, yes), (y, x, yes, no)] {
+            let (left, right) = if below { (a, d) } else { (d, a) }
+            if let Some(
+                    ir.Binary(op: ir.Sub, left: l, right: r, ty: kind, fail: None, ..),
+                ) = lane_def(b, u, positive) && word_is(words, zero, 0)
+                && ir.value_name(l) == left && ir.value_name(r) == right
+                && rw_width(kind) >= width * 8
+                && map_unsigned(b, s, u, left, width) && map_unsigned(b, s, u, right, width) {
+                return Some((ir.Sub, left, right, false))
+            }
+        }
+    }
+    if rw_width(ty) > 8 * width && (cmp == ir.Eq || cmp == ir.Ne) {
         let (sum, cap) = if cmp == ir.Eq {
             (yes, no)
         } else {
@@ -1135,16 +1182,11 @@ fn map_pixel(
             || rw_width(add) <= 8 * width {
             return None
         }
-        for v in [l, r] {
-            let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(v))? else {
-                return None
-            }
-            let at = held_at(b, s, address)?
-            if at.width != width || at.signed {
-                return None
-            }
+        if !map_unsigned(b, s, u, ir.value_name(l), width)
+            || !map_unsigned(b, s, u, ir.value_name(r), width) {
+            return None
         }
-        return Some((ir.Add, ir.value_name(l), ir.value_name(r)))
+        return Some((ir.Add, ir.value_name(l), ir.value_name(r), false))
     }
     if !rw_signed(ty) && rw_width(ty) == 8 * width && cmp == ir.Gt && word_is(words, yes, limit) {
         let ir.Binary(
@@ -1173,7 +1215,7 @@ fn map_pixel(
             return None
         }
         if a == l && ir.value_name(r) == x || a == r && ir.value_name(l) == x {
-            return Some((ir.Add, x, ir.value_name(a)))
+            return Some((ir.Add, x, ir.value_name(a), false))
         }
     }
     if !rw_signed(ty)
@@ -1204,16 +1246,11 @@ fn map_pixel(
         || rw_width(minus) < width * 8 {
         return None
     }
-    for v in [l, r] {
-        let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(v))? else {
-            return None
-        }
-        let at = held_at(b, s, address)?
-        if at.width != width || at.signed {
-            return None
-        }
+    if !map_unsigned(b, s, u, ir.value_name(l), width)
+        || !map_unsigned(b, s, u, ir.value_name(r), width) {
+        return None
     }
-    Some((ir.Sub, ir.value_name(l), ir.value_name(r)))
+    Some((ir.Sub, ir.value_name(l), ir.value_name(r), true))
 }
 
 fn map_choice(
@@ -1230,10 +1267,10 @@ fn map_choice(
 ) -> Option[LaneMade] {
     let (test, x, y) = arms
     if !float {
-        if let Some((op, a, d)) = map_pixel(b, s, u, width, arms) {
+        if let Some((op, a, d, absolute)) = map_pixel(b, s, u, width, arms) {
             let l = lane_tree(b, s, u, c, g, width, false, a, depth - 1, mut nodes)?
             let r = lane_tree(b, s, u, c, g, width, false, d, depth - 1, mut nodes)?
-            if op == ir.Add {
+            if !absolute {
                 return Some(SaturatedLane(op, l, r, false))
             }
             let at = list.len(nodes)
@@ -1309,9 +1346,7 @@ fn map_limit(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[(Lane
     ) = lane_def(b, u, ir.value_name(test))? else {
         return None
     }
-    if rw_width(ty) != width * 8 {
-        return None
-    }
+    let kind = map_compare_kind(b, s, u, ty, width, ir.value_name(l), ir.value_name(r))?
     if cmp != ir.Eq && cmp != ir.Ne && (yes == l && no == r || yes == r && no == l) {
         let below = cmp == ir.Lt || cmp == ir.Le
         let op = if below == (yes == l) {
@@ -1319,7 +1354,7 @@ fn map_limit(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[(Lane
         } else {
             ir.Max
         }
-        return Some((IntegerMap(op: op, ty: ty), ir.value_name(l), ir.value_name(r)))
+        return Some((IntegerMap(op: op, ty: kind), ir.value_name(l), ir.value_name(r)))
     }
     let (x, next, upper, limit, word) = width_limit(b, s, u, v, ty)?
     if x != next {
@@ -1337,7 +1372,7 @@ fn map_limit(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[(Lane
     } else {
         ir.Max
     }
-    Some((IntegerMap(op: op, ty: ty), next, word))
+    Some((IntegerMap(op: op, ty: kind), next, word))
 }
 
 fn map_predicate(
@@ -1355,9 +1390,10 @@ fn map_predicate(
         return None
     }
     let (test, ty, x, y, float) = lane_comparison(b, s, u, v)?
-    if rw_width(ty) != width * 8 {
+    if float && rw_width(ty) != width * 8 {
         return None
     }
+    let ty = map_compare_kind(b, s, u, ty, width, x, y)?
     let l = lane_tree(b, s, u, c, g, width, float, x, depth - 1, mut nodes)?
     let r = lane_tree(b, s, u, c, g, width, float, y, depth - 1, mut nodes)?
     let made = ComparedLane(test: test, ty: ty, float: float, left: l, right: r, bit: false)
