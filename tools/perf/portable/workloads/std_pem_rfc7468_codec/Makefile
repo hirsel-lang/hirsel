@@ -41,18 +41,14 @@ peer: $(root)peer.rs $(root)Makefile $(root)sources.sha256
 	mv peer.key peer.done
 
 corpus: peer
-	@if ! sha256sum --status -c "$(root)corpus.sha256" >/dev/null 2>&1; then
-	    ./peer . generate
-	    sha256sum bundles.pack singles.pack encodes.pack negative.pack > "$(root)corpus.sha256"
-	fi
+	./peer . generate
 	sha256sum --quiet -c "$(root)corpus.sha256"
 
 check: corpus
 	./peer . check
 	$(hirsel_bin) check
 	for f in bundle.labels bundle.der single.labels single.der encode.pem negative.status; do cmp "peer.$$f" "hirsel.$$f"; done
-	sha256sum peer.* > answers.sha256
-	sha256sum --quiet -c answers.sha256
+	sha256sum --quiet -c "$(root)answers.sha256"
 
 measure: check
 	@export LC_ALL=C

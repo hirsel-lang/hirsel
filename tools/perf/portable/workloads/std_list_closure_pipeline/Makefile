@@ -45,12 +45,7 @@ peer: $(root)peer.rs $(root)Makefile $(root)sources.sha256
 	mv peer.key peer.done
 
 corpus: peer
-	@if ! sha256sum --status -c "$(root)corpus.sha256" >/dev/null 2>&1; then
-	    ./peer . generate
-	    if [[ ! -s "$(root)corpus.sha256" ]]; then
-	        sha256sum records.bin queries.bin skew.bin boundary.bin > "$(root)corpus.sha256"
-	    fi
-	fi
+	./peer . generate
 	sha256sum --quiet -c "$(root)corpus.sha256"
 
 check: corpus
