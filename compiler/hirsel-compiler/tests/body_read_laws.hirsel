@@ -626,6 +626,195 @@ fn omitting_one_recorded_callee_changes_the_same_reader() -> Result[(), String] 
     Ok(())
 }
 
+// Compare the single signature lookup with the separate declaration probes on the
+// three encodings used here: shape alone, spelling, and spelling with dependencies.
+fn signature_written_bytes() -> Result[(), String] {
+    let text =
+        #|type Row { value: u64 }
+        #|type Choice = Left | Right
+        #|type Pair = (Row, Choice)
+        #|type Wrap[T] { item: T }
+        #|fn generic[T: plain](r: Row, c: Choice, p: Pair, n: u64, x: T) {}
+        #|fn concrete(r: Row, c: Choice, p: Pair, n: u64, t: (Row, Choice), rs: List[Row], w: Wrap[u64]) {}
+        #|
+    let mut m = source.syntax.read(clone(string.as_bytes(text)), 65536) ?=> |_| "cannot read types"
+    let mut count = 0u64
+    let mut stats = compile_stats.no_check_stats()
+    let (
+        mut c,
+        _,
+        _,
+    ) = resolve_member(mut m, None, mut count, false, true, mut stats) ?=> |r| clone(r.message)
+    let mut idx = empty_rev_index()
+    extend_rev_index(m, c, mut idx)
+    // A collision with an alias mark must leave these record and sum spellings intact.
+    for token in [m.records[0].name, m.sums[0].name, m.records[1].name] {
+        idx.alias_marks[name_mark(m, token)] = true
+    }
+    let mut old = clone(idx)
+    for i in 0u64 .. 2 {
+        let s = signature_scope(m.functions[i])
+        for k in low(s.params) .. high(s.params) {
+            let id = m.params[k].ty
+            let mut expected: Bytes = []
+            if let Named(name: n, args: a) = source.syntax.type_expr_of(m, id) {
+                let alias = alias_in(m, s.unit, n)
+                if s.generics.len == 0 && alias == None && a.len == 0 {
+                    put_u8(mut expected, 0)
+                } else if spelled(m, n, "List") {
+                    expected = [1, 0]
+                } else {
+                    put_u8(mut expected, 0xff)
+                    hash_scoped_type(mut expected, m, s, id)
+                    if let Some(r) = record_in(m, s.unit, n) {
+                        put_u8(mut expected, 1)
+                        put_decl_ref(mut expected, m, c, mut old, decl_node(DECL_RECORD, r))
+                    } else if let Some(x) = sum_in(m, s.unit, n) {
+                        put_u8(mut expected, 2)
+                        put_decl_ref(mut expected, m, c, mut old, decl_node(DECL_SUM, x))
+                    } else if let Some(a) = alias {
+                        put_u8(mut expected, 3)
+                        put_decl_ref(mut expected, m, c, mut old, decl_node(DECL_ALIAS, a))
+                    } else {
+                        put_u8(mut expected, 0)
+                    }
+                    if a.len != 0 {
+                        // Wrap's u64 argument.
+                        put_u8(mut expected, 0)
+                    }
+                }
+            } else {
+                put_u8(mut expected, 0xfe)
+                hash_scoped_type(mut expected, m, s, id)
+            }
+            let mut actual: Bytes = []
+            hash_written_in(mut actual, m, c, mut idx, s, id)
+            assert(actual == expected, "written type bytes at \(i), \(k)")
+        }
+    }
+    let mut worker = clone(idx)
+    worker.worker_fns = Some(map.new())
+    let external = ext_fn_sig_hash(m, c, mut idx, 1)
+    let local = own_signature(m, c, mut idx, 1)
+    assert(ext_fn_sig_hash(m, c, mut worker, 1) == external)
+    assert(signature_slot(worker.ext_fn_hashes, 1) == None)
+    m.functions[1].waits = true
+    assert(signature_hash(m, c, mut idx, 1) != external)
+    c.waits.solved = SolvedWaits(reached: [false, true], raised: [1])
+    assert(signature_hash(m, c, mut idx, 1) == external)
+    assert(own_signature(m, c, mut idx, 1) != local)
+    Ok(())
+}
+
+@test
+fn signature_bytes_and_caller_invalidation() -> Result[(), String] {
+    signature_written_bytes()?
+    let whole =
+        #|fn empty() {}
+        #|fn pick(x: Bytes, y: Bytes) -> View[Bytes] in y { view y }
+        #|fn same[T: plain](x: T) -> T { x }
+        #|
+    let mixed =
+        #|pub opaque type Reader { input: Bytes, at: u64 } parts { data = input, cursor = at }
+        #|pub fn next(mut r: Reader {data, mut cursor}, n: u64) -> View[Bytes] in r.data noalloc { view r.input }
+        #|fn store(r: Reader, mut out: Option[View[Bytes]] in r.data) { out = Some(view r.input) }
+        #|
+    // Compare against the API's materialized contract, including bare and dotted anchors.
+    for text in [whole, mixed] {
+        let m = source.syntax.read(clone(string.as_bytes(text)), 65536)
+            ?=> |_| "cannot read contracts"
+        for f in m.functions {
+            let s = signature_scope(f)
+            let surface = borrow_surface(m, s, f.result, f.source_result)
+            let mut prefix: Bytes = []
+            put_bool(mut prefix, surface.source_result)
+            put_u64(mut prefix, list.len(surface.params))
+            for p in surface.params {
+                put_str(mut prefix, permission_text(p))
+            }
+            if let Some((i, path)) = view surface.result_anchor {
+                put_u32(mut prefix, i)
+                put_str(mut prefix, source.api.joined(path, "."))
+            } else {
+                put_u32(mut prefix, NONE)
+            }
+            if token_text(m, f.name) == "store" {
+                put_u8(mut prefix, 255)
+                put_u32(mut prefix, 1)
+                put_binding(mut prefix, m, ParameterSlot(0))
+                hash_anchor_path(mut prefix, m, m.params[low(f.params) + 1].ty)
+            }
+            for local in [false, true] {
+                for waits in [false, true] {
+                    let mut expected: Bytes = [f.visibility]
+                    put_bool(mut expected, waits)
+                    put_bool(mut expected, f.nowait)
+                    put_bool(mut expected, f.noalloc)
+                    put_bool(mut expected, f.nofail)
+                    ir.extend(mut expected, prefix)
+                    // These fixtures have no rules, special attributes or outlives edges.
+                    put_bool(mut expected, f.test)
+                    put_bool(mut expected, f.sim)
+                    put_u8(mut expected, f.rule_kind)
+                    put_u32(mut expected, 0)
+                    put_u32(mut expected, 0)
+                    put_bool(mut expected, f.codec_value)
+                    put_bool(mut expected, f.secret_fn)
+                    put_bool(mut expected, f.private_kernel)
+                    hash_generics(mut expected, m, s.generics, local)
+                    put_u32(mut expected, 0)
+                    let mut actual: Bytes = []
+                    hash_contract(mut actual, m, f, waits, s, local)
+                    assert(actual == expected, "contract bytes for \(token_text(m, f.name))")
+                }
+            }
+        }
+    }
+
+    let before = "fn leaf(v: u64) -> u64 { v + 1u64 }\n"
+    let body = "fn leaf(v: u64) -> u64 { v + 2u64 }\n"
+    let signature = "fn leaf(v: u64) -> u64 noalloc { v + 2u64 }\n"
+    let bad = "fn leaf(v: bool) -> bool noalloc { v }\n"
+    let edits: List[String] = [clone(before), before, body, clone(signature), bad, signature]
+    let mut resident = session()
+    for i in 0u64 .. list.len(edits) {
+        let text = "\(edits[i])fn caller(v: u64) -> u64 { leaf(v) }\n"
+        let mut m = source.syntax.read(clone(string.as_bytes(text)), 65536)
+            ?=> |_| "cannot read edit"
+        let mut cold = clone(m)
+        let actual = check_session(mut resident, mut m)
+        let expected = check(mut cold)
+        if i == 4 {
+            let Error(a) = view actual else {
+                return Error("accepted bad call")
+            }
+            let Error(b) = view expected else {
+                return Error("fresh check accepted bad call")
+            }
+            assert(a.message == b.message && a.span == b.span)
+            continue
+        }
+        let Ok((warm, diag)) = view actual else {
+            return Error("warm refusal at \(i)")
+        }
+        let Ok(fresh) = view expected else {
+            return Error("cold refusal at \(i)")
+        }
+        assert(warm.kind == fresh.kind && warm.target == fresh.target)
+        if i == 1 {
+            assert(diag.checked == 0 && diag.reused == 2)
+        }
+        if i == 2 {
+            assert(diag.checked == 1 && diag.reused == 1)
+            assert(diag.bodies[0].cause == BodyChanged && diag.bodies[1].cause == Unchanged)
+        }
+        if i == 3 {
+            assert(diag.checked == 2 && diag.bodies[0].cause == SignatureChanged)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn stable_rounds_retain_closed_hashes_and_lookup_answers_across_type_settlement() -> Result[
     (),

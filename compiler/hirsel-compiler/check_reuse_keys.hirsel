@@ -1837,27 +1837,28 @@ fn hash_type_deps(
 ) {
     match source.syntax.type_expr_of(m, id) {
         Named(name: n, args: a) | Qualified(name: n, args: a, ..) => {
-            if let Named(..) = source.syntax.type_expr_of(m, id) {
-                if generic_position(m, formals, n) != None {
+            if formals.len != 0 {
+                if let Named(
+                    ..,
+                ) = source.syntax.type_expr_of(m, id) && generic_position(m, formals, n) != None {
                     put_u8(mut buf, 0)
                     return
                 }
             }
-            if let Some((u, _, _)) = named_in(m, unit, id) {
-                if let Some(r) = record_in(m, u, n) {
+            match written_decl(m, unit, id) {
+                Some(RecordDecl(r)) => {
                     put_u8(mut buf, 1)
                     put_decl_ref(mut buf, m, c, mut idx, decl_node(DECL_RECORD, r))
-                } else if let Some(x) = sum_in(m, u, n) {
+                }
+                Some(SumDecl(x)) => {
                     put_u8(mut buf, 2)
                     put_decl_ref(mut buf, m, c, mut idx, decl_node(DECL_SUM, x))
-                } else if let Some(al) = alias_in(m, u, n) {
+                }
+                Some(AliasDecl(al)) => {
                     put_u8(mut buf, 3)
                     put_decl_ref(mut buf, m, c, mut idx, decl_node(DECL_ALIAS, al))
-                } else {
-                    put_u8(mut buf, 0)
                 }
-            } else {
-                put_u8(mut buf, 0)
+                None => put_u8(mut buf, 0),
             }
             for i in low(a) .. high(a) {
                 let arg = m.type_args[i]
@@ -1955,6 +1956,19 @@ fn resolved_binds(
     }
 }
 
+// Use the signature checker's single symbol lookup for all three kinds of type declaration.
+fn written_decl(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Option[TypeDecl] {
+    let name = signature_name(m, unit, id)?
+    name.decl
+}
+
+fn written_nominal(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> bool {
+    match written_decl(m, unit, id) {
+        Some(RecordDecl(_)) | Some(SumDecl(_)) => true,
+        Some(AliasDecl(_)) | None => false,
+    }
+}
+
 fn may_name_alias(
     m: source.syntax.Module,
     idx: RevIndex,
@@ -1965,14 +1979,8 @@ fn may_name_alias(
     if idx.aliases_named != list.len(m.aliases) {
         return true
     }
-    if !idx.alias_marks[name_mark(m, n)] {
-        return false
-    }
-    // A name that is found nowhere is treated as an alias.
-    match named_in(m, unit, id) {
-        Some((u, _, _)) => record_in(m, u, n) == None && sum_in(m, u, n) == None,
-        None => true,
-    }
+    // A marked name that is found nowhere is treated as an alias.
+    idx.alias_marks[name_mark(m, n)] && !written_nominal(m, unit, id)
 }
 
 // Whether the resolved type of `id` binds each declaration that `id` names, so that only the
@@ -1986,16 +1994,15 @@ fn names_bound(
 ) -> bool {
     match source.syntax.type_expr_of(m, id) {
         Named(name: n, args: a) | Qualified(name: n, args: a, ..) => {
-            if may_name_alias(m, idx, unit, id, n) {
-                return false
-            }
             if a.len == 0 {
-                return true
+                return !may_name_alias(m, idx, unit, id, n)
             }
-            if let Some((u, _, _)) = named_in(m, unit, id) {
-                if record_in(m, u, n) != None || sum_in(m, u, n) != None {
-                    return false
-                }
+            // With arguments both a possible alias and a nominal need dependencies.
+            // Even a mark that collides with a record or sum therefore suffices.
+            if idx.aliases_named != list.len(m.aliases)
+                || idx.alias_marks[name_mark(m, n)]
+                || written_nominal(m, unit, id) {
+                return false
             }
             all_names_bound(m, idx, unit, a)
         }
@@ -2118,29 +2125,41 @@ fn hash_contract(
     put_bool(mut buf, f.nowait)
     put_bool(mut buf, f.noalloc)
     put_bool(mut buf, f.nofail)
-    let contract = borrow_surface(m, s, f.result, f.source_result)
-    put_bool(mut buf, contract.source_result)
-    put_u64(mut buf, list.len(contract.params))
-    for p in contract.params {
-        put_str(mut buf, permission_text(p))
+    put_bool(mut buf, f.source_result)
+    let count: u64 = int.widen(s.params.len)
+    put_u64(mut buf, count)
+    // Whole parameters have empty permission strings, each prefixed by a u64 length.
+    if list.is_empty(m.param_parts) {
+        ir.fill(mut buf, 8 * count, 0u8)
+    } else {
+        for j in low(s.params) .. high(s.params) {
+            let r = m.params[j].parts
+            if r.len == 0 {
+                put_u64(mut buf, 0)
+            } else {
+                put_str(mut buf, permission_text(surface_param(m, r)))
+            }
+        }
     }
-    if let Some((i, path)) = view contract.result_anchor {
+    if let Some((i, path)) = surface_result(m, s, f.result) {
         put_u32(mut buf, i)
         put_str(mut buf, source.api.joined(path, "."))
     } else {
         put_u32(mut buf, NONE)
     }
-    for j in low(f.params) .. high(f.params) {
-        let mut slot = m.params[j].ty
-        if slot.anchor == source.syntax.NO_TOKEN {
-            continue
-        }
-        while source.syntax.anchor_path(m, slot).len != 0 {
-            put_u8(mut buf, 255)
-            put_u32(mut buf, ir.narrow(j - low(f.params)))
-            put_binding(mut buf, m, signature_binding(m, s, slot.anchor))
-            hash_anchor_path(mut buf, m, slot)
-            slot = following_anchor(m, slot)
+    if !list.is_empty(m.anchor_paths) {
+        for j in low(f.params) .. high(f.params) {
+            let mut slot = m.params[j].ty
+            if slot.anchor == source.syntax.NO_TOKEN {
+                continue
+            }
+            while source.syntax.anchor_path(m, slot).len != 0 {
+                put_u8(mut buf, 255)
+                put_u32(mut buf, ir.narrow(j - low(f.params)))
+                put_binding(mut buf, m, signature_binding(m, s, slot.anchor))
+                hash_anchor_path(mut buf, m, slot)
+                slot = following_anchor(m, slot)
+            }
         }
     }
     put_bool(mut buf, f.test)
