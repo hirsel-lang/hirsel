@@ -266,9 +266,10 @@ shared memory, seals its size and gives the child its path in `HIRSEL_PROFILE`, 
 `HIRSEL_PROFILE_TASKS=1`. The child checks the size, layout and seals before it runs its
 own code and exits with 103 if one is wrong. Ambient
 settings cannot redirect the file, and a host command that the program starts
-inherits neither. `prof exec APP --tasks` does the same for
-an executable already linked with this shell, and refuses any other before
-it starts. Guard marker calls with `if prof.enabled()`. `PACKAGE` must take
+inherits neither. `hirsel build PACKAGE --release --prof-markers -o app` links
+this shell for a local x86-64 Linux Tasks program. `hirsel prof exec ./app --tasks`
+starts a capture and refuses an ordinary build before it starts. Guard marker
+calls with `if prof.enabled()`. `PACKAGE` must take
 `Tasks` and grant it in its manifest `program`, as
 `tools/prof/tests/markers` does. Without `--tasks`, `prof stages` says the
 stages were not observed.

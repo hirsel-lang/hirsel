@@ -2295,11 +2295,13 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 ## Task, host-stack and I/O observations
 
-On Linux x86-64, `hirsel prof run --tasks PACKAGE` links a separate runtime from
-the installed kit that records tasks, and `prof summary`, `prof tail`, `prof units`
-and `prof stages` read them. Without `--tasks` the program is the one an ordinary
-capture builds. The package's entry must take `Tasks`. The command refuses before
-the program starts when:
+On Linux x86-64, `hirsel prof run --tasks PACKAGE` records tasks with a separate
+runtime from the installed kit. To record the same program in several runs, build it
+once with `hirsel build PACKAGE --release --prof-markers -o app` and run
+`hirsel prof exec ./app --tasks --out run.hprof` with a new output file each time.
+`prof summary`, `prof tail`, `prof units` and `prof stages` read the records. The
+recorder stays idle without `--tasks`. The package's entry must take `Tasks`.
+`prof run --tasks` refuses before the program starts when
 
 - the kit has no such runtime, as on ARM64 Linux, or its file is missing or changed.
   The ARM64 recorder is built from the same source and was tested only in an emulator.
