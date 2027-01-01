@@ -161,6 +161,15 @@ The detail shows IR size after inlining and on entry to encoding (`encode.instru
 
 A dash marks an unavailable count. A measured zero stays zero. Missing or repeated inline rows, zero incoming IR, mixed or incomplete outer stages and invalid counters leave the ratio unavailable. Dropped metrics supply no readings. A build that reused all members can report both zero encoded bytes and substantial work without an inline row.
 
+Expand **Back-end CPU** inside **Back-end work** to compare one request with the fixed January 1 cost model. The viewer divides measured CPU time by the budget and shows how far over or under it ran. Times retain nanosecond precision. The ratio rounds to six significant digits. CPU uses `cpu_ns` from the same outer stages as the instruction count. Either reading can be present without the other.
+
+The budget takes the larger of two estimates for the observed work.
+
+- **Compute** allows 1,845 cycles per incoming IR operation and 4,200 cycles per emitted member at 5 GHz. The member count uses misses in the single `members` cache row, excluding reused members and layout rewrites.
+- **Streaming** allows 1,200 bytes per incoming IR operation at 20 GB/s. These are assumed bytes of memory traffic. Encoded bytes and executable size are separate observations.
+
+This design estimate makes no prediction about the machine's physical limits. Missing input counts, zero incoming operations, ambiguous member counts or incomplete CPU readings leave the comparison unavailable. The original nine-app estimates of 4.303 ms for the first build and 1.799 ms for an edit were geometric means for whole commands based on input sizes. They play no part in this back-end CPU calculation.
+
 Elapsed wall uses the named stages, including the children in parentheses. A dash means unavailable. Missing or ambiguous stages contribute no reading. **Rank by** sorts the individual stage readings without changing the selected command or these elapsed times. The first five timed rows appear initially. **Show all** includes the other timed rows and keeps repeated pairs separate. A missing clock sorts last.
 
 The largest gap uses the longest reported `unaccounted` interval by elapsed wall, independently of the ranking clock. Its time can also appear in the parent's self wall. Do not add these readings. The clocks alone cannot identify what caused a delay. A missing gap reading gives no evidence about its duration.
