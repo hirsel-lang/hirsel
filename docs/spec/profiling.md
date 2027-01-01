@@ -1053,7 +1053,7 @@ do not name allocation sites. Use `hirsel prof run --mem=exact` for those.
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
-Except for `prof costs` and `prof stages` (which print text) and `prof timeline` (which emits a plain
+Except for `prof costs`, `prof inline` and `prof stages` (which print text) and `prof timeline` (which emits a plain
 version-3 timeline object), every profile query emits a JSON object with `quality` and
 `result`. Passing `--json` to any profile query wraps that payload in an
 `{"exit_class":"ok","result":...}` envelope. `quality` contains the
@@ -1576,6 +1576,28 @@ Period deltas are head minus base and stay null if either observation is
 absent. The five `by_reason_kind` totals include `unclassified` for omitted
 classifications. They cover all decisions before the per-group display limit.
 If either profile lacks compiler remarks the comparison is unavailable.
+
+### Inlining by callee
+
+`hirsel prof inline FILE '*/mix'` shows where the compiler embedded `mix` and
+where it kept a direct call. Give it a capture, a remarks JSON file or the
+detached `.debug` file from `hirsel build --report-frames`. The glob matches
+the callee's definition path. Use `--json` for the decision IDs and pass facts.
+
+Each row names the compiled caller instance and follows the enclosing calls to
+one source position. A remark from an embedded body (`cost.body` with
+`inlined_at`) witnesses an inlining even if the optimization *inside* that body
+failed. A missed `direct_inlining` remark naming `cost.callee` reports a
+refusal, including its reason, any recorded budget and `refused_at` expression.
+A zero growth cap can skip pricing the callee entirely.
+
+Counts cover distinct paths with evidence before `--limit` (default 20).
+Refusals and conflicting records (`mixed`) precede inlinings. The query skips
+records without a full call position and counts them in `unplaced_records`.
+A successful inlining can leave no cost remark. A missing row therefore says
+nothing about that call. Counts are null for `no_evidence` (no matching sites)
+and `unavailable` (missing compiler remarks). All evidence is static, including
+when the input is a capture.
 
 ### Source costs
 

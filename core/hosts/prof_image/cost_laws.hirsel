@@ -3789,3 +3789,101 @@ fn budget_copies_sampled_counted_static_missing_remarks_and_cpu_health() {
         fail("expected MissingMemCapture for memory metric on binary")
     }
 }
+
+@test
+fn inline_calls_distinguish_embeddings_from_refusals_at_the_same_expression(tasks: Tasks) {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 4194304)
+    let server = task.spawn(tasks, bytes 25165824, Disk(port: take port, clock: clock), serve_disk)
+    let outer = "{\"file\":\"app\",\"line\":4,\"col\":1}"
+    let other = "{\"file\":\"app\",\"line\":4,\"col\":9}"
+    let inner = "{\"file\":\"lib\",\"line\":7,\"col\":2}"
+    let hit = "[\"app/pick\",\"p\",\"helper\",2,4,\"direct_cse\",\"missed\",9,{\"scope\":\"static\",\"cost\":{\"body\":\"lib/mix\",\"mechanism\":\"read\"},\"inlined_at\":[\(outer),\(inner)]}]"
+    let miss = "[\"app/pick\",\"p\",\"lib\",7,2,\"direct_inlining\",\"missed\",1,{\"scope\":\"static\",\"reason\":\"inline_growth\",\"decision_id\":\"inline.growth_cap\",\"decision_evidence\":{\"estimated_instructions\":37,\"cap\":12},\"cost\":{\"body\":\"app/wrap\",\"callee\":\"lib/mix\",\"mechanism\":\"direct_call\"},\"inlined_at\":[\(other)]}]"
+    let unplaced =
+        "[\"app/pick\",\"p\",\"gen\",0,0,\"direct_inlining\",\"missed\",1,{\"scope\":\"static\",\"cost\":{\"callee\":\"lib/mix\",\"mechanism\":\"direct_call\"}}]"
+    let unrelated =
+        "[\"app/pick\",\"p\",\"lib\",3,9,\"direct_result\",\"required\",1,{\"scope\":\"static\",\"cost\":{\"callee\":\"lib/mix\",\"mechanism\":\"direct_call\"}}]"
+    let records = "[\(hit),\(miss),\(unrelated),\(unplaced),\(hit),\(miss)]"
+    let raw = string.as_bytes(records)
+    result.unwrap(std.file.write(d, "static", debug_elf(None, raw)))
+    let mut p = cost_capture(None)
+    let id = p.codegen_remarks[0].function_id
+    p.codegen_remarks = []
+    for r in result.unwrap(image.parse_remarks_json(raw)) {
+        list.push(
+            mut p.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: id,
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                evidence_level: "source_remark",
+                count: r.count,
+                details: clone(r.details),
+            ),
+        )
+    }
+    result.unwrap(std.file.write(d, "saved", hprof_format.encode(p)))
+    for path in ["static", "saved"] {
+        let doc = answered(d, ["query", "inline", clone(path), "*/mix", "--json"])
+        assert(json_number_at(doc, "/result/inlined", 1.0), doc)
+        assert(json_number_at(doc, "/result/missed", 1.0), doc)
+        assert(json_number_at(doc, "/result/unplaced_records", 1.0), doc)
+        assert(json_array_len_at(doc, "/result/rows", 2), doc)
+        assert(json_text_at(doc, "/result/rows/0/decision_id", "inline.growth_cap"), doc)
+        assert(json_number_at(doc, "/result/rows/0/decision_evidence/cap", 12.0), doc)
+        assert(json_number_at(doc, "/result/rows/0/inlined_at/0/col", 9.0), doc)
+        assert(json_number_at(doc, "/result/rows/1/inlined_at/0/col", 1.0), doc)
+        assert(json_text_at(doc, "/result/rows/1/outcome", "inlined"), doc)
+        assert(!json_present(doc, "/result/rows/1/decision_id"), doc)
+        let text = answered(
+            d,
+            ["query", "inline", clone(path), "lib/mix", "--text", "--limit", "1"],
+        )
+        assert(string.contains(text, "app:4:9 → lib:7:2"), text)
+        assert(string.contains(text, "37 estimated instructions exceed the cap of 12"), text)
+        assert(string.contains(text, "1 of 2 sites shown"), text)
+        let absent = answered(d, ["query", "inline", clone(path), "not_here", "--json"])
+        assert(json_text_at(absent, "/result/status", "no_evidence"), absent)
+        assert(json_null_at(absent, "/result/missed"), absent)
+    }
+    let mut clash = string.new()
+    std.string.push_replaced(mut clash, miss, other, outer)
+    result.unwrap(std.file.write(d, "ambiguous", string.as_bytes("[\(hit),\(clash)]")))
+    let mixed = answered(d, ["query", "inline", "ambiguous", "*/mix", "--json"])
+    assert(json_number_at(mixed, "/result/mixed", 1.0), mixed)
+    assert(json_text_at(mixed, "/result/rows/0/outcome", "mixed"), mixed)
+    assert(!json_present(mixed, "/result/rows/0/decision_id"), mixed)
+    let mut second = string.new()
+    std.string.push_replaced(mut second, clash, "\"p\"", "\"another_instance\"")
+    result.unwrap(std.file.write(d, "apart", string.as_bytes("[\(hit),\(second)]")))
+    let apart = answered(d, ["query", "inline", "apart", "*/mix", "--json"])
+    assert(json_number_at(apart, "/result/inlined", 1.0), apart)
+    assert(json_number_at(apart, "/result/missed", 1.0), apart)
+    assert(json_text_at(apart, "/result/rows/0/instance", "another_instance"), apart)
+    let mut exhausted = string.new()
+    std.string.push_replaced(mut exhausted, miss, "\"cap\":12", "\"cap\":0")
+    result.unwrap(std.file.write(d, "exhausted", string.as_bytes("[\(exhausted)]")))
+    let exhausted_text = answered(d, ["query", "inline", "exhausted", "*/mix", "--text"])
+    assert(string.contains(exhausted_text, "no growth budget left"), exhausted_text)
+    assert(!string.contains(exhausted_text, "estimated instructions"), exhausted_text)
+    let invalid = "[\(hit),[\"other\",\"i\",\"f\",8,1,\"unrelated\",\"applied\",1,{}]]"
+    result.unwrap(std.file.write(d, "invalid", string.as_bytes(invalid)))
+    assert(
+        refusal(main.run_query(d, ["query", "inline", "invalid", "*/mix", "--limit", "1"]))
+            == "direct remark is missing required 'scope': 'static'",
+    )
+
+    p.codegen_remarks = []
+    hprof_format.meta_set(mut p.meta, "compiler_remarks", "missing", false)
+    result.unwrap(std.file.write(d, "missing", hprof_format.encode(p)))
+    let missing = answered(d, ["query", "inline", "missing", "*/mix", "--json"])
+    assert(json_text_at(missing, "/result/status", "unavailable"), missing)
+    assert(json_null_at(missing, "/result/inlined"), missing)
+    assert(refusal(main.run_query(d, ["query", "inline", "saved"])) == "inline requires target")
+    let _ = take d
+    result.unwrap(task.join(take server))
+}

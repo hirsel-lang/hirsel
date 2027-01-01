@@ -1,0 +1,340 @@
+type InlineSite: key {
+    caller: String,
+    instance: String,
+    callee: String,
+    path: List[image.CallPlace],
+}
+
+type InlineVerdict: key =
+    Inlined
+    | Refused(
+        decision: Option[String],
+        reason: Option[String],
+        facts: Option[String],
+        blocker: Option[image.CostPlace],
+    )
+    | Mixed
+
+type InlineSites {
+    index: Map[InlineSite, u64],
+    rows: List[(InlineSite, InlineVerdict)],
+    unplaced: u64,
+}
+
+fn inline_sites() -> InlineSites {
+    InlineSites(index: map.new(), rows: [], unplaced: 0)
+}
+
+fn record_inline_site(mut sites: InlineSites, take site: InlineSite, take verdict: InlineVerdict) {
+    for call in site.path {
+        if call.line == 0 || call.col == 0 || string.is_empty(call.file) {
+            sites.unplaced += 1
+            return
+        }
+    }
+    if let Some(i) = map.get(sites.index, site) {
+        if sites.rows[i].1 != verdict {
+            sites.rows[i].1 = Mixed
+        }
+        return
+    }
+    map.insert(mut sites.index, clone(site), list.len(sites.rows))
+    list.push(mut sites.rows, (take site, take verdict))
+}
+
+fn inline_witnesses(
+    mut sites: InlineSites,
+    target: String,
+    caller: String,
+    instance: String,
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    d: image.RemarkDetails,
+) {
+    let Some(c) = view d.cost else {
+        return
+    }
+    if let Some(
+        body,
+    ) = c
+        .body && !string.is_empty(body)
+        && !list.is_empty(d.inlined_at)
+        && glob_match(target, body) {
+        record_inline_site(
+            mut sites,
+            InlineSite(
+                caller: clone(caller),
+                instance: clone(instance),
+                callee: clone(body),
+                path: clone(d.inlined_at),
+            ),
+            Inlined,
+        )
+    }
+    if let Some(
+        callee,
+    ) = c
+        .callee && !string.is_empty(callee)
+        && kind == "direct_inlining"
+        && outcome == "missed"
+        && glob_match(target, callee) {
+        let mut path = clone(d.inlined_at)
+        list.push(mut path, image.CallPlace(file: clone(file), line: line, col: col))
+        record_inline_site(
+            mut sites,
+            InlineSite(
+                caller: clone(caller),
+                instance: clone(instance),
+                callee: clone(callee),
+                path: take path,
+            ),
+            Refused(
+                decision: clone(d.decision_id),
+                reason: clone(d.reason),
+                facts: clone(d.decision_evidence),
+                blocker: clone(c.refused_at),
+            ),
+        )
+    }
+}
+
+pub fn mapped_inline(
+    take out: std.json.Builder,
+    take input: image.RemarkInput,
+    spec: supervisor.QuerySpec,
+) -> Result[Answer, String] {
+    let mut source = Some(take input)
+    let mut sites = inline_sites()
+    let target = option.unwrap(clone(spec.target))
+    let available = visit_static(
+        [],
+        mut source,
+        spec.limit,
+        CostQuery,
+        scoped fn(r: image.SourceRemark, d: image.RemarkDetails, _: std.json.Span) {
+            inline_witnesses(
+                mut sites,
+                target,
+                r.def_path,
+                r.instance,
+                r.file,
+                r.line,
+                r.col,
+                r.kind,
+                r.outcome,
+                d,
+            )
+        },
+    )?
+    Ok(inline_answer(take out, take sites, available, target, spec))
+}
+
+fn profile_inline(
+    take out: std.json.Builder,
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    spec: supervisor.QuerySpec,
+) -> Result[Answer, String] {
+    let mut sites = inline_sites()
+    let target = option.unwrap(clone(spec.target))
+    for i in 0u64 .. profile_remark_count(p, cache) {
+        let r = profile_remark(p, mut cache, i)?
+        let d = remark_details(mut cache, r.details)?
+        let Some(f) = prof_export.function_row(p, r.function_id) else {
+            return Error("missing compiler decision function")
+        }
+        if cache.available && d.scope == Some("static") {
+            inline_witnesses(
+                mut sites,
+                target,
+                option.unwrap_or(clone(f.def_path), clone(f.name)),
+                f.instance_label,
+                r.file,
+                r.line,
+                r.col,
+                r.kind,
+                r.outcome,
+                d,
+            )
+        }
+    }
+    Ok(inline_answer(take out, take sites, cache.available, target, spec))
+}
+
+fn inline_order(a: (InlineSite, InlineVerdict), b: (InlineSite, InlineVerdict)) -> Order {
+    let left = view a.0
+    let right = view b.0
+    let priority = order.compare(a.1 == Inlined, b.1 == Inlined)
+    if priority != Equal {
+        return priority
+    }
+    let owner = std.order.then(
+        order.compare(left.caller, right.caller),
+        order.compare(left.instance, right.instance),
+    )
+    if owner != Equal {
+        return owner
+    }
+    for i in 0u64 .. std.order.min(list.len(left.path), list.len(right.path)) {
+        let x = view left.path[i]
+        let y = view right.path[i]
+        let cmp = std.order.then(
+            order.compare(x.file, y.file),
+            std.order.then(order.compare(x.line, y.line), order.compare(x.col, y.col)),
+        )
+        if cmp != Equal {
+            return cmp
+        }
+    }
+    std.order.then(
+        order.compare(list.len(left.path), list.len(right.path)),
+        order.compare(left.callee, right.callee),
+    )
+}
+
+fn inline_outcome(verdict: InlineVerdict) -> String {
+    match verdict {
+        Inlined => "inlined",
+        Refused(..) => "missed",
+        Mixed => "mixed",
+    }
+}
+
+fn inline_facts(id: Option[String], facts: String) -> String {
+    if id == Some("inline.growth_cap") {
+        region r {
+            if let Ok(doc) = std.json.parse(r, facts) {
+                let Some(limit) = std.json.field(doc, "cap") else {
+                    return clone(facts)
+                }
+                if let Some(cap) = std.json.as_u64(limit) {
+                    if cap == 0 {
+                        return "no growth budget left"
+                    }
+                    if let Some(value) = std.json.field(doc, "estimated_instructions") {
+                        if let Some(n) = std.json.as_u64(value) && n > cap {
+                            return "\(n) estimated instructions exceed the cap of \(cap)"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clone(facts)
+}
+
+fn inline_answer(
+    take out: std.json.Builder,
+    take sites: InlineSites,
+    available: bool,
+    target: String,
+    spec: supervisor.QuerySpec,
+) -> Answer {
+    let InlineSites(rows: take mut rows, unplaced: unplaced, ..) = take sites
+    let mut inlined = 0u64
+    let mut missed = 0u64
+    for (_, verdict) in rows {
+        match verdict {
+            Inlined => {
+                inlined += 1
+            },
+            Refused(..) => {
+                missed += 1
+            },
+            Mixed => {}
+        }
+    }
+    let mixed = list.len(rows) - inlined - missed
+    std.list.sort_stable(mut rows, inline_order)
+    let table = prof_export.capped(take rows, spec.limit)
+    let status = if !available {
+        "unavailable"
+    } else if table.total == 0 {
+        "no_evidence"
+    } else {
+        "available"
+    }
+    if spec.format == supervisor.TextReport {
+        let mut text = if !available {
+            "Compiler remarks are missing. Build with --report-frames or use hirsel prof run.\n"
+        } else if table.total == 0 {
+            "No positioned call evidence for \(target). Inlining is unknown.\n"
+        } else {
+            "Static evidence for \(target) · \(inlined) inlined · \(missed) missed · \(mixed) mixed\n"
+        }
+        if unplaced > 0 {
+            string.push(mut text, "\(unplaced) source records lack a call position.\n")
+        }
+        for (site, verdict) in table.rows {
+            string.push(mut text, "  \(inline_outcome(verdict))  \(site.instance)")
+            for call in site.path {
+                string.push(mut text, " → \(position_text(call.file, call.line, call.col))")
+            }
+            string.push(mut text, "  \(site.callee)")
+            if let Refused(decision: id, reason: why, facts: facts, blocker: stop) = verdict {
+                string.push(
+                    mut text, " · \(option.unwrap_or(clone(id), option.unwrap_or(clone(why), "unknown")))",
+                )
+                if let Some(value) = facts {
+                    string.push(mut text, " · \(inline_facts(id, value))")
+                }
+                if let Some(at) = stop {
+                    string.push(
+                        mut text, " · \(position_text(at.file, at.line, at.col))  \(at.expression)",
+                    )
+                }
+            }
+            string.push_char(mut text, '\n')
+        }
+        if prof_export.truncated(table) {
+            string.push(
+                mut text, "\(spec.limit) of \(table.total) sites shown. Raise --limit for the rest.\n",
+            )
+        }
+        return answer(take text)
+    }
+    let mut b = take out
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "scope", "static")
+    std.json.builder_field_str(mut b, "callee_glob", target)
+    std.json.builder_field_str(mut b, "status", status)
+    std.json.builder_field_u64(mut b, "unplaced_records", unplaced)
+    for (name, count) in [("inlined", inlined), ("missed", missed), ("mixed", mixed)] {
+        if table.total != 0 {
+            std.json.builder_field_u64(mut b, name, count)
+        } else {
+            std.json.builder_field_null(mut b, name)
+        }
+    }
+    prof_export.write_table_cap(mut b, table)
+    std.json.builder_field_array(mut b, "rows")
+    let mut gaps = Gaps(apart: true, at: [])
+    let _ = leave_gap(mut gaps, b)
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    answer_apart(take b, take gaps, [InlineCalls(take table)])
+}
+
+fn write_inline_site(mut b: std.json.Builder, site: InlineSite, verdict: InlineVerdict) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "def_path", site.caller)
+    std.json.builder_field_str(mut b, "instance", site.instance)
+    std.json.builder_field_str(mut b, "callee", site.callee)
+    std.json.builder_field_str(mut b, "outcome", inline_outcome(verdict))
+    let n = list.len(site.path) - 1
+    let last = view site.path[n]
+    write_position(mut b, last.file, last.line, last.col)
+    write_inline_path(mut b, list.slice(site.path, 0, n))
+    if let Refused(decision: id, reason: why, facts: facts, blocker: stop) = verdict {
+        std.json.builder_field_opt_str(mut b, "decision_id", id)
+        std.json.builder_field_opt_str(mut b, "reason", why)
+        if let Some(value) = facts {
+            result.unwrap(std.json.builder_field_raw(mut b, "decision_evidence", value))
+        }
+        write_place(mut b, "refused_at", stop)
+    }
+    std.json.end_object(mut b)
+}
