@@ -3328,10 +3328,141 @@ fn masked_bounds_noted(mut b: ir.Body, known: Known, mut notes: Option[Asker]) -
     true
 }
 
-// An index a steady word apart from one turn to the next: `(count + ahead) * by + from + offset`.
+type BoundedPosition: plain {
+    at: u64,
+    word: u64,
+    next: u64,
+    step: LoopStep
+}
+
+fn position_step(b: ir.Body, s: Sums, u: Turned, g: Front, delta: u64) -> Option[LoopStep] {
+    let Some(bounds) = view s.bounds else {
+        return None
+    }
+    if bounds.top[delta] > 0 && bounds.top[delta] <= LOOP_REACH {
+        return Some(FixedStep(bounds.top[delta]))
+    }
+    let Some(
+        ir.Binary(op: ir.Mul, ty: ir.U64 | ir.I64, left: l, right: r, ..),
+    ) = lane_def(b, u, delta) else {
+        return None
+    }
+    for (a, d) in [(l, r), (r, l)] {
+        let by = ir.value_name(d)
+        if bounds.top[ir.value_name(a)] <= 1 && steady(b, s, u, g, by, LOOP_DEPTH) {
+            return Some(InvariantStep(by))
+        }
+    }
+    None
+}
+
+fn bounded_positions(b: ir.Body, s: Sums, q: Turning, u: Turned, c: Counted, mut g: Front) {
+    let FixedStep(1) = c.step else {
+        return
+    }
+    if b.task_base != 0 || c.lead != 1 || list.len(q.back) != 1 {
+        return
+    }
+    let args = b.edges[q.back[0]].args
+    for at in 0u64 .. list.len(g.params) {
+        if at == c.at {
+            continue
+        }
+        let word = ir.value_name(ir.param(b, q.head, at))
+        let next = ir.value_name(b.pool[int.widen(args.start) + at])
+        if s.root[next] == word {
+            continue
+        }
+        let Some(
+            ir.Binary(op: ir.Add, ty: ty, left: l, right: r, fail: target, ..),
+        ) = lane_def(b, u, next) else {
+            continue
+        }
+        if ty != ir.U64 && (ty != ir.I64 || target != None) {
+            continue
+        }
+        for (v, d) in [(l, r), (r, l)] {
+            if ir.value_name(v) == word {
+                if let Some(step) = position_step(b, s, u, g, ir.value_name(d)) {
+                    ir.push(
+                        mut g.positions,
+                        BoundedPosition(at: at, word: word, next: next, step: step),
+                    )
+                }
+                break
+            }
+        }
+    }
+}
+
+fn position_shift(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    left: u64,
+    shift: u64,
+    limit: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> bool {
+    let Some(
+        ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: a, right: d, ..),
+    ) = lane_def(b, u, left) else {
+        return false
+    }
+    let Some(line) = line_of(b, s, u, c, g, left, LOOP_DEPTH) else {
+        return false
+    }
+    for p in g.positions {
+        if line.cursor != p.at {
+            continue
+        }
+        for (v, extra) in [(a, d), (d, a)] {
+            let base = ir.value_name(extra)
+            if (ir.value_name(v) == p.next || ir.value_name(v) == p.word)
+                && steady(b, s, u, g, base, LOOP_DEPTH) {
+                let by = front_constant(mut w, mut g, shift)
+                let from = carry(b, s, u, mut g, mut w, base)
+                front_require(mut w, mut g, by, from)
+                let room = front_name(u, g, limit)
+                owe(mut g, line, room)
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn position_reach(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    cursor: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> u64 {
+    let turns = last_turn(c, mut g, mut w)
+    for p in g.positions {
+        if let InvariantStep(by) = p.step && p.at == cursor {
+            let width = carry(b, s, u, mut g, mut w, by)
+            let one = front_constant(mut w, mut g, 1)
+            let count = front_word(mut w, mut g, ir.Add, turns, one)
+            let both = front_word(mut w, mut g, ir.BitOr, count, width)
+            let half = front_constant(mut w, mut g, STRIDE_WORD)
+            front_require(mut w, mut g, both, half)
+            return front_word(mut w, mut g, ir.Mul, count, width)
+        }
+    }
+    turns
+}
+
+// An index a steady word apart from one turn to the next: `(count + ahead) * by + from + other + offset`.
 type StrideLine: plain {
     by: u64,
     from: u64,
+    other: u64,
     ahead: u64,
     offset: u64,
 }
@@ -3346,7 +3477,7 @@ const STRIDE_WORD: u64 = 4294967295
 
 fn stride_line(b: ir.Body, s: Sums, u: Turned, c: Counted, g: Front, v: u64) -> Option[StrideLine] {
     let mut at = v
-    let mut line = StrideLine(by: PR_NONE, from: PR_NONE, ahead: 0, offset: 0)
+    let mut line = StrideLine(by: PR_NONE, from: PR_NONE, other: PR_NONE, ahead: 0, offset: 0)
     for _ in 0u64 .. LOOP_DEPTH {
         if at >= list.len(s.root) || s.offset[at] > LOOP_REACH {
             return None
@@ -3390,8 +3521,12 @@ fn stride_line(b: ir.Body, s: Sums, u: Turned, c: Counted, g: Front, v: u64) -> 
                     None
                 }
             }
-            if op == ir.Add && line.from == PR_NONE {
-                line.from = front_name(u, g, base)
+            if op == ir.Add && line.other == PR_NONE {
+                if line.from == PR_NONE {
+                    line.from = front_name(u, g, base)
+                } else {
+                    line.other = front_name(u, g, base)
+                }
                 line.offset += s.offset[y]
                 next = x
             }
@@ -3408,6 +3543,7 @@ fn stride_tested(g: Front, line: StrideLine, limit: u64) -> bool {
     for x in g.strides {
         if x.line.by == line.by
             && x.line.from == line.from
+            && x.line.other == line.other
             && x.line.ahead >= line.ahead
             && (limit == PR_NONE || x.limit == limit && x.line.offset >= line.offset) {
             return true
@@ -3584,8 +3720,8 @@ fn row_half(s: Sums, row: u64) -> bool {
     false
 }
 
-// Tests a stride line at the greatest count, where it is greatest. Its three words each fit half
-// a word, so neither the product nor a sum with constants up to LOOP_REACH wraps.
+// Tests a stride line at the greatest count, where it is greatest. With two bases use one fewer bit
+// for the stride so the product, both bases and a strict bound still fit.
 fn test_stride(
     b: ir.Body,
     s: Sums,
@@ -3618,10 +3754,20 @@ fn test_stride(
     } else {
         carry(b, s, u, mut g, mut w, line.from)
     }
+    let other = if line.other == PR_NONE {
+        PR_NONE
+    } else {
+        carry(b, s, u, mut g, mut w, line.other)
+    }
     let mut all = PR_NONE
     if !stride_tested(g, line, PR_NONE) {
-        let half = front_constant(mut w, mut g, STRIDE_WORD)
-        if line.ahead == 0 && !list.is_empty(g.rows) && by == g.rows[0].width {
+        let cap = if other == PR_NONE {
+            STRIDE_WORD
+        } else {
+            STRIDE_WORD >> 1
+        }
+        let half = front_constant(mut w, mut g, cap)
+        if other == PR_NONE && line.ahead == 0 && !list.is_empty(g.rows) && by == g.rows[0].width {
             // A guarded row proved the strict unit-step limit fits a half word.
             // That covers both the stride and every count below that limit.
             if from != PR_NONE {
@@ -3639,6 +3785,9 @@ fn test_stride(
             if from != PR_NONE {
                 words = front_word(mut w, mut g, ir.BitOr, words, from)
             }
+            if other != PR_NONE {
+                words = front_word(mut w, mut g, ir.BitOr, words, other)
+            }
             front_require(mut w, mut g, words, half)
         }
     }
@@ -3652,6 +3801,9 @@ fn test_stride(
         top = front_word(mut w, mut g, ir.Mul, top, by)
         if from != PR_NONE {
             top = front_word(mut w, mut g, ir.Add, top, from)
+        }
+        if other != PR_NONE {
+            top = front_word(mut w, mut g, ir.Add, top, other)
         }
         if line.offset > 0 {
             let offset = front_constant(mut w, mut g, line.offset)
