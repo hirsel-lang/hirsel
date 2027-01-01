@@ -13,6 +13,7 @@ type FoldAtom: plain + key =
     | FoldReverse(u64)
     | FoldUnary(machine.FloatOp, u64)
     | FoldChoice(u64, u64, u64)
+    | FoldCycle(i64, u64, u64)
 
 type FoldNode: plain {
     atom: FoldAtom,
@@ -622,6 +623,7 @@ fn fold_upper(nodes: List[FoldNode], bounds: SplitBounds, term: u64) -> u64 {
                 y,
             ) => option.unwrap_or(int.checked_add(upper[x], upper[y]), int.U64_MAX),
             FoldLoad(..)
+                | FoldCycle(..)
                 | FoldOp(..)
                 | FoldSaturate(..)
                 | FoldCast(..)
@@ -973,6 +975,58 @@ fn fold_linear(
     Some(fold_node(mut tree, ty, FoldOp(op, x, y)))
 }
 
+fn fold_cycle(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    f: FoldTotal,
+    acc: u64,
+    cond: u64,
+    yes: u64,
+    no: u64,
+) -> Option[FoldAtom] {
+    let (test, ty, x, y, float) = lane_comparison(b, s, u, cond)?
+    if float || ty != f.ty || rw_width(ty) > 32 || test == ir.Eq || test == ir.Ne {
+        return None
+    }
+    let (cmp, bound) = if x == acc {
+        (test, y)
+    } else if y == acc {
+        (mirrored(test), x)
+    } else {
+        return None
+    }
+    let limit = rw_si(s.offset[bound])
+    if s.root[bound] != PR_NONE || !within((limit, limit), ty) {
+        return None
+    }
+    let (hi, lo) = if cmp == ir.Gt || cmp == ir.Ge {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    let direction = if f.op == ir.Add {
+        1i64
+    } else {
+        -1i64
+    }
+    let rise = int.checked_mul(rw_si(lo), direction)?
+    let fall = int.checked_mul(rw_si(hi), -direction)?
+    let cut = if cmp == ir.Ge || cmp == ir.Lt {
+        limit - 1
+    } else {
+        limit
+    }
+    if rise <= 0
+        || fall <= 0
+        || rise > 2147483647
+        || fall > 2147483648
+        || !within((cut + 1 - fall, cut + rise), ty) {
+        return None
+    }
+    Some(FoldCycle(cut + 1 - fall, int.truncate(rise), int.truncate(fall)))
+}
+
 fn fold_step(
     b: ir.Body,
     s: Sums,
@@ -1227,6 +1281,21 @@ fn fold_step(
             let a = ir.value_name(yes)
             let d = ir.value_name(no)
             if s.root[a] == PR_NONE && s.root[d] == PR_NONE {
+                if unloaded && f.mask == PR_NONE {
+                    let cycle = fold_cycle(
+                        b,
+                        s,
+                        u,
+                        f,
+                        acc,
+                        ir.value_name(cond),
+                        s.offset[a],
+                        s.offset[d],
+                    )?
+                    f.term = fold_node(mut tree, ty, cycle)
+                    f.check = FoldSafe
+                    return Some(f)
+                }
                 let mask = fold_condition(
                     b,
                     s,
@@ -2022,6 +2091,7 @@ fn fold_values(
                     x
                 }
                 FoldWord(_) | FoldBits(_) => inputs[j],
+                FoldCycle(..) => fail("scalar recurrence"),
                 FoldLimit(
                     math,
                     l,
@@ -2577,7 +2647,7 @@ fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
             | FoldMagnitude(x)
             | FoldReverse(x)
             | FoldUnary(_, x) => fold_uses(nodes, x, mut used),
-        FoldLoad(..) | FoldBits(..) | FoldWord(..) => {}
+        FoldLoad(..) | FoldBits(..) | FoldWord(..) | FoldCycle(..) => {}
     }
 }
 
@@ -2850,6 +2920,38 @@ fn fold_select(mut w: ir.Body, mut g: Front, test: u64, yes: u64, no: u64) -> u6
     ir.value_name(result)
 }
 
+fn fold_cycle_value(
+    mut w: ir.Body,
+    mut g: Front,
+    seed: u64,
+    span: u64,
+    first: i64,
+    rise: u64,
+    fall: u64,
+) -> u64 {
+    let period = rise + fall
+    let size = front_constant(mut w, mut g, period)
+    let up = front_constant(mut w, mut g, rise)
+    let down = front_constant(mut w, mut g, fall)
+    let base = front_constant(mut w, mut g, int.truncate(first))
+    let multiple = (4294967296u64 / period + 1) * period
+    let bias = front_constant(mut w, mut g, int.wrapping_sub(multiple, int.truncate(first)))
+    let index = front_word(mut w, mut g, ir.Add, seed, bias)
+    let turns = front_word(mut w, mut g, ir.Rem, span, size)
+    let distance = front_word(mut w, mut g, ir.Mul, turns, up)
+    let after = front_word(mut w, mut g, ir.Add, index, distance)
+    let offset = front_word(mut w, mut g, ir.Rem, after, size)
+    let value = front_word(mut w, mut g, ir.Add, base, offset)
+    let cap = front_constant(mut w, mut g, 4294967295)
+    let steps = fold_scalar(mut w, mut g, ir.Min, ir.U64, span, cap)
+    let increase = front_word(mut w, mut g, ir.Mul, steps, up)
+    let decrease = front_word(mut w, mut g, ir.Mul, steps, down)
+    let high = front_word(mut w, mut g, ir.Add, seed, increase)
+    let low = front_word(mut w, mut g, ir.Sub, seed, decrease)
+    let bounded = fold_scalar(mut w, mut g, ir.Max, ir.I64, value, low)
+    fold_scalar(mut w, mut g, ir.Min, ir.I64, bounded, high)
+}
+
 fn fold_power(mut w: ir.Body, mut g: Front, seed: u64, factor: u64, span: u64) -> u64 {
     let one = front_constant(mut w, mut g, 1)
     let head = list.len(w.blocks) + 1
@@ -2899,7 +3001,9 @@ fn fold_prefix(
         for f in plan.totals {
             let seed = ir.value_name(left[f.at])
             let zero = front_constant(mut w, mut g, 0)
-            let total = if f.op == ir.Add || f.op == ir.Sub {
+            let total = if let FoldCycle(first, rise, fall) = plan.nodes[f.term].atom {
+                fold_cycle_value(mut w, mut g, seed, span, first, rise, fall)
+            } else if f.op == ir.Add || f.op == ir.Sub {
                 let delta = fold_series_sum(b, s, u, c, plan.nodes, f.term, span, mut g, mut w)
                 front_word(mut w, mut g, f.op, seed, delta)
             } else if plan.nodes[f.term].atom == FoldBits(2) {
