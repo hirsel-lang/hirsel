@@ -54,7 +54,8 @@ produced by any operation, including a conversion from bits.
 | `f32` | IEEE binary32 | 4 | 8 | 23 | 127 | `0x7fc00000` |
 | `f64` | IEEE binary64 | 8 | 11 | 52 | 1023 | `0x7ff8000000000000` |
 
-Every operation rounds the exact result once to nearest, breaking ties toward even.
+Except for [the relaxed dot products](#sem-2a-relaxed-dot-products),
+every operation rounds the exact result once to nearest, breaking ties toward even.
 Expressions are evaluated as written. Only `float.mul_add` fuses a multiply and add.
 There is no mode state. Subnormals are kept and zero is signed.
 Literals such as `1.5bf16`, `1.5f16`, `1.5f8e4m3` and `1.5f8e5m2` round
@@ -162,6 +163,52 @@ its corresponding positions across complete blocks. The packets combine
 as (0 + 1) + (2 + 3), then adjacent lanes combine in a binary tree.
 The remaining elements follow in index order. Each multiply and each
 addition rounds separately in the input format.
+
+### SEM-2a: Relaxed dot products
+
+Only these two operations allow the following choices. Their results can
+differ between machines and compiler versions.
+
+* `simd.dot_add_relaxed(acc, a, b)` takes an `f32` packet and two packets
+  of one narrow float type, all of the same byte size. For each lane `i`
+  it adds to `acc[i]` the products of the corresponding adjacent group of
+  input lanes, starting at `i * g`. The group size `g` is two for `f16`
+  and `bf16`, four for `f8e4m3` and `f8e5m2`.
+* `float.dot_relaxed(xs, ys) -> f32` takes two lists of the same narrow
+  type. It fails with `Fail` for unequal lengths, before reading any
+  element. Two empty lists give positive zero. Otherwise it sums all
+  pairwise products. Bounds and argument checks always apply.
+
+The exact input values and products enter an accumulation of at least
+binary32 precision. Each multiply and add can be fused or separate.
+Products within one group and groups across the list can be added in any
+order and grouping, with any number of partial sums. A subnormal input,
+intermediate or result can independently become zero of the same sign.
+Other SEM-2 rules apply, including canonical NaNs and the ordinary rules
+for infinities. Changing order can change overflow and cancellation.
+
+For finite inputs and no intermediate overflow, let `A = Σ |xᵢ yᵢ|` and
+let `D` sum the same magnitudes only at indices with at least one subnormal
+input. With `u = 2⁻²⁴`, `h = 2⁻¹²⁶`, and `m = 2n` for list length `n`,
+the absolute error from the exact dot product is bounded by
+
+```text
+D + ((1 + u)^m − 1) A + m (1 + u)^m h.
+```
+
+Dropping input terms costs at most `D`. Each of at most `m` rounded
+operations contributes at most relative error `u` or absolute underflow
+error `h`, amplified by at most the remaining factors of `1 + u`. When
+`m u < 1`, the bound also holds with `1 / (1 − m u)` in place of
+`(1 + u)^m`.
+
+Closed evaluation, cached results and content comparisons use a fixed
+reference with separate binary32 operations, without flushing. A packet
+starts with the accumulator and adds each product in ascending lane order.
+A list starts with four zero packets of eight lanes. A complete block of
+`32g` elements feeds eight groups to each successive packet. Combine the
+packets as `(s0 + s1) + (s2 + s3)`, sum adjacent lanes in a binary tree,
+then add the tail's products in ascending index order.
 
 ### SEM-3: Text
 

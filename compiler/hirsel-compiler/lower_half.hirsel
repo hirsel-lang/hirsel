@@ -842,3 +842,93 @@ fn narrow_reduce(
     }
     return [lanes[0]]
 }
+
+// One f32 per group. With bf16, a dword already holds the odd lane in
+// position. These shifts do not change signed zeros or flush subnormals.
+fn dot_column(mut l: Lower, lane: u32, words: List[ir.ValueId], column: u64) -> List[ir.ValueId] {
+    let shape = types.vector_layout(types.U32, list.len(words) * 2)
+    if lane == types.BF16 {
+        if column == 0 {
+            let bits = constant(mut l, 16)
+            return vector_shift(mut l, "shl_i32", words, bits)
+        }
+        let high = vector_each(mut l, shape, 0xffff0000)
+        return vector2(mut l, "and", words, high)
+    }
+    if lane == types.F16 {
+        let mut out: List[ir.ValueId] = []
+        let order = if column == 0 {
+            "even_i32"
+        } else {
+            "odd_i32"
+        }
+        for i in 0u64 .. list.len(words) / 2 {
+            let pair = slice(words, i * 2, 2)
+            let both = half_expand_words(mut l, pair)
+            ir.extend(mut out, vector_call(mut l, order, take both, 2))
+        }
+        return out
+    }
+    let shift = constant(mut l, 8 * column)
+    let selected = vector_shift(mut l, "shr_i32", words, shift)
+    expand_octets(mut l, lane, selected)
+}
+
+// The low byte of each dword is an OFP8 word. The scale brings even the
+// smallest nonzero value into the normal f32 range, exactly.
+fn expand_octets(mut l: Lower, lane: u32, words: List[ir.ValueId]) -> List[ir.ValueId] {
+    let shape = types.vector_layout(types.U32, list.len(words) * 2)
+    let f = types.format(lane)
+    let mask = vector_each(mut l, shape, 127)
+    let mag = vector2(mut l, "and", words, mask)
+    let left = constant(mut l, 23 - f.fraction)
+    let fraction = vector_shift(mut l, "shl_i32", mag, left)
+    let power = vector_each(mut l, shape, (254 - f.bias) << 23)
+    let scaled = vector2(mut l, "mul_f32", fraction, power)
+    let high = constant(mut l, 24)
+    let shifted = vector_shift(mut l, "shl_i32", words, high)
+    let sign_bit = vector_each(mut l, shape, 0x80000000)
+    let sign = vector2(mut l, "and", shifted, sign_bit)
+    let max = vector_each(mut l, shape, source.number.float_max(f))
+    let special = vector2(mut l, "gt_i32", mag, max)
+    let normal = vector2(mut l, "andnot", special, scaled)
+    let nan = vector_each(mut l, shape, 0x7fc00000)
+    let mut extra = vector2(mut l, "and", special, nan)
+    if f.infinity {
+        let limit = vector_each(mut l, shape, infinity_bits(lane))
+        let infinite = vector2(mut l, "eq_i32", mag, limit)
+        let quiet = vector_each(mut l, shape, 0x00400000)
+        let drop = vector2(mut l, "and", infinite, quiet)
+        extra = vector2(mut l, "xor", extra, drop)
+    }
+    let bits = vector2(mut l, "or", normal, extra)
+    let signed = vector2(mut l, "or", sign, bits)
+    vector1(mut l, "canonical_f32", signed)
+}
+
+fn relaxed_packet(
+    mut l: Lower,
+    lane: u32,
+    take initial: List[ir.ValueId],
+    a: List[ir.ValueId],
+    b: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    let mut acc = take initial
+    for k in 0u64 .. 32 / types.width(lane) {
+        let x = dot_column(mut l, lane, a, k)
+        let y = dot_column(mut l, lane, b, k)
+        if l.program.addressing == NamedRoom {
+            let product = vector2(mut l, "mul_f32", x, y)
+            acc = vector2(mut l, "add_f32", acc, product)
+        } else {
+            let mut out: List[ir.ValueId] = []
+            for i in 0u64 .. list.len(x) / 2 {
+                let j = 2 * i
+                let args: List[ir.ValueId] = [x[j], x[j + 1], y[j], y[j + 1], acc[j], acc[j + 1]]
+                ir.extend(mut out, vector_call(mut l, "mul_add_f32", take args, 2))
+            }
+            acc = take out
+        }
+    }
+    vector1(mut l, "canonical_f32", acc)
+}
