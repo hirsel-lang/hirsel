@@ -2065,24 +2065,28 @@ fn negates_word(b: ir.Body, s: WordView, to: List[u64], k: Facts, neg: u64, x: u
     false
 }
 
-// After direct bounds, only arithmetic, a selection or an incoming argument
-// can give a word further parts to follow. Entry arguments have no incoming edge.
-fn has_order_parts(b: ir.Body, k: Facts, x: u64) -> bool {
+// A parameter may have an incoming choice or a recurrence. Otherwise
+// only a select can have arms, and a binary definition has only operands.
+type OrderSource: plain + key = OrderAtom | OrderArithmetic | OrderChoice
+
+fn order_source(b: ir.Body, k: Facts, x: u64) -> OrderSource {
     let d = k.enters[x].0
     if d != PR_NONE && d != 0 {
-        return true
+        return OrderChoice
     }
     let at = k.at[x]
     if at != PR_NONE {
         if let ir.Binary(..) = b.insts[at] {
-            return true
+            return OrderArithmetic
         }
         if let ir.Call(call: c) = b.insts[at] {
             let row = view b.calls[int.widen(c.id)]
-            return row.results.len == 1 && row.args.len == 3
+            if let ir.Runtime(..) = row.callee && row.results.len == 1 && row.args.len == 3 {
+                return OrderChoice
+            }
         }
     }
-    false
+    OrderAtom
 }
 
 // Whether `a` is below `c`, or at most it, by what defines them alone.
@@ -2117,7 +2121,12 @@ fn by_definition(
     if k.top[a] < k.lo[c] || !q.strict && k.top[a] == k.lo[c] {
         return true
     }
-    if depth == 0 || !has_order_parts(b, k, a) && !has_order_parts(b, k, c) {
+    if depth == 0 {
+        return false
+    }
+    let left = order_source(b, k, a)
+    let right = order_source(b, k, c)
+    if left == OrderAtom && right == OrderAtom {
         return false
     }
     // An exact sum is at least each term, and an exact difference at most what it takes from.
@@ -2151,6 +2160,9 @@ fn by_definition(
         if by_definition(b, f, idom, s, to, k, whole, depth - 1) {
             return true
         }
+    }
+    if left != OrderChoice && right != OrderChoice {
+        return left == OrderArithmetic && binary_below(b, f, idom, s, to, k, q, depth)
     }
     if let Some(from) = started(b, f, idom, s, to, k, a, ir.Sub) {
         if by_definition(
@@ -2327,6 +2339,20 @@ fn by_definition(
             }
         }
     }
+    binary_below(b, f, idom, s, to, k, q, depth)
+}
+
+fn binary_below(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    q: Order,
+    depth: u64,
+) -> bool {
+    let (a, c) = (q.low, q.high)
     if k.at[a] != PR_NONE {
         match b.insts[k.at[a]] {
             ir.Binary(op: ir.BitAnd, left: l, right: x, ..) => {
@@ -4072,11 +4098,12 @@ fn prove_orders(
                 if bidx > 1 && bst && off == 1 {
                     push_reach(mut reach, s, u, false)
                 }
-                if has_order_parts(b, k, u) {
+                let source = order_source(b, k, u)
+                if source != OrderAtom {
                     let safe_sub = edge_proves_sub_safe(b, s, to, k, edges, u)
                     let (sub_c, sub_y, sub_ok) = if let Some((sc, sy)) = safe_sub {
                         (sc, sy, true)
-                    } else if bst {
+                    } else if bst && source == OrderChoice {
                         if let Some((sc, sy)) = sat_sub_parts(b, f, idom, s, to, k, u) {
                             (sc, sy, true)
                         } else {
@@ -4094,6 +4121,8 @@ fn prove_orders(
                             push_reach(mut reach, s, sub_c, false)
                         }
                     }
+                }
+                if source == OrderChoice {
                     if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, u) && mm == 1 {
                         push_reach(mut bases, s, y, bst)
                         push_reach(mut bases, s, n, bst)
@@ -4140,13 +4169,18 @@ fn prove_orders(
                     return wanted
                 }
             }
-            if has_order_parts(b, k, v) {
+            let source = order_source(b, k, v)
+            if source != OrderAtom {
                 let difference = if let Some(
                     (ir.Sub, sa, sx),
                 ) = exact_parts(b, to, k, v) && !k.signed[v] {
                     Some((sa, sx, false))
-                } else if let Some((sa, sx)) = sat_sub_parts(b, f, idom, s, to, k, v) {
-                    Some((sa, sx, true))
+                } else if source == OrderChoice {
+                    if let Some((sa, sx)) = sat_sub_parts(b, f, idom, s, to, k, v) {
+                        Some((sa, sx, true))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -4177,6 +4211,8 @@ fn prove_orders(
                     let shrinks = !sat && s.root[sx] == PR_NONE && s.offset[sx] > 0
                     push_reach(mut reach, s, sa, st || shrinks)
                 }
+            }
+            if source == OrderChoice {
                 if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, v) && mm == 1 {
                     push_reach(mut reach, s, y, st)
                     push_reach(mut reach, s, n, st)
@@ -4403,6 +4439,11 @@ fn lowest_on(
         } else {
             None
         }
+        let sat = if o.high != x && parts == None && order_source(b, k, o.high) == OrderChoice {
+            sat_sub_parts(b, f, idom, s, to, k, o.high)
+        } else {
+            None
+        }
         if o.high == x {
             let low = if s.root[o.low] == PR_NONE {
                 s.offset[o.low]
@@ -4442,7 +4483,7 @@ fn lowest_on(
                 }
                 bot = more(bot, added(eff, r_lo))
             }
-        } else if let Some((sa, sub_r)) = sat_sub_parts(b, f, idom, s, to, k, o.high) && sa == x {
+        } else if let Some((sa, sub_r)) = sat && sa == x {
             let low = if s.root[o.low] == PR_NONE {
                 s.offset[o.low]
             } else if depth > 0 {
@@ -4499,35 +4540,41 @@ fn lowest_on(
             }
         }
     }
-    if depth == 0 || !has_order_parts(b, k, x) {
+    if depth == 0 {
         return bot
     }
-    if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
-        let a_lo = lowest_on(b, f, idom, s, to, k, sa, path, depth - 1)
-        let b_hi = most_on(b, f, idom, s, to, k, sb, path, depth - 1)
-        let sat = if a_lo > b_hi {
-            a_lo - b_hi
-        } else {
-            0
-        }
-        return more(bot, sat)
+    let source = order_source(b, k, x)
+    if source == OrderAtom {
+        return bot
     }
-    if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
-        let y_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
-        let n_lo = lowest_on(b, f, idom, s, to, k, n, path, depth - 1)
-        return more(
-            bot,
-            if mm == 2 {
-                more(y_lo, n_lo)
+    if source == OrderChoice {
+        if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
+            let a_lo = lowest_on(b, f, idom, s, to, k, sa, path, depth - 1)
+            let b_hi = most_on(b, f, idom, s, to, k, sb, path, depth - 1)
+            let sat = if a_lo > b_hi {
+                a_lo - b_hi
             } else {
-                fewer(y_lo, n_lo)
-            },
-        )
-    }
-    if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
-        let y_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
-        let n_lo = lowest_on(b, f, idom, s, to, k, n, path, depth - 1)
-        return more(bot, fewer(y_lo, n_lo))
+                0
+            }
+            return more(bot, sat)
+        }
+        if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
+            let y_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
+            let n_lo = lowest_on(b, f, idom, s, to, k, n, path, depth - 1)
+            return more(
+                bot,
+                if mm == 2 {
+                    more(y_lo, n_lo)
+                } else {
+                    fewer(y_lo, n_lo)
+                },
+            )
+        }
+        if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
+            let y_lo = lowest_on(b, f, idom, s, to, k, y, path, depth - 1)
+            let n_lo = lowest_on(b, f, idom, s, to, k, n, path, depth - 1)
+            return more(bot, fewer(y_lo, n_lo))
+        }
     }
     if k.at[x] == PR_NONE {
         let ways = passed(b, f, to, k, x)
@@ -4893,35 +4940,41 @@ fn most_on(
             }
         }
     }
-    if depth == 0 || !has_order_parts(b, k, x) {
+    if depth == 0 {
         return top
     }
-    if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
-        let a_hi = most_on(b, f, idom, s, to, k, sa, path, depth - 1)
-        let b_lo = lowest_on(b, f, idom, s, to, k, sb, path, depth - 1)
-        let sat = if a_hi >= b_lo {
-            a_hi - b_lo
-        } else {
-            0
-        }
-        return fewer(top, sat)
+    let source = order_source(b, k, x)
+    if source == OrderAtom {
+        return top
     }
-    if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
-        let y_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
-        let n_hi = most_on(b, f, idom, s, to, k, n, path, depth - 1)
-        return fewer(
-            top,
-            if mm == 1 {
-                fewer(y_hi, n_hi)
+    if source == OrderChoice {
+        if let Some((sa, sb)) = sat_sub_parts(b, f, idom, s, to, k, x) {
+            let a_hi = most_on(b, f, idom, s, to, k, sa, path, depth - 1)
+            let b_lo = lowest_on(b, f, idom, s, to, k, sb, path, depth - 1)
+            let sat = if a_hi >= b_lo {
+                a_hi - b_lo
             } else {
-                more(y_hi, n_hi)
-            },
-        )
-    }
-    if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
-        let y_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
-        let n_hi = most_on(b, f, idom, s, to, k, n, path, depth - 1)
-        return fewer(top, more(y_hi, n_hi))
+                0
+            }
+            return fewer(top, sat)
+        }
+        if let Some((mm, y, n)) = min_max_parts(b, f, idom, s, to, k, x) {
+            let y_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
+            let n_hi = most_on(b, f, idom, s, to, k, n, path, depth - 1)
+            return fewer(
+                top,
+                if mm == 1 {
+                    fewer(y_hi, n_hi)
+                } else {
+                    more(y_hi, n_hi)
+                },
+            )
+        }
+        if let Some((_, y, n)) = select_word_parts(b, to, k, x) {
+            let y_hi = most_on(b, f, idom, s, to, k, y, path, depth - 1)
+            let n_hi = most_on(b, f, idom, s, to, k, n, path, depth - 1)
+            return fewer(top, more(y_hi, n_hi))
+        }
     }
     if k.at[x] == PR_NONE {
         let ways = passed(b, f, to, k, x)
