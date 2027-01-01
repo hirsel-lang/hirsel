@@ -877,6 +877,404 @@ fn matrix_max(x: &mut [F], y: &[F], m: usize) {
     x[0] = best
 }
 
+fn positive_sum(x: &mut [F], y: &[F], n: usize) {
+    let mut total: F = 0.0;
+    for i in 0..n {
+        if y[i] > 0.0 {
+            total += y[i]
+        }
+    }
+    x[0] = total
+}
+
+fn inclusive_sum(x: &mut [F], y: &[F], n: usize) {
+    let mut total: F = 0.0;
+    for i in 0..n {
+        total += y[i];
+        x[i] = total
+    }
+}
+
+fn peak_magnitude(x: &mut [F], y: &[F], n: usize) {
+    let mut peak = (y[0]).abs();
+    for i in 0..n {
+        let value = (y[i]).abs();
+        if value > peak {
+            peak = value
+        }
+    }
+    x[0] = peak
+}
+
+fn recursive_filter(x: &mut [F], y: &[F], n: usize) {
+    for i in 1..n {
+        x[i] += x[i - 1] * y[i]
+    }
+}
+
+fn second_order_filter(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 2..n {
+        x[i] = x[i] + x[i - 1] * y[i] + x[i - 2] * z[i]
+    }
+}
+
+fn coupled_filter(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 1..n {
+        x[i] = y[i - 1] + z[i] * u[i];
+        y[i] = x[i] + z[i] * v[i]
+    }
+}
+
+fn last_negative(x: &mut [F], y: &[F], n: usize) {
+    let mut found = n;
+    for i in 0..n {
+        if y[i] < 0.0 {
+            found = i
+        }
+    }
+    x[0] = (found) as F
+}
+
+fn first_above(x: &mut [F], y: &[F], n: usize) {
+    let mut found = n;
+    let mut value: F = -1.0;
+    for i in 0..n {
+        if y[i] > 0.24999 {
+            found = i;
+            value = y[i];
+            break;
+        }
+    }
+    x[0] = (found) as F;
+    x[1] = value
+}
+
+fn pack_positive(x: &mut [F], y: &[F], n: usize) {
+    let mut cursor = 0usize;
+    for i in 0..n {
+        if y[i] > 0.0 {
+            x[cursor] = y[i];
+            cursor += 1
+        }
+    }
+}
+
+fn unpack_positive(x: &mut [F], y: &[F], n: usize) {
+    let mut cursor = 0usize;
+    for i in 0..n {
+        if x[i] > 0.0 {
+            x[i] = y[cursor];
+            cursor += 1
+        }
+    }
+}
+
+fn pack_columns(x: &mut [F], y: &[F], z: &[F], m: usize) {
+    let mut cursor = 0usize;
+    for i in 0..m {
+        for j in 0..m {
+            let k = j * m + i;
+            if z[k] > 0.0 {
+                x[cursor] = y[k];
+                cursor += 1
+            }
+        }
+    }
+}
+
+fn scaled_five(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    let scale = z[0];
+    for i in 0..n / 5 {
+        let k = i * 5;
+        x[k] += scale * y[k];
+        x[k + 1] += scale * y[k + 1];
+        x[k + 2] += scale * y[k + 2];
+        x[k + 3] += scale * y[k + 3];
+        x[k + 4] += scale * y[k + 4]
+    }
+}
+
+fn vector_sum(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = y[i] + z[i]
+    }
+}
+
+fn dot_five(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    let mut total: F = 0.0;
+    for i in 0..n / 5 {
+        let k = i * 5;
+        total += y[k] * z[k];
+        total += y[k + 1] * z[k + 1];
+        total += y[k + 2] * z[k + 2];
+        total += y[k + 3] * z[k + 3];
+        total += y[k + 4] * z[k + 4]
+    }
+    x[0] = total
+}
+
+fn indexed_five(x: &mut [F], y: &[F], z: &[F], n: usize, idx: &[usize]) {
+    let scale = z[0];
+    for i in 0..n / 5 {
+        let k = i * 5;
+        x[k] += scale * y[idx[k]];
+        x[k + 1] += scale * y[idx[k + 1]];
+        x[k + 2] += scale * y[idx[k + 2]];
+        x[k + 3] += scale * y[idx[k + 3]];
+        x[k + 4] += scale * y[idx[k + 4]]
+    }
+}
+
+fn upper_half_sum(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n / 2 {
+        x[i] = x[n / 2 + i] + y[i]
+    }
+}
+
+fn overlap_four(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n - 8 {
+        x[i + 4] = x[i + 8] + y[i]
+    }
+}
+
+fn overlap_ahead(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n - 64 {
+        x[i + 1] = x[i + 64] + y[i]
+    }
+}
+
+fn overlap_lag(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n - 64 {
+        x[i + 64] = x[i] + y[i]
+    }
+}
+
+fn add_assign(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n {
+        x[i] += y[i]
+    }
+}
+
+fn sign_quadratic(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n {
+        if u[i] < 0.0 {
+            x[i] += y[i] * z[i]
+        } else if u[i] == 0.0 {
+            x[i] += y[i] * y[i]
+        } else {
+            x[i] += z[i] * z[i]
+        }
+    }
+}
+
+fn selected_square(x: &mut [F], y: &[F], z: &[F], u: &[F], v: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        let choice = idx[i] % 4;
+        let a = if choice == 0 {
+            y[i]
+        } else if choice == 1 {
+            z[i]
+        } else if choice == 2 {
+            u[i]
+        } else {
+            v[i]
+        };
+        x[i] += a * a
+    }
+}
+
+fn sign_product(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n {
+        if u[i] <= 0.0 {
+            x[i] += y[i] * z[i]
+        } else {
+            x[i] += y[i] * y[i]
+        }
+    }
+}
+
+fn circular_sum(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = F::sin(y[i]) + F::cos(z[i])
+    }
+}
+
+fn index_scale(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        let factor: F = (i + 1) as F;
+        x[i] = y[i] + z[i] * factor
+    }
+}
+
+fn even_scale(x: &mut [F], y: &[F], n: usize) {
+    let mut factor: F = 0.0;
+    for i in 0..n {
+        factor += 2.0;
+        x[i] = factor * y[i]
+    }
+}
+
+fn square_and_mix(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = y[i] + multiply(u[i], u[i]);
+        y[i] = z[i] + u[i] * v[i]
+    }
+}
+
+fn guarded_mix(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n {
+        if u[i] < 0.0 {
+            break;
+        };
+        x[i] += y[i] * z[i]
+    }
+}
+
+fn stop_after_mix(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] += y[i] * z[i];
+        if z[i] > y[i] {
+            break;
+        }
+    }
+}
+
+fn scatter_mix(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        x[idx[i]] = y[i] + z[i] * u[i]
+    }
+}
+
+fn gather_scaled(x: &mut [F], y: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        x[i] += y[idx[i]] * 0.75
+    }
+}
+
+fn indexed_update(x: &mut [F], y: &[F], z: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        let p = idx[i];
+        x[p] = y[p] + z[i]
+    }
+}
+
+fn reflected_gather(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        let p = n - 1 - idx[i];
+        x[i] = y[i] + z[p] * u[i]
+    }
+}
+
+fn gather_dot(x: &mut [F], y: &[F], z: &[F], n: usize, idx: &[usize]) {
+    let mut total: F = 0.0;
+    for i in 0..n {
+        total += y[i] * z[idx[i]]
+    }
+    x[0] = total
+}
+
+fn row_gather_dot(x: &mut [F], y: &[F], z: &[F], m: usize, idx: &[usize]) {
+    let mut total: F = 0.0;
+    let offset = (m / 2 - 1) * m;
+    for i in 0..m - 1 {
+        total += y[i + 1] * z[offset + idx[i]]
+    }
+    x[0] = total
+}
+
+fn repeated_coefficient(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = y[i] + z[i / 2] * u[i]
+    }
+}
+
+fn multiply_call(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] += multiply(y[i], z[i])
+    }
+}
+
+fn vector_copy(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = y[i]
+    }
+}
+
+fn gather_copy(x: &mut [F], y: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        x[i] = y[idx[i]]
+    }
+}
+
+fn scatter_copy(x: &mut [F], y: &[F], n: usize, idx: &[usize]) {
+    for i in 0..n {
+        x[idx[i]] = y[i]
+    }
+}
+
+fn positive_copy(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n {
+        if y[i] > 0.0 {
+            x[i] = y[i]
+        }
+    }
+}
+
+fn multiply_assign(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n {
+        x[i] *= y[i]
+    }
+}
+
+fn add_product(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] += y[i] * z[i]
+    }
+}
+
+fn add_scaled(x: &mut [F], y: &[F], n: usize) {
+    for i in 0..n {
+        x[i] += y[i] * 0.75
+    }
+}
+
+fn add_pair(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] += y[i] + z[i]
+    }
+}
+
+fn multiply_pair(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = x[i] * y[i] * z[i]
+    }
+}
+
+fn triple_symmetric(x: &mut [F], y: &[F], z: &[F], u: &[F], v: &[F], w: &[F], q: &[F], n: usize) {
+    for i in 0..n {
+        let a = y[i];
+        let b = z[i];
+        let c = u[i];
+        let d = v[i];
+        let e = w[i];
+        let f = q[i];
+        let group0 = a * b * c
+            + a * b * d
+            + a * b * e
+            + a * b * f
+            + a * c * d
+            + a * c * e
+            + a * c * f
+            + a * d * e
+            + a * d * f
+            + a * e * f;
+        let group1 = b * c * d + b * c * e + b * c * f + b * d * e + b * d * f + b * e * f;
+        let group2 = c * d * e + c * d * f + c * e * f;
+        let group3 = d * e * f;
+        x[i] = group0 * group1 * group2 * group3
+    }
+}
+
 #[derive(Clone)]
 struct Data {
     x: Vec<F>,
@@ -1006,16 +1404,65 @@ fn apply(id: usize, buf: &mut Data, n: usize, m: usize, step: usize, idx: &[usiz
         ),
         95 => matrix_argmax(&mut buf.x, &buf.y, m),
         96 => matrix_max(&mut buf.x, &buf.y, m),
+        97 => positive_sum(&mut buf.x, &buf.y, n),
+        98 => inclusive_sum(&mut buf.x, &buf.y, n),
+        99 => peak_magnitude(&mut buf.x, &buf.y, n),
+        100 => recursive_filter(&mut buf.x, &buf.y, n),
+        101 => second_order_filter(&mut buf.x, &buf.y, &buf.z, n),
+        102 => coupled_filter(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        103 => last_negative(&mut buf.x, &buf.y, n),
+        104 => first_above(&mut buf.x, &buf.y, n),
+        105 => pack_positive(&mut buf.x, &buf.y, n),
+        106 => unpack_positive(&mut buf.x, &buf.y, n),
+        107 => pack_columns(&mut buf.x, &buf.y, &buf.z, m),
+        108 => scaled_five(&mut buf.x, &buf.y, &buf.z, n),
+        109 => vector_sum(&mut buf.x, &buf.y, &buf.z, n),
+        110 => dot_five(&mut buf.x, &buf.y, &buf.z, n),
+        111 => indexed_five(&mut buf.x, &buf.y, &buf.z, n, idx),
+        112 => upper_half_sum(&mut buf.x, &buf.y, n),
+        113 => overlap_four(&mut buf.x, &buf.y, n),
+        114 => overlap_ahead(&mut buf.x, &buf.y, n),
+        115 => overlap_lag(&mut buf.x, &buf.y, n),
+        116 => add_assign(&mut buf.x, &buf.y, n),
+        117 => sign_quadratic(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        118 => selected_square(&mut buf.x, &buf.y, &buf.z, &buf.u, &buf.v, n, idx),
+        119 => sign_product(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        120 => circular_sum(&mut buf.x, &buf.y, &buf.z, n),
+        121 => index_scale(&mut buf.x, &buf.y, &buf.z, n),
+        122 => even_scale(&mut buf.x, &buf.y, n),
+        123 => square_and_mix(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        124 => guarded_mix(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        125 => stop_after_mix(&mut buf.x, &buf.y, &buf.z, n),
+        126 => scatter_mix(&mut buf.x, &buf.y, &buf.z, &buf.u, n, idx),
+        127 => gather_scaled(&mut buf.x, &buf.y, n, idx),
+        128 => indexed_update(&mut buf.x, &buf.y, &buf.z, n, idx),
+        129 => reflected_gather(&mut buf.x, &buf.y, &buf.z, &buf.u, n, idx),
+        130 => gather_dot(&mut buf.x, &buf.y, &buf.z, n, idx),
+        131 => row_gather_dot(&mut buf.x, &buf.y, &buf.z, m, idx),
+        132 => repeated_coefficient(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        133 => multiply_call(&mut buf.x, &buf.y, &buf.z, n),
+        134 => vector_copy(&mut buf.x, &buf.y, n),
+        135 => gather_copy(&mut buf.x, &buf.y, n, idx),
+        136 => scatter_copy(&mut buf.x, &buf.y, n, idx),
+        137 => positive_copy(&mut buf.x, &buf.y, n),
+        138 => multiply_assign(&mut buf.x, &buf.y, n),
+        139 => add_product(&mut buf.x, &buf.y, &buf.z, n),
+        140 => add_scaled(&mut buf.x, &buf.y, n),
+        141 => add_pair(&mut buf.x, &buf.y, &buf.z, n),
+        142 => multiply_pair(&mut buf.x, &buf.y, &buf.z, n),
+        143 => triple_symmetric(
+            &mut buf.x, &buf.y, &buf.z, &buf.u, &buf.v, &buf.w, &buf.q, n,
+        ),
         _ => unreachable!(),
     }
 }
-pub fn bench(id: usize, dim: usize, rounds: usize, mask: usize) -> (u64, u64) {
+pub fn bench(name: &str, id: usize, dim: usize, rounds: usize, mask: usize) -> (u64, u64) {
     let n = if dim <= 128 && dim != 32 {
         dim * dim
     } else {
         dim
     };
-    let idx: Vec<_> = (0..n).map(|i| (i * 37 + 13) % n).collect();
+    let mut idx: Vec<_> = (0..n).map(|i| (i * 37 + 13) % n).collect();
     let mut base = Data {
         x: generate(n, 1234567),
         y: generate(n, 1235484),
@@ -1027,9 +1474,24 @@ pub fn bench(id: usize, dim: usize, rounds: usize, mask: usize) -> (u64, u64) {
         g: generate(n, 1240986),
         h: generate(n, 1241903),
     };
-    if id == 87 {
+    if name.starts_with("ordered_product_") {
         for y in &mut base.y {
             *y = 1.0 + *y * 0.01;
+        }
+    }
+    if name.starts_with("row_gather_dot_") {
+        for slot in &mut idx[..dim] {
+            *slot %= dim;
+        }
+    }
+    if name.starts_with("guarded_mix_") {
+        for u in &mut base.u {
+            *u = u.abs();
+        }
+    }
+    if name.starts_with("stop_after_mix_") {
+        for z in &mut base.z[..n - 1] {
+            *z -= 0.5;
         }
     }
     let mut buf = base.clone();
