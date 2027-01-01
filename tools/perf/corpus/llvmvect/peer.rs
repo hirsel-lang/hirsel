@@ -1961,10 +1961,295 @@ fn run_f64_f64_to_f64(
     )
 }
 
+fn bytes_equal1(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(1).zip(b.chunks_exact(1)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less1(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(1).zip(b.chunks_exact(1)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater1(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(1).zip(b.chunks_exact(1)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal2(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(2).zip(b.chunks_exact(2)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less2(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(2).zip(b.chunks_exact(2)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater2(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(2).zip(b.chunks_exact(2)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal3(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(3).zip(b.chunks_exact(3)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less3(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(3).zip(b.chunks_exact(3)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater3(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(3).zip(b.chunks_exact(3)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal4(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(4).zip(b.chunks_exact(4)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less4(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(4).zip(b.chunks_exact(4)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater4(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(4).zip(b.chunks_exact(4)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal5(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(5).zip(b.chunks_exact(5)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less5(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(5).zip(b.chunks_exact(5)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater5(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(5).zip(b.chunks_exact(5)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal6(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(6).zip(b.chunks_exact(6)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less6(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(6).zip(b.chunks_exact(6)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater6(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(6).zip(b.chunks_exact(6)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal7(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(7).zip(b.chunks_exact(7)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less7(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(7).zip(b.chunks_exact(7)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater7(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(7).zip(b.chunks_exact(7)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal8(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less8(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater8(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal15(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(15).zip(b.chunks_exact(15)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less15(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(15).zip(b.chunks_exact(15)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater15(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(15).zip(b.chunks_exact(15)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal16(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(16).zip(b.chunks_exact(16)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less16(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(16).zip(b.chunks_exact(16)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater16(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(16).zip(b.chunks_exact(16)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal31(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(31).zip(b.chunks_exact(31)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less31(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(31).zip(b.chunks_exact(31)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater31(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(31).zip(b.chunks_exact(31)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal32(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(32).zip(b.chunks_exact(32)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less32(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(32).zip(b.chunks_exact(32)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater32(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(32).zip(b.chunks_exact(32)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal63(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(63).zip(b.chunks_exact(63)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less63(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(63).zip(b.chunks_exact(63)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater63(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(63).zip(b.chunks_exact(63)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn bytes_equal64(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(64).zip(b.chunks_exact(64)).zip(flags) {
+        *flag = u8::from(x == y);
+    }
+}
+
+fn bytes_less64(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(64).zip(b.chunks_exact(64)).zip(flags) {
+        *flag = u8::from(x < y);
+    }
+}
+
+fn bytes_greater64(a: &[u8], b: &[u8], flags: &mut [u8]) {
+    for ((x, y), flag) in a.chunks_exact(64).zip(b.chunks_exact(64)).zip(flags) {
+        *flag = u8::from(x > y);
+    }
+}
+
+fn compare_blocks(
+    rounds: usize,
+    width: usize,
+    change: usize,
+    apply: fn(&[u8], &[u8], &mut [u8]),
+) -> (u128, u64) {
+    let count = 4096 / width;
+    let size = count * width;
+    let mut state = 23u64;
+    let mut a: Vec<_> = (0..size)
+        .map(|_| {
+            state = next(state);
+            ((state >> 32) & 127) as u8
+        })
+        .collect();
+    let b = a.clone();
+    if change < width {
+        for block in a.chunks_exact_mut(width) {
+            block[change] = 255;
+        }
+    }
+    let mut flags = vec![0; count];
+    let start = Instant::now();
+    for _ in 0..rounds {
+        apply(black_box(&a), black_box(&b), black_box(&mut flags));
+    }
+    let ns = start.elapsed().as_nanos();
+    let hash = flags.into_iter().fold(14695981039346656037u64, |h, v| {
+        (h ^ u64::from(v)).wrapping_mul(1099511628211)
+    });
+    (ns * 1000 / (rounds * size) as u128, hash)
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args[1] == "list" {
-        print!("angle_atan2_f64\t117\nblock2_cos_f32\t93\nblock2_sin_f32\t55\nblock4_abs_f32\t570\nblock4_acos_f32\t37\nblock4_acosh_f32\t17\nblock4_asin_f32\t41\nblock4_asinh_f32\t16\nblock4_atan2_f32\t10\nblock4_atan_f32\t45\nblock4_atanh_f32\t17\nblock4_ceil_f32\t650\nblock4_cos_f32\t54\nblock4_cosh_f32\t31\nblock4_exp_f32\t84\nblock4_exp_m1_f32\t31\nblock4_floor_f32\t652\nblock4_ln_1p_f32\t26\nblock4_ln_f32\t33\nblock4_logb_f32\t117\nblock4_sin_f32\t63\nblock4_sinh_f32\t36\nblock4_sqrt_f32\t291\nblock4_tan_f32\t16\nblock4_tanh_f32\t15\ncopy_two_i64\t1165\nfixed_abs_f32\t4189\nfixed_abs_f64\t4257\nfixed_acos_f32\t305\nfixed_acos_f64\t368\nfixed_acosh_f32\t85\nfixed_acosh_f64\t149\nfixed_asin_f32\t479\nfixed_asin_f64\t292\nfixed_asinh_f32\t139\nfixed_asinh_f64\t147\nfixed_atan2_f32\t122\nfixed_atan2_f64\t134\nfixed_atan_f32\t364\nfixed_atan_f64\t355\nfixed_atanh_f32\t163\nfixed_atanh_f64\t181\nfixed_cbrt_f32\t209\nfixed_cbrt_f64\t152\nfixed_ceil_f32\t5244\nfixed_ceil_f64\t9251\nfixed_copysign_f32\t3545\nfixed_copysign_f64\t3759\nfixed_cos_f32\t759\nfixed_cos_f64\t394\nfixed_cosh_f32\t83\nfixed_cosh_f64\t266\nfixed_exp10_f32\t132\nfixed_exp10_f64\t137\nfixed_exp2_f32\t825\nfixed_exp2_f64\t950\nfixed_exp_f32\t676\nfixed_exp_f64\t585\nfixed_exp_m1_f32\t251\nfixed_exp_m1_f64\t251\nfixed_fdim_f32\t1935\nfixed_fdim_f64\t1661\nfixed_floor_f32\t5051\nfixed_floor_f64\t9302\nfixed_fma_f32\t3405\nfixed_fma_f64\t5634\nfixed_fmod_f32\t485\nfixed_fmod_f64\t631\nfixed_hypot_f32\t115\nfixed_hypot_f64\t136\nfixed_ilogb_f32\t564\nfixed_ilogb_f64\t409\nfixed_ldexp_f32\t425\nfixed_ldexp_f64\t415\nfixed_ln_1p_f32\t270\nfixed_ln_1p_f64\t297\nfixed_ln_f32\t254\nfixed_ln_f64\t366\nfixed_log10_f32\t316\nfixed_log10_f64\t301\nfixed_log2_f32\t355\nfixed_log2_f64\t203\nfixed_max_f32\t2933\nfixed_max_f64\t2938\nfixed_min_f32\t2938\nfixed_min_f64\t3141\nfixed_modf_f32\t1273\nfixed_modf_f64\t1199\nfixed_nextafter_f32\t3319\nfixed_nextafter_f64\t4011\nfixed_powf_f32\t126\nfixed_powf_f64\t135\nfixed_round_even_f32\t5391\nfixed_round_even_f64\t9434\nfixed_round_f32\t5750\nfixed_round_f64\t5698\nfixed_sin_cos_f32\t490\nfixed_sin_cos_f64\t247\nfixed_sin_f32\t961\nfixed_sin_f64\t341\nfixed_sinh_f32\t293\nfixed_sinh_f64\t217\nfixed_sqrt_f32\t2355\nfixed_sqrt_f64\t1482\nfixed_tan_f32\t132\nfixed_tan_f64\t150\nfixed_tanh_f32\t110\nfixed_tanh_f64\t147\nfixed_trunc_f32\t5074\nfixed_trunc_f64\t9001\nindex_acos_f32\t685\nindex_acos_f64\t336\nindex_acosh_f32\t128\nindex_acosh_f64\t145\nindex_asin_f32\t983\nindex_asin_f64\t357\nindex_asinh_f32\t139\nindex_asinh_f64\t121\nindex_atan2_f32\t89\nindex_atan2_f64\t130\nindex_atan_f32\t216\nindex_atan_f64\t250\nindex_atanh_f32\t766\nindex_atanh_f64\t632\nindex_cbrt_f32\t215\nindex_cbrt_f64\t164\nindex_cos_f32\t248\nindex_cos_f64\t248\nindex_cosh_f32\t385\nindex_cosh_f64\t438\nindex_exp10_f32\t163\nindex_exp10_f64\t171\nindex_exp2_f32\t713\nindex_exp2_f64\t721\nindex_exp_f32\t522\nindex_exp_f64\t292\nindex_exp_m1_f32\t227\nindex_exp_m1_f64\t337\nindex_ln_1p_f32\t254\nindex_ln_1p_f64\t285\nindex_ln_f32\t367\nindex_ln_f64\t545\nindex_log10_f32\t293\nindex_log10_f64\t313\nindex_log2_f32\t291\nindex_log2_f64\t432\nindex_round_f32\t3415\nindex_round_f64\t3517\nindex_sin_f32\t243\nindex_sin_f64\t246\nindex_sinh_f32\t339\nindex_sinh_f64\t377\nindex_sqrt_f32\t2317\nindex_sqrt_f64\t1460\nindex_tan_f32\t97\nindex_tan_f64\t107\nindex_tanh_f32\t981\nindex_tanh_f64\t1284\nmap_abs_f32\t504\nmap_acos_f32\t36\nmap_acos_f64\t43\nmap_acosh_f32\t17\nmap_acosh_f64\t19\nmap_asin_f32\t58\nmap_asin_f64\t45\nmap_asinh_f32\t17\nmap_asinh_f64\t18\nmap_atan2_f32\t15\nmap_atan2_f64\t14\nmap_atan_f32\t44\nmap_atan_f64\t44\nmap_atanh_f32\t19\nmap_atanh_f64\t23\nmap_cbrt_f32\t27\nmap_cbrt_f64\t19\nmap_ceil_f32\t687\nmap_cos_f32\t94\nmap_cos_f64\t49\nmap_cosh_f32\t36\nmap_cosh_f64\t35\nmap_exp10_f32\t16\nmap_exp10_f64\t17\nmap_exp2_f32\t102\nmap_exp2_f64\t88\nmap_exp_f32\t81\nmap_exp_f64\t71\nmap_exp_m1_f32\t31\nmap_exp_m1_f64\t32\nmap_floor_f32\t695\nmap_hypot_f32\t14\nmap_hypot_f64\t17\nmap_ln_1p_f32\t34\nmap_ln_1p_f64\t36\nmap_ln_f32\t33\nmap_ln_f64\t45\nmap_log10_f32\t38\nmap_log10_f64\t37\nmap_log2_f32\t44\nmap_log2_f64\t62\nmap_logb_f32\t111\nmap_nextafter_f32\t472\nmap_nextafter_f64\t461\nmap_powf_f32\t15\nmap_powf_f64\t17\nmap_remainder_f32\t207\nmap_remainder_f64\t205\nmap_sin_f32\t118\nmap_sin_f64\t31\nmap_sinh_f32\t29\nmap_sinh_f64\t26\nmap_sqrt_f32\t290\nmap_tan_f32\t16\nmap_tan_f64\t18\nmap_tanh_f32\t15\nmap_tanh_f64\t17\npair_acos_f32\t14\npair_acos_f64\t16\npair_asin_f32\t25\npair_asin_f64\t19\npair_atan_f32\t17\npair_atan_f64\t19\npair_cbrt_f32\t11\npair_cbrt_f64\t8\npair_cos_f32\t34\npair_cos_f64\t20\npair_exp_f32\t33\npair_exp_f64\t15\npair_sin_f32\t41\npair_sin_f64\t17\npair_sinh_f32\t15\npair_sinh_f64\t11\npower_powf_f32\t113\npower_powf_f64\t135\n");
+        print!("angle_atan2_f64\t117\nblock2_cos_f32\t93\nblock2_sin_f32\t55\nblock4_abs_f32\t570\nblock4_acos_f32\t37\nblock4_acosh_f32\t17\nblock4_asin_f32\t41\nblock4_asinh_f32\t16\nblock4_atan2_f32\t10\nblock4_atan_f32\t45\nblock4_atanh_f32\t17\nblock4_ceil_f32\t650\nblock4_cos_f32\t54\nblock4_cosh_f32\t31\nblock4_exp_f32\t84\nblock4_exp_m1_f32\t31\nblock4_floor_f32\t652\nblock4_ln_1p_f32\t26\nblock4_ln_f32\t33\nblock4_logb_f32\t117\nblock4_sin_f32\t63\nblock4_sinh_f32\t36\nblock4_sqrt_f32\t291\nblock4_tan_f32\t16\nblock4_tanh_f32\t15\ncopy_two_i64\t1165\nfixed_abs_f32\t4189\nfixed_abs_f64\t4257\nfixed_acos_f32\t305\nfixed_acos_f64\t368\nfixed_acosh_f32\t85\nfixed_acosh_f64\t149\nfixed_asin_f32\t479\nfixed_asin_f64\t292\nfixed_asinh_f32\t139\nfixed_asinh_f64\t147\nfixed_atan2_f32\t122\nfixed_atan2_f64\t134\nfixed_atan_f32\t364\nfixed_atan_f64\t355\nfixed_atanh_f32\t163\nfixed_atanh_f64\t181\nfixed_cbrt_f32\t209\nfixed_cbrt_f64\t152\nfixed_ceil_f32\t5244\nfixed_ceil_f64\t9251\nfixed_copysign_f32\t3545\nfixed_copysign_f64\t3759\nfixed_cos_f32\t759\nfixed_cos_f64\t394\nfixed_cosh_f32\t83\nfixed_cosh_f64\t266\nfixed_exp10_f32\t132\nfixed_exp10_f64\t137\nfixed_exp2_f32\t825\nfixed_exp2_f64\t950\nfixed_exp_f32\t676\nfixed_exp_f64\t585\nfixed_exp_m1_f32\t251\nfixed_exp_m1_f64\t251\nfixed_fdim_f32\t1935\nfixed_fdim_f64\t1661\nfixed_floor_f32\t5051\nfixed_floor_f64\t9302\nfixed_fma_f32\t3405\nfixed_fma_f64\t5634\nfixed_fmod_f32\t485\nfixed_fmod_f64\t631\nfixed_hypot_f32\t115\nfixed_hypot_f64\t136\nfixed_ilogb_f32\t564\nfixed_ilogb_f64\t409\nfixed_ldexp_f32\t425\nfixed_ldexp_f64\t415\nfixed_ln_1p_f32\t270\nfixed_ln_1p_f64\t297\nfixed_ln_f32\t254\nfixed_ln_f64\t366\nfixed_log10_f32\t316\nfixed_log10_f64\t301\nfixed_log2_f32\t355\nfixed_log2_f64\t203\nfixed_max_f32\t2933\nfixed_max_f64\t2938\nfixed_min_f32\t2938\nfixed_min_f64\t3141\nfixed_modf_f32\t1273\nfixed_modf_f64\t1199\nfixed_nextafter_f32\t3319\nfixed_nextafter_f64\t4011\nfixed_powf_f32\t126\nfixed_powf_f64\t135\nfixed_round_even_f32\t5391\nfixed_round_even_f64\t9434\nfixed_round_f32\t5750\nfixed_round_f64\t5698\nfixed_sin_cos_f32\t490\nfixed_sin_cos_f64\t247\nfixed_sin_f32\t961\nfixed_sin_f64\t341\nfixed_sinh_f32\t293\nfixed_sinh_f64\t217\nfixed_sqrt_f32\t2355\nfixed_sqrt_f64\t1482\nfixed_tan_f32\t132\nfixed_tan_f64\t150\nfixed_tanh_f32\t110\nfixed_tanh_f64\t147\nfixed_trunc_f32\t5074\nfixed_trunc_f64\t9001\nindex_acos_f32\t685\nindex_acos_f64\t336\nindex_acosh_f32\t128\nindex_acosh_f64\t145\nindex_asin_f32\t983\nindex_asin_f64\t357\nindex_asinh_f32\t139\nindex_asinh_f64\t121\nindex_atan2_f32\t89\nindex_atan2_f64\t130\nindex_atan_f32\t216\nindex_atan_f64\t250\nindex_atanh_f32\t766\nindex_atanh_f64\t632\nindex_cbrt_f32\t215\nindex_cbrt_f64\t164\nindex_cos_f32\t248\nindex_cos_f64\t248\nindex_cosh_f32\t385\nindex_cosh_f64\t438\nindex_exp10_f32\t163\nindex_exp10_f64\t171\nindex_exp2_f32\t713\nindex_exp2_f64\t721\nindex_exp_f32\t522\nindex_exp_f64\t292\nindex_exp_m1_f32\t227\nindex_exp_m1_f64\t337\nindex_ln_1p_f32\t254\nindex_ln_1p_f64\t285\nindex_ln_f32\t367\nindex_ln_f64\t545\nindex_log10_f32\t293\nindex_log10_f64\t313\nindex_log2_f32\t291\nindex_log2_f64\t432\nindex_round_f32\t3415\nindex_round_f64\t3517\nindex_sin_f32\t243\nindex_sin_f64\t246\nindex_sinh_f32\t339\nindex_sinh_f64\t377\nindex_sqrt_f32\t2317\nindex_sqrt_f64\t1460\nindex_tan_f32\t97\nindex_tan_f64\t107\nindex_tanh_f32\t981\nindex_tanh_f64\t1284\nmap_abs_f32\t504\nmap_acos_f32\t36\nmap_acos_f64\t43\nmap_acosh_f32\t17\nmap_acosh_f64\t19\nmap_asin_f32\t58\nmap_asin_f64\t45\nmap_asinh_f32\t17\nmap_asinh_f64\t18\nmap_atan2_f32\t15\nmap_atan2_f64\t14\nmap_atan_f32\t44\nmap_atan_f64\t44\nmap_atanh_f32\t19\nmap_atanh_f64\t23\nmap_cbrt_f32\t27\nmap_cbrt_f64\t19\nmap_ceil_f32\t687\nmap_cos_f32\t94\nmap_cos_f64\t49\nmap_cosh_f32\t36\nmap_cosh_f64\t35\nmap_exp10_f32\t16\nmap_exp10_f64\t17\nmap_exp2_f32\t102\nmap_exp2_f64\t88\nmap_exp_f32\t81\nmap_exp_f64\t71\nmap_exp_m1_f32\t31\nmap_exp_m1_f64\t32\nmap_floor_f32\t695\nmap_hypot_f32\t14\nmap_hypot_f64\t17\nmap_ln_1p_f32\t34\nmap_ln_1p_f64\t36\nmap_ln_f32\t33\nmap_ln_f64\t45\nmap_log10_f32\t38\nmap_log10_f64\t37\nmap_log2_f32\t44\nmap_log2_f64\t62\nmap_logb_f32\t111\nmap_nextafter_f32\t472\nmap_nextafter_f64\t461\nmap_powf_f32\t15\nmap_powf_f64\t17\nmap_remainder_f32\t207\nmap_remainder_f64\t205\nmap_sin_f32\t118\nmap_sin_f64\t31\nmap_sinh_f32\t29\nmap_sinh_f64\t26\nmap_sqrt_f32\t290\nmap_tan_f32\t16\nmap_tan_f64\t18\nmap_tanh_f32\t15\nmap_tanh_f64\t17\npair_acos_f32\t14\npair_acos_f64\t16\npair_asin_f32\t25\npair_asin_f64\t19\npair_atan_f32\t17\npair_atan_f64\t19\npair_cbrt_f32\t11\npair_cbrt_f64\t8\npair_cos_f32\t34\npair_cos_f64\t20\npair_exp_f32\t33\npair_exp_f64\t15\npair_sin_f32\t41\npair_sin_f64\t17\npair_sinh_f32\t15\npair_sinh_f64\t11\npower_powf_f32\t113\npower_powf_f64\t135\nbytes_equal15_first\t2817\nbytes_equal15_last\t2813\nbytes_equal15_mid\t1699\nbytes_equal15_none\t2993\nbytes_equal16_first\t4942\nbytes_equal16_last\t4677\nbytes_equal16_mid\t4952\nbytes_equal16_none\t4668\nbytes_equal1_first\t288\nbytes_equal1_none\t266\nbytes_equal2_first\t611\nbytes_equal2_mid\t616\nbytes_equal2_none\t631\nbytes_equal31_first\t5764\nbytes_equal31_last\t4849\nbytes_equal31_mid\t4559\nbytes_equal31_none\t5431\nbytes_equal32_first\t6358\nbytes_equal32_last\t6916\nbytes_equal32_mid\t6325\nbytes_equal32_none\t6358\nbytes_equal3_first\t568\nbytes_equal3_last\t545\nbytes_equal3_mid\t563\nbytes_equal3_none\t604\nbytes_equal4_first\t1318\nbytes_equal4_last\t738\nbytes_equal4_mid\t649\nbytes_equal4_none\t682\nbytes_equal5_first\t534\nbytes_equal5_last\t536\nbytes_equal5_mid\t574\nbytes_equal5_none\t538\nbytes_equal63_first\t6898\nbytes_equal63_last\t4473\nbytes_equal63_mid\t7078\nbytes_equal63_none\t5842\nbytes_equal64_first\t6744\nbytes_equal64_last\t4731\nbytes_equal64_mid\t5086\nbytes_equal64_none\t5827\nbytes_equal6_first\t563\nbytes_equal6_last\t702\nbytes_equal6_mid\t632\nbytes_equal6_none\t717\nbytes_equal7_first\t729\nbytes_equal7_last\t819\nbytes_equal7_mid\t815\nbytes_equal7_none\t913\nbytes_equal8_first\t1237\nbytes_equal8_last\t1097\nbytes_equal8_mid\t1379\nbytes_equal8_none\t1297\nbytes_greater15_first\t1510\nbytes_greater15_last\t1648\nbytes_greater15_mid\t1653\nbytes_greater15_none\t2982\nbytes_greater16_first\t2645\nbytes_greater16_last\t2974\nbytes_greater16_mid\t2974\nbytes_greater16_none\t3003\nbytes_greater1_first\t353\nbytes_greater1_none\t333\nbytes_greater2_first\t385\nbytes_greater2_mid\t322\nbytes_greater2_none\t411\nbytes_greater31_first\t5267\nbytes_greater31_last\t5723\nbytes_greater31_mid\t5764\nbytes_greater31_none\t5644\nbytes_greater32_first\t5841\nbytes_greater32_last\t6510\nbytes_greater32_mid\t5827\nbytes_greater32_none\t5955\nbytes_greater3_first\t569\nbytes_greater3_last\t583\nbytes_greater3_mid\t475\nbytes_greater3_none\t620\nbytes_greater4_first\t776\nbytes_greater4_last\t775\nbytes_greater4_mid\t775\nbytes_greater4_none\t830\nbytes_greater5_first\t959\nbytes_greater5_last\t958\nbytes_greater5_mid\t156\nbytes_greater5_none\t1030\nbytes_greater63_first\t10175\nbytes_greater63_last\t9539\nbytes_greater63_mid\t11971\nbytes_greater63_none\t10008\nbytes_greater64_first\t12716\nbytes_greater64_last\t10661\nbytes_greater64_mid\t11909\nbytes_greater64_none\t11968\nbytes_greater6_first\t1143\nbytes_greater6_last\t1146\nbytes_greater6_mid\t1141\nbytes_greater6_none\t1164\nbytes_greater7_first\t1329\nbytes_greater7_last\t914\nbytes_greater7_mid\t777\nbytes_greater7_none\t826\nbytes_greater8_first\t589\nbytes_greater8_last\t1434\nbytes_greater8_mid\t1074\nbytes_greater8_none\t1631\nbytes_less15_first\t2479\nbytes_less15_last\t2487\nbytes_less15_mid\t2502\nbytes_less15_none\t2873\nbytes_less16_first\t1739\nbytes_less16_last\t1848\nbytes_less16_mid\t2062\nbytes_less16_none\t3154\nbytes_less1_first\t321\nbytes_less1_none\t355\nbytes_less2_first\t384\nbytes_less2_mid\t385\nbytes_less2_none\t417\nbytes_less31_first\t5750\nbytes_less31_last\t5764\nbytes_less31_mid\t5764\nbytes_less31_none\t6171\nbytes_less32_first\t6510\nbytes_less32_last\t5183\nbytes_less32_mid\t5217\nbytes_less32_none\t6510\nbytes_less3_first\t580\nbytes_less3_last\t568\nbytes_less3_mid\t545\nbytes_less3_none\t604\nbytes_less4_first\t753\nbytes_less4_last\t775\nbytes_less4_mid\t500\nbytes_less4_none\t517\nbytes_less5_first\t844\nbytes_less5_last\t806\nbytes_less5_mid\t759\nbytes_less5_none\t669\nbytes_less63_first\t7703\nbytes_less63_last\t7204\nbytes_less63_mid\t8363\nbytes_less63_none\t11684\nbytes_less64_first\t12585\nbytes_less64_last\t10948\nbytes_less64_mid\t11681\nbytes_less64_none\t12716\nbytes_less6_first\t1082\nbytes_less6_last\t1138\nbytes_less6_mid\t1092\nbytes_less6_none\t1212\nbytes_less7_first\t1257\nbytes_less7_last\t120\nbytes_less7_mid\t790\nbytes_less7_none\t869\nbytes_less8_first\t963\nbytes_less8_last\t982\nbytes_less8_mid\t1317\nbytes_less8_none\t1628\n");
         return;
     }
     let rounds: usize = args[1].parse().unwrap();
@@ -2204,6 +2489,165 @@ fn main() {
         "pair_sinh_f64" => run_f64_f64_to_f64(rounds, 10000, 0, pair_sinh_f64),
         "power_powf_f32" => run_f32_to_f32(rounds, 1000, 0, power_powf_f32),
         "power_powf_f64" => run_f64_to_f64(rounds, 1000, 0, power_powf_f64),
+        "bytes_equal15_first" => compare_blocks(rounds, 15, 0, bytes_equal15),
+        "bytes_equal15_last" => compare_blocks(rounds, 15, 14, bytes_equal15),
+        "bytes_equal15_mid" => compare_blocks(rounds, 15, 7, bytes_equal15),
+        "bytes_equal15_none" => compare_blocks(rounds, 15, 15, bytes_equal15),
+        "bytes_equal16_first" => compare_blocks(rounds, 16, 0, bytes_equal16),
+        "bytes_equal16_last" => compare_blocks(rounds, 16, 15, bytes_equal16),
+        "bytes_equal16_mid" => compare_blocks(rounds, 16, 8, bytes_equal16),
+        "bytes_equal16_none" => compare_blocks(rounds, 16, 16, bytes_equal16),
+        "bytes_equal1_first" => compare_blocks(rounds, 1, 0, bytes_equal1),
+        "bytes_equal1_none" => compare_blocks(rounds, 1, 1, bytes_equal1),
+        "bytes_equal2_first" => compare_blocks(rounds, 2, 0, bytes_equal2),
+        "bytes_equal2_mid" => compare_blocks(rounds, 2, 1, bytes_equal2),
+        "bytes_equal2_none" => compare_blocks(rounds, 2, 2, bytes_equal2),
+        "bytes_equal31_first" => compare_blocks(rounds, 31, 0, bytes_equal31),
+        "bytes_equal31_last" => compare_blocks(rounds, 31, 30, bytes_equal31),
+        "bytes_equal31_mid" => compare_blocks(rounds, 31, 15, bytes_equal31),
+        "bytes_equal31_none" => compare_blocks(rounds, 31, 31, bytes_equal31),
+        "bytes_equal32_first" => compare_blocks(rounds, 32, 0, bytes_equal32),
+        "bytes_equal32_last" => compare_blocks(rounds, 32, 31, bytes_equal32),
+        "bytes_equal32_mid" => compare_blocks(rounds, 32, 16, bytes_equal32),
+        "bytes_equal32_none" => compare_blocks(rounds, 32, 32, bytes_equal32),
+        "bytes_equal3_first" => compare_blocks(rounds, 3, 0, bytes_equal3),
+        "bytes_equal3_last" => compare_blocks(rounds, 3, 2, bytes_equal3),
+        "bytes_equal3_mid" => compare_blocks(rounds, 3, 1, bytes_equal3),
+        "bytes_equal3_none" => compare_blocks(rounds, 3, 3, bytes_equal3),
+        "bytes_equal4_first" => compare_blocks(rounds, 4, 0, bytes_equal4),
+        "bytes_equal4_last" => compare_blocks(rounds, 4, 3, bytes_equal4),
+        "bytes_equal4_mid" => compare_blocks(rounds, 4, 2, bytes_equal4),
+        "bytes_equal4_none" => compare_blocks(rounds, 4, 4, bytes_equal4),
+        "bytes_equal5_first" => compare_blocks(rounds, 5, 0, bytes_equal5),
+        "bytes_equal5_last" => compare_blocks(rounds, 5, 4, bytes_equal5),
+        "bytes_equal5_mid" => compare_blocks(rounds, 5, 2, bytes_equal5),
+        "bytes_equal5_none" => compare_blocks(rounds, 5, 5, bytes_equal5),
+        "bytes_equal63_first" => compare_blocks(rounds, 63, 0, bytes_equal63),
+        "bytes_equal63_last" => compare_blocks(rounds, 63, 62, bytes_equal63),
+        "bytes_equal63_mid" => compare_blocks(rounds, 63, 31, bytes_equal63),
+        "bytes_equal63_none" => compare_blocks(rounds, 63, 63, bytes_equal63),
+        "bytes_equal64_first" => compare_blocks(rounds, 64, 0, bytes_equal64),
+        "bytes_equal64_last" => compare_blocks(rounds, 64, 63, bytes_equal64),
+        "bytes_equal64_mid" => compare_blocks(rounds, 64, 32, bytes_equal64),
+        "bytes_equal64_none" => compare_blocks(rounds, 64, 64, bytes_equal64),
+        "bytes_equal6_first" => compare_blocks(rounds, 6, 0, bytes_equal6),
+        "bytes_equal6_last" => compare_blocks(rounds, 6, 5, bytes_equal6),
+        "bytes_equal6_mid" => compare_blocks(rounds, 6, 3, bytes_equal6),
+        "bytes_equal6_none" => compare_blocks(rounds, 6, 6, bytes_equal6),
+        "bytes_equal7_first" => compare_blocks(rounds, 7, 0, bytes_equal7),
+        "bytes_equal7_last" => compare_blocks(rounds, 7, 6, bytes_equal7),
+        "bytes_equal7_mid" => compare_blocks(rounds, 7, 3, bytes_equal7),
+        "bytes_equal7_none" => compare_blocks(rounds, 7, 7, bytes_equal7),
+        "bytes_equal8_first" => compare_blocks(rounds, 8, 0, bytes_equal8),
+        "bytes_equal8_last" => compare_blocks(rounds, 8, 7, bytes_equal8),
+        "bytes_equal8_mid" => compare_blocks(rounds, 8, 4, bytes_equal8),
+        "bytes_equal8_none" => compare_blocks(rounds, 8, 8, bytes_equal8),
+        "bytes_greater15_first" => compare_blocks(rounds, 15, 0, bytes_greater15),
+        "bytes_greater15_last" => compare_blocks(rounds, 15, 14, bytes_greater15),
+        "bytes_greater15_mid" => compare_blocks(rounds, 15, 7, bytes_greater15),
+        "bytes_greater15_none" => compare_blocks(rounds, 15, 15, bytes_greater15),
+        "bytes_greater16_first" => compare_blocks(rounds, 16, 0, bytes_greater16),
+        "bytes_greater16_last" => compare_blocks(rounds, 16, 15, bytes_greater16),
+        "bytes_greater16_mid" => compare_blocks(rounds, 16, 8, bytes_greater16),
+        "bytes_greater16_none" => compare_blocks(rounds, 16, 16, bytes_greater16),
+        "bytes_greater1_first" => compare_blocks(rounds, 1, 0, bytes_greater1),
+        "bytes_greater1_none" => compare_blocks(rounds, 1, 1, bytes_greater1),
+        "bytes_greater2_first" => compare_blocks(rounds, 2, 0, bytes_greater2),
+        "bytes_greater2_mid" => compare_blocks(rounds, 2, 1, bytes_greater2),
+        "bytes_greater2_none" => compare_blocks(rounds, 2, 2, bytes_greater2),
+        "bytes_greater31_first" => compare_blocks(rounds, 31, 0, bytes_greater31),
+        "bytes_greater31_last" => compare_blocks(rounds, 31, 30, bytes_greater31),
+        "bytes_greater31_mid" => compare_blocks(rounds, 31, 15, bytes_greater31),
+        "bytes_greater31_none" => compare_blocks(rounds, 31, 31, bytes_greater31),
+        "bytes_greater32_first" => compare_blocks(rounds, 32, 0, bytes_greater32),
+        "bytes_greater32_last" => compare_blocks(rounds, 32, 31, bytes_greater32),
+        "bytes_greater32_mid" => compare_blocks(rounds, 32, 16, bytes_greater32),
+        "bytes_greater32_none" => compare_blocks(rounds, 32, 32, bytes_greater32),
+        "bytes_greater3_first" => compare_blocks(rounds, 3, 0, bytes_greater3),
+        "bytes_greater3_last" => compare_blocks(rounds, 3, 2, bytes_greater3),
+        "bytes_greater3_mid" => compare_blocks(rounds, 3, 1, bytes_greater3),
+        "bytes_greater3_none" => compare_blocks(rounds, 3, 3, bytes_greater3),
+        "bytes_greater4_first" => compare_blocks(rounds, 4, 0, bytes_greater4),
+        "bytes_greater4_last" => compare_blocks(rounds, 4, 3, bytes_greater4),
+        "bytes_greater4_mid" => compare_blocks(rounds, 4, 2, bytes_greater4),
+        "bytes_greater4_none" => compare_blocks(rounds, 4, 4, bytes_greater4),
+        "bytes_greater5_first" => compare_blocks(rounds, 5, 0, bytes_greater5),
+        "bytes_greater5_last" => compare_blocks(rounds, 5, 4, bytes_greater5),
+        "bytes_greater5_mid" => compare_blocks(rounds, 5, 2, bytes_greater5),
+        "bytes_greater5_none" => compare_blocks(rounds, 5, 5, bytes_greater5),
+        "bytes_greater63_first" => compare_blocks(rounds, 63, 0, bytes_greater63),
+        "bytes_greater63_last" => compare_blocks(rounds, 63, 62, bytes_greater63),
+        "bytes_greater63_mid" => compare_blocks(rounds, 63, 31, bytes_greater63),
+        "bytes_greater63_none" => compare_blocks(rounds, 63, 63, bytes_greater63),
+        "bytes_greater64_first" => compare_blocks(rounds, 64, 0, bytes_greater64),
+        "bytes_greater64_last" => compare_blocks(rounds, 64, 63, bytes_greater64),
+        "bytes_greater64_mid" => compare_blocks(rounds, 64, 32, bytes_greater64),
+        "bytes_greater64_none" => compare_blocks(rounds, 64, 64, bytes_greater64),
+        "bytes_greater6_first" => compare_blocks(rounds, 6, 0, bytes_greater6),
+        "bytes_greater6_last" => compare_blocks(rounds, 6, 5, bytes_greater6),
+        "bytes_greater6_mid" => compare_blocks(rounds, 6, 3, bytes_greater6),
+        "bytes_greater6_none" => compare_blocks(rounds, 6, 6, bytes_greater6),
+        "bytes_greater7_first" => compare_blocks(rounds, 7, 0, bytes_greater7),
+        "bytes_greater7_last" => compare_blocks(rounds, 7, 6, bytes_greater7),
+        "bytes_greater7_mid" => compare_blocks(rounds, 7, 3, bytes_greater7),
+        "bytes_greater7_none" => compare_blocks(rounds, 7, 7, bytes_greater7),
+        "bytes_greater8_first" => compare_blocks(rounds, 8, 0, bytes_greater8),
+        "bytes_greater8_last" => compare_blocks(rounds, 8, 7, bytes_greater8),
+        "bytes_greater8_mid" => compare_blocks(rounds, 8, 4, bytes_greater8),
+        "bytes_greater8_none" => compare_blocks(rounds, 8, 8, bytes_greater8),
+        "bytes_less15_first" => compare_blocks(rounds, 15, 0, bytes_less15),
+        "bytes_less15_last" => compare_blocks(rounds, 15, 14, bytes_less15),
+        "bytes_less15_mid" => compare_blocks(rounds, 15, 7, bytes_less15),
+        "bytes_less15_none" => compare_blocks(rounds, 15, 15, bytes_less15),
+        "bytes_less16_first" => compare_blocks(rounds, 16, 0, bytes_less16),
+        "bytes_less16_last" => compare_blocks(rounds, 16, 15, bytes_less16),
+        "bytes_less16_mid" => compare_blocks(rounds, 16, 8, bytes_less16),
+        "bytes_less16_none" => compare_blocks(rounds, 16, 16, bytes_less16),
+        "bytes_less1_first" => compare_blocks(rounds, 1, 0, bytes_less1),
+        "bytes_less1_none" => compare_blocks(rounds, 1, 1, bytes_less1),
+        "bytes_less2_first" => compare_blocks(rounds, 2, 0, bytes_less2),
+        "bytes_less2_mid" => compare_blocks(rounds, 2, 1, bytes_less2),
+        "bytes_less2_none" => compare_blocks(rounds, 2, 2, bytes_less2),
+        "bytes_less31_first" => compare_blocks(rounds, 31, 0, bytes_less31),
+        "bytes_less31_last" => compare_blocks(rounds, 31, 30, bytes_less31),
+        "bytes_less31_mid" => compare_blocks(rounds, 31, 15, bytes_less31),
+        "bytes_less31_none" => compare_blocks(rounds, 31, 31, bytes_less31),
+        "bytes_less32_first" => compare_blocks(rounds, 32, 0, bytes_less32),
+        "bytes_less32_last" => compare_blocks(rounds, 32, 31, bytes_less32),
+        "bytes_less32_mid" => compare_blocks(rounds, 32, 16, bytes_less32),
+        "bytes_less32_none" => compare_blocks(rounds, 32, 32, bytes_less32),
+        "bytes_less3_first" => compare_blocks(rounds, 3, 0, bytes_less3),
+        "bytes_less3_last" => compare_blocks(rounds, 3, 2, bytes_less3),
+        "bytes_less3_mid" => compare_blocks(rounds, 3, 1, bytes_less3),
+        "bytes_less3_none" => compare_blocks(rounds, 3, 3, bytes_less3),
+        "bytes_less4_first" => compare_blocks(rounds, 4, 0, bytes_less4),
+        "bytes_less4_last" => compare_blocks(rounds, 4, 3, bytes_less4),
+        "bytes_less4_mid" => compare_blocks(rounds, 4, 2, bytes_less4),
+        "bytes_less4_none" => compare_blocks(rounds, 4, 4, bytes_less4),
+        "bytes_less5_first" => compare_blocks(rounds, 5, 0, bytes_less5),
+        "bytes_less5_last" => compare_blocks(rounds, 5, 4, bytes_less5),
+        "bytes_less5_mid" => compare_blocks(rounds, 5, 2, bytes_less5),
+        "bytes_less5_none" => compare_blocks(rounds, 5, 5, bytes_less5),
+        "bytes_less63_first" => compare_blocks(rounds, 63, 0, bytes_less63),
+        "bytes_less63_last" => compare_blocks(rounds, 63, 62, bytes_less63),
+        "bytes_less63_mid" => compare_blocks(rounds, 63, 31, bytes_less63),
+        "bytes_less63_none" => compare_blocks(rounds, 63, 63, bytes_less63),
+        "bytes_less64_first" => compare_blocks(rounds, 64, 0, bytes_less64),
+        "bytes_less64_last" => compare_blocks(rounds, 64, 63, bytes_less64),
+        "bytes_less64_mid" => compare_blocks(rounds, 64, 32, bytes_less64),
+        "bytes_less64_none" => compare_blocks(rounds, 64, 64, bytes_less64),
+        "bytes_less6_first" => compare_blocks(rounds, 6, 0, bytes_less6),
+        "bytes_less6_last" => compare_blocks(rounds, 6, 5, bytes_less6),
+        "bytes_less6_mid" => compare_blocks(rounds, 6, 3, bytes_less6),
+        "bytes_less6_none" => compare_blocks(rounds, 6, 6, bytes_less6),
+        "bytes_less7_first" => compare_blocks(rounds, 7, 0, bytes_less7),
+        "bytes_less7_last" => compare_blocks(rounds, 7, 6, bytes_less7),
+        "bytes_less7_mid" => compare_blocks(rounds, 7, 3, bytes_less7),
+        "bytes_less7_none" => compare_blocks(rounds, 7, 7, bytes_less7),
+        "bytes_less8_first" => compare_blocks(rounds, 8, 0, bytes_less8),
+        "bytes_less8_last" => compare_blocks(rounds, 8, 7, bytes_less8),
+        "bytes_less8_mid" => compare_blocks(rounds, 8, 4, bytes_less8),
+        "bytes_less8_none" => compare_blocks(rounds, 8, 8, bytes_less8),
         _ => std::process::exit(2),
     };
     println!("{name}\t{ps}\t{digest:016x}");
