@@ -692,3 +692,132 @@ fn learn_initialized(
     }
     forget_to(mut k, mut turn, list.len(reads))
 }
+
+fn init_local(c: check.Checked, e: source.syntax.ExprId, id: u32) -> bool {
+    let i: u64 = int.widen(e.index)
+    c.kind[i] == check.LOCAL && c.target[i] == id
+}
+
+fn empty_init(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    let mut x = e
+    if let Block(stmts: r, tail: Some(t), ..) = source.syntax.expr(m, e) && r.len == 0 {
+        x = t
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, x) else { return false }
+    if c.kind[int.widen(x.index)] != check.LIST_NEW {
+        return false
+    }
+    for i in check.low(args) .. check.high(args) {
+        let j: u64 = int.widen(m.args[i].value.index)
+        if c.kind[j] != check.LOCAL && !c.constant[j] {
+            return false
+        }
+    }
+    true
+}
+
+fn fill_result(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64) -> bool {
+    if f >= list.len(m.functions) || f >= list.len(c.signatures) {
+        return false
+    }
+    let sig = view c.signatures[f]
+    if list.len(sig.params) != 2 || sig.params[0] != types.U64
+        || !types.is_integer(sig.params[1]) || types.element(c.tys, sig.result) != Some(sig.params[1])
+        || sig.modes[0] != source.syntax.PLAIN || sig.modes[1] != source.syntax.PLAIN
+        || check.inline_unread(m, c, f) || !ordinary_helper(m, f) {
+        return false
+    }
+    let body = embedded_body(m, mut p, f)
+    let Block(stmts: r, tail: Some(ret), ..) = source.syntax.expr(m, body) else { return false }
+    let first = check.low(r)
+    if r.len != 2 || !init_local(c, ret, c.binds[first]) {
+        return false
+    }
+    let Let(value: start, ..) = m.stmts[first] else { return false }
+    let Eval(x) = m.stmts[first + 1] else { return false }
+    let Call(args: args, ..) = source.syntax.expr(m, x) else { return false }
+    let base = c.local_base[f]
+    if c.kind[int.widen(x.index)] != check.LIST_FILL || args.len != 3
+        || !init_local(c, check.arg(m, args, 0).value, c.binds[first])
+        || !init_local(c, check.arg(m, args, 1).value, base)
+        || !init_local(c, check.arg(m, args, 2).value, base + 1) {
+        return false
+    }
+    if let If(condition: cond, yes: a, no: Some(d), ..) = source.syntax.expr(m, start) {
+        let Binary(left: l, right: r, ..) = source.syntax.expr(m, cond) else { return false }
+        return init_local(c, l, base) && c.constant[int.widen(r.index)]
+            && empty_init(m, c, a) && empty_init(m, c, d)
+    }
+    empty_init(m, c, start)
+}
+
+fn fixed_length_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    b: ir.Body,
+    u: SmallListUses,
+    root: ir.ValueId,
+) -> Option[List[u64]] {
+    let handles = small_handles(b, u, root)?
+    let mut reads: List[u64] = []
+    for ptr in handles {
+        for k in small_sites(u, ir.value_name(ptr)) {
+            if k >= list.len(b.insts) {
+                return None
+            }
+            if let ir.Place(address: a, fail: None) = b.insts[k] {
+                let field = bare_word(b, ir.value_name(ptr), a)?
+                let access = small_only(b, u, ir.address_name(b, a))?
+                let ir.Read(..) = b.insts[access] else { return None }
+                if field == 1 {
+                    list.push(mut reads, access)
+                }
+            } else if let ir.Call(call: call) = b.insts[k] {
+                let row = b.calls[int.widen(call.id)]
+                if frees_list(b, row) {
+                    continue
+                }
+                let ir.Direct(id) = row.callee else { return None }
+                let flags = callee_effect_of(m, c, int.widen(id)).flags
+                let safe = EFFECT_READONLY | EFFECT_NOCAPTURE
+                if flags & safe != safe {
+                    return None
+                }
+            } else if let ir.Compare(..) = b.insts[k] {
+                continue
+            } else if let ir.Store(..) = b.insts[k] && ptr == root {
+                continue
+            } else {
+                return None
+            }
+        }
+    }
+    Some(take reads)
+}
+
+fn returned_lengths(m: source.syntax.Module, c: check.Checked, mut p: Program, mut b: ir.Body) {
+    let mut made: List[(ir.ValueId, ir.ValueId)] = []
+    for row in view b.calls {
+        if row.args.len != 2 || row.results.len != 1 {
+            continue
+        }
+        let ir.Direct(id) = row.callee else { continue }
+        let ir.ByValue(count) = b.args[int.widen(row.args.start)] else { continue }
+        if fill_result(m, c, mut p, int.widen(id)) {
+            list.push(mut made, (b.pool[int.widen(row.results.start)], count))
+        }
+    }
+    if list.is_empty(made) { return }
+    let Some(take f) = pr_flow(pr_exits(b)) else { return }
+    let Some(take u) = small_users(b, f) else { return }
+    for (root, count) in made {
+        let Some(bits) = bits_made(b, u.def, ir.value_name(count)) else { continue }
+        if let Some(take reads) = fixed_length_reads(m, c, b, u, root) {
+            for i in reads {
+                if let ir.Read(result: r, ..) = b.insts[i] {
+                    b.insts[i] = ir.Const(result: r, bits)
+                }
+            }
+        }
+    }
+}
