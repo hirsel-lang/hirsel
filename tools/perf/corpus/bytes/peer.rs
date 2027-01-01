@@ -62,6 +62,13 @@ fn bit_mask(x: u16) -> u64 {
     1u64 << (x & 63)
 }
 
+fn word16(x: i32) -> u16 {
+    x as u16
+}
+fn integer(x: f32) -> i32 {
+    x as i32
+}
+
 fn real(x: u32) -> f32 {
     x as f32
 }
@@ -3946,6 +3953,1279 @@ fn common_prefix_256(a: &[u8], d: &mut [u16], n: usize) {
     }
 }
 
+fn alternating_mean_1(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8((u32::from(a[i * 2]) + u32::from(a[i * 2 + 1]) + as_word(i & 1)) >> 1);
+    }
+}
+
+fn alternating_mean_2(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8((u32::from(a[i * 2])
+            + u32::from(a[i * 2 + 1])
+            + u32::from(a[n * 2 + i * 2])
+            + u32::from(a[n * 2 + i * 2 + 1])
+            + 1
+            + as_word(i & 1))
+            >> 2);
+    }
+}
+
+fn replicate_square(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let v = a[i];
+        d[i * 2] = v;
+        d[i * 2 + 1] = v;
+        d[(n + i) * 2] = v;
+        d[(n + i) * 2 + 1] = v;
+    }
+}
+
+fn triangle_horizontal(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let left = if i == 0 { i } else { i - 1 };
+        let right = if i + 1 == n { i } else { i + 1 };
+        let center = 3 * u32::from(a[i]);
+        d[i * 2] = as8((center + u32::from(a[left]) + 1) >> 2);
+        d[i * 2 + 1] = as8((center + u32::from(a[right]) + 2) >> 2);
+    }
+}
+
+fn triangle_vertical(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let center = 3 * u32::from(a[n + i]);
+        d[i] = as8((center + u32::from(a[i]) + 1) >> 2);
+        d[n + i] = as8((center + u32::from(a[2 * n + i]) + 2) >> 2);
+    }
+}
+
+fn triangle_square(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let left = if i == 0 { i } else { i - 1 };
+        let right = if i + 1 == n { i } else { i + 1 };
+        for side in 0usize..2 {
+            let edge = side * 2 * n;
+            let x = (side * n + i) * 2;
+            let center = 3 * u32::from(a[n + i]) + u32::from(a[edge + i]);
+            let before = 3 * u32::from(a[n + left]) + u32::from(a[edge + left]);
+            let after = 3 * u32::from(a[n + right]) + u32::from(a[edge + right]);
+            d[x] = as8((3 * center + before + 8) >> 4);
+            d[x + 1] = as8((3 * center + after + 7) >> 4);
+        }
+    }
+}
+
+fn rgb_to_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 3]);
+        let g = u32::from(a[i * 3 + 1]);
+        let b = u32::from(a[i * 3 + 2]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+    }
+}
+
+fn rgb_to_ycc(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 3]);
+        let g = u32::from(a[i * 3 + 1]);
+        let b = u32::from(a[i * 3 + 2]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+        d[n + i] = as8((8421375 + 32768 * b - 11059 * r - 21709 * g) >> 16);
+        d[n * 2 + i] = as8((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16);
+    }
+}
+
+fn ycc_to_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i]));
+        d[i * 3] = byte(y0 + red);
+        d[i * 3 + 1] = byte(y0 + green);
+        d[i * 3 + 2] = byte(y0 + blue);
+    }
+}
+
+fn merged_1_to_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 2 + i])) - 128;
+        let v = signed(u32::from(a[n * 3 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 3] = byte(y0 + red);
+        d[(i * 2) * 3 + 1] = byte(y0 + green);
+        d[(i * 2) * 3 + 2] = byte(y0 + blue);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 3] = byte(y1 + red);
+        d[(i * 2 + 1) * 3 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 3 + 2] = byte(y1 + blue);
+    }
+}
+
+fn merged_2_to_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 4 + i])) - 128;
+        let v = signed(u32::from(a[n * 5 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 3] = byte(y0 + red);
+        d[(i * 2) * 3 + 1] = byte(y0 + green);
+        d[(i * 2) * 3 + 2] = byte(y0 + blue);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 3] = byte(y1 + red);
+        d[(i * 2 + 1) * 3 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 3 + 2] = byte(y1 + blue);
+        let y2 = signed(u32::from(a[n * 2 + i * 2]));
+        d[(n * 2 + i * 2) * 3] = byte(y2 + red);
+        d[(n * 2 + i * 2) * 3 + 1] = byte(y2 + green);
+        d[(n * 2 + i * 2) * 3 + 2] = byte(y2 + blue);
+        let y3 = signed(u32::from(a[n * 2 + i * 2 + 1]));
+        d[(n * 2 + i * 2 + 1) * 3] = byte(y3 + red);
+        d[(n * 2 + i * 2 + 1) * 3 + 1] = byte(y3 + green);
+        d[(n * 2 + i * 2 + 1) * 3 + 2] = byte(y3 + blue);
+    }
+}
+
+fn rgbx_to_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4]);
+        let g = u32::from(a[i * 4 + 1]);
+        let b = u32::from(a[i * 4 + 2]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+    }
+}
+
+fn rgbx_to_ycc(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4]);
+        let g = u32::from(a[i * 4 + 1]);
+        let b = u32::from(a[i * 4 + 2]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+        d[n + i] = as8((8421375 + 32768 * b - 11059 * r - 21709 * g) >> 16);
+        d[n * 2 + i] = as8((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16);
+    }
+}
+
+fn ycc_to_rgbx(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i]));
+        d[i * 4] = byte(y0 + red);
+        d[i * 4 + 1] = byte(y0 + green);
+        d[i * 4 + 2] = byte(y0 + blue);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn merged_1_to_rgbx(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 2 + i])) - 128;
+        let v = signed(u32::from(a[n * 3 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = byte(y0 + red);
+        d[(i * 2) * 4 + 1] = byte(y0 + green);
+        d[(i * 2) * 4 + 2] = byte(y0 + blue);
+        d[(i * 2) * 4 + 3] = 255;
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = byte(y1 + red);
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + blue);
+        d[(i * 2 + 1) * 4 + 3] = 255;
+    }
+}
+
+fn merged_2_to_rgbx(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 4 + i])) - 128;
+        let v = signed(u32::from(a[n * 5 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = byte(y0 + red);
+        d[(i * 2) * 4 + 1] = byte(y0 + green);
+        d[(i * 2) * 4 + 2] = byte(y0 + blue);
+        d[(i * 2) * 4 + 3] = 255;
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = byte(y1 + red);
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + blue);
+        d[(i * 2 + 1) * 4 + 3] = 255;
+        let y2 = signed(u32::from(a[n * 2 + i * 2]));
+        d[(n * 2 + i * 2) * 4] = byte(y2 + red);
+        d[(n * 2 + i * 2) * 4 + 1] = byte(y2 + green);
+        d[(n * 2 + i * 2) * 4 + 2] = byte(y2 + blue);
+        d[(n * 2 + i * 2) * 4 + 3] = 255;
+        let y3 = signed(u32::from(a[n * 2 + i * 2 + 1]));
+        d[(n * 2 + i * 2 + 1) * 4] = byte(y3 + red);
+        d[(n * 2 + i * 2 + 1) * 4 + 1] = byte(y3 + green);
+        d[(n * 2 + i * 2 + 1) * 4 + 2] = byte(y3 + blue);
+        d[(n * 2 + i * 2 + 1) * 4 + 3] = 255;
+    }
+}
+
+fn bgr_to_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 3 + 2]);
+        let g = u32::from(a[i * 3 + 1]);
+        let b = u32::from(a[i * 3]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+    }
+}
+
+fn bgr_to_ycc(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 3 + 2]);
+        let g = u32::from(a[i * 3 + 1]);
+        let b = u32::from(a[i * 3]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+        d[n + i] = as8((8421375 + 32768 * b - 11059 * r - 21709 * g) >> 16);
+        d[n * 2 + i] = as8((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16);
+    }
+}
+
+fn ycc_to_bgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i]));
+        d[i * 3] = byte(y0 + blue);
+        d[i * 3 + 1] = byte(y0 + green);
+        d[i * 3 + 2] = byte(y0 + red);
+    }
+}
+
+fn merged_1_to_bgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 2 + i])) - 128;
+        let v = signed(u32::from(a[n * 3 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 3] = byte(y0 + blue);
+        d[(i * 2) * 3 + 1] = byte(y0 + green);
+        d[(i * 2) * 3 + 2] = byte(y0 + red);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 3] = byte(y1 + blue);
+        d[(i * 2 + 1) * 3 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 3 + 2] = byte(y1 + red);
+    }
+}
+
+fn merged_2_to_bgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 4 + i])) - 128;
+        let v = signed(u32::from(a[n * 5 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 3] = byte(y0 + blue);
+        d[(i * 2) * 3 + 1] = byte(y0 + green);
+        d[(i * 2) * 3 + 2] = byte(y0 + red);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 3] = byte(y1 + blue);
+        d[(i * 2 + 1) * 3 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 3 + 2] = byte(y1 + red);
+        let y2 = signed(u32::from(a[n * 2 + i * 2]));
+        d[(n * 2 + i * 2) * 3] = byte(y2 + blue);
+        d[(n * 2 + i * 2) * 3 + 1] = byte(y2 + green);
+        d[(n * 2 + i * 2) * 3 + 2] = byte(y2 + red);
+        let y3 = signed(u32::from(a[n * 2 + i * 2 + 1]));
+        d[(n * 2 + i * 2 + 1) * 3] = byte(y3 + blue);
+        d[(n * 2 + i * 2 + 1) * 3 + 1] = byte(y3 + green);
+        d[(n * 2 + i * 2 + 1) * 3 + 2] = byte(y3 + red);
+    }
+}
+
+fn bgrx_to_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4 + 2]);
+        let g = u32::from(a[i * 4 + 1]);
+        let b = u32::from(a[i * 4]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+    }
+}
+
+fn bgrx_to_ycc(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4 + 2]);
+        let g = u32::from(a[i * 4 + 1]);
+        let b = u32::from(a[i * 4]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+        d[n + i] = as8((8421375 + 32768 * b - 11059 * r - 21709 * g) >> 16);
+        d[n * 2 + i] = as8((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16);
+    }
+}
+
+fn ycc_to_bgrx(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i]));
+        d[i * 4] = byte(y0 + blue);
+        d[i * 4 + 1] = byte(y0 + green);
+        d[i * 4 + 2] = byte(y0 + red);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn merged_1_to_bgrx(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 2 + i])) - 128;
+        let v = signed(u32::from(a[n * 3 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = byte(y0 + blue);
+        d[(i * 2) * 4 + 1] = byte(y0 + green);
+        d[(i * 2) * 4 + 2] = byte(y0 + red);
+        d[(i * 2) * 4 + 3] = 255;
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = byte(y1 + blue);
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + red);
+        d[(i * 2 + 1) * 4 + 3] = 255;
+    }
+}
+
+fn merged_2_to_bgrx(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 4 + i])) - 128;
+        let v = signed(u32::from(a[n * 5 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = byte(y0 + blue);
+        d[(i * 2) * 4 + 1] = byte(y0 + green);
+        d[(i * 2) * 4 + 2] = byte(y0 + red);
+        d[(i * 2) * 4 + 3] = 255;
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = byte(y1 + blue);
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + red);
+        d[(i * 2 + 1) * 4 + 3] = 255;
+        let y2 = signed(u32::from(a[n * 2 + i * 2]));
+        d[(n * 2 + i * 2) * 4] = byte(y2 + blue);
+        d[(n * 2 + i * 2) * 4 + 1] = byte(y2 + green);
+        d[(n * 2 + i * 2) * 4 + 2] = byte(y2 + red);
+        d[(n * 2 + i * 2) * 4 + 3] = 255;
+        let y3 = signed(u32::from(a[n * 2 + i * 2 + 1]));
+        d[(n * 2 + i * 2 + 1) * 4] = byte(y3 + blue);
+        d[(n * 2 + i * 2 + 1) * 4 + 1] = byte(y3 + green);
+        d[(n * 2 + i * 2 + 1) * 4 + 2] = byte(y3 + red);
+        d[(n * 2 + i * 2 + 1) * 4 + 3] = 255;
+    }
+}
+
+fn xbgr_to_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4 + 3]);
+        let g = u32::from(a[i * 4 + 2]);
+        let b = u32::from(a[i * 4 + 1]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+    }
+}
+
+fn xbgr_to_ycc(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4 + 3]);
+        let g = u32::from(a[i * 4 + 2]);
+        let b = u32::from(a[i * 4 + 1]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+        d[n + i] = as8((8421375 + 32768 * b - 11059 * r - 21709 * g) >> 16);
+        d[n * 2 + i] = as8((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16);
+    }
+}
+
+fn ycc_to_xbgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i]));
+        d[i * 4] = 255;
+        d[i * 4 + 1] = byte(y0 + blue);
+        d[i * 4 + 2] = byte(y0 + green);
+        d[i * 4 + 3] = byte(y0 + red);
+    }
+}
+
+fn merged_1_to_xbgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 2 + i])) - 128;
+        let v = signed(u32::from(a[n * 3 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = 255;
+        d[(i * 2) * 4 + 1] = byte(y0 + blue);
+        d[(i * 2) * 4 + 2] = byte(y0 + green);
+        d[(i * 2) * 4 + 3] = byte(y0 + red);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = 255;
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + blue);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 3] = byte(y1 + red);
+    }
+}
+
+fn merged_2_to_xbgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 4 + i])) - 128;
+        let v = signed(u32::from(a[n * 5 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = 255;
+        d[(i * 2) * 4 + 1] = byte(y0 + blue);
+        d[(i * 2) * 4 + 2] = byte(y0 + green);
+        d[(i * 2) * 4 + 3] = byte(y0 + red);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = 255;
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + blue);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 3] = byte(y1 + red);
+        let y2 = signed(u32::from(a[n * 2 + i * 2]));
+        d[(n * 2 + i * 2) * 4] = 255;
+        d[(n * 2 + i * 2) * 4 + 1] = byte(y2 + blue);
+        d[(n * 2 + i * 2) * 4 + 2] = byte(y2 + green);
+        d[(n * 2 + i * 2) * 4 + 3] = byte(y2 + red);
+        let y3 = signed(u32::from(a[n * 2 + i * 2 + 1]));
+        d[(n * 2 + i * 2 + 1) * 4] = 255;
+        d[(n * 2 + i * 2 + 1) * 4 + 1] = byte(y3 + blue);
+        d[(n * 2 + i * 2 + 1) * 4 + 2] = byte(y3 + green);
+        d[(n * 2 + i * 2 + 1) * 4 + 3] = byte(y3 + red);
+    }
+}
+
+fn xrgb_to_gray(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4 + 1]);
+        let g = u32::from(a[i * 4 + 2]);
+        let b = u32::from(a[i * 4 + 3]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+    }
+}
+
+fn xrgb_to_ycc(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let r = u32::from(a[i * 4 + 1]);
+        let g = u32::from(a[i * 4 + 2]);
+        let b = u32::from(a[i * 4 + 3]);
+        d[i] = as8((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+        d[n + i] = as8((8421375 + 32768 * b - 11059 * r - 21709 * g) >> 16);
+        d[n * 2 + i] = as8((8421375 + 32768 * r - 27439 * g - 5329 * b) >> 16);
+    }
+}
+
+fn ycc_to_xrgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n + i])) - 128;
+        let v = signed(u32::from(a[n * 2 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i]));
+        d[i * 4] = 255;
+        d[i * 4 + 1] = byte(y0 + red);
+        d[i * 4 + 2] = byte(y0 + green);
+        d[i * 4 + 3] = byte(y0 + blue);
+    }
+}
+
+fn merged_1_to_xrgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 2 + i])) - 128;
+        let v = signed(u32::from(a[n * 3 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = 255;
+        d[(i * 2) * 4 + 1] = byte(y0 + red);
+        d[(i * 2) * 4 + 2] = byte(y0 + green);
+        d[(i * 2) * 4 + 3] = byte(y0 + blue);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = 255;
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + red);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 3] = byte(y1 + blue);
+    }
+}
+
+fn merged_2_to_xrgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let u = signed(u32::from(a[n * 4 + i])) - 128;
+        let v = signed(u32::from(a[n * 5 + i])) - 128;
+        let red = (91881 * v + 32768) >> 16;
+        let green = (32768 - 22554 * u - 46802 * v) >> 16;
+        let blue = (116130 * u + 32768) >> 16;
+        let y0 = signed(u32::from(a[i * 2]));
+        d[(i * 2) * 4] = 255;
+        d[(i * 2) * 4 + 1] = byte(y0 + red);
+        d[(i * 2) * 4 + 2] = byte(y0 + green);
+        d[(i * 2) * 4 + 3] = byte(y0 + blue);
+        let y1 = signed(u32::from(a[i * 2 + 1]));
+        d[(i * 2 + 1) * 4] = 255;
+        d[(i * 2 + 1) * 4 + 1] = byte(y1 + red);
+        d[(i * 2 + 1) * 4 + 2] = byte(y1 + green);
+        d[(i * 2 + 1) * 4 + 3] = byte(y1 + blue);
+        let y2 = signed(u32::from(a[n * 2 + i * 2]));
+        d[(n * 2 + i * 2) * 4] = 255;
+        d[(n * 2 + i * 2) * 4 + 1] = byte(y2 + red);
+        d[(n * 2 + i * 2) * 4 + 2] = byte(y2 + green);
+        d[(n * 2 + i * 2) * 4 + 3] = byte(y2 + blue);
+        let y3 = signed(u32::from(a[n * 2 + i * 2 + 1]));
+        d[(n * 2 + i * 2 + 1) * 4] = 255;
+        d[(n * 2 + i * 2 + 1) * 4 + 1] = byte(y3 + red);
+        d[(n * 2 + i * 2 + 1) * 4 + 2] = byte(y3 + green);
+        d[(n * 2 + i * 2 + 1) * 4 + 3] = byte(y3 + blue);
+    }
+}
+
+fn center_samples(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = word16(signed(u32::from(a[i])) - 128);
+    }
+}
+
+fn center_float(a: &[u8], d: &mut [f32], n: usize) {
+    for i in 0usize..n {
+        d[i] = real(u32::from(a[i])) - 128.0f32;
+    }
+}
+
+fn quantize_signed(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = signed(u32::from(a[i])) - 4096;
+        let divisor = signed(u32::from(a[n + (i & 63)]) & 255) + 1;
+        let level = (i32::abs(x) + divisor / 2) / divisor;
+        let result = if x < 0 { -level } else { level };
+        d[i] = word16(result);
+    }
+}
+
+fn quantize_float(a: &[f32], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = a[i] - 32768.0f32;
+        let scale = 1.0f32 / (8.0f32 + a[n + (i & 63)] * 0.00390625f32);
+        let value = x * scale + 16384.5f32;
+        d[i] = word16(integer(value) - 16384);
+    }
+}
+
+fn forward_q13(a: &[u8], d: &mut [u16], n: usize) {
+    let mut tmp = [0i32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = signed(u32::from(a[base + line * 8])) - 128;
+            let p1 = signed(u32::from(a[base + line * 8 + 1])) - 128;
+            let p2 = signed(u32::from(a[base + line * 8 + 2])) - 128;
+            let p3 = signed(u32::from(a[base + line * 8 + 3])) - 128;
+            let p4 = signed(u32::from(a[base + line * 8 + 4])) - 128;
+            let p5 = signed(u32::from(a[base + line * 8 + 5])) - 128;
+            let p6 = signed(u32::from(a[base + line * 8 + 6])) - 128;
+            let p7 = signed(u32::from(a[base + line * 8 + 7])) - 128;
+            tmp[line * 8] = (p0 * 8192
+                + p1 * 8192
+                + p2 * 8192
+                + p3 * 8192
+                + p4 * 8192
+                + p5 * 8192
+                + p6 * 8192
+                + p7 * 8192
+                + 1024)
+                >> 11;
+            tmp[line * 8 + 1] = (p0 * 11363 + p1 * 9633 + p2 * 6437 + p3 * 2260
+                - p4 * 2260
+                - p5 * 6437
+                - p6 * 9633
+                - p7 * 11363
+                + 1024)
+                >> 11;
+            tmp[line * 8 + 2] =
+                (p0 * 10703 + p1 * 4433 - p2 * 4433 - p3 * 10703 - p4 * 10703 - p5 * 4433
+                    + p6 * 4433
+                    + p7 * 10703
+                    + 1024)
+                    >> 11;
+            tmp[line * 8 + 3] = (p0 * 9633 - p1 * 2259 - p2 * 11362 - p3 * 6436
+                + p4 * 6436
+                + p5 * 11362
+                + p6 * 2259
+                - p7 * 9633
+                + 1024)
+                >> 11;
+            tmp[line * 8 + 4] =
+                (p0 * 8192 - p1 * 8192 - p2 * 8192 + p3 * 8192 + p4 * 8192 - p5 * 8192 - p6 * 8192
+                    + p7 * 8192
+                    + 1024)
+                    >> 11;
+            tmp[line * 8 + 5] =
+                (p0 * 6437 - p1 * 11362 + p2 * 2261 + p3 * 9633 - p4 * 9633 - p5 * 2261
+                    + p6 * 11362
+                    - p7 * 6437
+                    + 1024)
+                    >> 11;
+            tmp[line * 8 + 6] = (p0 * 4433 - p1 * 10704 + p2 * 10704 - p3 * 4433 - p4 * 4433
+                + p5 * 10704
+                - p6 * 10704
+                + p7 * 4433
+                + 1024)
+                >> 11;
+            tmp[line * 8 + 7] = (p0 * 2260 - p1 * 6436 + p2 * 9633 - p3 * 11363 + p4 * 11363
+                - p5 * 9633
+                + p6 * 6436
+                - p7 * 2260
+                + 1024)
+                >> 11;
+        }
+        for line in 0usize..8 {
+            let p0 = tmp[line];
+            let p1 = tmp[8 + line];
+            let p2 = tmp[16 + line];
+            let p3 = tmp[24 + line];
+            let p4 = tmp[32 + line];
+            let p5 = tmp[40 + line];
+            let p6 = tmp[48 + line];
+            let p7 = tmp[56 + line];
+            d[base + line] = word16(
+                (p0 * 8192
+                    + p1 * 8192
+                    + p2 * 8192
+                    + p3 * 8192
+                    + p4 * 8192
+                    + p5 * 8192
+                    + p6 * 8192
+                    + p7 * 8192
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 8 + line] = word16(
+                (p0 * 11363 + p1 * 9633 + p2 * 6437 + p3 * 2260
+                    - p4 * 2260
+                    - p5 * 6437
+                    - p6 * 9633
+                    - p7 * 11363
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 16 + line] = word16(
+                (p0 * 10703 + p1 * 4433 - p2 * 4433 - p3 * 10703 - p4 * 10703 - p5 * 4433
+                    + p6 * 4433
+                    + p7 * 10703
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 24 + line] = word16(
+                (p0 * 9633 - p1 * 2259 - p2 * 11362 - p3 * 6436
+                    + p4 * 6436
+                    + p5 * 11362
+                    + p6 * 2259
+                    - p7 * 9633
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 32 + line] = word16(
+                (p0 * 8192 - p1 * 8192 - p2 * 8192 + p3 * 8192 + p4 * 8192 - p5 * 8192 - p6 * 8192
+                    + p7 * 8192
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 40 + line] = word16(
+                (p0 * 6437 - p1 * 11362 + p2 * 2261 + p3 * 9633 - p4 * 9633 - p5 * 2261
+                    + p6 * 11362
+                    - p7 * 6437
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 48 + line] = word16(
+                (p0 * 4433 - p1 * 10704 + p2 * 10704 - p3 * 4433 - p4 * 4433 + p5 * 10704
+                    - p6 * 10704
+                    + p7 * 4433
+                    + 16384)
+                    >> 15,
+            );
+            d[base + 56 + line] = word16(
+                (p0 * 2260 - p1 * 6436 + p2 * 9633 - p3 * 11363 + p4 * 11363 - p5 * 9633
+                    + p6 * 6436
+                    - p7 * 2260
+                    + 16384)
+                    >> 15,
+            );
+        }
+    }
+}
+
+fn forward_scaled_q8(a: &[u8], d: &mut [u16], n: usize) {
+    let mut tmp = [0i32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = signed(u32::from(a[base + line * 8])) - 128;
+            let p1 = signed(u32::from(a[base + line * 8 + 1])) - 128;
+            let p2 = signed(u32::from(a[base + line * 8 + 2])) - 128;
+            let p3 = signed(u32::from(a[base + line * 8 + 3])) - 128;
+            let p4 = signed(u32::from(a[base + line * 8 + 4])) - 128;
+            let p5 = signed(u32::from(a[base + line * 8 + 5])) - 128;
+            let p6 = signed(u32::from(a[base + line * 8 + 6])) - 128;
+            let p7 = signed(u32::from(a[base + line * 8 + 7])) - 128;
+            let s0 = p0 + p7;
+            let d0 = p0 - p7;
+            let s1 = p1 + p6;
+            let d1 = p1 - p6;
+            let s2 = p2 + p5;
+            let d2 = p2 - p5;
+            let s3 = p3 + p4;
+            let d3 = p3 - p4;
+            let diagonal = (((s1 - s2) + (s0 - s3)) * 181) >> 8;
+            let low = d3 + d2;
+            let high = d1 + d0;
+            let center = ((d2 + d1) * 181) >> 8;
+            let rotation = ((low - high) * 98) >> 8;
+            let outer = (((high) * 334) >> 8) + rotation;
+            let inner = (((low) * 139) >> 8) + rotation;
+            tmp[line * 8] = (s0 + s3) + (s1 + s2);
+            tmp[line * 8 + 1] = d0 + center + outer;
+            tmp[line * 8 + 2] = s0 - s3 + diagonal;
+            tmp[line * 8 + 3] = d0 - center - inner;
+            tmp[line * 8 + 4] = (s0 + s3) - (s1 + s2);
+            tmp[line * 8 + 5] = d0 - center + inner;
+            tmp[line * 8 + 6] = s0 - s3 - diagonal;
+            tmp[line * 8 + 7] = d0 + center - outer;
+        }
+        for line in 0usize..8 {
+            let p0 = tmp[line];
+            let p1 = tmp[8 + line];
+            let p2 = tmp[16 + line];
+            let p3 = tmp[24 + line];
+            let p4 = tmp[32 + line];
+            let p5 = tmp[40 + line];
+            let p6 = tmp[48 + line];
+            let p7 = tmp[56 + line];
+            let s0 = p0 + p7;
+            let d0 = p0 - p7;
+            let s1 = p1 + p6;
+            let d1 = p1 - p6;
+            let s2 = p2 + p5;
+            let d2 = p2 - p5;
+            let s3 = p3 + p4;
+            let d3 = p3 - p4;
+            let diagonal = (((s1 - s2) + (s0 - s3)) * 181) >> 8;
+            let low = d3 + d2;
+            let high = d1 + d0;
+            let center = ((d2 + d1) * 181) >> 8;
+            let rotation = ((low - high) * 98) >> 8;
+            let outer = (((high) * 334) >> 8) + rotation;
+            let inner = (((low) * 139) >> 8) + rotation;
+            d[base + line] = word16((s0 + s3) + (s1 + s2));
+            d[base + 8 + line] = word16(d0 + center + outer);
+            d[base + 16 + line] = word16(s0 - s3 + diagonal);
+            d[base + 24 + line] = word16(d0 - center - inner);
+            d[base + 32 + line] = word16((s0 + s3) - (s1 + s2));
+            d[base + 40 + line] = word16(d0 - center + inner);
+            d[base + 48 + line] = word16(s0 - s3 - diagonal);
+            d[base + 56 + line] = word16(d0 + center - outer);
+        }
+    }
+}
+
+fn forward_scaled_float(a: &[u8], d: &mut [f32], n: usize) {
+    let mut tmp = [0.0f32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = real(u32::from(a[base + line * 8])) - 128.0f32;
+            let p1 = real(u32::from(a[base + line * 8 + 1])) - 128.0f32;
+            let p2 = real(u32::from(a[base + line * 8 + 2])) - 128.0f32;
+            let p3 = real(u32::from(a[base + line * 8 + 3])) - 128.0f32;
+            let p4 = real(u32::from(a[base + line * 8 + 4])) - 128.0f32;
+            let p5 = real(u32::from(a[base + line * 8 + 5])) - 128.0f32;
+            let p6 = real(u32::from(a[base + line * 8 + 6])) - 128.0f32;
+            let p7 = real(u32::from(a[base + line * 8 + 7])) - 128.0f32;
+            let s0 = p0 + p7;
+            let d0 = p0 - p7;
+            let s1 = p1 + p6;
+            let d1 = p1 - p6;
+            let s2 = p2 + p5;
+            let d2 = p2 - p5;
+            let s3 = p3 + p4;
+            let d3 = p3 - p4;
+            let diagonal = ((s1 - s2) + (s0 - s3)) * 0.707106781f32;
+            let low = d3 + d2;
+            let high = d1 + d0;
+            let center = (d2 + d1) * 0.707106781f32;
+            let rotation = (low - high) * 0.382683432f32;
+            let outer = ((high) * 1.306562965f32) + rotation;
+            let inner = ((low) * 0.541196100f32) + rotation;
+            tmp[line * 8] = (s0 + s3) + (s1 + s2);
+            tmp[line * 8 + 1] = d0 + center + outer;
+            tmp[line * 8 + 2] = s0 - s3 + diagonal;
+            tmp[line * 8 + 3] = d0 - center - inner;
+            tmp[line * 8 + 4] = (s0 + s3) - (s1 + s2);
+            tmp[line * 8 + 5] = d0 - center + inner;
+            tmp[line * 8 + 6] = s0 - s3 - diagonal;
+            tmp[line * 8 + 7] = d0 + center - outer;
+        }
+        for line in 0usize..8 {
+            let p0 = tmp[line];
+            let p1 = tmp[8 + line];
+            let p2 = tmp[16 + line];
+            let p3 = tmp[24 + line];
+            let p4 = tmp[32 + line];
+            let p5 = tmp[40 + line];
+            let p6 = tmp[48 + line];
+            let p7 = tmp[56 + line];
+            let s0 = p0 + p7;
+            let d0 = p0 - p7;
+            let s1 = p1 + p6;
+            let d1 = p1 - p6;
+            let s2 = p2 + p5;
+            let d2 = p2 - p5;
+            let s3 = p3 + p4;
+            let d3 = p3 - p4;
+            let diagonal = ((s1 - s2) + (s0 - s3)) * 0.707106781f32;
+            let low = d3 + d2;
+            let high = d1 + d0;
+            let center = (d2 + d1) * 0.707106781f32;
+            let rotation = (low - high) * 0.382683432f32;
+            let outer = ((high) * 1.306562965f32) + rotation;
+            let inner = ((low) * 0.541196100f32) + rotation;
+            d[base + line] = (s0 + s3) + (s1 + s2);
+            d[base + 8 + line] = d0 + center + outer;
+            d[base + 16 + line] = s0 - s3 + diagonal;
+            d[base + 24 + line] = d0 - center - inner;
+            d[base + 32 + line] = (s0 + s3) - (s1 + s2);
+            d[base + 40 + line] = d0 - center + inner;
+            d[base + 48 + line] = s0 - s3 - diagonal;
+            d[base + 56 + line] = d0 + center - outer;
+        }
+    }
+}
+
+fn inverse_q13(a: &[u8], d: &mut [u8], n: usize) {
+    let mut tmp = [0i32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = signed(u32::from(a[base + line])) - 8;
+            let p1 = signed(u32::from(a[base + 8 + line])) - 8;
+            let p2 = signed(u32::from(a[base + 16 + line])) - 8;
+            let p3 = signed(u32::from(a[base + 24 + line])) - 8;
+            let p4 = signed(u32::from(a[base + 32 + line])) - 8;
+            let p5 = signed(u32::from(a[base + 40 + line])) - 8;
+            let p6 = signed(u32::from(a[base + 48 + line])) - 8;
+            let p7 = signed(u32::from(a[base + 56 + line])) - 8;
+            tmp[line] = (p0 * 8192
+                + p1 * 11363
+                + p2 * 10703
+                + p3 * 9633
+                + p4 * 8192
+                + p5 * 6437
+                + p6 * 4433
+                + p7 * 2260
+                + 1024)
+                >> 11;
+            tmp[8 + line] = (p0 * 8192 + p1 * 9633 + p2 * 4433
+                - p3 * 2259
+                - p4 * 8192
+                - p5 * 11362
+                - p6 * 10704
+                - p7 * 6436
+                + 1024)
+                >> 11;
+            tmp[16 + line] = (p0 * 8192 + p1 * 6437 - p2 * 4433 - p3 * 11362 - p4 * 8192
+                + p5 * 2261
+                + p6 * 10704
+                + p7 * 9633
+                + 1024)
+                >> 11;
+            tmp[24 + line] =
+                (p0 * 8192 + p1 * 2260 - p2 * 10703 - p3 * 6436 + p4 * 8192 + p5 * 9633
+                    - p6 * 4433
+                    - p7 * 11363
+                    + 1024)
+                    >> 11;
+            tmp[32 + line] = (p0 * 8192 - p1 * 2260 - p2 * 10703 + p3 * 6436 + p4 * 8192
+                - p5 * 9633
+                - p6 * 4433
+                + p7 * 11363
+                + 1024)
+                >> 11;
+            tmp[40 + line] =
+                (p0 * 8192 - p1 * 6437 - p2 * 4433 + p3 * 11362 - p4 * 8192 - p5 * 2261
+                    + p6 * 10704
+                    - p7 * 9633
+                    + 1024)
+                    >> 11;
+            tmp[48 + line] = (p0 * 8192 - p1 * 9633 + p2 * 4433 + p3 * 2259 - p4 * 8192
+                + p5 * 11362
+                - p6 * 10704
+                + p7 * 6436
+                + 1024)
+                >> 11;
+            tmp[56 + line] = (p0 * 8192 - p1 * 11363 + p2 * 10703 - p3 * 9633 + p4 * 8192
+                - p5 * 6437
+                + p6 * 4433
+                - p7 * 2260
+                + 1024)
+                >> 11;
+        }
+        for line in 0usize..8 {
+            let p0 = tmp[line * 8];
+            let p1 = tmp[line * 8 + 1];
+            let p2 = tmp[line * 8 + 2];
+            let p3 = tmp[line * 8 + 3];
+            let p4 = tmp[line * 8 + 4];
+            let p5 = tmp[line * 8 + 5];
+            let p6 = tmp[line * 8 + 6];
+            let p7 = tmp[line * 8 + 7];
+            d[base + line * 8] = byte(
+                ((p0 * 8192
+                    + p1 * 11363
+                    + p2 * 10703
+                    + p3 * 9633
+                    + p4 * 8192
+                    + p5 * 6437
+                    + p6 * 4433
+                    + p7 * 2260
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 1] = byte(
+                ((p0 * 8192 + p1 * 9633 + p2 * 4433
+                    - p3 * 2259
+                    - p4 * 8192
+                    - p5 * 11362
+                    - p6 * 10704
+                    - p7 * 6436
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 2] = byte(
+                ((p0 * 8192 + p1 * 6437 - p2 * 4433 - p3 * 11362 - p4 * 8192
+                    + p5 * 2261
+                    + p6 * 10704
+                    + p7 * 9633
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 3] = byte(
+                ((p0 * 8192 + p1 * 2260 - p2 * 10703 - p3 * 6436 + p4 * 8192 + p5 * 9633
+                    - p6 * 4433
+                    - p7 * 11363
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 4] = byte(
+                ((p0 * 8192 - p1 * 2260 - p2 * 10703 + p3 * 6436 + p4 * 8192
+                    - p5 * 9633
+                    - p6 * 4433
+                    + p7 * 11363
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 5] = byte(
+                ((p0 * 8192 - p1 * 6437 - p2 * 4433 + p3 * 11362 - p4 * 8192 - p5 * 2261
+                    + p6 * 10704
+                    - p7 * 9633
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 6] = byte(
+                ((p0 * 8192 - p1 * 9633 + p2 * 4433 + p3 * 2259 - p4 * 8192 + p5 * 11362
+                    - p6 * 10704
+                    + p7 * 6436
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+            d[base + line * 8 + 7] = byte(
+                ((p0 * 8192 - p1 * 11363 + p2 * 10703 - p3 * 9633 + p4 * 8192 - p5 * 6437
+                    + p6 * 4433
+                    - p7 * 2260
+                    + 131072)
+                    >> 18)
+                    + 128,
+            );
+        }
+    }
+}
+
+fn inverse_scaled_q8(a: &[u8], d: &mut [u8], n: usize) {
+    let mut tmp = [0i32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = (signed(u32::from(a[base + line])) - 8) * 4;
+            let p1 = (signed(u32::from(a[base + 8 + line])) - 8) * 4;
+            let p2 = (signed(u32::from(a[base + 16 + line])) - 8) * 4;
+            let p3 = (signed(u32::from(a[base + 24 + line])) - 8) * 4;
+            let p4 = (signed(u32::from(a[base + 32 + line])) - 8) * 4;
+            let p5 = (signed(u32::from(a[base + 40 + line])) - 8) * 4;
+            let p6 = (signed(u32::from(a[base + 48 + line])) - 8) * 4;
+            let p7 = (signed(u32::from(a[base + 56 + line])) - 8) * 4;
+            let even = p2 + p6;
+            let skew = (((p2 - p6) * 362) >> 8) - even;
+            let outer = p1 + p7;
+            let inner = p5 + p3;
+            let dx = p1 - p7;
+            let dy = p5 - p3;
+            let rotation = ((dx + dy) * 473) >> 8;
+            let a0 = outer + inner;
+            let a1 = rotation + (((dy) * -669) >> 8) - a0;
+            let a2 = (((outer - inner) * 362) >> 8) - a1;
+            let a3 = rotation - (((dx) * 277) >> 8) - a2;
+            tmp[line] = p0 + p4 + even + a0;
+            tmp[8 + line] = p0 - p4 + skew + a1;
+            tmp[16 + line] = p0 - p4 - skew + a2;
+            tmp[24 + line] = p0 + p4 - even + a3;
+            tmp[32 + line] = p0 + p4 - even - a3;
+            tmp[40 + line] = p0 - p4 - skew - a2;
+            tmp[48 + line] = p0 - p4 + skew - a1;
+            tmp[56 + line] = p0 + p4 + even - a0;
+        }
+        for line in 0usize..8 {
+            let p0 = tmp[line * 8];
+            let p1 = tmp[line * 8 + 1];
+            let p2 = tmp[line * 8 + 2];
+            let p3 = tmp[line * 8 + 3];
+            let p4 = tmp[line * 8 + 4];
+            let p5 = tmp[line * 8 + 5];
+            let p6 = tmp[line * 8 + 6];
+            let p7 = tmp[line * 8 + 7];
+            let even = p2 + p6;
+            let skew = (((p2 - p6) * 362) >> 8) - even;
+            let outer = p1 + p7;
+            let inner = p5 + p3;
+            let dx = p1 - p7;
+            let dy = p5 - p3;
+            let rotation = ((dx + dy) * 473) >> 8;
+            let a0 = outer + inner;
+            let a1 = rotation + (((dy) * -669) >> 8) - a0;
+            let a2 = (((outer - inner) * 362) >> 8) - a1;
+            let a3 = rotation - (((dx) * 277) >> 8) - a2;
+            d[base + line * 8] = byte(((p0 + p4 + even + a0) >> 5) + 128);
+            d[base + line * 8 + 1] = byte(((p0 - p4 + skew + a1) >> 5) + 128);
+            d[base + line * 8 + 2] = byte(((p0 - p4 - skew + a2) >> 5) + 128);
+            d[base + line * 8 + 3] = byte(((p0 + p4 - even + a3) >> 5) + 128);
+            d[base + line * 8 + 4] = byte(((p0 + p4 - even - a3) >> 5) + 128);
+            d[base + line * 8 + 5] = byte(((p0 - p4 - skew - a2) >> 5) + 128);
+            d[base + line * 8 + 6] = byte(((p0 - p4 + skew - a1) >> 5) + 128);
+            d[base + line * 8 + 7] = byte(((p0 + p4 + even - a0) >> 5) + 128);
+        }
+    }
+}
+
+fn inverse_scaled_float(a: &[u8], d: &mut [u8], n: usize) {
+    let mut tmp = [0.0f32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = (real(u32::from(a[base + line])) - 8.0f32) * 0.125f32;
+            let p1 = (real(u32::from(a[base + 8 + line])) - 8.0f32) * 0.125f32;
+            let p2 = (real(u32::from(a[base + 16 + line])) - 8.0f32) * 0.125f32;
+            let p3 = (real(u32::from(a[base + 24 + line])) - 8.0f32) * 0.125f32;
+            let p4 = (real(u32::from(a[base + 32 + line])) - 8.0f32) * 0.125f32;
+            let p5 = (real(u32::from(a[base + 40 + line])) - 8.0f32) * 0.125f32;
+            let p6 = (real(u32::from(a[base + 48 + line])) - 8.0f32) * 0.125f32;
+            let p7 = (real(u32::from(a[base + 56 + line])) - 8.0f32) * 0.125f32;
+            let even = p2 + p6;
+            let skew = ((p2 - p6) * 1.414213562f32) - even;
+            let outer = p1 + p7;
+            let inner = p5 + p3;
+            let dx = p1 - p7;
+            let dy = p5 - p3;
+            let rotation = (dx + dy) * 1.847759065f32;
+            let a0 = outer + inner;
+            let a1 = rotation - ((dy) * 2.613125930f32) - a0;
+            let a2 = ((outer - inner) * 1.414213562f32) - a1;
+            let a3 = rotation - ((dx) * 1.082392200f32) - a2;
+            tmp[line] = p0 + p4 + even + a0;
+            tmp[8 + line] = p0 - p4 + skew + a1;
+            tmp[16 + line] = p0 - p4 - skew + a2;
+            tmp[24 + line] = p0 + p4 - even + a3;
+            tmp[32 + line] = p0 + p4 - even - a3;
+            tmp[40 + line] = p0 - p4 - skew - a2;
+            tmp[48 + line] = p0 - p4 + skew - a1;
+            tmp[56 + line] = p0 + p4 + even - a0;
+        }
+        for line in 0usize..8 {
+            let p0 = tmp[line * 8] + 128.5f32;
+            let p1 = tmp[line * 8 + 1];
+            let p2 = tmp[line * 8 + 2];
+            let p3 = tmp[line * 8 + 3];
+            let p4 = tmp[line * 8 + 4];
+            let p5 = tmp[line * 8 + 5];
+            let p6 = tmp[line * 8 + 6];
+            let p7 = tmp[line * 8 + 7];
+            let even = p2 + p6;
+            let skew = ((p2 - p6) * 1.414213562f32) - even;
+            let outer = p1 + p7;
+            let inner = p5 + p3;
+            let dx = p1 - p7;
+            let dy = p5 - p3;
+            let rotation = (dx + dy) * 1.847759065f32;
+            let a0 = outer + inner;
+            let a1 = rotation - ((dy) * 2.613125930f32) - a0;
+            let a2 = ((outer - inner) * 1.414213562f32) - a1;
+            let a3 = rotation - ((dx) * 1.082392200f32) - a2;
+            d[base + line * 8] = from_real(p0 + p4 + even + a0);
+            d[base + line * 8 + 1] = from_real(p0 - p4 + skew + a1);
+            d[base + line * 8 + 2] = from_real(p0 - p4 - skew + a2);
+            d[base + line * 8 + 3] = from_real(p0 + p4 - even + a3);
+            d[base + line * 8 + 4] = from_real(p0 + p4 - even - a3);
+            d[base + line * 8 + 5] = from_real(p0 - p4 - skew - a2);
+            d[base + line * 8 + 6] = from_real(p0 - p4 + skew - a1);
+            d[base + line * 8 + 7] = from_real(p0 + p4 + even - a0);
+        }
+    }
+}
+
+fn inverse_four(a: &[u8], d: &mut [u8], n: usize) {
+    let mut tmp = [0i32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = signed(u32::from(a[base + line])) - 8;
+            let p1 = signed(u32::from(a[base + 8 + line])) - 8;
+            let p2 = signed(u32::from(a[base + 16 + line])) - 8;
+            let p3 = signed(u32::from(a[base + 24 + line])) - 8;
+            let p5 = signed(u32::from(a[base + 40 + line])) - 8;
+            let p6 = signed(u32::from(a[base + 48 + line])) - 8;
+            let p7 = signed(u32::from(a[base + 56 + line])) - 8;
+            tmp[line] = (p0 * 16384 + p1 * 20995 + p2 * 15137 + p3 * 7373
+                - p5 * 4926
+                - p6 * 6270
+                - p7 * 4176
+                + 2048)
+                >> 12;
+            tmp[8 + line] =
+                (p0 * 16384 + p1 * 8697 - p2 * 15137 - p3 * 17799 + p5 * 11893 + p6 * 6270
+                    - p7 * 1730
+                    + 2048)
+                    >> 12;
+            tmp[16 + line] = (p0 * 16384 - p1 * 8697 - p2 * 15137 + p3 * 17799 - p5 * 11893
+                + p6 * 6270
+                + p7 * 1730
+                + 2048)
+                >> 12;
+            tmp[24 + line] = (p0 * 16384 - p1 * 20995 + p2 * 15137 - p3 * 7373 + p5 * 4926
+                - p6 * 6270
+                + p7 * 4176
+                + 2048)
+                >> 12;
+        }
+        for line in 0usize..4 {
+            let p0 = tmp[line * 8];
+            let p1 = tmp[line * 8 + 1];
+            let p2 = tmp[line * 8 + 2];
+            let p3 = tmp[line * 8 + 3];
+            let p5 = tmp[line * 8 + 5];
+            let p6 = tmp[line * 8 + 6];
+            let p7 = tmp[line * 8 + 7];
+            d[i * 16 + line * 4] = byte(
+                ((p0 * 16384 + p1 * 20995 + p2 * 15137 + p3 * 7373
+                    - p5 * 4926
+                    - p6 * 6270
+                    - p7 * 4176
+                    + 262144)
+                    >> 19)
+                    + 128,
+            );
+            d[i * 16 + line * 4 + 1] = byte(
+                ((p0 * 16384 + p1 * 8697 - p2 * 15137 - p3 * 17799 + p5 * 11893 + p6 * 6270
+                    - p7 * 1730
+                    + 262144)
+                    >> 19)
+                    + 128,
+            );
+            d[i * 16 + line * 4 + 2] = byte(
+                ((p0 * 16384 - p1 * 8697 - p2 * 15137 + p3 * 17799 - p5 * 11893
+                    + p6 * 6270
+                    + p7 * 1730
+                    + 262144)
+                    >> 19)
+                    + 128,
+            );
+            d[i * 16 + line * 4 + 3] = byte(
+                ((p0 * 16384 - p1 * 20995 + p2 * 15137 - p3 * 7373 + p5 * 4926 - p6 * 6270
+                    + p7 * 4176
+                    + 262144)
+                    >> 19)
+                    + 128,
+            );
+        }
+    }
+}
+
+fn inverse_two(a: &[u8], d: &mut [u8], n: usize) {
+    let mut tmp = [0i32; 64];
+    for i in 0usize..n {
+        let base = i * 64;
+        for line in 0usize..8 {
+            let p0 = signed(u32::from(a[base + line])) - 8;
+            let p1 = signed(u32::from(a[base + 8 + line])) - 8;
+            let p3 = signed(u32::from(a[base + 24 + line])) - 8;
+            let p5 = signed(u32::from(a[base + 40 + line])) - 8;
+            let p7 = signed(u32::from(a[base + 56 + line])) - 8;
+            tmp[line] = (p0 * 32768 + p1 * 29692 - p3 * 10426 + p5 * 6967 - p7 * 5906 + 4096) >> 13;
+            tmp[8 + line] =
+                (p0 * 32768 - p1 * 29692 + p3 * 10426 - p5 * 6967 + p7 * 5906 + 4096) >> 13;
+        }
+        for line in 0usize..2 {
+            let p0 = tmp[line * 8];
+            let p1 = tmp[line * 8 + 1];
+            let p3 = tmp[line * 8 + 3];
+            let p5 = tmp[line * 8 + 5];
+            let p7 = tmp[line * 8 + 7];
+            d[i * 4 + line * 2] = byte(
+                ((p0 * 32768 + p1 * 29692 - p3 * 10426 + p5 * 6967 - p7 * 5906 + 524288) >> 20)
+                    + 128,
+            );
+            d[i * 4 + line * 2 + 1] = byte(
+                ((p0 * 32768 - p1 * 29692 + p3 * 10426 - p5 * 6967 + p7 * 5906 + 524288) >> 20)
+                    + 128,
+            );
+        }
+    }
+}
+
 trait Digest {
     fn digest(self) -> u64;
     fn value(x: u64) -> Self;
@@ -4045,7 +5325,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
-        print!("sample2_u8\t1102\nbox2_u8\t332\nsample4_u8\t1345\nbox4_u8\t115\ncenter_four_u8\t291\nthree_of_4_u8\t565\nthree_of_8_u8\t579\nquarter_three_of_four_u8\t93\nhalf_three_of_four_u8\t87\nbox_three_of_eight_h2_u8\t90\nbox_three_of_eight_h3_u8\t65\npair_u8\t604\nlinear2_u8\t453\nbilinear2_u8\t113\nrepeat2_u8\t784\nnearest_u8\t566\nlinear_cols_u8\t283\nsample2_uv_u8\t741\nbox2_uv_u8\t188\nbox4_uv_u8\t46\nsample6_uv_u8\t675\nbox6_uv_u8\t168\npair_uv_u8\t452\nlinear2_uv_u8\t196\nbilinear2_uv_u8\t54\nrepeat2_uv_u8\t424\nnearest_uv_u8\t380\nlinear_cols_uv_u8\t169\nsample2_argb_u8\t400\nbox2_argb_u8\t105\nbox4_argb_u8\t24\nsample6_argb_u8\t419\nbox6_argb_u8\t100\nrepeat2_argb_u8\t220\nnearest_argb_u8\t250\nlinear_cols_argb_u8\t110\nvertical_mean_u8\t741\nvertical_mix_u8\t578\naccumulate_u8\t1070\nsample2_u16\t1373\nbox2_u16\t368\nsample4_u16\t1298\nbox4_u16\t89\ncenter_four_u16\t259\nthree_of_4_u16\t536\nthree_of_8_u16\t552\nquarter_three_of_four_u16\t88\nhalf_three_of_four_u16\t90\nbox_three_of_eight_h2_u16\t94\nbox_three_of_eight_h3_u16\t68\npair_u16\t748\nlinear2_u16\t421\nbilinear2_u16\t109\nrepeat2_u16\t865\nnearest_u16\t582\nlinear_cols_u16\t271\nbox2_uv_u16\t176\nbox4_uv_u16\t45\nbox6_uv_u16\t171\npair_uv_u16\t400\nlinear2_uv_u16\t236\nbilinear2_uv_u16\t54\nvertical_mean_u16\t754\nvertical_mix_u16\t616\naccumulate_u16\t1085\ncolumns_5_u8\t430\ncolumns_varying_u8\t125\ncolumns_3_u8\t587\ncolumns_4_u8\t591\ncolumns_wide_u8\t116\ncolumns_5_u16\t472\ncolumns_varying_u16\t126\ncolumns_wide_u16\t122\ncolumns_varying_uv_u8\t68\ncolumns_3_uv_u8\t243\ncolumns_varying_uv_u16\t68\nsum_tall_rows\t28\ntranspose_8_u8\t524\ntranspose_16_u8\t154\ntranspose_uv_8_u8\t188\ntranspose_uv_16_u8\t72\ntranspose_8_u16\t508\ntranspose_4_u32\t1186\ntranspose_7_u32\t524\ntranspose_rgb_7_u8\t98\nmean_merge_uv_1\t217\nmean_merge_uv_2\t123\nreduce_depth_1\t576\nreduce_depth_2\t299\nexpand_bgr\t456\nexpand_rgb\t438\nalpha_first\t460\nswap_rgb\t545\ndrop_alpha\t522\nreverse_drop_alpha\t536\ngray_to_bgra\t454\nswap_uv\t805\ncopy_alpha\t1321\nextract_alpha\t1339\nset_alpha\t1297\nextract_luma\t1004\neven_bytes\t1281\nodd_bytes\t1162\nshuffle_4\t214\nshuffle_8\t109\nunpack_565\t293\npack_565\t524\ndither_565\t155\nunpack_1555\t244\npack_1555\t392\nunpack_4444\t282\npack_4444\t402\nexpand_channels\t322\nreduce_channels\t437\nunpack_1010102\t368\npack_1010102\t259\nexpand_channels_swap\t336\nreduce_channels_swap\t378\nunpack_1010102_swap\t349\npack_1010102_swap\t295\nswap_10bit\t594\nsplit_uv\t604\nmerge_uv\t702\nsplit_rgb\t388\nmerge_rgb\t474\nsplit_argb\t287\nmerge_argb\t328\nsplit_xrgb\t396\nmerge_xrgb\t420\nsplit_high10\t547\nmerge_high10\t489\nmerge_xr64\t223\nmerge_ar64\t182\nmerge_xrgb16to8\t258\nmerge_argb16to8\t201\nmerge_xr30\t259\ncopy_u8\t14041\ndetile_u8\t107\ncopy_u16\t10223\ndetile_u16\t105\nmirror_1_u8\t1125\nmirror_1_u16\t1044\nmirror_2_u8\t417\nmirror_4_u8\t284\nmirror_3_u8\t358\nreverse_split\t480\ndetile_split\t312\ndetile_interleave\t77\nunpack_tile\t29\nfill_u8\t16734\nfill_u32\t7426\nmultiply_low\t10956\nmultiply_high\t1181\nclamp_depth\t838\nhigh_byte\t1311\nreplicate_10\t851\nvideo_range\t925\nor_pixel\t5079\ninterleave_yuy2\t328\nchroma_yuy2\t621\nchroma_yuy2_mean\t249\nchroma_pairs\t251\ninterleave_uyvy\t359\nchroma_uyvy\t614\nchroma_uyvy_mean\t263\nchroma_box_uv\t177\nchroma_box_vu\t155\nexpand_chroma\t289\nargb_to_y\t653\nargb_to_uv\t165\nargb_to_uv444\t377\nrgb_to_y\t573\nrgb_to_uv\t143\nrgb_to_uv444\t361\nrgb565_to_y\t335\nrgb565_to_uv\t88\nargb1555_to_y\t324\nargb1555_to_uv\t90\nargb4444_to_y\t356\nargb4444_to_uv\t92\ni444_to_argb\t112\ni444_to_rgb24\t116\ni422_to_argb\t96\ni210_to_argb\t87\ni410_to_argb\t90\ni210_alpha_to_argb\t83\ni410_alpha_to_argb\t84\ni212_to_argb\t86\ni210_to_ar30\t89\ni210_to_ab4h\t73\ni212_to_ar30\t90\ni410_to_ar30\t93\np210_to_argb\t94\np410_to_argb\t79\np210_to_ar30\t73\np410_to_ar30\t71\ni422_to_ar30\t70\ni444_alpha_to_argb\t61\ni422_alpha_to_argb\t63\ni422_to_rgb24\t69\ni422_to_argb4444\t70\ni422_to_argb1555\t70\ni422_to_rgb565\t71\nnv12_to_argb\t72\nnv21_to_argb\t70\nnv12_to_rgb24\t71\nnv21_to_rgb24\t71\nnv12_to_rgb565\t73\nyuy2_to_argb\t66\nuyvy_to_argb\t77\ni422_to_rgba\t70\ni400_to_argb\t199\nadd_channels\t307\nsubtract_channels\t796\nmultiply_channels\t770\nedge_x\t182\nedge_y\t216\ngradient_gray\t284\ngradient_xy\t266\ngradient_plane\t309\nluminance\t315\nsepia\t143\nquantize_channels\t307\nshade\t230\ncolor_matrix\t106\nmap_3\t215\nmap_4\t176\nmap_luma\t135\npremultiply\t256\nunpremultiply\t101\nover_opaque\t103\nblend_plane\t381\nover_alpha\t67\nintegral_row\t324\nintegral_average\t136\ncubic_channels\t136\nscale_half\t514\nscale_float\t823\ngauss_vertical_float\t416\ngauss_vertical\t329\ngauss_horizontal_float\t495\ngauss_horizontal\t412\nhamming\t1183\nsquared_error\t1043\nhash_33\t858\nalpha_position\t1643\ntile_statistics\t81\nwindow_similarity\t107\nbitmap_or_count\t4255\nbitmap_or_size\t4695\nbitmap_or\t14532\nbitmap_and_count\t4279\nbitmap_and_size\t4718\nbitmap_and\t14576\nbitmap_xor_count\t3723\nbitmap_xor_size\t4706\nbitmap_xor\t11503\nbitmap_andnot_count\t3641\nbitmap_andnot_size\t4511\nbitmap_andnot\t14532\nbitmap_size\t6189\nbitmap_runs_until\t4523\nbitmap_runs\t3891\nbitmap_equal\t10109\nbytes_equal\t950\npositions_u16\t87\npositions_u32\t75\npositions_intersection\t144\nscatter_set\t1354\nscatter_set_count\t491\nscatter_clear_count\t498\nscatter_flip\t1418\nscatter_flip_count\t464\nsum_runs\t1082\nexpand_runs\t95\nadd_base\t2115\narray_runs_until\t896\narray_runs\t900\nsorted_and\t239\nsorted_or\t134\nsorted_xor\t134\nsorted_subtract\t176\nsorted_size\t220\nsorted_inplace\t236\nsorted_any\t481\nfirst\t6712\nlast\t1230\nfirst_if\t1938\nlast_if\t1399\nany_high\t1936\nall_low\t1617\nno_high\t1934\ndistinct_adjacent\t1455\nequal_ranges\t948\nfirst_difference\t6712\nunrolled_search\t2659\ncompact_neighbors\t451\nadler\t1061\nadler_copy\t832\nslide_window\t31\ncommon_prefix_256\t105\n");
+        print!("sample2_u8\t1812\nbox2_u8\t575\nsample4_u8\t2071\nbox4_u8\t195\ncenter_four_u8\t448\nthree_of_4_u8\t942\nthree_of_8_u8\t935\nquarter_three_of_four_u8\t147\nhalf_three_of_four_u8\t136\nbox_three_of_eight_h2_u8\t155\nbox_three_of_eight_h3_u8\t113\npair_u8\t1023\nlinear2_u8\t695\nbilinear2_u8\t165\nrepeat2_u8\t1175\nnearest_u8\t752\nlinear_cols_u8\t395\nsample2_uv_u8\t1122\nbox2_uv_u8\t303\nbox4_uv_u8\t76\nsample6_uv_u8\t1023\nbox6_uv_u8\t262\npair_uv_u8\t688\nlinear2_uv_u8\t311\nbilinear2_uv_u8\t82\nrepeat2_uv_u8\t712\nnearest_uv_u8\t488\nlinear_cols_uv_u8\t232\nsample2_argb_u8\t708\nbox2_argb_u8\t183\nbox4_argb_u8\t40\nsample6_argb_u8\t705\nbox6_argb_u8\t169\nrepeat2_argb_u8\t360\nnearest_argb_u8\t385\nlinear_cols_argb_u8\t159\nvertical_mean_u8\t1059\nvertical_mix_u8\t907\naccumulate_u8\t1750\nsample2_u16\t1947\nbox2_u16\t570\nsample4_u16\t2034\nbox4_u16\t154\ncenter_four_u16\t438\nthree_of_4_u16\t943\nthree_of_8_u16\t935\nquarter_three_of_four_u16\t145\nhalf_three_of_four_u16\t135\nbox_three_of_eight_h2_u16\t151\nbox_three_of_eight_h3_u16\t112\npair_u16\t1225\nlinear2_u16\t640\nbilinear2_u16\t163\nrepeat2_u16\t1394\nnearest_u16\t754\nlinear_cols_u16\t361\nbox2_uv_u16\t315\nbox4_uv_u16\t77\nbox6_uv_u16\t263\npair_uv_u16\t708\nlinear2_uv_u16\t341\nbilinear2_uv_u16\t82\nvertical_mean_u16\t1187\nvertical_mix_u16\t900\naccumulate_u16\t2094\ncolumns_5_u8\t663\ncolumns_varying_u8\t135\ncolumns_3_u8\t881\ncolumns_4_u8\t864\ncolumns_wide_u8\t171\ncolumns_5_u16\t705\ncolumns_varying_u16\t138\ncolumns_wide_u16\t135\ncolumns_varying_uv_u8\t104\ncolumns_3_uv_u8\t396\ncolumns_varying_uv_u16\t104\nsum_tall_rows\t40\ntranspose_8_u8\t785\ntranspose_16_u8\t258\ntranspose_uv_8_u8\t341\ntranspose_uv_16_u8\t124\ntranspose_8_u16\t754\ntranspose_4_u32\t1810\ntranspose_7_u32\t912\ntranspose_rgb_7_u8\t121\nmean_merge_uv_1\t376\nmean_merge_uv_2\t201\nreduce_depth_1\t863\nreduce_depth_2\t489\nexpand_bgr\t708\nexpand_rgb\t711\nalpha_first\t726\nswap_rgb\t965\ndrop_alpha\t823\nreverse_drop_alpha\t964\ngray_to_bgra\t714\nswap_uv\t1121\ncopy_alpha\t2050\nextract_alpha\t1934\nset_alpha\t1927\nextract_luma\t2072\neven_bytes\t1964\nodd_bytes\t1811\nshuffle_4\t363\nshuffle_8\t199\nunpack_565\t409\npack_565\t830\ndither_565\t260\nunpack_1555\t371\npack_1555\t645\nunpack_4444\t419\npack_4444\t674\nexpand_channels\t557\nreduce_channels\t700\nunpack_1010102\t622\npack_1010102\t447\nexpand_channels_swap\t557\nreduce_channels_swap\t700\nunpack_1010102_swap\t616\npack_1010102_swap\t456\nswap_10bit\t874\nsplit_uv\t616\nmerge_uv\t982\nsplit_rgb\t509\nmerge_rgb\t872\nsplit_argb\t518\nmerge_argb\t635\nsplit_xrgb\t512\nmerge_xrgb\t715\nsplit_high10\t777\nmerge_high10\t684\nmerge_xr64\t373\nmerge_ar64\t288\nmerge_xrgb16to8\t381\nmerge_argb16to8\t290\nmerge_xr30\t375\ncopy_u8\t27147\ndetile_u8\t187\ncopy_u16\t17328\ndetile_u16\t187\nmirror_1_u8\t1430\nmirror_1_u16\t1504\nmirror_2_u8\t654\nmirror_4_u8\t485\nmirror_3_u8\t538\nreverse_split\t672\ndetile_split\t338\ndetile_interleave\t139\nunpack_tile\t43\nfill_u8\t25450\nfill_u32\t9972\nmultiply_low\t16967\nmultiply_high\t1434\nclamp_depth\t1177\nhigh_byte\t1948\nreplicate_10\t1250\nvideo_range\t1155\nor_pixel\t9507\ninterleave_yuy2\t634\nchroma_yuy2\t674\nchroma_yuy2_mean\t443\nchroma_pairs\t410\ninterleave_uyvy\t569\nchroma_uyvy\t674\nchroma_uyvy_mean\t436\nchroma_box_uv\t281\nchroma_box_vu\t273\nexpand_chroma\t477\nargb_to_y\t682\nargb_to_uv\t166\nargb_to_uv444\t384\nrgb_to_y\t601\nrgb_to_uv\t150\nrgb_to_uv444\t361\nrgb565_to_y\t336\nrgb565_to_uv\t89\nargb1555_to_y\t311\nargb1555_to_uv\t90\nargb4444_to_y\t359\nargb4444_to_uv\t93\ni444_to_argb\t111\ni444_to_rgb24\t116\ni422_to_argb\t96\ni210_to_argb\t86\ni410_to_argb\t90\ni210_alpha_to_argb\t84\ni410_alpha_to_argb\t83\ni212_to_argb\t86\ni210_to_ar30\t89\ni210_to_ab4h\t73\ni212_to_ar30\t89\ni410_to_ar30\t93\np210_to_argb\t95\np410_to_argb\t108\np210_to_ar30\t101\np410_to_ar30\t100\ni422_to_ar30\t98\ni444_alpha_to_argb\t88\ni422_alpha_to_argb\t91\ni422_to_rgb24\t95\ni422_to_argb4444\t99\ni422_to_argb1555\t98\ni422_to_rgb565\t100\nnv12_to_argb\t100\nnv21_to_argb\t98\nnv12_to_rgb24\t97\nnv21_to_rgb24\t96\nnv12_to_rgb565\t104\nyuy2_to_argb\t95\nuyvy_to_argb\t105\ni422_to_rgba\t97\ni400_to_argb\t287\nadd_channels\t486\nsubtract_channels\t1356\nmultiply_channels\t1014\nedge_x\t267\nedge_y\t350\ngradient_gray\t370\ngradient_xy\t392\ngradient_plane\t403\nluminance\t546\nsepia\t231\nquantize_channels\t462\nshade\t330\ncolor_matrix\t142\nmap_3\t366\nmap_4\t281\nmap_luma\t236\npremultiply\t420\nunpremultiply\t151\nover_opaque\t159\nblend_plane\t552\nover_alpha\t100\nintegral_row\t508\nintegral_average\t248\ncubic_channels\t240\nscale_half\t1022\nscale_float\t1266\ngauss_vertical_float\t402\ngauss_vertical\t341\ngauss_horizontal_float\t518\ngauss_horizontal\t421\nhamming\t1170\nsquared_error\t1037\nhash_33\t953\nalpha_position\t1644\ntile_statistics\t82\nwindow_similarity\t108\nbitmap_or_count\t4302\nbitmap_or_size\t4706\nbitmap_or\t14597\nbitmap_and_count\t3807\nbitmap_and_size\t4134\nbitmap_and\t14597\nbitmap_xor_count\t4274\nbitmap_xor_size\t4648\nbitmap_xor\t14619\nbitmap_andnot_count\t3960\nbitmap_andnot_size\t4624\nbitmap_andnot\t14554\nbitmap_size\t5897\nbitmap_runs_until\t4748\nbitmap_runs\t3908\nbitmap_equal\t10130\nbytes_equal\t971\npositions_u16\t87\npositions_u32\t75\npositions_intersection\t142\nscatter_set\t1420\nscatter_set_count\t490\nscatter_clear_count\t508\nscatter_flip\t1403\nscatter_flip_count\t489\nsum_runs\t1250\nexpand_runs\t93\nadd_base\t2034\narray_runs_until\t890\narray_runs\t895\nsorted_and\t226\nsorted_or\t131\nsorted_xor\t140\nsorted_subtract\t136\nsorted_size\t252\nsorted_inplace\t215\nsorted_any\t481\nfirst\t7123\nlast\t1354\nfirst_if\t1514\nlast_if\t1454\nany_high\t1845\nall_low\t1907\nno_high\t1811\ndistinct_adjacent\t1439\nequal_ranges\t948\nfirst_difference\t6731\nunrolled_search\t2816\ncompact_neighbors\t446\nadler\t1030\nadler_copy\t912\nslide_window\t31\ncommon_prefix_256\t105\nalternating_mean_1\t959\nalternating_mean_2\t499\nreplicate_square\t522\ntriangle_horizontal\t462\ntriangle_vertical\t489\ntriangle_square\t125\nrgb_to_gray\t627\nrgb_to_ycc\t197\nycc_to_rgb\t100\nmerged_1_to_rgb\t53\nmerged_2_to_rgb\t29\nrgbx_to_gray\t794\nrgbx_to_ycc\t205\nycc_to_rgbx\t103\nmerged_1_to_rgbx\t52\nmerged_2_to_rgbx\t28\nbgr_to_gray\t626\nbgr_to_ycc\t201\nycc_to_bgr\t102\nmerged_1_to_bgr\t55\nmerged_2_to_bgr\t29\nbgrx_to_gray\t755\nbgrx_to_ycc\t217\nycc_to_bgrx\t102\nmerged_1_to_bgrx\t53\nmerged_2_to_bgrx\t28\nxbgr_to_gray\t780\nxbgr_to_ycc\t220\nycc_to_xbgr\t104\nmerged_1_to_xbgr\t52\nmerged_2_to_xbgr\t29\nxrgb_to_gray\t780\nxrgb_to_ycc\t225\nycc_to_xrgb\t102\nmerged_1_to_xrgb\t53\nmerged_2_to_xrgb\t29\ncenter_samples\t2013\ncenter_float\t1246\nquantize_signed\t182\nquantize_float\t255\nforward_q13\t49\nforward_scaled_q8\t116\nforward_scaled_float\t171\ninverse_q13\t55\ninverse_scaled_q8\t89\ninverse_scaled_float\t69\ninverse_four\t165\ninverse_two\t489\n");
         return;
     }
     let rounds: usize = arg.parse().unwrap();
@@ -7338,6 +8618,518 @@ fn main() {
             common_prefix_256,
             |s| s as u8,
         ),
+        "alternating_mean_1" => run(
+            rounds,
+            4093,
+            8186,
+            4093,
+            4294967295,
+            false,
+            None,
+            alternating_mean_1,
+            |s| s as u8,
+        ),
+        "alternating_mean_2" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            false,
+            None,
+            alternating_mean_2,
+            |s| s as u8,
+        ),
+        "replicate_square" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            false,
+            None,
+            replicate_square,
+            |s| s as u8,
+        ),
+        "triangle_horizontal" => run(
+            rounds,
+            4093,
+            4093,
+            8186,
+            4294967295,
+            false,
+            None,
+            triangle_horizontal,
+            |s| s as u8,
+        ),
+        "triangle_vertical" => run(
+            rounds,
+            4093,
+            12279,
+            8186,
+            4294967295,
+            false,
+            None,
+            triangle_vertical,
+            |s| s as u8,
+        ),
+        "triangle_square" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            false,
+            None,
+            triangle_square,
+            |s| s as u8,
+        ),
+        "rgb_to_gray" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            4294967295,
+            false,
+            None,
+            rgb_to_gray,
+            |s| s as u8,
+        ),
+        "rgb_to_ycc" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            false,
+            None,
+            rgb_to_ycc,
+            |s| s as u8,
+        ),
+        "ycc_to_rgb" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            false,
+            None,
+            ycc_to_rgb,
+            |s| s as u8,
+        ),
+        "merged_1_to_rgb" => run(
+            rounds,
+            4093,
+            16372,
+            24558,
+            4294967295,
+            false,
+            None,
+            merged_1_to_rgb,
+            |s| s as u8,
+        ),
+        "merged_2_to_rgb" => run(
+            rounds,
+            4093,
+            24558,
+            49116,
+            4294967295,
+            false,
+            None,
+            merged_2_to_rgb,
+            |s| s as u8,
+        ),
+        "rgbx_to_gray" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            false,
+            None,
+            rgbx_to_gray,
+            |s| s as u8,
+        ),
+        "rgbx_to_ycc" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            false,
+            None,
+            rgbx_to_ycc,
+            |s| s as u8,
+        ),
+        "ycc_to_rgbx" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            false,
+            None,
+            ycc_to_rgbx,
+            |s| s as u8,
+        ),
+        "merged_1_to_rgbx" => run(
+            rounds,
+            4093,
+            16372,
+            32744,
+            4294967295,
+            false,
+            None,
+            merged_1_to_rgbx,
+            |s| s as u8,
+        ),
+        "merged_2_to_rgbx" => run(
+            rounds,
+            4093,
+            24558,
+            65488,
+            4294967295,
+            false,
+            None,
+            merged_2_to_rgbx,
+            |s| s as u8,
+        ),
+        "bgr_to_gray" => run(
+            rounds,
+            4093,
+            12279,
+            4093,
+            4294967295,
+            false,
+            None,
+            bgr_to_gray,
+            |s| s as u8,
+        ),
+        "bgr_to_ycc" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            false,
+            None,
+            bgr_to_ycc,
+            |s| s as u8,
+        ),
+        "ycc_to_bgr" => run(
+            rounds,
+            4093,
+            12279,
+            12279,
+            4294967295,
+            false,
+            None,
+            ycc_to_bgr,
+            |s| s as u8,
+        ),
+        "merged_1_to_bgr" => run(
+            rounds,
+            4093,
+            16372,
+            24558,
+            4294967295,
+            false,
+            None,
+            merged_1_to_bgr,
+            |s| s as u8,
+        ),
+        "merged_2_to_bgr" => run(
+            rounds,
+            4093,
+            24558,
+            49116,
+            4294967295,
+            false,
+            None,
+            merged_2_to_bgr,
+            |s| s as u8,
+        ),
+        "bgrx_to_gray" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            false,
+            None,
+            bgrx_to_gray,
+            |s| s as u8,
+        ),
+        "bgrx_to_ycc" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            false,
+            None,
+            bgrx_to_ycc,
+            |s| s as u8,
+        ),
+        "ycc_to_bgrx" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            false,
+            None,
+            ycc_to_bgrx,
+            |s| s as u8,
+        ),
+        "merged_1_to_bgrx" => run(
+            rounds,
+            4093,
+            16372,
+            32744,
+            4294967295,
+            false,
+            None,
+            merged_1_to_bgrx,
+            |s| s as u8,
+        ),
+        "merged_2_to_bgrx" => run(
+            rounds,
+            4093,
+            24558,
+            65488,
+            4294967295,
+            false,
+            None,
+            merged_2_to_bgrx,
+            |s| s as u8,
+        ),
+        "xbgr_to_gray" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            false,
+            None,
+            xbgr_to_gray,
+            |s| s as u8,
+        ),
+        "xbgr_to_ycc" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            false,
+            None,
+            xbgr_to_ycc,
+            |s| s as u8,
+        ),
+        "ycc_to_xbgr" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            false,
+            None,
+            ycc_to_xbgr,
+            |s| s as u8,
+        ),
+        "merged_1_to_xbgr" => run(
+            rounds,
+            4093,
+            16372,
+            32744,
+            4294967295,
+            false,
+            None,
+            merged_1_to_xbgr,
+            |s| s as u8,
+        ),
+        "merged_2_to_xbgr" => run(
+            rounds,
+            4093,
+            24558,
+            65488,
+            4294967295,
+            false,
+            None,
+            merged_2_to_xbgr,
+            |s| s as u8,
+        ),
+        "xrgb_to_gray" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            false,
+            None,
+            xrgb_to_gray,
+            |s| s as u8,
+        ),
+        "xrgb_to_ycc" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            false,
+            None,
+            xrgb_to_ycc,
+            |s| s as u8,
+        ),
+        "ycc_to_xrgb" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            false,
+            None,
+            ycc_to_xrgb,
+            |s| s as u8,
+        ),
+        "merged_1_to_xrgb" => run(
+            rounds,
+            4093,
+            16372,
+            32744,
+            4294967295,
+            false,
+            None,
+            merged_1_to_xrgb,
+            |s| s as u8,
+        ),
+        "merged_2_to_xrgb" => run(
+            rounds,
+            4093,
+            24558,
+            65488,
+            4294967295,
+            false,
+            None,
+            merged_2_to_xrgb,
+            |s| s as u8,
+        ),
+        "center_samples" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            None,
+            center_samples,
+            |s| s as u8,
+        ),
+        "center_float" => run(
+            rounds,
+            4093,
+            4093,
+            4093,
+            4294967295,
+            false,
+            None,
+            center_float,
+            |s| s as u8,
+        ),
+        "quantize_signed" => run(
+            rounds,
+            4096,
+            4160,
+            4096,
+            8191,
+            false,
+            None,
+            quantize_signed,
+            |s| s as u16,
+        ),
+        "quantize_float" => run(
+            rounds,
+            4096,
+            4160,
+            4096,
+            65535,
+            false,
+            None,
+            quantize_float,
+            |s| s as f32,
+        ),
+        "forward_q13" => run(
+            rounds,
+            127,
+            8128,
+            8128,
+            4294967295,
+            false,
+            None,
+            forward_q13,
+            |s| s as u8,
+        ),
+        "forward_scaled_q8" => run(
+            rounds,
+            127,
+            8128,
+            8128,
+            4294967295,
+            false,
+            None,
+            forward_scaled_q8,
+            |s| s as u8,
+        ),
+        "forward_scaled_float" => run(
+            rounds,
+            127,
+            8128,
+            8128,
+            4294967295,
+            false,
+            None,
+            forward_scaled_float,
+            |s| s as u8,
+        ),
+        "inverse_q13" => run(rounds, 127, 8128, 8128, 15, false, None, inverse_q13, |s| {
+            s as u8
+        }),
+        "inverse_scaled_q8" => run(
+            rounds,
+            127,
+            8128,
+            8128,
+            15,
+            false,
+            None,
+            inverse_scaled_q8,
+            |s| s as u8,
+        ),
+        "inverse_scaled_float" => run(
+            rounds,
+            127,
+            8128,
+            8128,
+            15,
+            false,
+            None,
+            inverse_scaled_float,
+            |s| s as u8,
+        ),
+        "inverse_four" => run(
+            rounds,
+            127,
+            8128,
+            2032,
+            15,
+            false,
+            None,
+            inverse_four,
+            |s| s as u8,
+        ),
+        "inverse_two" => run(rounds, 127, 8128, 508, 15, false, None, inverse_two, |s| {
+            s as u8
+        }),
         _ => std::process::exit(2),
     };
     println!("{name}\t{ps}\t{digest:016x}");
