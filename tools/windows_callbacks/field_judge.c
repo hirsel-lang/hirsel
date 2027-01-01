@@ -29,6 +29,7 @@ static HRESULT STDMETHODCALLTYPE echo(ITextStoreACPSink *self, DWORD flags, cons
     ++echoes;
     return S_OK;
 }
+static HRESULT STDMETHODCALLTYPE selection(ITextStoreACPSink *s) { ++echoes; return S_OK; }
 static HRESULT STDMETHODCALLTYPE noop(ITextStoreACPSink *s) { return S_OK; }
 static HRESULT STDMETHODCALLTYPE layout(ITextStoreACPSink *s, TsLayoutCode c, TsViewCookie v) { return S_OK; }
 static HRESULT STDMETHODCALLTYPE status(ITextStoreACPSink *s, DWORD f) { return S_OK; }
@@ -134,7 +135,7 @@ static HRESULT STDMETHODCALLTYPE grant(ITextStoreACPSink *self, DWORD flags) {
     in_callback = 0;
     return answer;
 }
-static ITextStoreACPSinkVtbl scripted = {query,retain,release,echo,noop,layout,status,attrs,grant,noop,noop};
+static ITextStoreACPSinkVtbl scripted = {query,retain,release,echo,selection,layout,status,attrs,grant,noop,noop};
 static ITextStoreACPSink sink = {&scripted};
 
 static void script(void) {
@@ -163,7 +164,7 @@ static void reread(void) {
     } else if (scenario == REFUSALS) {
         REQUIRE(!echoes);
         puts("PASS nested=S_OK/TS_E_SYNCHRONOUS SetText=TS_E_NOLOCK empty");
-    } else puts("PASS status query insert UTF16 selection extent=TS_E_NOLAYOUT replace");
+    } else if (scenario == METHODS) puts("PASS status query insert UTF16 selection extent=TS_E_NOLAYOUT replace");
     OK(ITextStoreACP_UnadviseSink(store,(IUnknown *)&sink));
     REQUIRE(sink_refs == 1);
 
@@ -279,7 +280,9 @@ static HRESULT inspect(IUnknown *object, ULONG64 revision) {
             if (!strcmp(mode,"bench")) scenario=BENCH;
             script();
         }
-    } else if (strcmp(mode,"close") && strcmp(mode,"manager")) {
+    } else if (!strcmp(mode,"manager")) {
+        REQUIRE(sessions==1 && revision==3);
+    } else if (strcmp(mode,"close")) {
         REQUIRE(revision==(scenario==MAIN_SCRIPT?1:scenario==METHODS?3:0));
         reread();
     }

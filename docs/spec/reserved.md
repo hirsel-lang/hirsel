@@ -43,7 +43,9 @@ outside replay unless an explicit model/provider contract admits them." *v1:* FF
 call-scoped loans of scalar lists, checked handles, per-row system libraries with
 Hirsel-owned import lists, interfaces pinned to one OS thread, native threads that touch
 only archive memory, and no recording, replay or reused pass for a program that
-reaches native foreign code. Callbacks into Hirsel stay reserved. FAIL-17 makes Hirsel stack exhaustion the failure `Stack`. On Linux
+reaches native foreign code. A Windows System provider can expose COM entries for isolated
+checked decisions over copies (FFI-2, FFI-3, FFI-5, FFI-7). Its native shell outlives removal
+while a client holds a reference. Arbitrary native entry into Hirsel stays reserved. FAIL-17 makes Hirsel stack exhaustion the failure `Stack`. On Linux
 targets, a module marked `containment = "wasm"` may ship one pinned core WebAssembly
 module. Embedded Wasmtime (48 LTS) runs it with no OS access. The runtime charges linear
 memory to the byte limit and fuel to the step bound, maps traps to failures, and supports

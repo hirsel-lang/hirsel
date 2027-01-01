@@ -1,3 +1,7 @@
+#ifdef _MSC_VER
+#pragma comment(linker, "/EXPORT:DllGetClassObject")
+#pragma comment(linker, "/EXPORT:DllCanUnloadNow")
+#endif
 static const IID client_id={0x987583a1,0xb56c,0x47b3,{0xbe,0x3f,0xe5,0x69,0x6c,0xba,0x14,0x06}};
 static const CLSID client_class={0x18b4017a,0x4ec9,0x4efc,{0x90,0x30,0xca,0x12,0x4c,0x5f,0x19,0x31}};
 static LONG client_refs;
@@ -37,8 +41,8 @@ static HRESULT STDMETHODCALLTYPE make(IClassFactory *p,IUnknown *outer,REFIID i,
 static HRESULT STDMETHODCALLTYPE lock_server(IClassFactory *p,BOOL flag){return S_OK;}
 static IClassFactoryVtbl factory_ops={class_qi,class_ref,class_ref,make,lock_server};
 static IClassFactory factory={&factory_ops};
-__declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID r, REFIID i, void **out) {
+STDAPI DllGetClassObject(REFCLSID r, REFIID i, void **out) {
     if(!IsEqualCLSID(r,&client_class)) return CLASS_E_CLASSNOTAVAILABLE;
     return class_qi(&factory,i,out);
 }
-__declspec(dllexport) HRESULT WINAPI DllCanUnloadNow(void){return S_FALSE;}
+STDAPI DllCanUnloadNow(void){return S_FALSE;}

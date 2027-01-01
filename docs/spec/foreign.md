@@ -30,7 +30,11 @@ refusal cases.
 A `Foreign[I]` grant gives the process's whole authority to the native provider behind interface `I`.
 For `System`, audit the wrapper, its headers and the target's plans, including indirect calls,
 callbacks, ownership and teardown. A package supplies no executable recipe or native bytes.
-The toolchain fixes the signatures and imports. Host library bytes remain unpinned.
+The toolchain fixes the signatures and imports. A Windows COM contract also identifies the
+interface layouts, any COM server it activates and any System32 exports for window messages.
+These declarations require the same full trust as an archive. Audit the selected server and
+exports, including the calling convention and the validity of all pointers and lengths. Host
+library bytes remain unpinned.
 Hirsel promises exactly three things about foreign code, and nothing else. First, before
 every foreign call the run checks on the Hirsel side the loans, handles and releases that
 FFI-5 and FFI-6 define, and it refuses a call that breaks them without entering native code.
@@ -44,8 +48,8 @@ call boundary, a `nowait` call is bounded and does not block, an issued waiting
 call finishes without waiting for any foreign call that has not yet been issued (FFI-7), a
 pointer it returns as a new handle is a new owner that the kind's release ends exactly once
 and is neither a pointer into an argument nor an object that another handle owns (FFI-6), it
-does not call back into Hirsel, it loads no library and no code other than the system
-libraries its row declares (FFI-3), code it runs outside a call keeps the native-thread rules
+enters no Hirsel task or application code except an isolated decision through a generated
+COM entry, it loads only the system libraries or COM services its row and plans declare (FFI-3), code it runs outside a call keeps the native-thread rules
 below, and it reaches the outside world only as its package's audit says it does.
 A callee that breaks the native contract is outside every guarantee of this specification:
 the fixed goals ([index](index.md#fixed-goals)) hold for a run only while its foreign
@@ -95,6 +99,10 @@ The native contract for native threads is:
   it, the archive memory it shares with calls and how that sharing is synchronized, and
   what stops it.
 
+Windows may call a generated COM entry on a native thread. The entry uses its own private
+memory and stack (FFI-7). It cannot see a task, a loan or the application heap. The COM
+reference protects the detached shell after release of the Hirsel handle.
+
 The runtime does not create, count, join or signal a native thread, and no setting bounds
 them. Code that a system library runs on a lane's thread inside a foreign call, such as a
 run loop's callbacks during a pump call (FFI-7), is part of that call and is not a native
@@ -113,6 +121,9 @@ archive's pin, `H` the module's thread declaration (`any`, `own` or `initial`, F
 the selected row's system libraries in ascending order separated by single spaces, or `none`,
 and `R` the recipe's root (launch). A `System` grant uses `system abi sha256 E` in the
 archive field, where `E` commits to the selected plans and toolchain list and ABI identities.
+For a reached COM provider a separate line precedes the grant,
+`COM callback N -> M/F, contract sha256 C`. N is the local creation header. C hashes
+the binding ID with its ordered contract (FFI-9), excluding the decision source suffix.
 When no call reaches the module on T, the line is
 `foreign: D: target T, no archive, not linked, recipe R`.
 The operator who passes the grant has seen what it trusts.
@@ -236,6 +247,31 @@ pub fn mark(f: Foreign[laws.Laws], mut b: Bytes) -> u64 nowait
 pub fn mark_w(f: Foreign[laws.Laws], mut b: Bytes) -> u64
 ```
 
+#### Windows COM decisions
+
+On `x86_64-pc-windows-msvc` a System row binding `com.open` supplies exactly one
+`callbacks: Some([...])` list. No other binding consumes it. It has 3 to 256 ordered
+nonempty strings of at most 1,024 bytes each. A line cannot contain LF or a vertical bar.
+Fields are separated by a space. Examples are the [owner](../../tools/windows_callbacks/field/hirsel.hdata)
+and [reader](../../tools/windows_callbacks/reader/hirsel.hdata) test packages.
+
+1. Name a public monomorphic decision as `module/function` in the same package.
+2. Give `owner HRESULT` or `reader HRESULT` with the failure after detach. HRESULTs are
+   failing hexadecimal codes. GUIDs are 32 hexadecimal digits in conventional display order.
+3. An owner can declare `sink IID slot denied first second` for one subscription, one
+   outgoing slot taking a token and returning a status, a failure for insufficient access,
+   and two allowed nonzero access tokens. `connect CLSID IID slot` optionally activates
+   an in-process COM peer. Its slot receives the first interface and the revision on pump.
+   An optional `window message selector dll publish resolve` installs a window. On a
+   matching message and low 32 bits of LPARAM the named System32 export receives HWND,
+   WPARAM, LPARAM and the first interface. The resolver takes HWND and a COM out pointer.
+4. Give one to 32 `interface node IID` rows, each followed by its slots starting at slot 3.
+   Interfaces of a node share IUnknown identity. The first three slots are generated.
+   A method is `refuse HRESULT`, a sink's `advise` or `unadvise`, or
+   `operation id required [arguments...]`. The required bits must be present in the
+   active token. A method takes at most ten arguments after the receiver. The package
+   is responsible for matching the actual interface, including vtable order.
+
 ### FFI-3: Archives are admitted by their pin, before linking
 
 For `System`, pack checks all rows. A build selects the row for the full target triple
@@ -245,6 +281,14 @@ row's system libraries must equal the union of its plans' requirements, includin
 resolver and callback imports. Only reviewed base imports are implicit. The same system
 lists and symbol home, version and collision rules apply. A System import is a direct
 load even with no archive, so a Linux Place subject to P3 refuses it.
+
+For a retained COM creation the linker checks the contract and compiles a separate
+decision with the Compute codec and native code generator. The decision and its reachable
+helpers must pass FFI-12's callback body checks. Additionally reject recursion, missing
+bodies, imports, map seed access and any grant. Reject waits, tasks, I/O, indirect and
+foreign calls even through helpers. The generated entry takes no closure or task address.
+The image includes native code and initialized data. No guest runtime or C compiler is
+needed at launch.
 
 On a Linux Place subject to P3, each selected native archive needs a launcher-trusted
 closure audit bound to its target, SHA-256, the native archive set and the resolved link
@@ -754,6 +798,34 @@ is parked is another task reading through an `Arc` payload, which is immutable
 alongside, and nothing else can touch an exclusive one. A loan ends when the C function
 returns. Keeping its pointer past that point breaks the native contract (FFI-1).
 
+#### COM packet and replies
+
+The signature is `(Packet, u32, u32, u32, Packet) -> Reply`, all ordinary parameters.
+A codec packet contains `Inline[u32, 8]` followed by `Bytes`. Its wire form is eight
+little-endian words, a little-endian u32 length and that many bytes (at most 131,072).
+The decision sees the published packet, method ID, active token, subscription bit
+(owner) or node number (reader), and argument packet. Unspecified words are zero.
+
+Each argument selects one projection. Indices start at zero and positions refer to
+arguments after the receiver. `in:w`, `double:w` and `guid:w` fill one, two or four words
+starting at w. `skip` ignores an argument. `record:w:n:i` copies n words when argument i
+is one. `utf16:i` copies i's count of UTF-16 units. `out:w:n` writes n result words,
+`unless:w:n:i:mask` does so when argument i has no masked bits. `text:i:w` writes
+word w's count of units up to argument i's capacity. `array:w:n:i:c` writes zero or
+one n-word record according to word c and capacity i. Required pointers must be nonnull.
+An `answer` may return a `rect` (four doubles), `bstr` (UTF-16 bytes),
+`variant` (word zero selects EMPTY, I4, BOOL or BSTR), `ids` (word zero counts up to
+seven following I4s), or `object` (word zero selects null, a one-based interface
+with a new reference, or 0xffffffff for the host resolver).
+
+The codec sum in order is `Refuse(u32) | Answer(Packet) | Install(Packet, Packet) |
+Call(u32) | Defer(u32, u32) | Post(Packet)`. Refusal returns a failing HRESULT.
+`answer` permits Answer, `install` also permits Install under the second token,
+`call` permits Answer, Call or Defer and `post` permits only Post besides refusal.
+An install checks the outputs, queued event space and new packet before committing the
+new state and one revision. A post queues one packet without changing the state.
+Malformed results or decision failures return E_FAIL and commit nothing.
+
 ### FFI-6: Handles
 
 A System plan binds each native role to one local marker per interface across all
@@ -1009,6 +1081,24 @@ lane has 9 MiB of stack, committed as it is used. Calls follow the
 [x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention),
 and the image carries unwind data for them.
 
+**Generated COM entries.** The owner publishes by copy and drains a FIFO of eight events
+through `com.receive`. Each has a little-endian u64 revision starting at one followed by
+the packet. `com.pump` calls the optional peer and dispatches at most 64 messages.
+`com.open` sets the per-call UTF-16 input allowance. The owner model refuses another
+thread with RPC_E_WRONG_THREAD. Call publishes the active token, ends the decision and
+releases scratch before invoking the sink. Its HRESULT goes to the caller's status slot.
+Defer records at most one following token and returns its second word in that slot.
+An outgoing failure cannot roll back a completed nested install.
+
+A reader copies a whole published version under the same lock as publication. Only the
+owner drains actions. The lock never spans foreign work. One owner frame or eight reader
+frames each have a 4 MiB decision memory, a 512 KiB stack, a 2 MiB allocation allowance
+and a 5,000,000 step request. Exhausted frames, input allowance or queue return
+E_OUTOFMEMORY. The fault handler recognizes only bounds faults from this decision image.
+No checked state pointer survives into an external call. Release detaches before
+disconnecting, the final reader retires the storage, and the final COM Release frees
+the shell. QueryInterface, AddRef and Release still work after detach.
+
 **Run loops and pumps.** A lane runs foreign calls and nothing else. Between calls it does
 not turn the host's run loop, and it drains no autorelease pool. An archive whose library
 needs the thread's run loop turned, as AppKit's events and a `CAMetalDisplayLink` on the
@@ -1126,6 +1216,12 @@ list of library texts and a counted list of (local name text, binding ID text) p
 byte 6 each row's bundle libraries stand between the two, encoded as in
 [packages](packages.md#1-canonical-library-content) for tag 4.
 Counts and text lengths use unsigned LEB128 and FFI-2 determines the ordering.
+For `com.open`, append each callback line prefixed by `|` to the binding ID. The checked
+provider also appends `|sha256 ` and a lowercase digest of the captured source closure.
+The digest starts with `hirsel.callback-sources.v1`, then packages in capture order (ID,
+counted aliases with their package indices), then source units (package index, counted
+module path components, source bytes). Indices, counts and byte lengths use little-endian
+u64. This conservatively includes uncalled helpers.
 Changing a binding on any target changes the revision. Reordering rows does not.
 See FFI-16 for Wasm function addresses.
 
@@ -1900,7 +1996,7 @@ to choose the guest stack allowance in bytes within the fixed fiber.
 
 ## Deferred designs (not built)
 
-Native callbacks and out-of-process foreign
+Native callbacks outside the generated COM contracts and out-of-process foreign
 workers are reserved in [R5](reserved.md). A system library that may be absent on a
 supported host, with the archive told at run time whether it loaded, is not built: every
 declared system library is linked and required (FFI-3). Loans of records wait on the
