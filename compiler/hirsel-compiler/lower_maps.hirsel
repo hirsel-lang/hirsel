@@ -2,9 +2,11 @@ fn map_simple(src: LaneStream, width: u64) -> bool {
     src.step == 1 && src.by == PR_NONE && !src.reverse && src.width == width
 }
 
-
 fn map_lag(s: Sums, dst: LaneStream, src: LaneStream) -> Option[u64] {
-    if dst.base != src.base || dst.other != src.other || !map_simple(dst, src.width) || !map_simple(src, dst.width) {
+    if dst.base != src.base
+        || dst.other != src.other
+        || !map_simple(dst, src.width)
+        || !map_simple(src, dst.width) {
         return None
     }
     let (a, x) = if dst.shift == PR_NONE {
@@ -137,6 +139,19 @@ fn map_worthwhile(
     } else {
         outputs
     }
+    for i in 1u64 .. outputs {
+        for j in 0u64 .. i {
+            if let Some(
+                lag,
+            ) = map_lag(
+                s,
+                stores[i].0,
+                stores[j].0,
+            ) && (lag < lanes || int.wrapping_sub(0u64, lag) < lanes) {
+                return false
+            }
+        }
+    }
     let mut scalar = 2 + maths + outputs
     let mut packed = 2 + maths
     let mut shuffled = false
@@ -146,6 +161,14 @@ fn map_worthwhile(
     for node in nodes {
         if node.made == HeldLane {
             held += 1
+        }
+        if let ShiftedLane(op, ty, _, _) = node.made {
+            if batch * dst.width >= 32 && maths > lanes {
+                return false
+            }
+            if op == ir.Shr && ty == ir.I64 {
+                packed += 3
+            }
         }
         if let LaneMath(checked: true, ..) = node.made {
             packed += 3
@@ -163,6 +186,9 @@ fn map_worthwhile(
             }
             scalar += 1
             turns = order.max(turns, 16 / src.width)
+            if src.signed && dst.width == 8 {
+                packed += 3
+            }
             if src.step > 1 && src.step <= 4 && src.step * src.width <= 4 * dst.width {
                 pad = 1
             }
@@ -176,14 +202,22 @@ fn map_worthwhile(
                 || src.step > 4
                 || src.step * src.width > 4 * dst.width
                 || src.step > 1 && src.width == 8 {
-                packed += 4 * lanes
+                if src.by == PR_NONE {
+                    scalar += 1
+                    if src.width < dst.width {
+                        scalar += 1
+                    }
+                    packed += 2 * lanes
+                } else {
+                    packed += 4 * lanes
+                }
             } else if src.step > 1 {
                 shuffled = true
                 let blocks = (src.step * src.width + dst.width - 1) / dst.width
-                let cost = if dst.step > 1 && active > 1 && dst.width < 4 {
+                let cost = if dst.step > 1 && active > 1 && dst.width < 4 && maths > 0 {
                     7u64
                 } else {
-                    3u64
+                    2u64
                 }
                 packed += blocks * cost - 1
             } else {
@@ -192,10 +226,19 @@ fn map_worthwhile(
         }
     }
     if dst.by != PR_NONE || dst.step > 1 && outputs == 1 {
-        packed += 3 * lanes
+        if dst.by == PR_NONE {
+            scalar += 1
+        }
+        packed += if nodes[stores[0].1].made == HeldLane || dst.width == 8 {
+            lanes
+        } else {
+            3 * lanes
+        }
     } else if dst.step > 1 {
-        let cost = if shuffled && active > 1 && dst.width < 4 {
+        let cost = if shuffled && active > 1 && dst.width < 4 && maths > 0 {
             7u64
+        } else if active > 4 {
+            3u64
         } else {
             2u64
         }
@@ -205,6 +248,41 @@ fn map_worthwhile(
     }
     let groups = map_groups(b, s, q, c, order.max(1u64, turns / batch), pad)
     map_affords(scalar, packed, lanes, list.len(nodes) - maths - held, outputs, held, groups)
+}
+
+fn map_seed_value(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    x: ir.ValueId,
+    depth: u64,
+) -> Option[u64] {
+    if let Some(value) = entry_word(b, s, q, x) {
+        return Some(value)
+    }
+    if depth == 0 {
+        return None
+    }
+    let ir.Binary(
+        op: op,
+        left: l,
+        right: r,
+        ty: ty,
+        fail: Some(_),
+        ..,
+    ) = lane_def(b, u, ir.value_name(x))? else {
+        return None
+    }
+    if op != ir.Add && op != ir.Sub {
+        return None
+    }
+    let a = map_seed_value(b, s, q, u, l, depth - 1)?
+    let d = map_seed_value(b, s, q, u, r, depth - 1)?
+    let Ok(result) = rw_binary(op, ty, true, a, d) else {
+        return None
+    }
+    result
 }
 
 fn map_history(
@@ -290,6 +368,119 @@ fn map_history(
     Some(())
 }
 
+type MapReset: plain {
+    test: ir.CompareOp,
+    ty: ir.Int,
+    divisor: ir.ValueId,
+    bound: u64
+}
+
+fn map_zero(b: ir.Body, s: Sums, u: Turned, v: ir.ValueId, changed: u64) -> Option[MapReset] {
+    let ir.Binary(
+        op: ir.Div,
+        ty: ty,
+        left: x,
+        right: y,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, changed)? else {
+        return None
+    }
+    let ir.Compare(
+        op: op,
+        ty: kind,
+        left: l,
+        right: r,
+        ..,
+    ) = lane_def(b, u, ir.value_name(v))? else {
+        return None
+    }
+    if ty != kind || rw_signed(ty) || l != y || op != ir.Gt && op != ir.Ge {
+        return None
+    }
+    let bound = ir.value_name(r)
+    let numerator = ir.value_name(x)
+    if s.root[bound] != PR_NONE
+        || s.root[numerator] != PR_NONE
+        || s.offset[bound] > greatest(ty)
+        || s.offset[numerator] > s.offset[bound]
+        || op == ir.Ge && s.offset[numerator] == s.offset[bound] {
+        return None
+    }
+    Some(MapReset(test: op, ty: ty, divisor: y, bound: bound))
+}
+
+fn map_rejoin(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    checked: List[Option[bool]],
+    t: u64,
+) -> Option[(u64, u64, u64, Option[MapReset])] {
+    let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term else {
+        return None
+    }
+    let (join, changed) = fold_arm(b, q, u, checked, yes, PR_NONE)?
+    let (other, prior) = fold_arm(b, q, u, checked, no, PR_NONE)?
+    if join != other {
+        return None
+    }
+    let mut reset: Option[MapReset] = None
+    for edge in [yes, no] {
+        let mut arm = lane_target(b, edge)
+        while arm != join {
+            let span = b.blocks[arm].insts
+            for k in int.widen(span.start) .. ir.end(span) {
+                if guard_pure_head_inst(b.insts[k]) {
+                    continue
+                }
+                if edge != yes || k != def_in(u, changed) {
+                    return None
+                }
+                reset = Some(map_zero(b, s, u, v, changed)?)
+            }
+            arm = int.widen(b.edges[sure_edge(b, u, checked, arm)?].target.id)
+        }
+    }
+    Some((join, changed, prior, reset))
+}
+
+fn map_headers(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    start: u64,
+    mut checked: List[Option[bool]],
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    if !list.is_empty(u.stores) || list.len(g.params) <= 1 {
+        return
+    }
+    let mut at = start
+    for _ in q.blocks {
+        if let Some(next) = sure_edge(b, u, checked, at) {
+            at = int.widen(b.edges[next].target.id)
+        } else if let Some((next, _, _, _)) = map_rejoin(b, s, q, u, checked, at) {
+            at = next
+        } else {
+            return
+        }
+        if at == q.head || !q.inside[at] || at == start {
+            return
+        }
+        let span = b.blocks[at].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            if !lead(b, s, q, u, c, at, k, true, mut checked, mut g, mut w) {
+                return
+            }
+        }
+    }
+}
+
 fn map_resets(
     b: ir.Body,
     s: Sums,
@@ -329,12 +520,9 @@ fn map_resets(
             at = int.widen(b.edges[e].target.id)
             continue
         }
-        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[at].term else {
-            return None
-        }
-        let (join, changed) = fold_arm(b, q, u, settled, yes, PR_NONE)?
-        let (other, prior) = fold_arm(b, q, u, settled, no, PR_NONE)?
-        if join != other || !listed_in(divisions, changed) || listed_in(matched, changed) {
+        let (join, changed, prior, reset) = map_rejoin(b, s, q, u, settled, at)?
+        let MapReset(test: op, ty: ty, divisor: y, bound: bound) = reset?
+        if !listed_in(divisions, changed) || listed_in(matched, changed) {
             return None
         }
         let mut pos = PR_NONE
@@ -351,55 +539,11 @@ fn map_resets(
                 return None
             }
         }
-        let ir.Binary(
-            op: ir.Div,
-            ty: ty,
-            left: x,
-            right: y,
-            fail: None,
-            ..,
-        ) = lane_def(b, u, changed)? else {
-            return None
-        }
-        let ir.Compare(
-            op: op,
-            ty: kind,
-            left: l,
-            right: r,
-            ..,
-        ) = lane_def(b, u, ir.value_name(v))? else {
-            return None
-        }
-        if ty != kind || rw_signed(ty) || l != y || op != ir.Gt && op != ir.Ge {
-            return None
-        }
-        let bound = ir.value_name(r)
-        let numerator = ir.value_name(x)
-        if s.root[bound] != PR_NONE
-            || s.root[numerator] != PR_NONE
-            || s.offset[bound] > greatest(ty)
-            || s.offset[numerator] > s.offset[bound]
-            || op == ir.Ge && s.offset[numerator] == s.offset[bound] {
-            return None
-        }
         for entry in q.into {
             let seed = block_arg(b, entry, pos)
             if s.root[seed] != PR_NONE || s.offset[seed] > greatest(ty) {
                 return None
             }
-        }
-        let mut arm = lane_target(b, yes)
-        let mut guarded = false
-        while arm != join {
-            let span = b.blocks[arm].insts
-            let k = def_in(u, changed)
-            if k >= int.widen(span.start) && k < ir.end(span) {
-                guarded = true
-            }
-            arm = int.widen(b.edges[sure_edge(b, u, settled, arm)?].target.id)
-        }
-        if !guarded {
-            return None
         }
         let ir.Read(address: a, ..) = lane_def(b, u, ir.value_name(y))? else {
             return None
@@ -592,15 +736,20 @@ fn map_independent(mut w: ir.Body, mut g: Front, output: (u64, u64), input: (u64
     front_test(mut w, mut g, safe)
 }
 
-fn map_forward(mut w: ir.Body, mut g: Front, dst: u64, sources: List[u64], span: u64) {
-    let one = front_constant(mut w, mut g, 1)
-    let gap = front_constant(mut w, mut g, span - 1)
+fn map_forward(mut w: ir.Body, mut g: Front, dst: u64, sources: List[u64], span: u64, same: bool) {
+    let adjustment = if same {
+        1u64
+    } else {
+        0u64
+    }
+    let skip = front_constant(mut w, mut g, adjustment)
+    let gap = front_constant(mut w, mut g, span - adjustment)
     let mut safe = PR_NONE
     for src in sources {
-        if src != PR_NONE && src != dst {
+        if src != PR_NONE && (!same || src != dst) {
             let distance = front_word(mut w, mut g, ir.Sub, dst, src)
-            let less_one = front_word(mut w, mut g, ir.Sub, distance, one)
-            front_less(mut w, mut g, gap, less_one, mut safe)
+            let adjusted = front_word(mut w, mut g, ir.Sub, distance, skip)
+            front_less(mut w, mut g, gap, adjusted, mut safe)
         }
     }
     front_test(mut w, mut g, safe)
@@ -942,6 +1091,57 @@ fn map_pixel(
     }
     let limit = PK_ONES >> (64 - width * 8)
     let words = words_of(s)
+    if (cmp == ir.Eq || cmp == ir.Ne) && rw_width(ty) > 8 * width {
+        let (sum, cap) = if cmp == ir.Eq {
+            (yes, no)
+        } else {
+            (no, yes)
+        }
+        let masked = if sum == x {
+            y
+        } else if sum == y {
+            x
+        } else {
+            return None
+        }
+        let ir.Binary(
+            op: ir.BitAnd,
+            ty: cut,
+            left: input,
+            right: mask,
+            fail: None,
+            ..,
+        ) = lane_def(b, u, masked)? else {
+            return None
+        }
+        let ir.Binary(
+            op: ir.Add,
+            left: l,
+            right: r,
+            ty: add,
+            fail: None,
+            ..,
+        ) = lane_def(b, u, sum)? else {
+            return None
+        }
+        if !word_is(words, cap, limit)
+            || !word_is(words, ir.value_name(mask), limit)
+            || ir.value_name(input) != sum
+            || rw_width(cut) < width * 8
+            || rw_width(add) <= 8 * width {
+            return None
+        }
+        for v in [l, r] {
+            let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(v))? else {
+                return None
+            }
+            let at = held_at(b, s, address)?
+            if at.width != width || at.signed {
+                return None
+            }
+        }
+        return Some((ir.Add, ir.value_name(l), ir.value_name(r)))
+    }
     if !rw_signed(ty) && rw_width(ty) == 8 * width && cmp == ir.Gt && word_is(words, yes, limit) {
         let ir.Binary(
             op: ir.Sub,
@@ -1252,6 +1452,32 @@ fn map_ramp(mut w: ir.Body, mut g: Front, width: u64, index: u64, part: u64) -> 
         _ => "add_i64",
     }
     lane_binary(mut w, mut g, name, start, steps)
+}
+
+fn map_shift(
+    mut w: ir.Body,
+    mut g: Front,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    x: LanePair,
+    n: u64,
+) -> LanePair {
+    let shifted = width_shifted(mut w, mut g, lane_name(op, ty), x, n)
+    if ty == ir.U8 {
+        let mask = if op == ir.Shl {
+            (255u64 << n) & 255
+        } else {
+            255u64 >> n
+        }
+        let bits = fold_splat(mut w, mut g, mask, 1)
+        return lane_binary(mut w, mut g, "and", shifted, bits)
+    }
+    if ty == ir.I64 && op == ir.Shr && n != 0 {
+        let sign = lane_op2(mut w, mut g, "sign_i64", [x.lo, x.hi])
+        let high = width_shifted(mut w, mut g, "shl_i64", sign, 64 - n)
+        return lane_binary(mut w, mut g, "or", shifted, high)
+    }
+    shifted
 }
 
 fn map_round(

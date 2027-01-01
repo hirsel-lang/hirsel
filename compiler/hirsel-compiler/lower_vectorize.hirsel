@@ -29,7 +29,6 @@ type LaneInput: plain =
     | ReadLanes(LaneStream)
     | ReadLanes2(LaneStream, LaneStream)
     | SameLanes
-    | ShiftBy(u64, Option[LaneStream])
     | ByteFields(dst: LaneStream, shift: u64, mask: u64)
 
 type LaneMap: plain + key =
@@ -2237,16 +2236,6 @@ fn lane_tree(
             let y = lane_tree(b, s, u, c, g, width, true, pk_arg(b, row, 1), depth - 1, mut nodes)?
             let z = lane_tree(b, s, u, c, g, width, true, pk_arg(b, row, 2), depth - 1, mut nodes)?
             FusedLane(x, y, z)
-        } else if let ir.Binary(
-            op: op, ty: ty, left: x, right: by, fail: None, ..
-        ) = inst && (op == ir.Shl || op == ir.Shr) {
-            let n = ir.value_name(by)
-            if width < 4 || rw_width(ty) != width * 8 || ty == ir.I64 && op == ir.Shr
-                || s.root[n] != PR_NONE || s.offset[n] >= width * 8 {
-                return None
-            }
-            let arg = lane_tree(b, s, u, c, g, width, false, ir.value_name(x), depth - 1, mut nodes)?
-            ShiftedLane(op, ty, arg, s.offset[n])
         } else if let Some((op, x, y)) = half_loop_math(b, s, u, v, width) {
             let l = lane_tree(b, s, u, c, g, width, false, x, depth - 1, mut nodes)?
             if op == machine.FSqrt {
@@ -2315,6 +2304,37 @@ fn lane_tree(
             let (test, x, y, _) = select_picked(b, def_in(u, v))
             let arms = (ir.value_name(test), ir.value_name(x), ir.value_name(y))
             map_choice(b, s, u, c, g, width, float, arms, depth, mut nodes)?
+        } else if let ir.Binary(
+            op: op,
+            ty: ty,
+            left: l,
+            right: r,
+            fail: None,
+            ..,
+        ) = inst && !float && (op == ir.Shl || op == ir.Shr) {
+            let input = ir.value_name(l)
+            let by = ir.value_name(r)
+            if s.root[by] != PR_NONE || s.offset[by] >= width * 8 || rw_width(ty) < width * 8 {
+                return None
+            }
+            let mut kind = fold_kind(width, false)
+            if op == ir.Shr {
+                if rw_width(ty) > width * 8 {
+                    let ir.Read(address: address, ..) = lane_def(b, u, input)? else {
+                        return None
+                    }
+                    let at = held_at(b, s, address)?
+                    if at.width > width || at.signed {
+                        return None
+                    }
+                } else if ty == ir.I8 {
+                    return None
+                } else {
+                    kind = ty
+                }
+            }
+            let source = lane_tree(b, s, u, c, g, width, false, input, depth - 1, mut nodes)?
+            ShiftedLane(op, kind, source, s.offset[by])
         } else {
             let arithmetic = machine.inline_float(b, def_in(u, v)) != None
             let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, arithmetic)?
@@ -3089,22 +3109,7 @@ fn lane_plan(
                 ),
             ))
         }
-        let Some((op, ty, l, r)) = lane_math(b, s, u, store) else {
-            return Error(MissStoreTarget)
-        }
-        if l != read || op != ir.Shl && op != ir.Shr {
-            return Error(MissStoreTarget)
-        }
-        if src.width * 8 != rw_width(ty) {
-            return Error(MissMapWidth)
-        }
-        if s.root[r] != PR_NONE || s.offset[r] >= rw_width(ty) {
-            return Error(MissShift)
-        }
-        return Ok((
-            place,
-            MapLanes(math: IntegerMap(op: op, ty: ty), input: ShiftBy(s.offset[r], Some(src))),
-        ))
+        return Error(MissStoreTarget)
     }
     if place.width == 1 {
         if let (Some((a, x)), Some((d, y))) = (first_read, other) {
@@ -3167,10 +3172,7 @@ fn lane_plan(
         return Error(MissMapWidth)
     }
     if op == ir.Shl || op == ir.Shr {
-        if other != None || s.root[rhs] != PR_NONE || s.offset[rhs] >= rw_width(ty) {
-            return Error(MissShift)
-        }
-        return Ok((place, MapLanes(math: math, input: ShiftBy(s.offset[rhs], None))))
+        return Error(MissShift)
     }
     if op != ir.Add
         && op != ir.Sub
@@ -3231,7 +3233,7 @@ fn lane_expression(
             mut w, mut g, width, data[l * pairs + i], data[r * pairs + i], data[d * pairs + i],
         ),
         ShiftedLane(op, ty, x, n) => {
-            width_shifted(mut w, mut g, lane_name(op, ty), data[x * pairs + i], n)
+            map_shift(mut w, mut g, op, ty, data[x * pairs + i], n)
         }
         UnaryLane(op, arg) => map_transform(mut w, mut g, op, width, data[arg * pairs + i]),
         ComparedLane(test: test, ty: ty, float: float, left: l, right: r, bit: bit) => {
@@ -4551,8 +4553,9 @@ fn vector_prefix(
             && map_simple(stream, stream.width)
             && stream.shift == PR_NONE
             && (
-                s.root[c.limit] != PR_NONE
-                    || s.offset[c.limit] % (128 / stream.width) < 32 / stream.width
+                g.moved[c.limit] != PR_NONE
+                    || s.root[c.limit] == PR_NONE
+                        && s.offset[c.limit] % (128 / stream.width) < 32 / stream.width
                         && s.offset[c.limit] >= 128 / stream.width
             ) {
             pairs = 8
@@ -4602,7 +4605,11 @@ fn vector_prefix(
         && s.offset[c.limit] < c.lead + 32 / (stream.width * columns) - 1 {
         pairs = 1
     }
-    let turns = if narrow { pairs * 4 } else { pairs * 16 / stream.width }
+    let turns = if narrow {
+        pairs * 4
+    } else {
+        pairs * 16 / stream.width
+    }
     let group = turns / columns
     let size = front_constant(mut w, mut g, group)
     let short = front_constant(mut w, mut g, group + padded - 1)
@@ -4636,7 +4643,6 @@ fn vector_prefix(
     let mut other = PR_NONE
     let mut first = PR_NONE
     let second = match work {
-        MapLanes(input: ShiftBy(_, v), ..) => v,
         MapLanes(input: ReadLanes(v) | ReadLanes2(_, v) | ByteFields(dst: v, ..), ..) => Some(v),
         FoldLanes(..)
             | CountLanes(..)
@@ -4669,7 +4675,7 @@ fn vector_prefix(
             } else {
                 pairs
             }
-            map_forward(mut w, mut g, base, [other, first], span * 16)
+            map_forward(mut w, mut g, base, [other, first], span * 16, true)
         } else {
             lanes_apart(
                 mut w,
@@ -4683,10 +4689,6 @@ fn vector_prefix(
                 None,
             )
         }
-        if let MapLanes(input: ShiftBy(..), ..) = work {
-            first = other
-            other = PR_NONE
-        }
     }
     let mut nodes: List[LaneNode] = ir.empty_list()
     let mut lanes: List[LanePair] = ir.empty_list()
@@ -4694,6 +4696,8 @@ fn vector_prefix(
     let mut outputs: List[(u64, u64, u32)] = ir.empty_list()
     let mut predicate = PR_NONE
     let mut positive = true
+    let mut lookahead = false
+    let mut defer_inputs = false
     if let TreeLanes(nodes: plan, stores: stores, mask: mask, positive: hit, ..) = work {
         predicate = mask
         positive = hit
@@ -4721,6 +4725,14 @@ fn vector_prefix(
                 for j in 0u64 .. list.len(stores) {
                     if stores[j].0 == source {
                         at = outputs[j].0
+                    } else if list.len(outputs) > 1
+                        && !irregular
+                        && stores[j].0.base == source.base {
+                        if let Some(
+                            gap,
+                        ) = map_lag(s, source, stores[j].0) && gap > 0 && gap <= PK_ONES / 2 {
+                            lookahead = true
+                        }
                     }
                 }
                 if at == PR_NONE {
@@ -4742,7 +4754,7 @@ fn vector_prefix(
             }
             ir.push(mut bases, (at, 0))
         }
-        // Each write must be apart from all external inputs and every earlier write.
+        defer_inputs = !irregular && mask == PR_NONE && list.len(sources) > 2
         let columns = lane_columns(s, g, stores, pairs)
         if repeat != 0 {
             let actual = front_word(mut w, mut g, ir.Sub, base, bases[0].0)
@@ -4754,10 +4766,21 @@ fn vector_prefix(
             lanes_apart(mut w, mut g, count, stride, stream.width, base, sources, 1, None)
         } else if list.len(outputs) == 1 || stream.step > 1 {
             if !irregular {
-                map_forward(mut w, mut g, base, sources, pairs * 16)
+                map_forward(mut w, mut g, base, sources, pairs * 16, true)
             }
         } else if columns != None {
             lanes_apart(mut w, mut g, count, stride, stream.width, base, sources, 1, columns)
+        } else if lookahead {
+            let mut written: List[u64] = []
+            for (dst, _, _) in outputs {
+                if !list.is_empty(sources) {
+                    map_forward(mut w, mut g, dst, sources, pairs * 16, false)
+                }
+                if !list.is_empty(written) {
+                    lanes_apart(mut w, mut g, count, stride, stream.width, dst, written, 1, None)
+                }
+                ir.push(mut written, dst)
+            }
         } else {
             for (dst, _, _) in outputs {
                 if !list.is_empty(sources) {
@@ -4890,23 +4913,10 @@ fn vector_prefix(
             factor = lane_broadcast(mut w, mut g, hi, 2)
             extra = lane_broadcast(mut w, mut g, lo, 2)
         }
-        MapLanes(math: IntegerMap(op: op, ..), input: ShiftBy(n, _)) => {
-            scalar = front_constant(mut w, mut g, n)
-            if stream.width == 1 {
-                let mask = if op == ir.Shl {
-                    (255u64 << n) & 255
-                } else {
-                    255u64 >> n
-                }
-                let word = front_constant(mut w, mut g, mask)
-                factor = lane_broadcast(mut w, mut g, word, 1)
-            }
-        }
         MapLanes(
             math: IntegerMap(..) | FloatMap(..) | LimitMap(..) | ByteOrder(..),
             input: ReadLanes(..) | ReadLanes2(..) | SameLanes,
-        )
-            | MapLanes(math: FloatMap(..) | LimitMap(..) | ByteOrder(..), input: ShiftBy(..)) => {}
+        ) => {}
     }
     let writes = match work {
         MapLanes(..) | MaskLanes(..) | WidthLanes(..) | TreeLanes(..) => true,
@@ -4926,6 +4936,7 @@ fn vector_prefix(
     }
     if writes
         && !previous
+        && !lookahead
         && !irregular
         && columns == 1
         && g.bound == PR_NONE
@@ -4999,13 +5010,19 @@ fn vector_prefix(
             bases[i] = (map_chunk(mut w, mut g, src, index, input, turns), off)
         } else if src == base {
             bases[i] = (address, off)
-        } else if src != PR_NONE {
+        } else if src != PR_NONE && !defer_inputs {
             bases[i] = (front_word(mut w, mut g, ir.Add, src, offset), off)
         }
     }
     // Keep adjacent halves of each expression together so the target can widen
     // both the arithmetic and the loads without mixing different streams.
     for k in 0u64 .. list.len(nodes) {
+        let (src, off) = bases[k]
+        let pointer = if defer_inputs && src != PR_NONE && src != address {
+            front_word(mut w, mut g, ir.Add, src, offset)
+        } else {
+            src
+        }
         for i in 0u64 .. pairs {
             let at = k * pairs + i
             match nodes[k].made {
@@ -5013,7 +5030,7 @@ fn vector_prefix(
                     lanes[at] = if let Some(seed) = history && repeat != 0 {
                         seed
                     } else {
-                        map_load(mut w, mut g, bases[k].0, bases[k].1, src, width, i, pairs)
+                        map_load(mut w, mut g, pointer, off, src, width, i, pairs)
                     }
                 }
                 PriorLane(source, distance) => {
@@ -5088,28 +5105,10 @@ fn vector_prefix(
                     lane_memory(mut w, mut g, other, out, pair, true)
                 }
             }
-            MapLanes(math: IntegerMap(op: op, ty: ty), input: ShiftBy(n, _)) => {
-                let mut out = lane_op2(
-                    mut w,
-                    mut g,
-                    lane_name(op, ty),
-                    [x.lo, x.hi, value_of(scalar)],
-                )
-                if ty == ir.U8 {
-                    out = lane_binary(mut w, mut g, "and", out, factor)
-                } else if ty == ir.I64 && op == ir.Shr && n != 0 {
-                    let sign = lane_op2(mut w, mut g, "sign_i64", [x.lo, x.hi])
-                    let rest = front_constant(mut w, mut g, 64 - n)
-                    let high = lane_op2(mut w, mut g, "shl_i64", [sign.lo, sign.hi, value_of(rest)])
-                    out = lane_binary(mut w, mut g, "or", out, high)
-                }
-                ir.push(mut results, out)
-            }
             MapLanes(
                 math: IntegerMap(..) | FloatMap(..) | LimitMap(..) | ByteOrder(..),
                 input: BroadcastLane(..) | ReadLanes(..) | ReadLanes2(..) | SameLanes,
-            )
-                | MapLanes(math: FloatMap(..) | LimitMap(..) | ByteOrder(..), input: ShiftBy(..)) => {
+            ) => {
                 if let MapLanes(math: math, input: input) = work {
                     if other != PR_NONE {
                         factor = lane_pair(mut w)
