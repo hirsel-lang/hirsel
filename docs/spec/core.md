@@ -332,7 +332,10 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   empty. All operations are `noalloc`.
 - **Strings.** A String's length is `string.byte_len(s)`, its UTF-8 byte count, and
   `string.is_empty(s)` is `string.byte_len(s) == 0`; there is no `len`, since a String
-  is not a sequence of its scalars. `string.into_bytes(take s)` transfers `s`'s owned storage unchanged, with its
+  is not a sequence of its scalars. `string.is_ascii(s)` and `list.is_ascii(b)` for
+  `Bytes` accept exactly the inputs whose bytes are all below 128, including empty
+  inputs. Both are `noalloc`, take at most linear time and read only within the view.
+  `string.into_bytes(take s)` transfers `s`'s owned storage unchanged, with its
   length, capacity and charge; a static `s` is copied into newly admitted storage of capacity
   equal to its length; a refused copy has not taken `s`. `string.from_utf8` returns its
   argument when it is not UTF-8. `string.view_utf8(b)` checks the same UTF-8 rules and returns
@@ -603,7 +606,15 @@ Outcome: success.
   ([SEM-7](semantics.md#sem-7-equality-and-order)), and `heap.peek` views the
   element the next `pop` would return. A deque index counts from the front.
   `deque.get(d, i)` views element `i`, and `deque.front` and `deque.back` the first and last,
-  each `None` past the end, as `list.get` does. `deque.set(mut d, i, take x)` replaces
+  each `None` past the end, as `list.get` does. `deque.iter(d)` borrows the whole deque
+  and `deque.iter_from(d, i)` borrows the suffix starting at index `i`, empty at or
+  beyond the length. The opaque scoped `deque.Iter[T]` walks at most two runs of
+  occupied slots. `deque.next(mut it)` and `deque.next_back(mut it)` yield views
+  from opposite ends of the same remaining range and then keep returning `None`.
+  These four operations take constant time and are `noalloc`. The views borrow
+  the original deque, so they can coexist across cursor advances. The deque stays
+  frozen while the cursor or its views are live.
+  `deque.set(mut d, i, take x)` replaces
   element `i` and returns the old one. `deque.remove(mut d, i)` removes and returns element
   `i`, keeping the others in order and moving at most `min(i, len - 1 - i)` of them.
   `deque.swap_remove_back` and `deque.swap_remove_front` remove and return element `i`,
