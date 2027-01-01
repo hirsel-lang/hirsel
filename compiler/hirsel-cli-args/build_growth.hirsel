@@ -13,12 +13,22 @@ pub type Decisions {
 }
 
 pub type Stage {
+    cpu: Option[u64],
     elapsed: Option[u64],
     own: Option[u64],
     workers: Option[u64],
     instructions: Option[u64],
     bytes: Option[u64],
     count: Option[u64],
+}
+
+pub type Pass {
+    name: String,
+    visits: Option[u64],
+    changed: Option[u64],
+    before: Option[u64],
+    after: Option[u64],
+    ns: Option[u64],
 }
 
 pub type Hit: key = NoHit | Executable | SavedCheck | UnknownHit
@@ -53,7 +63,7 @@ pub type Build {
     compiled: Option[u64],
     reused: Option[u64],
     // Each compiler pass with the bodies it visited and changed.
-    passes: List[(String, Option[u64], Option[u64])],
+    passes: List[Pass],
     // Phases, then the work summed over workers inside them as `work NAME`.
     phases: List[(String, u64)],
     request: RequestTimes,
@@ -187,6 +197,7 @@ fn read_stages(doc: std.json.Json, metrics: bool) -> Result[Map[(String, String)
             return Error("repeated stage \(key.0)/\(key.1)")
         }
         let item = Stage(
+            cpu: count(row, "/cpu_ns")?,
             elapsed: count(row, "/elapsed_ns")?,
             own: count(row, "/self_ns")?,
             workers: count(row, "/worker_work_ns")?,
@@ -327,8 +338,8 @@ fn lowering_reads(doc: std.json.Json) -> Result[List[(String, String)], String] 
     Ok(take out)
 }
 
-fn passes(doc: std.json.Json) -> Result[List[(String, Option[u64], Option[u64])], String] {
-    let mut out: List[(String, Option[u64], Option[u64])] = []
+fn passes(doc: std.json.Json) -> Result[List[Pass], String] {
+    let mut out: List[Pass] = []
     let Some(rows) = std.json.pointer(doc, "/passes") else {
         return Ok(take out)
     }
@@ -339,7 +350,17 @@ fn passes(doc: std.json.Json) -> Result[List[(String, Option[u64], Option[u64])]
         let Ok(name) = std.json.text_field(row, "name") else {
             return Error("a pass has no name")
         }
-        list.push(mut out, (take name, count(row, "/bodies")?, count(row, "/changed")?))
+        list.push(
+            mut out,
+            Pass(
+                name: take name,
+                visits: count(row, "/bodies")?,
+                changed: count(row, "/changed")?,
+                before: count(row, "/instructions_before")?,
+                after: count(row, "/instructions_after")?,
+                ns: count(row, "/ns")?,
+            ),
+        )
     }
     Ok(take out)
 }
@@ -626,6 +647,111 @@ fn native_work(mut out: String, b: Build) {
     )
 }
 
+fn exact_ms(ns: u64) -> String {
+    "\(ns / 1000000).\(ns % 1000000:06d) ms"
+}
+
+// Only the two split top-level intervals or the single combined interval
+// partition the CPU time. Nested stages and pass timings can overlap them.
+fn backend_cpu(b: Build) -> Option[String] {
+    for (kind, _) in b.losses {
+        if kind == "trace events" || kind == "waves" {
+            return None
+        }
+    }
+    let lower = map.get(b.stages, ("", "lowering_passes"))
+    let codegen = map.get(b.stages, ("", "codegen"))
+    if let Some(c) = map.get(b.stages, ("", "lowering_codegen")) {
+        if option.is_some(lower) || option.is_some(codegen) {
+            return None
+        }
+        return Some(exact_ms(c.cpu?))
+    }
+    let x = lower?.cpu?
+    let y = codegen?.cpu?
+    let total = int.checked_add(x, y)?
+    Some("\(exact_ms(total)) (lowering_passes \(exact_ms(x)), codegen \(exact_ms(y)))")
+}
+
+fn backend_clocks(mut out: String, b: Build) {
+    if !map.contains(b.stages, ("", "lowering_codegen"))
+        && !map.contains(b.stages, ("", "lowering_passes"))
+        && !map.contains(b.stages, ("", "codegen")) {
+        return
+    }
+    let cpu = option.unwrap_or(backend_cpu(b), "unreported")
+    string.push(mut out, "  back-end process CPU: \(cpu)\n")
+    for (key, s) in b.stages {
+        if key.1 != "hir_lower" && key.1 != "ir_optimize" {
+            continue
+        }
+        if let Some(n) = s.elapsed {
+            string.push(mut out, "    \(stage_path(key))  \(exact_ms(n)) elapsed\n")
+        }
+        if let Some(n) = s.workers {
+            string.push(mut out, "    \(stage_path(key))  \(exact_ms(n)) summed worker time\n")
+        }
+    }
+}
+
+// One row per reported observation. A body can revisit a pass, and time
+// collected inside other spans need not partition either those spans or CPU.
+fn pass_work(mut out: String, rows: List[Pass]) {
+    if list.is_empty(rows) {
+        string.push(mut out, "  passes: unreported\n")
+        return
+    }
+    let mut ranked: List[(Option[u64], u64)] = []
+    let mut timed = false
+    for i in 0u64 .. list.len(rows) {
+        list.push(mut ranked, (rows[i].ns, i))
+        timed = timed || rows[i].ns != None
+    }
+    if timed {
+        list.sort_stable(
+            mut ranked,
+            fn(a, b) -> Order {
+                order.compare(b.0, a.0)
+            },
+        )
+        string.push(
+            mut out,
+            "  passes by accumulated elapsed time (includes repeats and workers, may overlap)\n",
+        )
+    } else {
+        string.push(mut out, "  passes, by bodies visited:")
+    }
+    for (ns, i) in ranked {
+        let p = view rows[i]
+        if timed {
+            let time = match ns {
+                Some(n) => exact_ms(n),
+                None => "unreported",
+            }
+            string.push(mut out, "    \(p.name)  \(time)  visits \(shown(p.visits))")
+        } else {
+            let sep = if i == 0 {
+                " "
+            } else {
+                ", "
+            }
+            string.push(mut out, "\(sep)\(p.name) \(shown(p.visits))")
+        }
+        if let Some(n) = p.changed {
+            string.push(mut out, " (\(n) changed)")
+        }
+        if timed {
+            if p.before != None || p.after != None {
+                string.push(mut out, "  IR instructions \(shown(p.before)) -> \(shown(p.after))")
+            }
+            string.push(mut out, "\n")
+        }
+    }
+    if !timed {
+        string.push(mut out, "\n")
+    }
+}
+
 // One line for each layer that reuses work. No two layers count the same things.
 fn layers(mut out: String, b: Build) {
     match view b.check {
@@ -646,6 +772,7 @@ fn layers(mut out: String, b: Build) {
         None => string.push(mut out, "  check: reused bodies and reasons unreported\n"),
     }
     native_work(mut out, b)
+    backend_clocks(mut out, b)
     if b.metrics && b.compiled == None && b.reused == None && list.is_empty(b.passes) {
         return
     }
@@ -663,24 +790,7 @@ fn layers(mut out: String, b: Build) {
             mut out, "  codegen: compiled \(shown(b.compiled)) functions, reused \(shown(b.reused))\n",
         )
     }
-    if list.is_empty(b.passes) {
-        string.push(mut out, "  passes: unreported\n")
-        return
-    }
-    string.push(mut out, "  passes, by bodies visited:")
-    for i in 0u64 .. list.len(b.passes) {
-        let (name, visited, changed) = view b.passes[i]
-        let sep = if i == 0 {
-            " "
-        } else {
-            ", "
-        }
-        string.push(mut out, "\(sep)\(name) \(shown(visited))")
-        if let Some(n) = changed {
-            string.push(mut out, " (\(n) changed)")
-        }
-    }
-    string.push(mut out, "\n")
+    pass_work(mut out, b.passes)
 }
 
 fn milliseconds(ns: u64) -> String {

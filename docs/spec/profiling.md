@@ -2945,6 +2945,20 @@ direct encodes can occur even when every member was reused. Older reports
 could put an encode count in `hir_lower`. Without the member-hit rows, the
 command leaves the lowering call count unreported.
 
+To investigate a slow edit, find its back-end process CPU time. The reader
+uses the top-level `lowering_codegen` stage or adds the two top-level stages
+`lowering_passes` and `codegen`. Mixed layouts, missing CPU readings, overflow,
+lost trace events or lost waves leave the total unreported. The nested
+`hir_lower` and `ir_optimize` clocks show elapsed time or summed worker time.
+
+Look below these stages for the most expensive passes. The reader ranks
+`passes[].ns` by elapsed time accumulated across visits and workers. A pass
+can visit a body more than once. Its IR instruction counts cover those
+visits. Rows without a clock follow the measured rows. Reports without any
+pass clocks keep the visit summary. Clocks can overlap, workers can run in
+parallel, and some work has no pass name. Adding pass times or subtracting
+them from process CPU time cannot tell you how much work went unmeasured.
+
 When reports include stages, `Stage changes` compares each build with the
 previous one for the same program in argument order. It ranks the largest
 absolute changes in each direction, up to three in user instructions and two
