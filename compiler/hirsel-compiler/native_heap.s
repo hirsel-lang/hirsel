@@ -698,7 +698,7 @@
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 # zero=2 clears it if bits 32 and up of the caller's alignment at [rsp + 16] ask for that.
-.macro allocate charge, denied, caller=0, zero=1, grow=0, resolved=0
+.macro allocate charge, denied, caller=0, zero=1, grow=0, resolved=0, exhausted=99f
     .if !\resolved
     load_state rdi, rax
     .endif
@@ -972,7 +972,7 @@
     mov r8, rdi
     mov rdx, [r8 + CACHE]
     test rdx, rdx
-    je 99f
+    je \exhausted
     flush_cache
     mov rdi, r8
     mov rsi, [rdi + 16]
@@ -1500,9 +1500,9 @@
     cmp edx, 64
     jb \fallback
     cmp edx, 192
-    jb .Lres_trap
+    jb .Lresize_trap
     cmp [r15 - 9], dl
-    jne .Lres_trap
+    jne .Lresize_trap
 .Lexclusive\@:
     mov rdx, [rax - 24]
     cmp rdx, 1
@@ -1885,7 +1885,7 @@
     movzx edx, byte ptr [r15 - 16]
     cmp edx, SLAB_CLASS
     je .Lslab_storage
-    allocate rbx, .Lrestore_denied, 8, zero=0, grow=1, resolved=1
+    allocate rbx, .Lrestore_denied, 8, zero=0, grow=1, resolved=1, exhausted=.Lres_memory
 .Lreserved:
     pop rbx
     add rsp, 8
@@ -1962,6 +1962,15 @@
     test rax, rax
     jns .Lres_go
     jmp .Lres_trap
+
+    # Growth has pushed six words. The entry check has pushed none and slab_allocate
+    # pushes three more. Give growth its own terminal PCs after the pop_free traps.
+    .subsection 1
+.Lresize_trap:
+    ud2
+.Lres_memory:
+    host_memory
+    .previous
 
 # The profiler subtracts one from a return PC. Attribute the header to
 # the last byte of the Hirsel call rel32 and storage to its opcode, so

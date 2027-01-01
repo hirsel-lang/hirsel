@@ -1755,14 +1755,224 @@ fn only_a_push_of_the_callers_word_saves_a_register() {
             assert(sd_cfa_run(run, 0, list.len(run), 1, -8, called, pc) == want)
         }
     }
-    // A displacement of 3 conservatively names rbx. Neither push then saves its caller's word.
-    let masked = option.unwrap(program(b"\x85\xff\x74\x03\x53\x5b\xc3\x50\x53\x5b\x58\xc3", 11))
+    // CPUID and BSWAP ebx both write rbx. The immediate in mov eax, 3 leaves it alone.
+    for code in [b"\x0f\xa2\x53\x5b\xc3", b"\x0f\xcb\x53\x5b\xc3"] {
+        let run = option.unwrap(program(code, 4))
+        assert(sd_cfa_run(run, 0, list.len(run), 1, -8, called, 3).words == entry)
+    }
+    let mov = option.unwrap(program(b"\xb8\x03\x00\x00\x00\x53\x5b\xc3", 7))
+    assert(sd_cfa_run(mov, 0, list.len(mov), 1, -8, called, 6).words == kept)
+    // xor ebx, ebx destroys the caller's word before either push.
+    let masked = option.unwrap(program(b"\x31\xdb\x74\x03\x53\x5b\xc3\x50\x53\x5b\x58\xc3", 11))
     for (pc, off) in [(5u64, 16i64), (9u64, 24i64)] {
         let rule = sd_cfa_run(masked, 0, list.len(masked), 1, -8, called, pc)
         assert(rule == SdRule(reg: 7, off: off, words: clone(entry)))
     }
-    // Padding after the first return lets both paths save rbx at conflicting depths.
+    // TEST and the branch displacement leave rbx intact. Both forms save it at conflicting depths.
+    assert(program(b"\x85\xff\x74\x03\x53\x5b\xc3\x50\x53\x5b\x58\xc3", 11) == None)
     assert(program(b"\x85\xff\x74\x04\x53\x5b\xc3\x90\x50\x53\x5b\x58\xc3", 12) == None)
+    sd_x86_runtime_saves()
+}
+
+// Limit the return-address reader to the sampled words up to the recovered CFA.
+fn sd_x86_sample(rule: SdRule, sp: u64, fp: u64, stack: List[u64]) -> Option[(u64, u64)] {
+    let base = match rule.reg {
+        7 => sp,
+        6 => fp,
+        _ => return None,
+    }
+    let cfa = member.offset_by(base, rule.off)?
+    if cfa <= sp || (cfa - sp) % 8 != 0 || (cfa - sp) / 8 > list.len(stack) {
+        return None
+    }
+    let pc = sd_return_pc(rule, 16, 0, list.slice(stack, 0, (cfa - sp) / 8))?
+    Some((pc, cfa))
+}
+
+fn sd_x86_runtime_saves() {
+    let graph =
+        #|graph v1
+        #|values 5
+        #|b0(v0, v1, v2):
+        #|  v3 = call rt.sha256_blocks (v0, v1, v2) fail b1
+        #|  v4 = call rt.list_one_block (v0, v1, v0, v2)
+        #|  return v3, v4
+        #|b1:
+        #|  propagate
+        #|
+    let mut members: List[member.Member] = [compiled(graph, 0, 0)]
+    let Ok(()) = native.routines_for(mut members, false, false) else {
+        fail("missing heap routines")
+    }
+    let link = st_link(layout.Plan(cell: 8192, fill: 0), take members)
+    let frames = standalone.frame_fdes(link, 0, false)
+    let mut initial = sd_no_rule()
+    initial.reg = 7
+    initial.off = 8
+    initial.words[16] = -8
+    for name in ["sha256_blocks", "list_one_block", "list_reserve"] {
+        let symbol = member.Runtime(direct.FIRST_RUNTIME + int.narrow(runtime_index(name)))
+        let i = find_origin(link.members, symbol)
+        let item = view link.members[i]
+        let code = item.sections[option.unwrap(member.code_section(item))]
+        let start = link.starts[i] + code.start
+        let reserve = name == "list_reserve"
+        let from = if reserve {
+            // The original owner trap and HostMemory writer still serve the entry and slab paths.
+            // Retargeting even one growth edge back to either terminal makes its CFA ambiguous.
+            assert(list.slice(item.bytes, 4312, 4314) == b"\x0f\x0b")
+            assert(list.slice(item.bytes, 4336, 4338) == b"\x0f\x0b")
+            assert(list.slice(item.bytes, 4199, 4312) == list.slice(item.bytes, 4338, 4451))
+            let edges: List[
+                (u64, u64, u64),
+            ] = [(1076, 4312, 4336), (1086, 4312, 4336), (1807, 4199, 4338)]
+            for (at, old, target) in edges {
+                let mut conflict = clone(item.bytes)
+                let disp = list.word_le::[u32](conflict, at + 2)
+                assert(at + 6 + int.widen::[u32, u64](disp) == target)
+                list.set_word_le(mut conflict, at + 2, int.narrow::[u64, u32](old - at - 6))
+                assert(standalone.x86_walked_program(conflict, item.exec) == None)
+            }
+            let id = direct.FIRST_RUNTIME + int.narrow(runtime_index("list_one_block"))
+            find_origin(link.members, member.Runtime(id))
+        } else {
+            0u64
+        }
+        let mut caller: Option[u64] = None
+        for r in link.members[from].refs {
+            if r.target == symbol {
+                assert(r.kind == member.CallRel32 && link.members[from].bytes[r.insn] == 0xE8)
+                caller = Some(link.starts[from] + r.insn + 5)
+            }
+        }
+        let resume = option.unwrap(caller)
+        // Instruction, bytes from rsp to CFA, bytes from rbp to CFA when rbp is the frame pointer.
+        let sha = name == "sha256_blocks"
+        let samples: List[(u64, u64, u64)] = if sha {
+            // Probe, fast path, scalar prologue, scratch space, leave and return.
+            [
+                (0, 8, 0),
+                (29, 8, 0),
+                (30, 16, 0),
+                (97, 16, 0),
+                (98, 8, 0),
+                (140, 8, 0),
+                (941, 8, 0),
+                (942, 8, 0),
+                (949, 40, 0),
+                (950, 48, 0),
+                (953, 48, 48),
+                (960, 816, 48),
+                (1631, 816, 48),
+                (1632, 40, 0),
+                (1639, 8, 0),
+            ]
+        } else if reserve {
+            // Fast return, growth, observer call, copy, slab, overflow and both terminal pairs.
+            [
+                (0, 8, 0),
+                (210, 8, 0),
+                (231, 8, 0),
+                (232, 8, 0),
+                (239, 40, 0),
+                (348, 48, 0),
+                (509, 56, 0),
+                (1076, 56, 0),
+                (1807, 56, 0),
+                (2099, 112, 0),
+                (2243, 56, 0),
+                (2304, 40, 0),
+                (3497, 80, 0),
+                (3738, 80, 0),
+                (3943, 80, 0),
+                (4100, 8, 0),
+                (4107, 40, 0),
+                (4130, 40, 0),
+                (4145, 56, 0),
+                (4150, 40, 0),
+                (4185, 8, 0),
+                (4186, 40, 0),
+                (4198, 8, 0),
+                (4199, 80, 0),
+                (4203, 104, 0),
+                (4310, 104, 0),
+                (4312, 8, 0),
+                (4336, 56, 0),
+                (4338, 56, 0),
+                (4342, 80, 0),
+                (4449, 80, 0),
+            ]
+        } else {
+            // Fast path, both slow prologues, nested calls, pops and a shared branch target.
+            [
+                (0, 8, 0),
+                (191, 8, 0),
+                (401, 8, 0),
+                (403, 16, 0),
+                (405, 24, 0),
+                (425, 48, 0),
+                (1629, 104, 0),
+                (1803, 48, 0),
+                (1807, 24, 0),
+                (1809, 16, 0),
+                (1811, 8, 0),
+                (1812, 8, 0),
+                (1820, 48, 0),
+                (4947, 48, 0),
+                (5973, 48, 0),
+            ]
+        }
+        let mut found = false
+        for f in frames {
+            if f.pc_offset != start {
+                continue
+            }
+            assert(!found && f.code_len == code.len)
+            found = true
+            for (pc, depth, frame) in samples {
+                assert(list.contains(item.exec.insns, pc))
+                let rule = sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, initial, pc)
+                assert(rule.words[16] == -8)
+                assert(frame == 0 && rule.reg == 7 || frame != 0 && rule.reg == 6)
+                if depth == 8 {
+                    assert(rule == initial)
+                } else if sha {
+                    assert(rule.words[3] == -16)
+                    if pc >= 950 && pc <= 1631 {
+                        assert(rule.words[12] == -24 && rule.words[13] == -32)
+                        assert(rule.words[15] == -40 && rule.words[6] == -48)
+                    }
+                } else {
+                    assert(rule.words[15] == -16)
+                    if depth >= 24 {
+                        assert(rule.words[13] == -24)
+                    }
+                }
+                if reserve && depth >= 40 {
+                    assert(rule.words[12] == -32 && rule.words[3] == -40)
+                    if pc >= 3497 && pc <= 4089 || pc >= 4199 && pc <= 4310 {
+                        assert(rule.words[14] == -80)
+                    } else {
+                        assert(rule.words[14] == 0)
+                    }
+                }
+                let sp = 0x10000u64
+                let fp = if frame == 0 {
+                    0u64
+                } else {
+                    sp + depth - frame
+                }
+                let mut stack: List[u64] = []
+                assert(sd_x86_sample(rule, sp, fp, stack) == None)
+                list.fill(mut stack, depth / 8 - 1, 0x1111)
+                assert(sd_x86_sample(rule, sp, fp, stack) == None)
+                list.push(mut stack, resume)
+                list.push(mut stack, 0x2222)
+                assert(sd_x86_sample(rule, sp, fp, stack) == Some((resume, sp + depth)))
+            }
+        }
+        assert(found, "missing call frame information for \(name)")
+    }
 }
 
 fn sd_no_rule() -> SdRule {
