@@ -3607,13 +3607,15 @@ type DebugSources {
 type BodyText: plain {
     // Its first byte.
     start: Option[u32],
-    // Whether a place in it was found. Until then the fields below hold nothing.
-    found: bool,
-    unit: u64,
     file: u64,
+    last: Option[LinePosition],
+}
+
+type LinePosition: plain {
+    unit: u64,
     line: u64,
     at: u64,
-    column: u64
+    column: u64,
 }
 
 // How many lines a search goes from the last place found.
@@ -3733,10 +3735,7 @@ fn body_text(m: source.syntax.Module, c: check.Checked, mut d: DebugSources, bas
         None => None,
     }
     let id = list.len(d.texts)
-    ir.push(
-        mut d.texts,
-        BodyText(start: start, found: false, unit: 0, file: 0, line: 0, at: 0, column: 0),
-    )
+    ir.push(mut d.texts, BodyText(start, file: 0, last: None))
     ir.map_insert(mut d.text_ids, base, id)
     id
 }
@@ -3750,47 +3749,112 @@ fn text_place(m: source.syntax.Module, mut d: DebugSources, text: u64, at: u64) 
     }
     let offset: u32 = start + ir.narrow(at - 1)
     let to: u64 = int.widen(offset)
-    if was.found {
+    if let Some(last) = was.last {
         if was.file == 0 {
             return DebugPlace(file: 0, line: 0, column: 0)
         }
-        if to == was.at {
-            return DebugPlace(file: was.file, line: was.line, column: was.column)
+        if to == last.at {
+            return DebugPlace(file: was.file, line: last.line, column: last.column)
         }
-        if let Some((line, column)) = near_place(m, d, was, to) {
-            d.texts[text].line = line
-            d.texts[text].at = to
-            d.texts[text].column = column
-            return DebugPlace(file: was.file, line: line, column: column)
+        if inside_unit(m, last.unit, to) {
+            if let Some((line, column)) = near_place(m, d.lines, last, to) {
+                d.texts[text].last = Some(LinePosition(unit: last.unit, line, at: to, column))
+                return DebugPlace(file: was.file, line, column)
+            }
         }
     }
     let place = debug_place(m, mut d, Some(offset))
-    d.texts[
-        text
-    ] = BodyText(
-        start: was.start,
-        found: true,
+    let point = LinePosition(
         unit: check.source_file(m, offset),
-        file: place.file,
         line: place.line,
         at: to,
         column: place.column,
     )
+    d.texts[text] = BodyText(start: was.start, file: place.file, last: Some(point))
     place
 }
 
-// The line and column of source byte `to`, when it is close to the place `was` holds.
+// Nearby stop relocations alternate between a caller and its inlined bodies.
+// Keep a small set of their origins for this link. A collision simply looks
+// up the source again. No position from a previous module is carried over.
+type StopOrigin: plain {
+    word: u64,
+    start: u32,
+    last: LinePosition,
+}
+
+pkg opaque type StopPositions {
+    lines: List[check.FileLines],
+    recent: List[Option[StopOrigin]],
+}
+
+pkg fn stop_positions() -> StopPositions {
+    StopPositions(lines: [], recent: [])
+}
+
+pkg fn stop_position(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut positions: StopPositions,
+    place: u64,
+) -> Result[(u64, u64), String] {
+    let word = place >> 32
+    if list.is_empty(positions.recent) {
+        ir.fill(mut positions.recent, 64, None)
+    }
+    let slot = word % list.len(positions.recent)
+    let (start, prior) = if let Some(old) = positions.recent[slot] && old.word == word {
+        (old.start, Some(old.last))
+    } else {
+        let Some(row) = check.numbered_source(c, word) else {
+            return Error("missing stop source")
+        }
+        let Some(start) = written_at(m, c, row) else {
+            return Error("missing stop origin")
+        }
+        (start, None)
+    }
+    let offset: u32 = start + ir.narrow((place & 0xFFFFFFFF) - 1)
+    let to: u64 = int.widen(offset)
+    let unit = match prior {
+        Some(last) if to == last.at => return Ok((last.line, last.column)),
+        Some(last) if inside_unit(m, last.unit, to) => {
+            // Carried lines map back to their own source, including unmapped text.
+            if !positions.lines[last.unit].carried {
+                if let Some((line, column)) = near_place(m, positions.lines, last, to) {
+                    let point = LinePosition(unit: last.unit, line, at: to, column)
+                    positions.recent[slot] = Some(StopOrigin(word, start, last: point))
+                    return Ok((line, column))
+                }
+            }
+            last.unit
+        },
+        Some(_) | None => {
+            let unit = check.source_file(m, offset)
+            index_lines(m, mut positions.lines, unit)
+            unit
+        },
+    }
+    let (line, column) = check.line_column(m, mut positions.lines, offset)
+    let point = LinePosition(unit, line, at: to, column)
+    positions.recent[slot] = Some(StopOrigin(word, start, last: point))
+    Ok((line, column))
+}
+
+// Endpoints can name a different file under the source boundary rules.
+fn inside_unit(m: source.syntax.Module, file: u64, to: u64) -> bool {
+    let unit = view m.units[file]
+    to > unit.start && to < unit.start + unit.len
+}
+
+// The line and column of source byte `to` inside the same file, when it is close to `was`.
 fn near_place(
     m: source.syntax.Module,
-    d: DebugSources,
-    was: BodyText,
+    lines: List[check.FileLines],
+    was: LinePosition,
     to: u64,
 ) -> Option[(u64, u64)] {
-    let unit = view m.units[was.unit]
-    if to <= unit.start || to >= unit.start + unit.len {
-        return None
-    }
-    let starts = view d.lines[was.unit].starts
+    let starts = view lines[was.unit].starts
     let offset: u32 = ir.narrow(to)
     let mut row = was.line - 1
     let mut left = NEAR_LINES
