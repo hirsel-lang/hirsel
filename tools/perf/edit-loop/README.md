@@ -2,6 +2,8 @@
 
 Use `edit-loop compare` to measure the time between launching a compiler and getting its result. It covers new applications, two unchanged invocations, a one-body edit, the next unchanged invocation and undo. The optional compiler workload also separates the first edit after the unchanged builds from a subsequent edit. [Edit to running result](#edit-to-running-result) measures the full build and application run for archived Hirsel projects.
 
+Use [`edit-loop diagnostics`](#measure-diagnostics-and-recovery) for invalid edits and repairs. This separate command adds no work to `compare`.
+
 If the runner fails or stops, [inspect the validated steps and failed command](FAILED.md) in the output directory.
 
 ## Run a comparison
@@ -112,6 +114,22 @@ Choose **Generic windows · 16 sensor layouts** in the viewer. In each trial's e
 
 The 16 source instantiations keep the edit within Hirsel's 32-row limit for named rechecks. The comparison requires all 32 rows to name this trial's `main/weighted$` with reason `body_changed` and cause `OwnInputChanged`. An omitted row fails the edit. The metrics give the same name for multiple instances and omit type arguments. Use the calls in `forecast` to identify the layouts. Native member counts can differ because optimizers may inline or combine calls.
 
+### Measure diagnostics and recovery
+
+After building the runner above, choose a new output directory. The default is five rounds. Save stderr alongside the results so a compiler crash leaves its message.
+
+```bash
+taskset -c "$CPU" ./edit-loop diagnostics "$HIRSEL" refusals --rounds 5 2>refusals.err
+```
+
+Each round locks a two-member workspace. The invoice imports a discount from the rates package. Starting from a valid invoice, the runner introduces an unknown price, repeats the check without writing, shifts the name, then adds a type error in the shipping function. It fixes the name first, then repairs the type with a new shipping value. After checking that answer twice, it brings back the original unknown name and finally restores the initial invoice.
+
+Each clock covers the direct process from launch to exit, including capture of JSON stdout. The runner uses `check invoice --locked --offline --json` with `HIRSEL_MAX_JOBS=1` and `HIRSEL_RESIDENT_MAX=0`. It keeps the shared cache. Source writes, locking and result validation sit outside the clock. Tracing and resident reuse can change how a refusal is produced.
+
+A refusal requires exit 1 and the exact ordered errors, including the rule, message, type roles, module, line text, coordinates and byte range. Valid steps require exit 0 and no diagnostics. Repeated source must recover the same root. A mismatch, crash or response over 64 KiB stops the run, keeps [failure evidence](FAILED.md) and withholds the report.
+
+Read `refusals/report.json` directly. Its `hirsel-check-diagnostics/v1` format keeps each step’s median and p95 in `elapsed_ns`, the expected edits in `run.steps` and individual commands in `trials`. Each `round-N/STEP.log` holds the corresponding stdout, capped at 64 KiB. These timings stay separate from the successful check comparisons.
+
 ### Split diagnostic
 
 Use `--workload split` to run `split-8` and `split-16` together. The programs use fresh package and helper names. Both start with the argument count XOR 17. The edit changes 17 to 18 in the first helper. Each step computes `((y * 131) ^ salt) % 1000000007` with consecutive salts from 10000 through 10255. Eight helpers each run 32 steps and sixteen each run 16. The runner checks identical answers on 0, 1, 17, 129 and 257 arguments, including after undo. Check mode emits no executable.
@@ -144,6 +162,23 @@ Every edit must miss the executable cache, link a changed image and report a `di
 
 Open `viewer.html` locally or over HTTPS so the browser can verify output digests with Web Crypto. Load `edits/report.json` and choose **All structures · By edit**. Each row gives the median of the nine per-structure medians or p95 values for that change. Choose one structure’s **By edit** entry to compare its three trials, or choose a single change to inspect its commands. The clocks view pools the selected workloads. Use **Hirsel stage costs → Edit → Inspect individual commands** for individual measurements.
 
+## Measure ordinary commands alongside diagnostics
+
+Use `--with-plain` to measure what a developer runs and see how much the benchmark flags change the timing. It works with the normal workload, mode and peer selections. Use `--against` separately.
+
+```bash
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" companions \
+  --with-plain --workload tiny --cargo --rounds 4
+```
+
+For each tool, workload and mode, one complete sequence through undo runs immediately after the other. The starting side alternates each round. Choose an even number of rounds for equal counts in each order. This doubles the number of sequences. Both sides use the same toolchain, shared caches, source template, edit and expected answers. Each starts in its own build directory. The shared `arm.id` identifies the fixture. The recorded package or crate has `arm.package_id` equal to `a_` plus that ID, the ordinary one `b_` plus the ID. Go imports follow the module name. GCC has no package name.
+
+Recorded commands keep the normal flags and all diagnostic checks. Ordinary commands omit Hirsel’s `--metrics metrics.json`, Go’s `-v` and Cargo’s `--message-format=json`. Other tool options stay the same apart from crate names. Both sides verify input restoration, locks where applicable, exit status, and executable digests and answers in build modes. An ordinary check gives no body count. Removing a diagnostic option can change work or waits, including whether Hirsel looks up a saved check answer. Keep both timings as measured.
+
+Open `companions/report.json` in the [viewer](viewer.html). **Ordinary vs recorded** shows every step for the selected compiler. The two time columns use the chosen statistic. **Paired Δ** always shows the median of recorded minus ordinary within each round. Positive means recorded took longer. **Inspect both commands by round** shows both argument lists, source digests, peak RSS and scheduler readings. **Hirsel vs peers** opens on ordinary commands and can switch to recorded ones. The diagnostic tables, other step groups and cross-run comparisons use the recorded trials.
+
+In the same report, `trials[i]` and `plain.trials[i]` are the recorded and ordinary trials. `plain.first[i]` names the one run first, `recorded` or `plain`. Each summary cell keeps `wall_ns` for recorded commands and adds `plain_wall_ns`. The ordinary samples carry their own elapsed time and observations. Only recorded samples can have `metrics`, `go_packages` or `cargo_fresh`. The ordinary evidence directory has the prefix `plain-`. A missing companion invalidates the comparison.
+
 ## Interleave two installed Hirsel compilers
 
 Use `--against` to compare two installed compilers on the same inputs. Set `OTHER` to the absolute path of the second `hirsel` executable. Pass `"$HIRSEL"` on both sides for an A/A control. For example, after building the runner above, run a small control and a whole-compiler experiment.
@@ -163,7 +198,9 @@ For each workload, mode and round, the first side runs every command through und
 
 The output directory contains a paired `README.md` and a standard comparison report under each of `A/` and `B/`. Keep both `report.json` files. Each records its side, a common `pairing.run_id`, the other executable’s identity and the starting side of each trial pair in `pairing.first`, aligned with `trials`. Raw logs and compiler metrics sit under each side’s trial directories. For a run named `paired`, the runner collects evidence in `paired.incomplete/` and renames it to `paired/` only when both reports and the summary are ready. If the run stops, inspect [progress and failure records](FAILED.md) in `paired.incomplete/`.
 
-Open `A/report.json` in the [viewer](viewer.html), choose **Compare runs**, then open `B/report.json`. The viewer checks the shared run ID, side identities, order, source digests and probes. A and B keep their labels even if you open B first. Expand a row and select a round to see both commands together.
+Open `A/report.json` in the [viewer](viewer.html), choose **Compare runs**, then open `B/report.json`. The viewer checks the shared run ID, side identities, order, source digests and probes. A and B keep their labels even if you open B first. The same short run ID appears before and after the match. Open **Matched run** for the complete ID and compiler identities.
+
+Expand a row and choose a round. **Work this round** compares absolute counts. Each side can recheck one body and compile one member even when body and member totals change. Compare proofs decoded and proof bytes alongside flow visits. A dash means that side supplied no usable reading. **Matching counts** requires the same compiler route, outcome, path and schedule labels, plus equal rechecks, compiled members, check attempts, proofs decoded and proof bytes. The viewer counts how often B took longer within those rounds. Other work, including optimizer visits, can differ. The paired medians include every round.
 
 Each step reports the number of pairs, order counts and B’s faster, tied and slower observations. The change in milliseconds is the median of `B − A` within each round. The percent change is the median of `100 × (B − A) / A` over those same pairs. Positive changes mean B took longer. The range covers the smallest through largest paired percentage. Every pair counts, even when work or compiler routes differ. Check the reported body, member and cache differences before attributing a change to execution speed. A/A controls help show how much results vary with scheduling and cache history.
 
@@ -192,6 +229,10 @@ Hirsel timings in **Compare runs** also split by `trials[].samples[].metrics.com
 **Less reuse in B** jumps to a Hirsel command where the share of check hits, executable hits, reused bodies or reused native members fell across all rounds and routes. This menu covers all commands, even outside the current filters. It compares matching inputs and settings with complete work counts. Body and member fractions require equal totals per command in every round. A saved executable supplies neither count. The jump opens a work group whose share grew in B. Its round selectors include every outcome and route for that command, while the timing table stays with the group and route you opened.
 
 Open a Hirsel row and choose a round on either side to inspect the edited file, expression, source hashes and reported rechecks. Repeated rows with the same body name, reason and cause show a count. **Cause unreported** leaves the compiler's reason visible. Partial lists show how many rows the report retained. The clocks measure whole commands, phases and nested stages. A child stage is included in its parent. The report supplies no time per body.
+
+The **Proofs** line shows the range of saved proofs decoded in each group. A fraction in parentheses gives the number of readings over commands when coverage is partial. Fallback, lost reuse after the first command and proof replay misses flag affected rounds. These observations leave timing groups unchanged.
+
+Both **Inspect individual commands** and the round details in **Compare runs** show the compiler's selected path, schedule and any cache fallback reason. The literal schedule `unknown` is a reading. A dash means unavailable. **Attempts** counts repeated body checks, and **Proof bytes** shows the size of the proofs unpacked. **Lost reuse** counts bodies rechecked because saved work was unavailable. **Body-key misses** lists lookup failures by input, including `proof_replay`. These counts can differ from the reasons for rechecking bodies. An empty miss map reports zero. Expand **Named checks** for each pass and checking round in order. Checks can share bodies. Read `load_columns` and discovery counts separately from proof decodes.
 
 Two **All members reused** commands can do different work. Compare **Member hits** after lowering with hits without lowering, then check the recorded disk lookup reasons. On unchanged commands, compare the wait for the compile offer with the overlapping resident planning time and whether inputs were reacquired. These observations describe the selected round on each side and leave the timing groups unchanged. Missing readings do not imply zero work. Expand **Command and resources** for arguments, exact times, memory and available CPU readings.
 
@@ -247,6 +288,10 @@ Read the work counts alongside elapsed wall time to see what ran even when **All
 - Older reports show the recorded `lower_replay.count` or `lower_discover.count`. Both can include generated entry work. Discovery time covers all discovery work. Older `hir_lower` counts could measure encodes, so these rows cannot establish how many calls to `lower.core` ran.
 - When the report separates **Member hits**, **hir_lower calls** counts calls to `lower.core` in the settled walk, including speculative work and retries. Reused machine-code members fall into three groups. **After lowering** and **Without lowering** distinguish whether the walk called `lower.core` for that body. **Entry** covers wrappers and stubs outside the walk. Parallel waves show **prepared ahead** as a subset of hits after lowering.
 - **Compiled / members** counts published machine-code member cache misses over hits plus misses. **Relinked** counts layout rewrites, with no reported denominator. Zero published misses can still accompany lowering, encoding and linking work. An **Executable hit** restores the whole image. Check mode has no native work counts.
+
+Open **IR optimizer** for one command to see how much IR entered optimization and how often the compiler examined it. Inputs count successful optimizer calls, which can differ from pass invocations and compiled members. The inlining ratio compares instructions after and before the unique inline pass row. Each loop has its own input count. **Revisits** subtracts those inputs from scans or walks. **IR visits** counts instructions examined, including repeats. Loops can overlap. Keep their counts separate.
+
+**Reused flow facts** shows scans without a rebuild attempt and the share of flow instruction visits that used existing facts. Reuse walks and applied rewrites describe separate work. A dash marks an unavailable reading or ratio. A measured zero stays zero. Ratios need safe counts and a positive denominator. Older reports and dropped metrics omit this panel. In an interleaved comparison, a round with different measured visit counts flags the largest absolute change for one loop as B minus A.
 
 Open **Back-end work** for a single build here or on either side of **Compare runs**. The ratio measures the compiler's retired user instructions per incoming IR operation. The denominator counts the static IR entering inlining once (`inline.instructions_before`). The numerator uses `instructions_u` from the outer `lowering_codegen` stage or from both disjoint outer stages `lowering_passes` and `codegen`. This includes lowering and code generation through encoding, excluding linking and execution of the program.
 
@@ -327,7 +372,7 @@ Choose **Repeat 1** to investigate an unexpectedly slow first unchanged command.
 
 ### Read the command timings
 
-Open `full/README.md` for milliseconds by workload and `full/report.json` for the raw nanoseconds, command arguments, identities, input hashes, expected answers, stdout and counters. Use identical machines, CPU affinity, workload selections and flags when comparing kits. The median uses the middle sample or the midpoint of the two middle samples. The nearest-rank p95 is the maximum below 20 samples.
+Open `full/README.md` for milliseconds by workload and `full/report.json` for the raw nanoseconds, command arguments, identities, input hashes, expected answers, stdout and counters. Use identical machines, CPU affinity, workload selections and flags when comparing kits. The median uses the middle sample or the midpoint of the two middle samples. The nearest-rank p95 is the maximum below 20 samples. Diagnostic requirements below apply to the recorded commands.
 
 - **New app** gives each trial a distinct application identity. Trials share toolchains and caches. Generated and data-structure builds require zero initial Hirsel native hits. The full compiler can reuse shared members and relink. Its results include the actual counts.
 - **First check** requires evidence of new bodies or an unavailable saved revision. When a different compiler saved the previous state, Hirsel reports `compiler_changed` in place of `no_saved_revision`. Both require actual rechecking. The raw metrics retain that distinction so you can identify the first run after changing toolchains.

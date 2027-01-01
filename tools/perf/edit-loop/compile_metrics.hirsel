@@ -47,7 +47,16 @@ type CompileAccounting: codec + readable + buildable {
 }
 
 type CompileExecution: codec + readable + buildable {
+    requested_cache: Option[String],
+    requested_read: Option[bool],
+    requested_save: Option[bool],
+    actual_cache: Option[String],
+    actual_read: Option[bool],
     actual_save: Option[String],
+    root: Option[String],
+    fallback_reason: Option[String],
+    selected_path: Option[String],
+    schedule: Option[String],
     classification: Option[String]
 }
 
@@ -57,13 +66,59 @@ type CompileBody: codec + readable + buildable {
     cause: Option[String]
 }
 
+type CompileCheck: codec + readable + buildable {
+    name: String,
+    reused: Option[u64],
+    rechecked: Option[u64],
+    attempts: Option[u64],
+    proofs_decoded: Option[u64],
+    proof_bytes: Option[u64]
+}
+
+type CompileRound: codec + readable + buildable {
+    attempts: Option[u64],
+    unique_bodies: Option[u64],
+    reused: Option[u64]
+}
+
 type CompileChecks: codec + readable + buildable {
     reused: u64,
     rechecked: u64,
+    attempts: Option[u64],
+    proofs_decoded: Option[u64],
+    proof_bytes: Option[u64],
+    lost_reuse: Option[u64],
+    body_key_misses: Option[Map[String, u64]],
+    checks: Option[List[CompileCheck]],
+    rounds: Option[List[CompileRound]],
     unnamed: u64,
     dropped_body_rows: u64,
     reasons: Map[String, u64],
     bodies: List[CompileBody]
+}
+
+// Counts of observed optimizer work. An input may already contain inlined code.
+type CompileOptimization: codec + readable + buildable {
+    inputs: Option[u64],
+    changed_inputs: Option[u64],
+    input_blocks: Option[u64],
+    input_instructions: Option[u64],
+    flow_inputs: Option[u64],
+    flow_scans: Option[u64],
+    flow_rebuilds: Option[u64],
+    flow_block_visits: Option[u64],
+    flow_instruction_visits: Option[u64],
+    flow_reused_instruction_visits: Option[u64],
+    flow_exit_words: Option[u64],
+    reuse_inputs: Option[u64],
+    reuse_walks: Option[u64],
+    reuse_block_visits: Option[u64],
+    reuse_instruction_visits: Option[u64],
+    reuse_applications: Option[u64],
+    rewrite_inputs: Option[u64],
+    rewrite_scans: Option[u64],
+    rewrite_instruction_visits: Option[u64],
+    applied_rewrites: Option[u64]
 }
 
 type CompilePass: codec + readable + buildable {
@@ -111,6 +166,7 @@ type CompileMetrics: codec + readable + buildable {
     resident_request: Option[List[CompileRequestTiming]],
     phases: List[Phase],
     passes: Option[List[CompilePass]],
+    ir_optimization: Option[CompileOptimization],
     stages: Option[List[CompileStage]],
     accounting: Option[CompileAccounting],
     execution: Option[CompileExecution],
@@ -270,6 +326,94 @@ fn verify_checks(inv: CompileChecks, step: String, body: String) -> Result[(), S
     Ok(())
 }
 
+// Checks can share bodies. Only attempts and proof work add across named checks.
+fn check_total(
+    checks: List[CompileCheck],
+    total: Option[u64],
+    read: scoped fn(CompileCheck) -> Option[u64],
+) -> bool {
+    let Some(n) = total else {
+        return true
+    }
+    let mut left = n
+    let mut complete = !list.is_empty(checks)
+    for check in checks {
+        let Some(value) = read(check) else {
+            complete = false
+            continue
+        }
+        if value > left {
+            return false
+        }
+        left -= value
+    }
+    !complete || left == 0
+}
+
+fn verify_proof_work(inv: CompileChecks) -> Result[(), String] {
+    if let Some(n) = inv.lost_reuse && n > inv.rechecked {
+        return Error("lost reuse exceeds rechecked bodies")
+    }
+    if let Some(n) = inv.attempts && n < inv.rechecked {
+        return Error("fewer check attempts than rechecked bodies")
+    }
+    if let Some(misses) = inv.body_key_misses {
+        for (reason, _) in misses {
+            if string.trim(reason) == "" {
+                return Error("missing body-key miss reason")
+            }
+        }
+    }
+    if let Some(checks) = inv.checks {
+        for check in checks {
+            if string.trim(check.name) == "" {
+                return Error("missing check name")
+            }
+        }
+        if !check_total(
+            checks,
+            inv.attempts,
+            fn(c) -> Option[u64] {
+                c.attempts
+            },
+        )
+            || !check_total(
+                checks,
+                inv.proofs_decoded,
+                fn(c) -> Option[u64] {
+                    c.proofs_decoded
+                },
+            )
+            || !check_total(
+                checks,
+                inv.proof_bytes,
+                fn(c) -> Option[u64] {
+                    c.proof_bytes
+                },
+            ) {
+            return Error("inconsistent check attempts or proof totals")
+        }
+    }
+    Ok(())
+}
+
+fn compiler_recheck_error(why: String, inv: CompileChecks, metrics: CompileMetrics) -> String {
+    let failed = std.map.get_or(inv.reasons, "replay_failed", 0u64)
+    let mut msg = "\(why) (replay_failed \(failed), checkpoint_read \(checkpoint_reads(metrics)))"
+    if let Some(misses) = inv.body_key_misses {
+        for (reason, n) in misses {
+            string.push(mut msg, ", body-key miss \(reason) \(n)")
+        }
+    }
+    if let Some(n) = inv.proofs_decoded {
+        string.push(mut msg, ", proofs_decoded \(n)")
+    }
+    if let Some(n) = inv.proof_bytes {
+        string.push(mut msg, ", proof_bytes \(n)")
+    }
+    take msg
+}
+
 fn trial_metrics(
     raw: String,
     step: String,
@@ -281,6 +425,9 @@ fn trial_metrics(
     let parsed = std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid Hirsel --metrics report"
     if let Some(route) = parsed.compiler_route && route != "direct" && route != "resident" {
         return Error("invalid Hirsel compiler_route")
+    }
+    if let Some(inv) = parsed.invalidation {
+        verify_proof_work(inv)?
     }
     if let Some(request) = parsed.resident_request {
         // A measured grant carries both client intervals. Either resident interval can be absent.
@@ -416,8 +563,7 @@ fn trial_metrics(
     verify_checks(inv, step, body)
         ?=> |why| {
             if compiler_edit {
-                let failed = std.map.get_or(inv.reasons, "replay_failed", 0u64)
-                "\(why) (replay_failed \(failed), checkpoint_read \(checkpoint_reads(parsed)))"
+                compiler_recheck_error(why, inv, parsed)
             } else {
                 clone(why)
             }
@@ -471,7 +617,7 @@ fn cargo_fresh(a: Arm, step: String, raw: String, executable: String) -> Result[
                     None => a.mode == "check",
                 }
                 if option.is_some(fresh)
-                    || target.name != a.id
+                    || target.name != trial_package(a)
                     || target.kind != ["bin"]
                     || !output {
                     return Error("unexpected Cargo target for \(step)")

@@ -1,0 +1,514 @@
+// Negative checks have their own oracle and distributions. A refusal is a
+// measurement only after both the process status and the reply match.
+const DIAGNOSTICS_USAGE: String =
+    "usage: taskset -c CPU edit-loop diagnostics /path/to/hirsel OUTPUT [--rounds N]"
+
+const INVOICE_FILE: String = "invoice/totals.hirsel"
+
+const INVOICE_MAIN: String =
+    "pub fn due(items: u64) -> u64 { totals.discounted(items) + totals.shipping() }\n"
+
+type RefusalSpan: codec + readable + buildable + key {
+    start: u64,
+    end: u64
+}
+
+type RefusalSite: codec + readable + buildable + key {
+    module: String,
+    span: RefusalSpan,
+    line: u64,
+    column: u64,
+    end_line: u64,
+    end_column: u64,
+    line_text: String
+}
+
+type CheckRefusal: codec + readable + buildable + key {
+    severity: String,
+    kind: String,
+    code: String,
+    rule: String,
+    message: String,
+    primary: RefusalSite,
+    declared: Option[String],
+    required: Option[String]
+}
+
+type CheckOutcome: codec + buildable {
+    kind: String,
+    effect: String
+}
+
+type CheckFault: codec + buildable + key {
+    code: String,
+    exit_class: String
+}
+
+type CheckBody: codec + buildable {
+    accepted: bool,
+    root: String,
+    files: u64,
+    checked_definitions: u64,
+    source_bytes: u64
+}
+
+type CheckAnswer: codec + buildable {
+    v: u64,
+    command: String,
+    contract: String,
+    exit: u8,
+    exit_class: String,
+    outcome: CheckOutcome,
+    result: CheckBody,
+    error: Option[CheckFault],
+    diagnostics: List[CheckRefusal]
+}
+
+type DiagnosticStep: codec + readable {
+    name: String,
+    role: String,
+    source: String,
+    refusals: List[CheckRefusal]
+}
+
+// Count ASCII bytes in the generated prefix, separately from the line and
+// column coordinates. No expected position comes from a compiler response.
+fn invoice_refusal(
+    prefix: String,
+    line: u64,
+    before: String,
+    token: String,
+    rest: String,
+) -> CheckRefusal {
+    let bad_name = token == "missing_price"
+    let col = string.byte_len(before)
+    let offset = string.byte_len(prefix) + col
+    let width = string.byte_len(token)
+    CheckRefusal(
+        severity: "error",
+        kind: "refusal",
+        code: "check_refused",
+        rule: if bad_name {
+            "LANG-7"
+        } else {
+            "LANG-11"
+        },
+        message: if bad_name {
+            "name `missing_price` was not found"
+        } else {
+            "expected `u64`, found `bool`"
+        },
+        primary: RefusalSite(
+            module: INVOICE_FILE,
+            span: RefusalSpan(start: offset, end: offset + width),
+            line: line,
+            column: col + 1,
+            end_line: line,
+            end_column: col + 1 + width,
+            line_text: "\(before)\(token)\(rest)",
+        ),
+        declared: if bad_name {
+            None
+        } else {
+            Some("bool")
+        },
+        required: if bad_name {
+            None
+        } else {
+            Some("u64")
+        },
+    )
+}
+
+type InvoiceEdit: key =
+    OriginalPrice
+    | UnknownPrice
+    | ShiftedPrice
+    | BothWrong
+    | WrongShipping
+    | Corrected
+
+fn diagnostic_step(name: String, role: String, edit: InvoiceEdit) -> DiagnosticStep {
+    let shifted = edit != OriginalPrice && edit != UnknownPrice
+    let unknown = edit == UnknownPrice || edit == ShiftedPrice || edit == BothWrong
+    let wrong_type = edit == BothWrong || edit == WrongShipping
+    let mut source = if shifted {
+        "// Freight applies after the discount.\n"
+    } else {
+        ""
+    }
+    string.push(mut source, "pub fn discounted(items: u64) -> u64 {\n    let price = 37u64\n")
+    let mut refusals: List[CheckRefusal] = []
+    let left = if shifted {
+        "    items *  "
+    } else {
+        "    items * "
+    }
+    let right = " * rates.rate.percent(items) / 100"
+    let price = if unknown {
+        "missing_price"
+    } else {
+        "price"
+    }
+    if unknown {
+        let line = if shifted {
+            4u64
+        } else {
+            3u64
+        }
+        list.push(mut refusals, invoice_refusal(source, line, left, price, right))
+    }
+    string.push(mut source, "\(left)\(price)\(right)\n}\n\npub fn shipping() -> u64 {\n")
+    if wrong_type {
+        list.push(mut refusals, invoice_refusal(source, 8, "    ", "true", ""))
+        string.push(mut source, "    true\n}\n")
+    } else if edit == Corrected {
+        // Repair only the bad token. The original source is a separate return
+        // to an already accepted answer at the end of the sequence.
+        string.push(mut source, "    8u64\n}\n")
+    } else {
+        string.push(mut source, "    9u64\n}\n")
+    }
+    DiagnosticStep(
+        name: clone(name),
+        role: clone(role),
+        source: take source,
+        refusals: take refusals,
+    )
+}
+
+fn diagnostic_steps() -> List[DiagnosticStep] {
+    [
+        diagnostic_step("initial", "baseline", OriginalPrice),
+        diagnostic_step("unknown", "refusal", UnknownPrice),
+        diagnostic_step("repeat", "repeat_refusal", UnknownPrice),
+        diagnostic_step("shift", "relocation", ShiftedPrice),
+        diagnostic_step("both", "independent", BothWrong),
+        diagnostic_step("type", "partial_repair", WrongShipping),
+        diagnostic_step("repair", "recovery", Corrected),
+        diagnostic_step("accepted", "repeat_recovery", Corrected),
+        diagnostic_step("recur", "recurrence", UnknownPrice),
+        diagnostic_step("restore", "restoration", OriginalPrice),
+    ]
+}
+
+fn diagnostic_status(step: DiagnosticStep) -> u8 {
+    if list.is_empty(step.refusals) {
+        0
+    } else {
+        1
+    }
+}
+
+fn verify_diagnostic(
+    step: DiagnosticStep,
+    text: String,
+    source_bytes: u64,
+) -> Result[String, String] {
+    let fmt: std.json.Format[CheckAnswer] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let reply = std.json.from_string_in_scope(fmt, text) ?=> |_| "invalid check --json response"
+    let status = diagnostic_status(step)
+    let accepted = status == 0
+    let fault = if accepted {
+        None
+    } else {
+        Some(CheckFault(code: "check_refused", exit_class: "negative"))
+    }
+    let outcome = if accepted {
+        "Observed"
+    } else {
+        "Refused"
+    }
+    let class = if accepted {
+        "ok"
+    } else {
+        "negative"
+    }
+    let body = view reply.result
+    if reply.v != 2
+        || reply.command != "check"
+        || reply.contract != "read"
+        || reply.exit != status
+        || reply.exit_class != class
+        || reply.outcome.kind != outcome
+        || reply.outcome.effect != "none"
+        || body.accepted != accepted
+        || reply.error != fault {
+        return Error("unexpected check outcome, expected \(outcome) and exit \(status)")
+    }
+    if body.files != 3
+        || body.checked_definitions != 4
+        || body.source_bytes != source_bytes
+        || string.byte_len(body.root) != 64
+        || result.is_err(std.hex.decode_string(body.root)) {
+        return Error("unexpected invoice workspace in check response")
+    }
+    if reply.diagnostics != step.refusals {
+        return Error("diagnostics disagree with the expected errors or primary locations")
+    }
+    Ok(clone(body.root))
+}
+
+type DiagnosticRun: codec + readable {
+    compiler: InstalledCompiler,
+    started_utc: String,
+    host: String,
+    logical_cpu: u64,
+    settings: Map[String, String],
+    rounds: u64,
+    steps: List[DiagnosticStep]
+}
+
+type DiagnosticSample: codec + readable {
+    step: String,
+    role: String,
+    command: CommandRecord,
+    source_sha256: String,
+    stdout_sha256: String,
+    root: String
+}
+
+type DiagnosticRound: codec + readable {
+    directory: String,
+    inputs_sha256: Map[String, String],
+    samples: List[DiagnosticSample]
+}
+
+type DiagnosticReport: codec + readable {
+    schema: String,
+    status: String,
+    run: DiagnosticRun,
+    trials: List[DiagnosticRound],
+    elapsed_ns: Map[String, Distribution]
+}
+
+fn diagnostic_environment() -> List[(String, String)] {
+    // A resident or a trace can answer when the ordinary direct check fails.
+    [("HIRSEL_MAX_JOBS", "1"), ("HIRSEL_RESIDENT_MAX", "0")]
+}
+
+fn diagnostic_sample(
+    h: Host,
+    output: String,
+    mut p: TrialProgress,
+    step: DiagnosticStep,
+    source_bytes: u64,
+) -> Result[DiagnosticSample, String] {
+    let source = std.sha256.hex(string.as_bytes(step.source))
+    let active = "\(output)/progress/active.json"
+    let flags: List[String] = ["check", "invoice", "--locked", "--offline", "--json"]
+    let mut command = start_command(h.hirsel, flags, [], false, 300)
+    p.step = clone(step.name)
+    p.phase = "check"
+    p.source_sha256 = Some(clone(source))
+    p.command = Some(clone(command))
+    save_record(h.root, active, p)?
+    let mut raw: Bytes = []
+    let observed = command_bytes(
+        h,
+        p.cwd,
+        h.hirsel,
+        flags,
+        [],
+        diagnostic_environment(),
+        false,
+        300,
+        mut raw,
+    )
+    let verdict = expected_exit(mut command, observed, list.len(raw), diagnostic_status(step))
+    p.command = Some(clone(command))
+    if result.is_ok(verdict) {
+        p.phase = "validate"
+    }
+    let saved = save_record(h.root, active, p)
+    let path = "\(output)/\(p.arm.directory)/\(step.name).log"
+    let n = order.min(list.len(raw), 65536u64)
+    let log = std.file.write(h.root, path, list.slice(raw, 0, n))
+    if let Error(why) = view verdict && (result.is_err(saved) || result.is_err(log)) {
+        return Error("\(why) (failed to archive complete command evidence)")
+    }
+    verdict?
+    saved?
+    log ?=> |_| "cannot archive \(path)"
+    if n != list.len(raw) {
+        return Error("check response exceeds 64 KiB")
+    }
+    let text = string.from_utf8(take raw) ?=> |_| "check wrote invalid UTF-8"
+    let root = verify_diagnostic(step, text, source_bytes)?
+    Ok(DiagnosticSample(
+        step: clone(step.name),
+        role: clone(step.role),
+        command: take command,
+        source_sha256: take source,
+        stdout_sha256: std.sha256.hex(string.as_bytes(text)),
+        root: take root,
+    ))
+}
+
+fn diagnostic_round(
+    h: Host,
+    output: String,
+    run: DiagnosticRun,
+    index: u64,
+) -> Result[DiagnosticRound, String] {
+    let label = "round-\(index)"
+    let cwd = "\(output)/\(label)/workspace"
+    let trail = "\(output)/progress/\(label)"
+    let rates = "pub fn percent(items: u64) -> u64 { if items > 9 { \(90 + index % 10) } else { 100 } }\n"
+    let manifests = [
+        ("hirsel.hdata", "pkg_v1.Workspace(members: [\"rates\", \"invoice\"])\n"),
+        (
+            "rates/hirsel.hdata", "pkg_v1.Package(name: \"local/rates\(index)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"rate.hirsel\", \"rate\")], dependencies: [])\n",
+        ),
+        (
+            "invoice/hirsel.hdata", "pkg_v1.Package(name: \"local/invoice\(index)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"totals.hirsel\", \"totals\")], dependencies: [(\"rates\", Path(package: \"local/rates\(index)\", major: 1, path: \"../rates\", authority: []))])\n",
+        ),
+        ("rates/rate.hirsel", clone(rates)),
+        ("invoice/main.hirsel", INVOICE_MAIN),
+        (INVOICE_FILE, clone(run.steps[0].source)),
+    ]
+    for dir in ["\(cwd)/invoice", "\(cwd)/rates", clone(trail)] {
+        let _ = std.dir.create_dir_all(h.root, dir) ?=> |_| "cannot create \(dir)"
+    }
+    let mut hashes: Map[String, String] = map.new()
+    for (path, text) in manifests {
+        write_text(h, "\(cwd)/\(path)", text)?
+        map.insert(mut hashes, clone(path), std.sha256.hex(string.as_bytes(text)))
+    }
+    let mut p = TrialProgress(
+        arm: Arm(
+            workload: "diagnostics",
+            mode: "check",
+            compiler: "hirsel",
+            round: index,
+            id: "invoice\(index)",
+            package_id: None,
+            directory: clone(label),
+        ),
+        cwd: clone(cwd),
+        step: "setup",
+        phase: "lock",
+        edit_file: Some(INVOICE_FILE),
+        source_sha256: Some(clone(option.unwrap(map.get(hashes, INVOICE_FILE)))),
+        executable_sha256: None,
+        measured: None,
+        command: None,
+    )
+    let _ = recorded(
+        h,
+        output,
+        mut p,
+        "lock",
+        h.hirsel,
+        ["lock", "invoice", "--offline"],
+        [],
+        diagnostic_environment(),
+        true,
+        300,
+        None,
+    )?
+    let lock = read_text(h.root, "\(cwd)/hirsel.lock")?
+    map.insert(mut hashes, "hirsel.lock", std.sha256.hex(string.as_bytes(lock)))
+    save_record(h.root, "\(trail)/inputs.json", hashes)?
+    let mut samples: List[DiagnosticSample] = []
+    let fixed = string.byte_len(INVOICE_MAIN) + string.byte_len(rates)
+    let file = "\(cwd)/\(INVOICE_FILE)"
+    for step in run.steps {
+        // Leave the file untouched for genuine repeated checks.
+        if read_text(h.root, file)? != step.source {
+            write_text(h, file, step.source)?
+        }
+        let sample = diagnostic_sample(h, output, mut p, step, fixed + string.byte_len(step.source))
+            ?=> |why| "\(label) \(step.name): \(why)"
+        for prior in samples {
+            if (prior.source_sha256 == sample.source_sha256) != (prior.root == sample.root) {
+                return Error("\(label) \(step.name): inconsistent source root")
+            }
+        }
+        save_record(h.root, "\(trail)/\(step.name).json", sample)?
+        list.push(mut samples, take sample)
+    }
+    for (path, digest) in hashes {
+        let text = read_text(h.root, "\(cwd)/\(path)")?
+        if std.sha256.hex(string.as_bytes(text)) != digest {
+            return Error("changed input \(path)")
+        }
+    }
+    Ok(DiagnosticRound(directory: take label, inputs_sha256: take hashes, samples: take samples))
+}
+
+fn measure_diagnostics(h: Host, output: String, rounds: u64) -> Result[String, String] {
+    let mask = field(h, "/proc/self/status", "Cpus_allowed_list")?
+    let cpu = int.parse_uint(mask, 10) ?=> |_| "use taskset -c CPU to select one logical CPU"
+    let start = kit(h)?
+    let version = capture(h, "", h.hirsel, ["--version"], [])?
+    let mut settings: Map[String, String] = map.new()
+    for (name, value) in diagnostic_environment() {
+        map.insert(mut settings, clone(name), clone(value))
+    }
+    let run = DiagnosticRun(
+        compiler: InstalledCompiler(
+            program: clone(h.hirsel),
+            revision: clone(start.revision),
+            sha256: clone(start.sha256),
+            version: clone(string.trim(version.text)),
+        ),
+        started_utc: info(h, "date", ["-u", "+%FT%TZ"])?,
+        host: info(h, "uname", ["-n"])?,
+        logical_cpu: cpu,
+        settings: take settings,
+        rounds: rounds,
+        steps: diagnostic_steps(),
+    )
+    std.dir.create_dir(h.root, "\(output)/progress") ?=> |_| "cannot create progress directory"
+    save_record(h.root, "\(output)/progress/run.json", run)?
+    let mut trials: List[DiagnosticRound] = []
+    for i in 0u64 .. rounds {
+        let trial = diagnostic_round(h, output, run, i + 1)?
+        list.push(mut trials, take trial)
+    }
+    if kit(h)? != start {
+        return Error("compiler changed during diagnostic measurements")
+    }
+    let mut times: Map[String, Distribution] = map.new()
+    for i in 0u64 .. list.len(run.steps) {
+        let mut values: List[u64] = []
+        for trial in trials {
+            let item = view trial.samples[i]
+            let Some(ns) = item.command.elapsed_ns else {
+                return Error("missing command clock")
+            }
+            list.push(mut values, ns)
+        }
+        map.insert(mut times, clone(run.steps[i].name), option.unwrap(percentiles(take values)))
+    }
+    let report = DiagnosticReport(
+        schema: "hirsel-check-diagnostics/v1",
+        status: "ok",
+        run: take run,
+        trials: take trials,
+        elapsed_ns: take times,
+    )
+    publish_report(h.root, output, evidence_json(report)?)?
+    let _ = std.dir.remove_all(h.root, "\(output)/progress")
+    Ok("\(output)/report.json")
+}
+
+fn diagnostics(h: Host, words: List[String]) -> Result[String, String] {
+    if list.is_empty(words) || !std.path.is_valid(words[0]) {
+        return Error(DIAGNOSTICS_USAGE)
+    }
+    let rounds = if list.len(words) == 1 {
+        5u64
+    } else if list.len(words) == 3 && words[1] == "--rounds" {
+        int.parse_uint(words[2], 10) ?=> |_| DIAGNOSTICS_USAGE
+    } else {
+        return Error(DIAGNOSTICS_USAGE)
+    }
+    if rounds == 0 {
+        return Error("expected a positive round count")
+    }
+    let output = view words[0]
+    std.dir.create_dir(h.root, output) ?=> |_| "expected a new output directory \(output)"
+    finish_run(h, output, measure_diagnostics(h, output, rounds))
+}

@@ -43,11 +43,19 @@ type CompileSummary: codec + readable {
     compiler: String,
     step: String,
     wall_ns: Distribution,
+    plain_wall_ns: Option[Distribution],
     process_wall_ns: Option[Distribution],
     process_cpu_ns: Option[Distribution]
 }
 
+// Position i names the same fixture, tool and round in the main trials.
+type PlainCompanions: codec + readable {
+    first: List[String],
+    trials: List[Trial]
+}
+
 type Comparison: codec + readable {
+    plain: Option[PlainCompanions],
     schema: String,
     status: String,
     pairing: Option[Pairing],
@@ -125,6 +133,7 @@ fn compile_summary(plan: Selection, runs: List[Trial]) -> Result[List[CompileSum
                             compiler: clone(peer),
                             step: clone(step),
                             wall_ns: option.unwrap(percentiles(take times)),
+                            plain_wall_ns: None,
                             process_wall_ns: percentiles(take process_wall),
                             process_cpu_ns: percentiles(take process_cpu),
                         ),
@@ -382,6 +391,12 @@ fn markdown(c: Comparison) -> String {
             mut text, "**Side \(pair.side) only.** The comparison is incomplete until both reports and the [paired summary](../README.md) appear in the requested output directory.\n\n",
         )
     }
+    if option.is_some(c.plain) {
+        string.push(
+            mut text,
+            "**Ordinary and recorded commands.** Each round runs two complete edit sequences in alternating order. They share inputs and probes, with separate package identities and build directories. Recorded Hirsel requests --metrics, Go requests -v and Cargo requests JSON. Other tools use the same options on both sides. Work counts and compiler clocks describe recorded commands only.\n\n",
+        )
+    }
     for tool in ["hirsel", "rustc", "cargo", "go", "gcc", "silk"] {
         if let Some(version) = map.get(c.versions, tool) {
             let Some((line, _)) = string.next_split(version, 0, "\n") else {
@@ -412,7 +427,7 @@ fn markdown(c: Comparison) -> String {
         if std.map.contains(c.versions, "cargo") {
             string.push(
                 mut text,
-                "Cargo uses its default profiles and a separate target directory per trial. Its unchanged commands reuse the crate. ",
+                "Cargo uses its default profiles and a separate target directory per trial. Its recorded events identify fresh artifacts. ",
             )
         }
         if list.contains(c.modes, "release") {
@@ -490,22 +505,41 @@ fn markdown(c: Comparison) -> String {
                 mut text, "| Mode | Compiler | New app | Unchanged 1 | Unchanged 2 | \(edit_label(name)) | Changed repeat | Undo |\n|---|---|---:|---:|---:|---:|---:|---:|\n",
             )
         }
-        for s in c.summary {
-            if s.workload != name {
-                continue
-            }
-            if s.step == "first" {
-                string.push(mut text, "| \(s.mode) | \(s.compiler) |")
-            }
-            string.push(mut text, " ")
-            std.float.push_fixed64(mut text, float.from_int(s.wall_ns.median) / 1000000.0, 2)
-            if c.rounds > 1 {
-                string.push(mut text, " / ")
-                std.float.push_fixed64(mut text, float.from_int(s.wall_ns.p95) / 1000000.0, 2)
-            }
-            string.push(mut text, " |")
-            if s.step == "undo" {
-                string.push(mut text, "\n")
+        let choices: List[bool] = if option.is_some(c.plain) {
+            [true, false]
+        } else {
+            [false]
+        }
+        for plain in choices {
+            for s in c.summary {
+                if s.workload != name {
+                    continue
+                }
+                if s.step == "first" {
+                    let suffix = if plain {
+                        " · ordinary"
+                    } else if option.is_some(c.plain) {
+                        " · recorded"
+                    } else {
+                        ""
+                    }
+                    string.push(mut text, "| \(s.mode) | \(s.compiler)\(suffix) |")
+                }
+                let wall = if plain {
+                    clone(option.unwrap(s.plain_wall_ns))
+                } else {
+                    clone(s.wall_ns)
+                }
+                string.push(mut text, " ")
+                std.float.push_fixed64(mut text, float.from_int(wall.median) / 1000000.0, 2)
+                if c.rounds > 1 {
+                    string.push(mut text, " / ")
+                    std.float.push_fixed64(mut text, float.from_int(wall.p95) / 1000000.0, 2)
+                }
+                string.push(mut text, " |")
+                if s.step == "undo" {
+                    string.push(mut text, "\n")
+                }
             }
         }
         native_work(mut text, name, c.modes, c.trials)
@@ -595,7 +629,11 @@ fn compare_into(h: Host, plan: Selection, output: String) -> Result[String, Stri
     let path = "/sys/devices/system/cpu/cpu\(cpu)/topology/thread_siblings"
     let mask = result.unwrap_or(info(h, "head", ["-1", take path]), "")
     let outcome = trials(h, plan, tmp, go_setup, cpu_probe(mask, cpu))
-    let ScheduledTrials(a: take runs, ..) = clean_build(h, tmp, take outcome)?
+    let ScheduledTrials(
+        a: take runs,
+        b: take plain,
+        first: take order,
+    ) = clean_build(h, tmp, take outcome)?
     if kit(h)? != kit_start {
         return Error("toolchain changed during measurement")
     }
@@ -605,7 +643,7 @@ fn compare_into(h: Host, plan: Selection, output: String) -> Result[String, Stri
             return Error("\(tool) changed during measurement")
         }
     }
-    let report = comparison_report(
+    let mut report = comparison_report(
         h,
         plan,
         cpu,
@@ -617,9 +655,38 @@ fn compare_into(h: Host, plan: Selection, output: String) -> Result[String, Stri
         take runs,
         None,
     )?
+    if plan.with_plain {
+        attach_plain(plan, mut report, take plain, take order)?
+    }
     save_comparison(h, plan.output, report)?
     let _ = std.dir.remove_all(h.root, "\(plan.output)/progress")
     Ok("\(plan.output)/README.md")
+}
+
+fn attach_plain(
+    plan: Selection,
+    mut report: Comparison,
+    take plain: List[Trial],
+    take order: List[String],
+) -> Result[(), String] {
+    if list.len(plain) != list.len(report.trials) || list.len(order) != list.len(plain) {
+        return Error("incomplete ordinary command pairs")
+    }
+    for i in 0u64 .. list.len(plain) {
+        let run = view report.trials[i]
+        let companion = view plain[i]
+        if companion.arm.directory != "plain-\(run.arm.directory)"
+            || companion.program != run.program {
+            return Error("wrong companion directory or compiler for \(run.arm.directory)")
+        }
+        matched_trials(run, companion) ?=> |why| "\(run.arm.directory): \(why)"
+    }
+    let summary = compile_summary(plan, plain)?
+    for i in 0u64 .. list.len(summary) {
+        report.summary[i].plain_wall_ns = Some(clone(summary[i].wall_ns))
+    }
+    report.plain = Some(PlainCompanions(first: take order, trials: take plain))
+    Ok(())
 }
 
 fn comparison_report(
@@ -650,6 +717,7 @@ fn comparison_report(
     let summary = compile_summary(plan, runs)?
     Ok(Comparison(
         pairing: take pairing,
+        plain: None,
         schema: "hirsel-compile-comparison/v2",
         status: "ok",
         started_utc: take started,
