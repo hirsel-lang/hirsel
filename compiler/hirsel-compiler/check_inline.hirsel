@@ -1527,7 +1527,7 @@ fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> 
     true
 }
 
-type SliceUse: plain + key = OrdinaryUse | BindSlice | ReadSlice | CloneSlice
+type SliceUse: plain + key = OrdinaryUse | BindSlice | ReadSlice | CloneSlice | ReadBytes
 
 fn inline_local(local: u32, mut budget: InlineBudget) -> bool {
     if !list.contains(budget.slices, local) {
@@ -1725,6 +1725,21 @@ fn inline_operand(
                 && inline_expr(m, c, lo, mut budget)
                 && inline_expr(m, c, hi, mut budget)
                 && inline_expr(m, c, b, mut budget)
+        }
+        // Price the entire while-let or group probe, including every exit.
+        Loop(
+            body: b,
+            limit: None,
+            token: t,
+            ..,
+        ) if budget.lent
+            && !budget.steps
+            && (
+                ty == types.UNIT && body_from(m, b, t) != 0
+                    || inline_probe_node(m, c, budget.current, e.index)
+            ) => {
+            budget.looped = true
+            inline_expr(m, c, b, mut budget)
         }
         While(condition: x, body: b, limit: None, ..) => {
             budget.looped = true
@@ -2242,7 +2257,7 @@ fn inline_path(
     }
 }
 
-fn inline_list_input(
+fn inline_plain_input(
     m: source.syntax.Module,
     c: Checked,
     id: u64,
@@ -2252,12 +2267,89 @@ fn inline_list_input(
         return false
     }
     let at: u64 = int.widen(x.index)
-    if c.kind[at] != LOCAL || !is_list(c, c.types[at]) || !inline_live_input(m, c, x, id) {
+    if c.kind[at] != LOCAL || !inline_live_input(m, c, x, id) {
         return false
     }
     let local: u64 = int.widen(c.target[at])
     c.signatures[id].modes[local - int.widen(c.local_base[id])] == source.syntax.PLAIN
         && c.local_binding[local] == Immutable
+}
+
+fn inline_list_input(
+    m: source.syntax.Module,
+    c: Checked,
+    id: u64,
+    x: source.syntax.ExprId,
+) -> bool {
+    is_list(c, c.types[int.widen(x.index)]) && inline_plain_input(m, c, id, x)
+}
+
+// Only admit the loop and the checked group load together. A probe scans
+// a plain or mutable record's list field and returns a word. Normal operand,
+// failure, loop and expansion accounting still visits the entire body.
+pkg fn inline_group_probe(
+    m: source.syntax.Module,
+    c: Checked,
+    id: u64,
+    body: source.syntax.ExprId,
+) -> Option[(u32, u32)] {
+    if id >= list.len(m.functions) || !m.functions[id].noalloc {
+        return None
+    }
+    let sig = view c.signatures[id]
+    if list.is_empty(sig.params)
+        || !types.is_integer(sig.result)
+        || sig.modes[0] != source.syntax.PLAIN && sig.modes[0] != source.syntax.MUT {
+        return None
+    }
+    let types.RecordOf(r) = c.tys[int.widen(sig.params[0])] else {
+        return None
+    }
+    let row = view m.records[int.widen(r)]
+    if row.is_resource || row.is_scoped || row.finalizer != None {
+        return None
+    }
+    let Block(tail: Some(tail), ..) = source.syntax.expr(m, body) else {
+        return None
+    }
+    let Loop(body: b, limit: None, ..) = source.syntax.expr(m, tail) else {
+        return None
+    }
+    let Block(stmts: stmts, ..) = source.syntax.expr(m, b) else {
+        return None
+    }
+    if stmts.len == 0 {
+        return None
+    }
+    let Let(value: read, ..) = m.stmts[low(stmts)] else {
+        return None
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, read) else {
+        return None
+    }
+    if c.kind[int.widen(read.index)] != LANES_CALL || args.len != 2 {
+        return None
+    }
+    let field = arg(m, args, 0).value
+    let Field(base: base, ..) = source.syntax.expr(m, field) else {
+        return None
+    }
+    let at: u64 = int.widen(base.index)
+    let slot: u64 = int.widen(field.index)
+    if c.kind[at] != LOCAL
+        || c.target[at] != c.local_base[id]
+        || c.kind[slot] != FIELD
+        || !is_list(c, c.types[slot]) {
+        return None
+    }
+    Some((tail.index, read.index))
+}
+
+fn inline_probe_node(m: source.syntax.Module, c: Checked, id: u64, node: u32) -> bool {
+    let Some((scan, read)) = inline_group_probe(m, c, id, inline_body_expr(m, c, id)) else {
+        return false
+    }
+    node == scan || node == read
 }
 
 // A wide constructor can fill its local inline array from a lent list. Neither
@@ -2282,6 +2374,28 @@ fn inline_lane_copy(
         && is_inline(c, c.types[at])
         && int.widen(c.target[at])
             >= int.widen(c.local_base[id]) + list.len(c.signatures[id].params)
+}
+
+// Decimal operations on integer words have no borrowed state. Their runtime
+// call can still fail, including for non-finite floating point inputs.
+fn inline_decimal(m: source.syntax.Module, c: Checked, args: source.syntax.Range) -> bool {
+    for i in low(args) .. high(args) {
+        let a = m.args[i]
+        if a.mode != source.syntax.PLAIN || !types.is_integer(c.types[int.widen(a.value.index)]) {
+            return false
+        }
+    }
+    true
+}
+
+// A single plain argument lets the reader see the bytes of a scoped string field
+// without also receiving the owner for rewriting. An integer result cannot retain them.
+fn inline_text_read(m: source.syntax.Module, c: Checked, x: source.syntax.ExprId, id: u64) -> bool {
+    let at: u64 = int.widen(x.index)
+    let Field(base: b, ..) = source.syntax.expr(m, x) else {
+        return false
+    }
+    c.kind[at] == VIEW_FIELD && c.types[at] == types.STRING && inline_plain_input(m, c, id, b)
 }
 
 fn inline_call(
@@ -2377,7 +2491,12 @@ fn inline_call(
                             )
                                 && inline_list_input(m, c, budget.current, arg(m, args, 0).value)
                     )
-                || kind == LANES_CALL && budget.lent && inline_lane_copy(m, c, budget.current, args)
+                || kind == LANES_CALL
+                    && budget.lent
+                    && (
+                        inline_lane_copy(m, c, budget.current, args)
+                            || inline_probe_node(m, c, budget.current, ir.narrow(at))
+                    )
                 || kind == CLONE
                     && budget.lent
                     && budget.current < list.len(m.functions)
@@ -2385,6 +2504,7 @@ fn inline_call(
                     && is_list(c, c.types[at])
                     && inline_list(m, c, c.types[at])
                 || kind == FLOAT_TO_INT
+                || kind == DECIMAL_CALL && inline_decimal(m, c, args)
                 || kind == ILOG2
                 || kind == DIV_WIDE
                 || kind == UNWRAP
@@ -2472,8 +2592,20 @@ fn inline_call(
                 } else if kind == WORD_LE
                     || kind == WORD_BE
                     || kind == LIST_LEN
-                    || kind == LIST_IS_EMPTY {
+                    || kind == LIST_IS_EMPTY
+                    || kind == SAME_WORDS
+                        && use == ReadBytes
+                        && inline_text_read(m, c, a.value, budget.current) {
                     ReadSlice
+                } else if kind == FUNCTION
+                    && args.len == 1
+                    && budget.lent
+                    && !budget.steps
+                    && types.is_integer(c.types[at])
+                    && c.kind[int.widen(a.value.index)] == SAME_WORDS
+                    && types.element(c.tys, c.types[int.widen(a.value.index)]) == Some(types.U8)
+                    && inline_ordinary(m, c, int.widen(c.target[at])) {
+                    ReadBytes
                 } else {
                     OrdinaryUse
                 }

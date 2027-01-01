@@ -6,10 +6,16 @@ const MAP_SEEK: u8 = 6
 
 const MAP_UNLINK: u8 = 7
 
-// The kinds from here on take a key of 1, 2, 4 and 8 bytes, which sets what a row is charged.
+// These four consecutive kinds take a key of 1, 2, 4 and 8 bytes, which sets what a row is charged.
 const MAP_ENTER: u8 = 8
 
 const MAP_ENTER_KEYS: Inline[u32, 4] = [types.U8, types.U16, types.U32, types.U64]
+
+// String and Bytes share a one-word header pointer and the same 24-byte
+// logical size. Their key belongs to the caller until a new row takes it.
+const MAP_ENTER_BYTES: u8 = 88
+
+const MAP_SEEK_BYTES: u8 = 89
 
 const MAP_FAST_MODE: u64 = 1u64 << 63
 
@@ -199,6 +205,46 @@ fn byte_pair(
     (first, last)
 }
 
+// The caller has proved len <= 16. The two words cover every byte and may
+// overlap. Keep this packing identical for full walks and compact probes,
+// which can compare the saved words after checking the candidate's length.
+fn short_key_pair(mut l: Lower, key: ir.ValueId, len: ir.ValueId) -> (ir.ValueId, ir.ValueId) {
+    let done = block(mut l, 2)
+    for width in [8u8, 4u8] {
+        let span = constant(mut l, int.widen(width))
+        let enough = compare(mut l, ir.Ge, types.U64, len, span)
+        let load_key = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, enough, load_key, next)
+        l.cur = Some(load_key)
+        let offset = wrap(mut l, ir.Sub, len, span)
+        let (first, last) = byte_pair(mut l, key, offset, width)
+        jump2(mut l, done, first, last)
+        l.cur = Some(next)
+    }
+    let zero = constant(mut l, 0)
+    let empty = compare(mut l, ir.Eq, types.U64, len, zero)
+    let few = block(mut l, 0)
+    let yes = edge(mut l, done, [zero, zero])
+    let no = edge(mut l, few, ir.empty_list())
+    close(mut l, ir.Branch(condition: empty, yes: yes, no: no))
+    l.cur = Some(few)
+    let data = read_word(mut l, key, 0)
+    let unit = constant(mut l, 1)
+    let eight = constant(mut l, 8)
+    let b0 = load_lane(mut l, data, zero, 1)
+    let mid_at = binary_op(mut l, ir.Shr, types.U64, len, unit)
+    let b1 = load_lane(mut l, data, mid_at, 1)
+    let last_at = wrap(mut l, ir.Sub, len, unit)
+    let b2 = load_lane(mut l, data, last_at, 1)
+    let shifted = binary_op(mut l, ir.Shl, types.U64, b1, eight)
+    let f0 = wrap(mut l, ir.BitOr, b0, shifted)
+    jump2(mut l, done, f0, b2)
+    l.cur = Some(done)
+    let pair = params_of(l, done)
+    (pair[0], pair[1])
+}
+
 fn fast_scalar_word(mut l: Lower, t: u32, word: ir.ValueId) -> ir.ValueId {
     if t == types.BOOL {
         let mask = constant(mut l, 1)
@@ -289,6 +335,67 @@ fn fast_live_hash(
     one(params_of(l, join))
 }
 
+fn byte_chunk(mut l: Lower, data: ir.ValueId) -> (ir.ValueId, ir.ValueId) {
+    let eight = constant(mut l, 8)
+    let low = read_lane(mut l, data, 8)
+    let high = load_lane(mut l, data, eight, 8)
+    (low, high)
+}
+
+type ByteProbe {
+    folded: ir.ValueId,
+    len: ir.ValueId,
+    first: ir.ValueId,
+    last: ir.ValueId,
+}
+
+fn byte_probe(mut l: Lower, key: ir.ValueId, miss: Option[(ir.ValueId, u32)]) -> ByteProbe {
+    let len = read_word(mut l, key, 1)
+    let sixteen = constant(mut l, 16)
+    let short = block(mut l, 0)
+    let long_blk = block(mut l, 0)
+    let finish = block(mut l, 3)
+    let fits = compare(mut l, ir.Le, types.U64, len, sixteen)
+    branch(mut l, fits, short, long_blk)
+    l.cur = Some(short)
+    let (first, last) = short_key_pair(mut l, key, len)
+    let (initial, seed) = byte_hash_seed(mut l, len)
+    let compact = byte_hash_fold(mut l, initial, seed, first, last)
+    jump(mut l, finish, [first, last, compact])
+    l.cur = Some(long_blk)
+    if let Some((ptr, unused)) = miss {
+        let hash_key = block(mut l, 0)
+        branch_empty(mut l, ptr, unused, hash_key)
+        l.cur = Some(hash_key)
+    }
+    let (z0, s1) = byte_hash_seed(mut l, len)
+    let data = read_word(mut l, key, 0)
+    // The last 16 bytes may overlap the last full chunk. Fold them exactly once.
+    let tail_at = wrap(mut l, ir.Sub, len, sixteen)
+    let limit = wrap(mut l, ir.Add, data, tail_at)
+    let head = block(mut l, 2)
+    let tail = block(mut l, 0)
+    jump2(mut l, head, data, z0)
+    l.cur = Some(head)
+    let hp = params_of(l, head)
+    let cursor = hp[0]
+    let acc = hp[1]
+    let (v0, v1) = byte_chunk(mut l, cursor)
+    let next_acc = byte_hash_fold(mut l, acc, s1, v0, v1)
+    let next_ptr = wrap(mut l, ir.Add, cursor, sixteen)
+    let more = compare(mut l, ir.Lt, types.U64, next_ptr, limit)
+    let yes = edge(mut l, head, [next_ptr, next_acc])
+    let no = edge(mut l, tail, ir.empty_list())
+    close(mut l, ir.Branch(condition: more, yes, no))
+    l.cur = Some(tail)
+    let (t0, t1) = byte_chunk(mut l, limit)
+    let hash = byte_hash_fold(mut l, next_acc, s1, t0, t1)
+    jump(mut l, finish, [t0, t1, hash])
+    l.cur = Some(finish)
+    let fp = params_of(l, finish)
+    ByteProbe(folded: fp[2], len, first: fp[0], last: fp[1])
+}
+
 fn fast_bytes_hash_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -298,85 +405,8 @@ fn fast_bytes_hash_body(
     let entry = block(mut l, 1)
     l.cur = Some(entry)
     let key = one(params_of(l, entry))
-    let data = read_word(mut l, key, 0)
-    let len = read_word(mut l, key, 1)
-    let zero = constant(mut l, 0)
-    let unit = constant(mut l, 1)
-    let four = constant(mut l, 4)
-    let eight = constant(mut l, 8)
-    let sixteen = constant(mut l, 16)
-    let (z0, s1) = byte_hash_seed(mut l, len)
-    let short_or_med = block(mut l, 0)
-    let long_blk = block(mut l, 0)
-    let med8 = block(mut l, 0)
-    let small7 = block(mut l, 0)
-    let small4 = block(mut l, 0)
-    let tiny3 = block(mut l, 0)
-    let empty_blk = block(mut l, 0)
-    let few_blk = block(mut l, 0)
-    let finish = block(mut l, 3)
-    let le16 = compare(mut l, ir.Le, types.U64, len, sixteen)
-    branch(mut l, le16, short_or_med, long_blk)
-    l.cur = Some(short_or_med)
-    let ge8 = compare(mut l, ir.Ge, types.U64, len, eight)
-    branch(mut l, ge8, med8, small7)
-    l.cur = Some(med8)
-    let m0 = load_lane(mut l, data, zero, 8)
-    let m1_at = wrap(mut l, ir.Sub, len, eight)
-    let m1 = load_lane(mut l, data, m1_at, 8)
-    jump(mut l, finish, [m0, m1, z0])
-    l.cur = Some(small7)
-    let ge4 = compare(mut l, ir.Ge, types.U64, len, four)
-    branch(mut l, ge4, small4, tiny3)
-    l.cur = Some(small4)
-    let q0 = load_lane(mut l, data, zero, 4)
-    let q1_at = wrap(mut l, ir.Sub, len, four)
-    let q1 = load_lane(mut l, data, q1_at, 4)
-    jump(mut l, finish, [q0, q1, z0])
-    l.cur = Some(tiny3)
-    let is_empty = compare(mut l, ir.Eq, types.U64, len, zero)
-    branch(mut l, is_empty, empty_blk, few_blk)
-    l.cur = Some(empty_blk)
-    jump(mut l, finish, [zero, zero, z0])
-    l.cur = Some(few_blk)
-    let b0 = load_lane(mut l, data, zero, 1)
-    let mid_at = binary_op(mut l, ir.Shr, types.U64, len, unit)
-    let b1 = load_lane(mut l, data, mid_at, 1)
-    let last_at = wrap(mut l, ir.Sub, len, unit)
-    let b2 = load_lane(mut l, data, last_at, 1)
-    let shifted = binary_op(mut l, ir.Shl, types.U64, b1, eight)
-    let f0 = wrap(mut l, ir.BitOr, b0, shifted)
-    jump(mut l, finish, [f0, b2, z0])
-    l.cur = Some(long_blk)
-    let limit = wrap(mut l, ir.Sub, len, sixteen)
-    let head = block(mut l, 2)
-    let body = block(mut l, 0)
-    let tail = block(mut l, 0)
-    jump2(mut l, head, zero, z0)
-    l.cur = Some(head)
-    let hp = params_of(l, head)
-    let idx = hp[0]
-    let acc = hp[1]
-    let more = compare(mut l, ir.Lt, types.U64, idx, limit)
-    branch(mut l, more, body, tail)
-    l.cur = Some(body)
-    let v0 = load_lane(mut l, data, idx, 8)
-    let idx8 = wrap(mut l, ir.Add, idx, eight)
-    let v1 = load_lane(mut l, data, idx8, 8)
-    let xa = wrap(mut l, ir.BitXor, acc, v0)
-    let xb = wrap(mut l, ir.BitXor, s1, v1)
-    let next_acc = fold_mul(mut l, xa, xb)
-    let next_idx = wrap(mut l, ir.Add, idx, sixteen)
-    jump2(mut l, head, next_idx, next_acc)
-    l.cur = Some(tail)
-    let t0 = load_lane(mut l, data, limit, 8)
-    let t1_at = wrap(mut l, ir.Sub, len, eight)
-    let t1 = load_lane(mut l, data, t1_at, 8)
-    jump(mut l, finish, [t0, t1, acc])
-    l.cur = Some(finish)
-    let fp = params_of(l, finish)
-    let folded = byte_hash_fold(mut l, fp[2], s1, fp[0], fp[1])
-    let hash = live_row_hash(mut l, folded)
+    let probe = byte_probe(mut l, key, None)
+    let hash = live_row_hash(mut l, probe.folded)
     ret(m, c, mut l, [hash])
     assemble(take l, mut p)
 }
@@ -780,6 +810,7 @@ fn map_hash_body(
 // Zero still denotes vacancy even when all those hash bits are zero.
 type MapBlock {
     data: ir.ValueId,
+    capacity: ir.ValueId,
     stride: ir.ValueId,
     buckets: ir.ValueId,
     mask: ir.ValueId,
@@ -804,7 +835,14 @@ fn map_table_indexed(
     let count = wrap(mut l, ir.Add, indexed, indexed)
     let unit = constant(mut l, 1)
     let mask = wrap(mut l, ir.Sub, count, unit)
-    MapBlock(data: data, stride: stride, buckets: buckets, mask: mask, indexed: indexed)
+    MapBlock(
+        data: data,
+        capacity: capacity,
+        stride: stride,
+        buckets: buckets,
+        mask: mask,
+        indexed: indexed,
+    )
 }
 
 fn map_table(mut l: Lower, ptr: ir.ValueId, stride: ir.ValueId) -> MapBlock {
@@ -873,18 +911,95 @@ fn row_live(mut l: Lower, hash: ir.ValueId) -> ir.ValueId {
 
 fn same_byte_pair(
     mut l: Lower,
-    key: ir.ValueId,
-    offset: ir.ValueId,
-    width: u8,
+    x: ir.ValueId,
+    y: ir.ValueId,
     first: ir.ValueId,
     last: ir.ValueId,
 ) -> ir.ValueId {
-    let (x, y) = byte_pair(mut l, key, offset, width)
     let a = wrap(mut l, ir.BitXor, x, first)
     let b = wrap(mut l, ir.BitXor, y, last)
     let diff = wrap(mut l, ir.BitOr, a, b)
     let zero = constant(mut l, 0)
     compare(mut l, ir.Eq, types.U64, diff, zero)
+}
+
+// The probe has already packed the query and proved equal lengths <= 16.
+// Compare each candidate where its loads are legal, without repacking it
+// through a join. For two or three bytes the first word is the low pair and
+// the last word is the final byte. One byte is repeated, zero needs no load.
+fn compare_short_key(
+    mut l: Lower,
+    key: ir.ValueId,
+    len: ir.ValueId,
+    first: ir.ValueId,
+    last: ir.ValueId,
+    held: u32,
+    advance: u32,
+) {
+    for width in [8u8, 4u8, 2u8] {
+        let span = constant(mut l, int.widen(width))
+        let enough = compare(mut l, ir.Ge, types.U64, len, span)
+        let load_key = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, enough, load_key, next)
+        l.cur = Some(load_key)
+        let data = read_word(mut l, key, 0)
+        let x = read_lane(mut l, data, width)
+        let tail = if width == 2 {
+            1u8
+        } else {
+            width
+        }
+        let size = constant(mut l, int.widen(tail))
+        let offset = wrap(mut l, ir.Sub, len, size)
+        let y = load_lane(mut l, data, offset, tail)
+        let same = same_byte_pair(mut l, x, y, first, last)
+        branch(mut l, same, held, advance)
+        l.cur = Some(next)
+    }
+    let single = block(mut l, 0)
+    branch(mut l, len, single, held)
+    l.cur = Some(single)
+    let data = read_word(mut l, key, 0)
+    let x = read_lane(mut l, data, 1)
+    let same = compare(mut l, ir.Eq, types.U64, x, last)
+    branch(mut l, same, held, advance)
+}
+
+fn compare_long_key(
+    mut l: Lower,
+    old: ir.ValueId,
+    key: ir.ValueId,
+    probe: ByteProbe,
+    held: u32,
+    advance: u32,
+) {
+    let limit = constant(mut l, 32)
+    let fits = compare(mut l, ir.Le, types.U64, probe.len, limit)
+    let prefix = block(mut l, 0)
+    let rest = block(mut l, 0)
+    branch(mut l, fits, prefix, rest)
+    l.cur = Some(rest)
+    let equal = same_list(mut l, old, key, 1)
+    branch(mut l, equal, held, advance)
+    l.cur = Some(prefix)
+    let a = read_word(mut l, old, 0)
+    let b = read_word(mut l, key, 0)
+    for at in [0u64, 8u64] {
+        let start = constant(mut l, at)
+        let x = load_lane(mut l, a, start, 8)
+        let y = load_lane(mut l, b, start, 8)
+        let same = compare(mut l, ir.Eq, types.U64, x, y)
+        let next = block(mut l, 0)
+        branch(mut l, same, next, advance)
+        l.cur = Some(next)
+    }
+    let sixteen = constant(mut l, 16)
+    let offset = wrap(mut l, ir.Sub, probe.len, sixteen)
+    let tail = wrap(mut l, ir.Add, a, offset)
+    let (p0, p1) = byte_chunk(mut l, tail)
+    let matches = same_byte_pair(mut l, p0, p1, probe.first, probe.last)
+    branch(mut l, matches, held, advance)
 }
 
 fn same_byte_key(mut l: Lower, a: ir.ValueId, b: ir.ValueId, miss: u32) -> ir.ValueId {
@@ -904,7 +1019,8 @@ fn same_byte_key(mut l: Lower, a: ir.ValueId, b: ir.ValueId, miss: u32) -> ir.Va
         branch(mut l, short, pair, rest)
         l.cur = Some(pair)
         let (first, last) = byte_pair(mut l, b, offset, width)
-        let same = same_byte_pair(mut l, a, offset, width, first, last)
+        let (x, y) = byte_pair(mut l, a, offset, width)
+        let same = same_byte_pair(mut l, x, y, first, last)
         jump1(mut l, join, same)
         l.cur = Some(rest)
     }
@@ -1129,19 +1245,152 @@ fn map_probe(
     Ok(())
 }
 
-// The buckets of a word or a byte pair in a fast, compact map. Control is left in `held` when the row at
-// `row` has the key, in `unused` when no row does, with `bucket` the vacant one that shows it, and
-// in `odd` when the walk is for a body of its own. `odd` also takes the shared empty map.
+// A compact map can answer with a held row or an unused bucket.
+// Only insertions use that bucket. A read of an empty map can miss
+// before hashing a long key. Other layouts go to the shared walk.
 type MapNear {
     table: MapBlock,
     folded: ir.ValueId,
+    high: ir.ValueId,
     slot: ir.ValueId,
     bucket: ir.ValueId,
     row: ir.ValueId,
     held: u32,
     unused: u32,
     odd: u32,
-    long: Option[u32],
+}
+
+// Match the exact load of the key. A hint may outlive that list, so its only extra
+// list read must go in the source block, with no writes, releases or failure edges
+// between the load and the end of that block.
+fn map_key_source(l: Lower, key: ir.ValueId) -> Option[WordIndex] {
+    for j in 0u64 .. 2 {
+        let Some(src) = l.word_indices[j] else {
+            continue
+        }
+        let code = view l.drafts[int.widen(src.block)].insts
+        if src.after + 2 > list.len(code) {
+            continue
+        }
+        let ir.Read(result: got, address: a) = code[src.after + 1] else {
+            continue
+        }
+        if got != key || code[src.after] != ir.Place(address: a, fail: None) {
+            continue
+        }
+        let addr = l.addresses[int.widen(a.id)]
+        if addr.base != ir.ValueBase(src.address)
+            || addr.steps.len != 1
+            || l.steps[int.widen(addr.steps.start)] != ir.Field(0) {
+            continue
+        }
+        for i in src.after + 2 .. list.len(code) {
+            match code[i] {
+                ir.Read(..)
+                    | ir.Place(fail: None, ..)
+                    | ir.Binary(fail: None, ..)
+                    | ir.Compare(..)
+                    | ir.Const(..) => (),
+                ir.Place(fail: Some(_), ..)
+                    | ir.Binary(fail: Some(_), ..)
+                    | ir.Literal(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => return None,
+            }
+        }
+        return Some(src)
+    }
+    None
+}
+
+// One cache line of keys ahead, falling back to the current in-bounds key at the tail.
+// An index into eight-byte elements cannot overflow when advanced by eight.
+const MAP_LOOKAHEAD: u64 = 8
+
+fn prefetch_map_row(mut l: Lower, key: ir.ValueId, table: MapBlock) {
+    let Some(src) = map_key_source(l, key) else {
+        return
+    }
+    let here = l.cur
+    l.cur = Some(src.block)
+    let len = read_word(mut l, src.header, 1)
+    let distance = constant(mut l, MAP_LOOKAHEAD)
+    let ahead = wrap(mut l, ir.Add, src.index, distance)
+    let valid = compare(mut l, ir.Lt, types.U64, ahead, len)
+    let span = constant(mut l, MAP_LOOKAHEAD * 8)
+    let offset = wrap(mut l, ir.Mul, valid, span)
+    let ptr = wrap(mut l, ir.Add, src.address, offset)
+    let future = read_word(mut l, ptr, 0)
+    l.cur = here
+
+    // Small tables are likely resident. Only use the live compact table at the
+    // probe, even if the source block ran before the map was grown or changed.
+    let large = block(mut l, 0)
+    let done = block(mut l, 0)
+    let limit = constant(mut l, 4096)
+    let worthwhile = compare(mut l, ir.Ge, types.U64, table.capacity, limit)
+    branch(mut l, worthwhile, large, done)
+    l.cur = Some(large)
+    let folded = fast_word_fold(mut l, future)
+    let slot = wrap(mut l, ir.BitAnd, folded, table.mask)
+    let bucket = bucket_at(mut l, table, slot, 4)
+    let lane = bucket_address(mut l, bucket, 4)
+    let entry = load(mut l, lane)
+    // A vacant or removed bucket has no row. Keep even its hint inside the
+    // allocation. The ordinary probe still checks the hash and compares keys.
+    let one = constant(mut l, 1)
+    let zero = constant(mut l, 0)
+    let before = wrap(mut l, ir.Sub, entry, one)
+    let i = wrap(mut l, ir.BitAnd, before, table.mask)
+    let live = compare(mut l, ir.Lt, types.U64, i, table.capacity)
+    let safe = select(mut l, live, i, zero)
+    let row = map_row(mut l, table, safe)
+    let _ = runtime1(mut l, "prefetch_t0", row, 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
+fn embedded_predicate(m: source.syntax.Module, c: check.Checked, mut l: Lower) -> bool {
+    if l.program.tasks || list.is_empty(l.exits) {
+        return false
+    }
+    let f = l.exits[list.len(l.exits) - 1].target
+    f >= list.len(m.functions) && signature_of(c, mut l.program, f).result == types.BOOL
+}
+
+// The predicate's inline charge covers a second compact probe. Only a tag miss can
+// skip the first slot. A vacancy in either slot ends the walk, and the next slot wraps.
+fn predicate_bucket(
+    mut l: Lower,
+    table: MapBlock,
+    slot: ir.ValueId,
+    primary: ir.ValueId,
+    base: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    let probe = block(mut l, 0)
+    let ready = block(mut l, 2)
+    let index = wrap(mut l, ir.Sub, primary, base)
+    let hit = compare(mut l, ir.Lt, types.U64, index, table.capacity)
+    let yes = edge(mut l, ready, [slot, primary])
+    let no = edge(mut l, probe, [])
+    close(mut l, ir.Branch(condition: hit, yes: yes, no: no))
+    l.cur = Some(probe)
+    let unit = constant(mut l, 1)
+    let zero = constant(mut l, 0)
+    let after = wrap(mut l, ir.Add, slot, unit)
+    let next = wrap(mut l, ir.BitAnd, after, table.mask)
+    let other = bucket_at(mut l, table, next, 4)
+    let lane = bucket_address(mut l, other, 4)
+    let following = load(mut l, lane)
+    let vacant = compare(mut l, ir.Eq, types.U64, primary, zero)
+    let second = select(mut l, vacant, zero, following)
+    jump2(mut l, ready, next, second)
+    l.cur = Some(ready)
+    let selected = params_of(l, ready)
+    (selected[0], selected[1])
 }
 
 // Taking the key's own high hash bits off a bucket leaves a row index below the capacity only
@@ -1157,40 +1406,33 @@ fn map_near(
     size: u64,
     k: u32,
     key: List[ir.ValueId],
-    inserting: bool,
+    op: u32,
 ) -> Result[MapNear, String] {
+    let inserting = op == check.MAP_OP_INSERT
     let home = block(mut l, 0)
     let head = block(mut l, 1)
     let near = block(mut l, 0)
     let held = block(mut l, 0)
-    let unheld = block(mut l, 0)
+    let occupied = block(mut l, 0)
     let unused = block(mut l, 0)
     let advance = block(mut l, 0)
     let odd = block(mut l, 0)
-    let long = if map_hash_kind(c, k) == types.STRING {
-        Some(block(mut l, 0))
-    } else {
-        None
-    }
     let raw = read_word(mut l, ptr, 3)
     // Only a fast map has the sign bit, and it always has buckets to read.
     let past = constant(mut l, MAP_FAST_MODE + source.plan.MAP_COMPACT_INDEX + 1)
     let compact = compare(mut l, ir.Lt, types.I64, raw, past)
     branch(mut l, compact, home, odd)
     l.cur = Some(home)
-    let mut pair: Option[(ir.ValueId, ir.ValueId, ir.ValueId, ir.ValueId)] = None
+    let mut byte_key: Option[ByteProbe] = None
     let folded = if map_hash_kind(c, k) == types.STRING {
-        let len = read_word(mut l, key[0], 1)
-        let width = constant(mut l, 8)
-        let offset = wrap(mut l, ir.Sub, len, width)
-        let fits = compare(mut l, ir.Le, types.U64, offset, width)
-        let load_key = block(mut l, 0)
-        branch(mut l, fits, load_key, option.unwrap(long))
-        l.cur = Some(load_key)
-        let (first, last) = byte_pair(mut l, key[0], offset, 8)
-        pair = Some((len, offset, first, last))
-        let (acc, seed) = byte_hash_seed(mut l, len)
-        byte_hash_fold(mut l, acc, seed, first, last)
+        let miss = if inserting {
+            None
+        } else {
+            Some((ptr, unused))
+        }
+        let probe = byte_probe(mut l, key[0], miss)
+        byte_key = Some(probe)
+        probe.folded
     } else {
         fast_word_fold(mut l, key[0])
     }
@@ -1198,32 +1440,41 @@ fn map_near(
     let unit = constant(mut l, 1)
     let zero = constant(mut l, 0)
     let table = map_table_indexed(mut l, ptr, stride, raw)
-    let capacity = read_word(mut l, ptr, 2)
+    if k == types.U64 || k == types.I64 {
+        prefetch_map_row(mut l, key[0], table)
+    }
     let first = wrap(mut l, ir.BitAnd, folded, table.mask)
     let tag = truncate(mut l, folded, types.U32)
     let high = wrap(mut l, ir.BitXor, tag, first)
     let base = wrap(mut l, ir.Add, high, unit)
     jump1(mut l, head, first)
     l.cur = Some(head)
-    let slot = one(params_of(l, head))
-    let bucket = bucket_at(mut l, table, slot, 4)
-    let lane = bucket_address(mut l, bucket, 4)
-    let entry = load(mut l, lane)
-    let i = wrap(mut l, ir.Sub, entry, base)
-    let live = compare(mut l, ir.Lt, types.U64, i, capacity)
-    branch(mut l, live, near, unheld)
-    l.cur = Some(unheld)
-    let taken = if inserting {
-        block(mut l, 0)
+    let start = one(params_of(l, head))
+    let origin = bucket_at(mut l, table, start, 4)
+    let lane = bucket_address(mut l, origin, 4)
+    let primary = load(mut l, lane)
+    let (slot, bucket, entry) = if op == check.MAP_OP_CONTAINS
+        && types.is_integer(k)
+        && embedded_predicate(m, c, mut l) {
+        let (at, value) = predicate_bucket(mut l, table, start, primary, base)
+        (at, bucket_at(mut l, table, at, 4), value)
     } else {
-        advance
+        (start, origin, primary)
     }
+    // A vacant bucket answers immediately. Only occupied slots need the hash and row check.
     let none = compare(mut l, ir.Eq, types.U64, entry, zero)
-    branch(mut l, none, unused, taken)
+    branch(mut l, none, unused, occupied)
+    l.cur = Some(occupied)
+    let i = wrap(mut l, ir.Sub, entry, base)
+    let live = compare(mut l, ir.Lt, types.U64, i, table.capacity)
     if inserting {
+        let taken = block(mut l, 0)
+        branch(mut l, live, near, taken)
         l.cur = Some(taken)
         let removed = compare(mut l, ir.Eq, types.U64, entry, table.mask)
         branch(mut l, removed, odd, advance)
+    } else {
+        branch(mut l, live, near, advance)
     }
     l.cur = Some(advance)
     let after = wrap(mut l, ir.Add, slot, unit)
@@ -1242,35 +1493,40 @@ fn map_near(
     l.cur = Some(near)
     let row = map_row(mut l, table, i)
     let old = read_words(mut l, row, 0, list.len(key))
-    let same = if let Some((len, offset, first, last)) = pair {
-        // The two words cover the whole key. Check length before reading
-        // either word from a candidate, even when its bucket tag matches.
+    if let Some(probe) = byte_key {
         let other = read_word(mut l, old[0], 1)
-        let fits = compare(mut l, ir.Eq, types.U64, len, other)
+        let fits = compare(mut l, ir.Eq, types.U64, probe.len, other)
         let compare_key = block(mut l, 0)
         branch(mut l, fits, compare_key, advance)
         l.cur = Some(compare_key)
-        Some(same_byte_pair(mut l, old[0], offset, 8, first, last))
+        let packed = block(mut l, 0)
+        let long = block(mut l, 0)
+        let sixteen = constant(mut l, 16)
+        let wide = compare(mut l, ir.Gt, types.U64, probe.len, sixteen)
+        branch(mut l, wide, long, packed)
+        l.cur = Some(long)
+        compare_long_key(mut l, old[0], key[0], probe, held, advance)
+        l.cur = Some(packed)
+        compare_short_key(mut l, old[0], probe.len, probe.first, probe.last, held, advance)
     } else {
-        same_value(m, c, mut l, k, old, key)
+        let Some(equal) = same_value(m, c, mut l, k, old, key) else {
+            return Error(ir.cat2(
+                "map key equality is outside the native subset for ",
+                check.checked_text(m, c, k),
+            ))
+        }
+        branch(mut l, equal, held, advance)
     }
-    let Some(equal) = same else {
-        return Error(ir.cat2(
-            "map key equality is outside the native subset for ",
-            check.checked_text(m, c, k),
-        ))
-    }
-    branch(mut l, equal, held, advance)
     Ok(MapNear(
         table: table,
         folded: folded,
+        high: high,
         slot: slot,
         bucket: bucket,
         row: row,
         held: held,
         unused: unused,
         odd: odd,
-        long: long,
     ))
 }
 
@@ -1299,8 +1555,8 @@ fn map_walk_call(
     jump1(mut l, found, row)
 }
 
-// `MAP_SEEK` returns the row of a scalar key, or 0. `MAP_UNLINK` also takes that row out of the
-// index and leaves its words.
+// Lookup returns the row or 0. Unlink also removes it from the index
+// and leaves its words for the caller.
 fn map_walk_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1315,6 +1571,11 @@ fn map_walk_body(
     let ptr = args[0]
     let zero = constant(mut l, 0)
     let unlink = kind == MAP_UNLINK
+    let k = if kind == MAP_SEEK_BYTES {
+        types.STRING
+    } else {
+        types.U64
+    }
     let miss = block(mut l, 0)
     let found = block(
         mut l,
@@ -1324,10 +1585,7 @@ fn map_walk_body(
             1
         },
     )
-    let (
-        hash,
-        table,
-    ) = map_seek_walk(m, c, mut l, types.U64, v, ptr, [args[1]], found, miss, unlink, None)?
+    let (hash, table) = map_seek_walk(m, c, mut l, k, v, ptr, [args[1]], found, miss, unlink)?
     l.cur = Some(miss)
     ret(m, c, mut l, [zero])
     l.cur = Some(found)
@@ -1880,7 +2138,8 @@ fn map_find_or_append(
     item: List[ir.ValueId],
     found: u32,
 ) -> Result[ir.ValueId, String] {
-    let dest = if map_hash_kind(c, k) == types.U64 {
+    let kind = map_hash_kind(c, k)
+    let dest = if kind == types.U64 || kind == types.STRING {
         map_enter(m, c, mut l, p, k, v, ptr, key, found)?
     } else {
         map_walk_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, found, None)?
@@ -1889,9 +2148,9 @@ fn map_find_or_append(
     Ok(dest)
 }
 
-// `map_walk_or_append` for a scalar key. A present key, and a new one with room for it, are
-// answered here. Growth, promotion and an odd map are in a body of their own, so no word stays
-// live across them. That body only reports a refusal, which raises here with what the caller holds.
+// A nearby hit or a vacant bucket with room needs no further walk.
+// Growth, promotion and other maps share a slow helper per key layout
+// and value type. A refusal raises here with what the caller holds.
 fn map_enter(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1903,13 +2162,8 @@ fn map_enter(
     key: List[ir.ValueId],
     found: u32,
 ) -> Result[ir.ValueId, String] {
-    let mut kind = MAP_ENTER
-    let charge = types.logical_size(m, c.tys, c.field_ty, k)
-    while kind < MAP_ENTER + 3 && charge != Some(1u64 << int.widen(kind - MAP_ENTER)) {
-        kind += 1
-    }
     let field: u32 = ir.narrow(1 + words(m, c, v))
-    let near = map_near(m, c, mut l, ptr, (int.widen(field) + 1) * 8, k, key, true)?
+    let near = map_near(m, c, mut l, ptr, (int.widen(field) + 1) * 8, k, key, check.MAP_OP_INSERT)?
     let done = block(mut l, 1)
     let append = block(mut l, 0)
     l.cur = Some(near.held)
@@ -1917,15 +2171,14 @@ fn map_enter(
     l.cur = Some(near.unused)
     let n = read_word(mut l, ptr, 1)
     let removed = read_word(mut l, ptr, 4)
-    let capacity = read_word(mut l, ptr, 2)
     let taken = wrap(mut l, ir.Add, n, removed)
-    let fits = compare(mut l, ir.Lt, types.U64, taken, capacity)
+    let fits = compare(mut l, ir.Lt, types.U64, taken, near.table.capacity)
     branch(mut l, fits, append, near.odd)
     l.cur = Some(append)
     let unit = constant(mut l, 1)
     let used = read_word(mut l, ptr, 5)
     let ordinal = wrap(mut l, ir.Add, used, unit)
-    let mark = bucket_entry(mut l, near.table, near.folded, ordinal)
+    let mark = wrap(mut l, ir.BitOr, near.high, ordinal)
     let lane = bucket_address(mut l, near.bucket, 4)
     emit(mut l, ir.Store(address: lane, value: mark))
     let row = map_row(mut l, near.table, used)
@@ -1936,6 +2189,16 @@ fn map_enter(
     let hash = live_row_hash(mut l, near.folded)
     store_word(mut l, row, field, hash)
     jump1(mut l, done, row)
+    let kind = if map_hash_kind(c, k) == types.STRING {
+        MAP_ENTER_BYTES
+    } else {
+        let mut scalar = MAP_ENTER
+        let charge = types.logical_size(m, c.tys, c.field_ty, k)
+        while scalar < MAP_ENTER + 3 && charge != Some(1u64 << int.widen(scalar - MAP_ENTER)) {
+            scalar += 1
+        }
+        scalar
+    }
     l.cur = Some(near.odd)
     let out = scratch_words(mut l, 2)
     let place = place_address(mut l, p)
@@ -2278,7 +2541,7 @@ fn map_remove_op(
         task_tick(mut l)
     }
     if map_hash_kind(c, k) == types.U64 {
-        let near = map_near(m, c, mut l, ptr, size, k, key, false)?
+        let near = map_near(m, c, mut l, ptr, size, k, key, check.MAP_OP_REMOVE)?
         l.cur = Some(near.unused)
         jump0(mut l, miss)
         l.cur = Some(near.held)
@@ -2288,7 +2551,7 @@ fn map_remove_op(
         map_walk_call(mut l, MAP_UNLINK, v, ptr, key, near.odd, unlinked, miss)
     } else {
         let found = block(mut l, 4)
-        let (hash, table) = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, true, None)?
+        let (hash, table) = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, true)?
         l.cur = Some(found)
         let fp = params_of(l, found)
         map_unlink(mut l, ptr, table, field, hash, fp[0], fp[1], fp[2], Some(fp[3]))
@@ -2383,7 +2646,7 @@ fn map_update_op(
     if l.program.tasks {
         task_tick(mut l)
     }
-    map_seek(m, c, mut l, k, v, ptr, key, found, miss)?
+    map_seek(m, c, mut l, k, v, ptr, key, found, miss, check.MAP_OP_UPDATE)?
     l.cur = Some(miss)
     let mut none: List[ir.ValueId] = ir.empty_list()
     zeros(mut l, 1 + r_width, mut none)
@@ -2512,7 +2775,7 @@ fn map_lookup(
     if op == check.MAP_OP_CONTAINS && l.program.tasks {
         task_tick(mut l)
     }
-    map_find(m, c, mut l, k, v, table, key, op == check.MAP_OP_CONTAINS)
+    map_find(m, c, mut l, k, v, table, key, op)
 }
 
 // Owns `key` and `item` from its first step, as `map_update_or_insert_op` does.
@@ -2588,9 +2851,9 @@ fn map_find(
     v: u32,
     ptr: ir.ValueId,
     key: List[ir.ValueId],
-    contains: bool,
+    op: u32,
 ) -> Result[List[ir.ValueId], String] {
-    let v_width = if contains {
+    let v_width = if op == check.MAP_OP_CONTAINS {
         0u64
     } else {
         words(m, c, v)
@@ -2601,7 +2864,7 @@ fn map_find(
     if l.program.tasks {
         task_tick(mut l)
     }
-    map_seek(m, c, mut l, k, v, ptr, key, found, miss)?
+    map_seek(m, c, mut l, k, v, ptr, key, found, miss, op)?
     l.cur = Some(miss)
     let mut none: List[ir.ValueId] = ir.empty_list()
     zeros(mut l, 1 + v_width, mut none)
@@ -2626,22 +2889,23 @@ fn map_seek(
     key: List[ir.ValueId],
     found: u32,
     miss: u32,
+    op: u32,
 ) -> Result[(), String] {
     if !is_fast_key(m, c, k) || fast_key_fields(m, c, k) != None {
-        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false, None)?
+        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false)?
         return Ok(())
     }
-    let near = map_near(m, c, mut l, ptr, (words(m, c, v) + 2) * 8, k, key, false)?
+    let near = map_near(m, c, mut l, ptr, (words(m, c, v) + 2) * 8, k, key, op)?
     l.cur = Some(near.held)
     jump1(mut l, found, near.row)
     l.cur = Some(near.unused)
     jump0(mut l, miss)
-    if map_hash_kind(c, k) == types.STRING {
-        l.cur = Some(near.odd)
-        let _ = map_seek_walk(m, c, mut l, k, v, ptr, key, found, miss, false, near.long)?
+    let kind = if map_hash_kind(c, k) == types.STRING {
+        MAP_SEEK_BYTES
     } else {
-        map_walk_call(mut l, MAP_SEEK, v, ptr, key, near.odd, found, miss)
+        MAP_SEEK
     }
+    map_walk_call(mut l, kind, v, ptr, key, near.odd, found, miss)
     Ok(())
 }
 
@@ -2659,7 +2923,6 @@ fn map_seek_walk(
     found: u32,
     miss: u32,
     need_bucket: bool,
-    long_entry: Option[u32],
 ) -> Result[(ir.ValueId, MapBlock), String] {
     let field: u32 = ir.narrow(words(m, c, k) + words(m, c, v))
     let early = if l.program.tasks && types.holds_recursive_key(m, c.tys, c.field_ty, k) {
@@ -2693,25 +2956,7 @@ fn map_seek_walk(
         l.cur = Some(many)
     }
     let stride_bytes: u64 = (int.widen(field) + 1) * 8
-    let (hash, table) = if let Some(long) = long_entry {
-        let (h, indexed, _) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
-        let probe = block(mut l, 2)
-        jump2(mut l, probe, h, indexed)
-        // `map_near` already proved fast compact mode and `len < 8 || len > 16`.
-        l.cur = Some(long)
-        let long_search = block(mut l, 0)
-        branch_empty(mut l, ptr, miss, long_search)
-        l.cur = Some(long_search)
-        let lh = fast_bytes_hash_call(mut l, key[0])
-        let raw_indexed = read_word(mut l, ptr, 3)
-        let index_mask = constant(mut l, MAP_INDEX_MASK)
-        let lindexed = wrap(mut l, ir.BitAnd, raw_indexed, index_mask)
-        jump2(mut l, probe, lh, lindexed)
-        l.cur = Some(probe)
-        let pp = params_of(l, probe)
-        let stride = constant(mut l, stride_bytes)
-        (pp[0], map_table_indexed(mut l, ptr, stride, pp[1]))
-    } else if is_fast_key(m, c, k) {
+    let (hash, table) = if is_fast_key(m, c, k) {
         let (h, indexed, _) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
         let stride = constant(mut l, stride_bytes)
         (h, map_table_indexed(mut l, ptr, stride, indexed))

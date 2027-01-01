@@ -3,6 +3,34 @@
 // loops from straddling an extra 64-byte line or splitting compare+branch fusion.
 pkg const LOOP_ALIGN: u64 = 64
 
+// Keep only a branch with exactly one way onward around the loop. A
+// failing instruction must not bypass a guard and rejoin the body.
+fn division_arm(b: ir.Body, loops: List[List[u64]], head: u64, t: u64) -> Option[(bool, u64)] {
+    let ir.Branch(yes: y, no: z, ..) = b.blocks[t].term else {
+        return None
+    }
+    let left: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+    let right: u64 = int.widen(b.edges[int.widen(z.id)].target.id)
+    let yes = list.contains(loops[left], head)
+    if yes == list.contains(loops[right], head) {
+        return None
+    }
+    let row = b.blocks[t].insts
+    for i in int.widen(row.start) .. ir.end(row) {
+        if let Some(f) = ir.fail_of(b, b.insts[i]) && list.contains(loops[int.widen(f.id)], head) {
+            return None
+        }
+    }
+    Some((
+        yes,
+        if yes {
+            left
+        } else {
+            right
+        },
+    ))
+}
+
 // The edge on which x*x <= n also proves x <= 65535 when n fits 32 bits.
 // The multiplication must be checked: a wrapped square gives no such bound.
 fn division_bound(
@@ -10,14 +38,14 @@ fn division_bound(
     made: List[u64],
     loops: List[List[u64]],
     head: u64,
+    t: u64,
 ) -> Option[(ir.ValueId, ir.ValueId)] {
-    let ir.Branch(condition: v, yes: y, no: z) = b.blocks[head].term else {
+    let ir.Branch(condition: v, ..) = b.blocks[t].term else {
         return None
     }
-    let yes = list.contains(loops[int.widen(b.edges[int.widen(y.id)].target.id)], head)
-    let no = list.contains(loops[int.widen(b.edges[int.widen(z.id)].target.id)], head)
+    let (yes, _) = division_arm(b, loops, head, t)?
     let test = made[ir.value_name(v)]
-    if yes == no || test == int.U64_MAX {
+    if test == int.U64_MAX {
         return None
     }
     let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
@@ -35,7 +63,7 @@ fn division_bound(
         ir.Eq | ir.Ne => return None,
     }
     let at = made[ir.value_name(sq)]
-    let row = b.blocks[head].insts
+    let row = b.blocks[t].insts
     if at < int.widen(row.start) || at >= ir.end(row) {
         return None
     }
@@ -82,14 +110,150 @@ fn bounded_divisor(b: ir.Body, made: List[u64], x: ir.ValueId, d: ir.ValueId) ->
     }
 }
 
+// A loop which feeds two parameters only from those words or their
+// unsigned quotient or remainder can never increase their maximum.
+// Test both incoming homes once, before taking the first turn.
+fn division_home(b: ir.Body, p: machine.Plan, head: u64, x: ir.ValueId) -> Option[(u64, u8)] {
+    let params = p.params[head]
+    for i in 0u64 .. int.widen(params.len) {
+        if ir.param(b, head, i) == x {
+            let machine.Reg(r) = p.homes[int.widen(params.start) + i] else {
+                return None
+            }
+            if r < 16 && r != machine.RAX {
+                return Some((i, r))
+            }
+        }
+    }
+    None
+}
+
+fn carried_division(
+    b: ir.Body,
+    p: machine.Plan,
+    loops: List[List[u64]],
+    head: u64,
+    a: ir.ValueId,
+    d: ir.ValueId,
+    result: ir.ValueId,
+) -> Option[(u8, u8)] {
+    let (left, x) = division_home(b, p, head, a)?
+    let (right, y) = division_home(b, p, head, d)?
+    let mut turns = false
+    let mut to: List[u64] = []
+    for t in 0u64 .. list.len(loops) {
+        if !list.contains(loops[t], head) {
+            continue
+        }
+        let row = b.blocks[t].insts
+        for k in int.widen(row.start) .. ir.end(row) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) && int.widen::[u32, u64](f.id) == head {
+                return None
+            }
+        }
+        ir.clear(mut to)
+        ir.successors(b, t, mut to)
+        if !list.contains(to, head) {
+            continue
+        }
+        let ir.Jump(e) = b.blocks[t].term else {
+            return None
+        }
+        let args = b.edges[int.widen(e.id)].args
+        if args.len != b.blocks[head].params.len {
+            return None
+        }
+        for i in [left, right] {
+            let from = b.pool[int.widen(args.start) + i]
+            if from != a && from != d && from != result {
+                return None
+            }
+        }
+        turns = true
+    }
+    if turns {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+fn square_guard(
+    b: ir.Body,
+    made: List[u64],
+    loops: List[List[u64]],
+    head: u64,
+) -> Option[(u64, ir.ValueId, ir.ValueId)] {
+    if let Some((x, n)) = division_bound(b, made, loops, head, head) {
+        return Some((head, x, n))
+    }
+    let (_, next) = division_arm(b, loops, head, head)?
+    let (x, n) = division_bound(b, made, loops, head, next)?
+    Some((next, x, n))
+}
+
+// The fast loop has n < 2^32. Every trip back through its square
+// follows x*x <= n, so x and x plus a bounded offset fit 32 bits.
+// Require the same bound and a nonzero value on every initial edge.
+fn small_square_inputs(
+    b: ir.Body,
+    p: machine.Plan,
+    made: List[u64],
+    head: u64,
+    x: ir.ValueId,
+) -> bool {
+    if head == 0 {
+        return false
+    }
+    let Some((index, _)) = division_home(b, p, head, x) else {
+        return false
+    }
+    let mut seeded = false
+    for edge in b.edges {
+        if int.widen::[u32, u64](edge.target.id) != head {
+            continue
+        }
+        if edge.args.len != b.blocks[head].params.len {
+            return false
+        }
+        let v = b.pool[int.widen(edge.args.start) + index]
+        let at = made[ir.value_name(v)]
+        if at != int.U64_MAX {
+            if let ir.Const(bits: k, ..) = b.insts[at] {
+                if k == 0 || k > 0xffffffff {
+                    return false
+                }
+                seeded = true
+                continue
+            }
+        }
+        if !bounded_divisor(b, made, x, v) {
+            return false
+        }
+    }
+    seeded
+}
+
 fn division_copy(
     b: ir.Body,
     p: machine.Plan,
     made: List[u64],
     loops: List[List[u64]],
     head: u64,
-) -> Option[(u64, u8, List[machine.MBlock])] {
-    let (x, n) = division_bound(b, made, loops, head)?
+    pair: Option[(ir.ValueId, ir.ValueId, ir.ValueId)],
+) -> Option[(u64, u8, u8, List[machine.MBlock])] {
+    // A stack or early-exit test can precede the square. No operation
+    // in either test has yet earned the square's bound.
+    let mut carried: Option[(u8, u8)] = None
+    let (guard, x, n) = if let Some(rule) = square_guard(b, made, loops, head) {
+        rule
+    } else {
+        let (a, d, result) = pair?
+        carried = Some(carried_division(b, p, loops, head, a, d, result)?)
+        (head, d, a)
+    }
+    let small = carried == None && guard == head && small_square_inputs(b, p, made, head, x)
+    let mut product: Option[u64] = None
     let entry = p.body[head]
     let mut body: List[u64] = [entry]
     for t in 0u64 .. list.len(loops) {
@@ -103,6 +267,7 @@ fn division_copy(
     let mut writes = 0u64
     let mut by: Option[u8] = None
     let mut hits = 0u64
+    let mut divides = 0u64
     let mut size = 0u64
     let mut blocks: List[machine.MBlock] = []
     let mut at = 0u64
@@ -114,7 +279,10 @@ fn division_copy(
         if size > 192 || leaves_for(block.ops) == None {
             return None
         }
+        let below_square = carried == None && i != entry && i != p.body[guard]
         let mut short = false
+        let mut increment = false
+        let mut square = false
         for j in 0u64 .. list.len(block.ops) {
             let o = block.ops[j]
             let (_, changed) = reg_effect(p, block.ops, j)
@@ -138,39 +306,117 @@ fn division_copy(
             }
             if let machine.Origin(inst: k) = o {
                 short = false
+                increment = false
+                square = false
+                if let ir.Binary(
+                    op: ir.Mul,
+                    ty: ir.U64,
+                    left: a,
+                    right: c,
+                    fail: Some(_),
+                    ..,
+                ) = b.insts[k] {
+                    square = small && i == entry && a == x && c == x
+                }
+                if let ir.Binary(
+                    op: ir.Add,
+                    ty: ir.U64,
+                    result: d,
+                    fail: Some(_),
+                    ..,
+                ) = b.insts[k] && below_square {
+                    increment = bounded_divisor(b, made, x, d)
+                }
                 if let ir.Binary(
                     op: ir.Div | ir.Rem,
                     ty: ir.U64,
                     left: a,
                     right: d,
                     ..,
-                ) = b.insts[
-                    k
-                ] && i != entry
-                    && a == n
-                    && bounded_divisor(b, made, x, d)
-                    && j + 1 < list.len(block.ops) {
-                    if let machine.Move(
-                        dst: machine.Reg(dst),
-                        src: machine.Reg(r),
-                    ) = block.ops[
-                        j + 1
-                    ] && dst == machine.RAX && r < 16 && (by == None || by == Some(r)) {
-                        by = Some(r)
-                        short = true
+                ) = b.insts[k] && a == n {
+                    if carried != None {
+                        short = d == x
+                    } else if below_square
+                        && bounded_divisor(b, made, x, d)
+                        && j + 1 < list.len(block.ops) {
+                        if let machine.Move(
+                            dst: machine.Reg(dst),
+                            src: machine.Reg(r),
+                        ) = block.ops[
+                            j + 1
+                        ] && dst == machine.RAX && r < 16 && (by == None || by == Some(r)) {
+                            by = Some(r)
+                            short = true
+                        }
                     }
                 }
             }
-            if let machine.Wide(op: machine.UDiv) = o && short {
-                block.ops[j] = machine.Wide(op: machine.UDiv32)
-                hits += 1
+            if let machine.Term = o {
                 short = false
+                increment = false
+                square = false
+            }
+            if square && j + 1 < list.len(block.ops) {
+                if let (
+                    machine.Wide(op: machine.UMul),
+                    machine.Branch(cond: machine.Overflow, ..),
+                ) = (o, block.ops[j + 1]) {
+                    product = Some(j)
+                }
+            }
+            if let machine.Branch(cond: machine.Below, ..) = o && increment && j > 0 {
+                if let machine.Arith(op: machine.Add, ..)
+                    | machine.ArithImm(op: machine.Add, ..) = block.ops[j - 1] {
+                    block.ops[j] = machine.Term
+                }
+                increment = false
+            }
+            if let machine.Wide(op: machine.UDiv) = o {
+                divides += 1
+                if short {
+                    if small && j >= 3 {
+                        if let (
+                            machine.Test(r),
+                            machine.Branch(cond: machine.Equal, ..),
+                            machine.Imm(dst: d, bits: 0),
+                        ) = (
+                            block.ops[j - 3],
+                            block.ops[j - 2],
+                            block.ops[j - 1],
+                        ) && r == machine.R10 && d == machine.RDX {
+                            block.ops[j - 3] = machine.Term
+                            block.ops[j - 2] = machine.Term
+                        }
+                    }
+                    block.ops[j] = machine.Wide(op: machine.UDiv32)
+                    hits += 1
+                    short = false
+                }
             }
         }
         ir.push(mut blocks, take block)
     }
-    let r = by?
-    if hits < 2 || writes & reg_bit(r) != 0 || live_ins(p)[entry] & reg_bit(machine.RAX) != 0 {
+    let (r, other) = if let Some(regs) = carried {
+        regs
+    } else {
+        let fixed = by?
+        if writes & reg_bit(fixed) != 0 {
+            return None
+        }
+        (fixed, fixed)
+    }
+    if hits < 2 && !(hits == 1 && divides == 1 && size <= 96) {
+        return None
+    }
+    let ins = live_ins(p)
+    if let Some(j) = product {
+        let mut tail = no_live_tail()
+        if live_at(p, ins, mut tail, entry, j + 2) & reg_bit(machine.RDX) == 0 {
+            blocks[0].ops[j] = machine.Arith(op: machine.Mul, dst: machine.RAX, src: machine.R10)
+        }
+        blocks[0].ops[j + 1] = machine.Term
+    }
+    if ins[entry] & reg_bit(machine.RAX) != 0 {
         return None
     }
     let mut before: Option[u64] = None
@@ -188,6 +434,40 @@ fn division_copy(
     for i in 0u64 .. list.len(body) {
         targets[body[i]] = list.len(p.blocks) + i
     }
+    // Sharing a tiny return between the versions forces one hot branch
+    // to jump twice. Let both loops fall through to their own return.
+    let mut exits: List[u64] = []
+    for block in view blocks {
+        for op in view block.ops {
+            let machine.Branch(to: t, ..) | machine.Jump(to: t) = op else {
+                continue
+            }
+            if targets[t] != t || list.len(exits) >= 2 {
+                continue
+            }
+            let machine.Body(block: source) = p.blocks[t].kind else {
+                continue
+            }
+            let row = b.blocks[source].insts
+            if row.len == 1 {
+                let ir.Const(..) = b.insts[int.widen(row.start)] else {
+                    continue
+                }
+            }
+            if let ir.Return(_) = b.blocks[source].term && row.len <= 1 {
+                let ops = view p.blocks[t].ops
+                if list.len(ops) <= 10 && !list.is_empty(ops) {
+                    if let machine.Ret = ops[list.len(ops) - 1] {
+                        targets[t] = list.len(p.blocks) + list.len(blocks) + list.len(exits)
+                        ir.push(mut exits, t)
+                    }
+                }
+            }
+        }
+    }
+    for t in exits {
+        ir.push(mut blocks, clone(p.blocks[t]))
+    }
     for i in 0u64 .. list.len(blocks) {
         for j in 0u64 .. list.len(blocks[i].ops) {
             if let machine.Branch(cond: c, to: t) = blocks[i].ops[j] {
@@ -197,15 +477,132 @@ fn division_copy(
             }
         }
     }
-    Some((pre, r, take blocks))
+    Some((pre, r, other, take blocks))
+}
+
+// Match a zero test whose nonzero edge immediately divides by the
+// tested register. No code between the test and the load can change d.
+fn guarded_division(
+    p: machine.Plan,
+    i: u64,
+    x: u8,
+    d: u8,
+    op: machine.WideOp,
+) -> Option[(u64, u64, u64)] {
+    let ops = view p.blocks[i].ops
+    let n = list.len(ops)
+    if n < 5 {
+        return None
+    }
+    let body = leaves_for(ops)?
+    let machine.Branch(cond: machine.Equal, to: exit) = ops[n - 2] else {
+        return None
+    }
+    let machine.Cmp(left: l, right: r) = ops[n - 3] else {
+        return None
+    }
+    let machine.Expect(..) = ops[n - 4] else {
+        return None
+    }
+    let machine.Imm(dst: c, bits: 0) = ops[n - 5] else {
+        return None
+    }
+    if l != d || r != c || c == d {
+        return None
+    }
+    let step = view p.blocks[body].ops
+    if list.len(step) > 48 || leaves_for(step) == None {
+        return None
+    }
+    let a = past(step, 0)
+    if word_move(step, a) != Some((machine.RAX, x)) {
+        return None
+    }
+    let by = past(step, a + 1)
+    if word_move(step, by) != Some((machine.R10, d)) {
+        return None
+    }
+    let hi = past(step, by + 1)
+    let div = hi + 1
+    if div >= list.len(step) {
+        return None
+    }
+    let machine.Imm(dst: high, bits: 0) = step[hi] else {
+        return None
+    }
+    let machine.Wide(op: w) = step[div] else {
+        return None
+    }
+    if high != machine.RDX || w != op || !flags_dead(step, div) {
+        return None
+    }
+    Some((exit, body, div))
+}
+
+// Keep the zero exit local to each loop so both hot branches go directly
+// back to DIV. When d == 1, DIV already has its outputs in place (x, 0).
+// Share that turn, including its checks and debit, then resume at full width.
+fn unit_division(mut p: machine.Plan, head: u64, first: u64, x: u8, d: u8) {
+    for short in first .. list.len(p.blocks) {
+        let machine.Body(block: source) = p.blocks[short].kind else {
+            continue
+        }
+        let Some((leave, copy_body, _)) = guarded_division(p, short, x, d, machine.UDiv32) else {
+            continue
+        }
+        let wide = p.body[source]
+        let Some((exit, body, j)) = guarded_division(p, wide, x, d, machine.UDiv) else {
+            return
+        }
+        if p.blocks[body].kind != p.blocks[copy_body].kind {
+            return
+        }
+        let at = list.len(p.blocks) + 2
+        for (test, out) in [(wide, exit), (short, leave)] {
+            let n = list.len(p.blocks[test].ops)
+            p.blocks[test].ops[n - 3] = machine.CmpImm(left: d, imm: 1)
+            p.blocks[test].ops[
+                n - 2
+            ] = machine.Branch(cond: machine.BelowEq, to: list.len(p.blocks))
+            let kind = p.blocks[test].kind
+            ir.push(
+                mut p.blocks,
+                machine.MBlock(
+                    kind: kind,
+                    ops: [
+                        machine.Test(d),
+                        machine.Branch(cond: machine.Equal, to: out),
+                        machine.Jump(to: at),
+                    ],
+                ),
+            )
+        }
+        let mut unit = clone(p.blocks[body])
+        unit.ops[j] = machine.Term
+        // A shared edge would pin the update in its old register on every turn.
+        if let Some(to) = leaves_for(unit.ops) && leaves_for(p.blocks[to].ops) == Some(head) {
+            if let machine.Edge(..) = p.blocks[to].kind {
+                let last = list.len(unit.ops) - 1
+                unit.ops[last] = machine.Jump(to: at + 1)
+                ir.push(mut p.blocks, take unit)
+                let edge = clone(p.blocks[to])
+                ir.push(mut p.blocks, take edge)
+                return
+            }
+        }
+        ir.push(mut p.blocks, take unit)
+        return
+    }
 }
 
 pkg fn version_division_loop(b: ir.Body, mut p: machine.Plan) {
     let mut divisions = 0u64
     let mut square = false
+    let mut pair: Option[(ir.ValueId, ir.ValueId, ir.ValueId)] = None
     for inst in view b.insts {
-        if let ir.Binary(op: ir.Div | ir.Rem, ty: ir.U64, ..) = inst {
+        if let ir.Binary(op: ir.Div | ir.Rem, ty: ir.U64, left: a, right: d, result: v, ..) = inst {
             divisions += 1
+            pair = Some((a, d, v))
         }
         if let ir.Binary(
             op: ir.Mul,
@@ -218,8 +615,29 @@ pkg fn version_division_loop(b: ir.Body, mut p: machine.Plan) {
             square = true
         }
     }
-    if !square || divisions < 2 {
+    if divisions != 1 {
+        pair = None
+    }
+    if divisions == 0 {
         return
+    }
+    // Avoid building loop membership for ordinary straight-line divisions.
+    if !square {
+        let Some((a, d, _)) = pair else {
+            return
+        }
+        let mut found = false
+        for t in 1u64 .. list.len(b.blocks) {
+            if b.blocks[t].params.len >= 2
+                && division_home(b, p, t, a) != None
+                && division_home(b, p, t, d) != None {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return
+        }
     }
     let made = arithmetic_defs(b)
     let loops = direct.loop_headers(b)
@@ -227,7 +645,7 @@ pkg fn version_division_loop(b: ir.Body, mut p: machine.Plan) {
         if list.is_empty(loops[h]) || loops[h][list.len(loops[h]) - 1] != h {
             continue
         }
-        let Some((pre, r, take blocks)) = division_copy(b, p, made, loops, h) else {
+        let Some((pre, r, other, take blocks)) = division_copy(b, p, made, loops, h, pair) else {
             continue
         }
         let first = list.len(p.blocks)
@@ -238,7 +656,7 @@ pkg fn version_division_loop(b: ir.Body, mut p: machine.Plan) {
         }
         let last = list.len(p.blocks[pre].ops) - 1
         let ax = machine.RAX
-        let guard: List[
+        let mut guard: List[
             machine.Op,
         ] = [
             machine.Move(dst: machine.Reg(ax), src: machine.Reg(r)),
@@ -246,6 +664,11 @@ pkg fn version_division_loop(b: ir.Body, mut p: machine.Plan) {
             machine.Test(ax),
             machine.Branch(cond: machine.Equal, to: first),
         ]
+        if other != r {
+            list.insert(mut guard, 1, machine.Arith(op: machine.Or, dst: ax, src: other))
+            let wide = p.body[h]
+            unit_division(mut p, wide, first, r, other)
+        }
         for j in 0u64 .. list.len(guard) {
             list.insert(mut p.blocks[pre].ops, last + j, guard[j])
         }
@@ -3221,4 +3644,497 @@ pkg fn drop_extensions(mut p: machine.Plan, mut scratch: BackendScratch) {
             }
         }
     }
+}
+
+type DoubleLoop {
+    head: u64,
+    test: u64,
+    branch: u64,
+    cond: machine.Cond,
+    exit: u64,
+    at: u64,
+    carried: u64,
+}
+
+// A double carried only through a further operation on that same double
+// cannot expose a NaN payload on the backedge. Arithmetic propagates NaN.
+// Keep the original entry test, so zero iterations preserve even a raw NaN.
+fn double_loop(p: machine.Plan, i: u64) -> Option[DoubleLoop] {
+    let n = list.len(p.blocks)
+    let ops = view p.blocks[i].ops
+    let h = leaves_for(ops)?
+    if h == 0 || h == i || h >= n {
+        return None
+    }
+    let mut at = list.len(ops) - 1
+    let mut accum = 0u64
+    while let Some(k) = preceding_op(ops, at) {
+        let machine.CanonFloat(wide: true, dst: d, src: s) = ops[k] else {
+            break
+        }
+        if !bank_value(d) || s != d {
+            return None
+        }
+        accum = accum | reg_bit(d)
+        at = k
+    }
+    if accum == 0 {
+        let machine.ArithImm(op: machine.Add, ..) = ops[preceding_op(ops, at)?] else {
+            return None
+        }
+    }
+    // Only the integer loop test may be duplicated. A taken backedge
+    // skips normalization. Its flags come from the same comparison.
+    let head = view p.blocks[h].ops
+    let mut j = 0u64
+    let test = next_op(head, mut j)?
+    let cmp = head[test]
+    let machine.CmpImm(left: x, ..) | machine.Cmp(left: x, ..) = cmp else {
+        return None
+    }
+    if x >= 16 {
+        return None
+    }
+    if let machine.Cmp(right: y, ..) = cmp && y >= 16 {
+        return None
+    }
+    let branch = next_op(head, mut j)?
+    let machine.Branch(cond: c, to: t) = head[branch] else {
+        return None
+    }
+    let machine.Jump(to: u) = head[next_op(head, mut j)?] else {
+        return None
+    }
+    if j != list.len(head) || t != i || u >= n || u == i || u == h {
+        return None
+    }
+    // On exit the last normalization now clobbers the comparison flags.
+    if !wide_flags(p.blocks[u].ops) {
+        return None
+    }
+    let shape = DoubleLoop(
+        head: h,
+        test: test,
+        branch: branch,
+        cond: c,
+        exit: u,
+        at: at,
+        carried: accum,
+    )
+    if accum == 0 {
+        return Some(shape)
+    }
+    let mut updated = 0u64
+    for k in 0u64 .. at {
+        let o = ops[k]
+        if silent(o) {
+            continue
+        }
+        if may_leave(o) {
+            return None
+        }
+        if let machine.Call(..)
+            | machine.Invoke
+            | machine.Charge
+            | machine.StepOut(..)
+            | machine.Pack(..)
+            | machine.MovePack(..)
+            | machine.LoadPack(..)
+            | machine.StorePack(..) = o {
+            return None
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        let used = (reads | writes) & accum
+        if used == 0 {
+            continue
+        }
+        let machine.Float(op: op, wide: true, dst: d, left: l, ..)
+            | machine.FloatAt(op: op, wide: true, dst: d, left: l, ..) = o else {
+            return None
+        }
+        if !plain_math(op) || d != l || used != reg_bit(d) || updated & used != 0 {
+            return None
+        }
+        updated = updated | used
+    }
+    if updated != accum {
+        return None
+    }
+    Some(shape)
+}
+
+// Pair adjacent records only when the trip test proves both exist. Keep a
+// scalar path for the last iteration and for inputs that may alias.
+pkg fn normalize_on_exit(mut p: machine.Plan) -> bool {
+    let n = list.len(p.blocks)
+    if n < 4 {
+        return false
+    }
+    let mut changed = false
+    for i in 1u64 .. n {
+        let Some(s) = double_loop(p, i) else {
+            continue
+        }
+        let cmp = p.blocks[s.head].ops[s.test]
+        let mut exit = s.exit
+        if let Some((guard, take body, take checks)) = double_batch(p, i, s) {
+            let wide = list.len(p.blocks)
+            let dest = if list.is_empty(checks) {
+                wide
+            } else {
+                wide + 1
+            }
+            p.blocks[s.head].ops[s.test] = guard
+            p.blocks[s.head].ops[s.branch] = machine.Branch(cond: machine.Equal, to: i)
+            list.insert(
+                mut p.blocks[s.head].ops,
+                s.branch,
+                machine.Branch(cond: machine.Below, to: dest),
+            )
+            let kind = p.blocks[i].kind
+            ir.push(mut p.blocks, machine.MBlock(kind: kind, ops: take body))
+            if !list.is_empty(checks) {
+                ir.push(mut p.blocks, machine.MBlock(kind: kind, ops: take checks))
+            }
+            // Both bodies share one normalization tail. The zero-trip path
+            // still bypasses it and so returns even an unmodified raw NaN.
+            if s.carried != 0 {
+                exit = list.len(p.blocks)
+                let old = view p.blocks[i].ops
+                let mut tail = ir.dup(ir.slice_list(old, s.at, list.len(old)))
+                tail[list.len(tail) - 1] = machine.Jump(to: s.exit)
+                let short = ir.dup(ir.slice_list(old, 0, s.at + 1))
+                p.blocks[i].ops = take short
+                ir.push(mut p.blocks, machine.MBlock(kind: kind, ops: take tail))
+            }
+            ir.push(mut p.blocks[wide].ops, machine.Jump(to: exit))
+        } else if s.carried == 0 {
+            continue
+        }
+        // Rotate the scalar backedge independently. In particular, a failed
+        // alias check takes this path once for all remaining iterations.
+        let last = list.len(p.blocks[i].ops) - 1
+        p.blocks[i].ops[last] = machine.Jump(to: exit)
+        list.insert(mut p.blocks[i].ops, s.at, machine.Branch(cond: s.cond, to: i))
+        list.insert(mut p.blocks[i].ops, s.at, cmp)
+        changed = true
+    }
+    changed
+}
+
+// Pair adjacent iterations of a single strided stream. All memory words
+// are wholly in the current record. The next record is disjoint.
+fn batch_high(x: machine.Sum, base: u8, span: i32) -> Option[machine.Sum] {
+    if x.base != base || x.index != machine.NO_REG || x.offset < 0 || x.offset > span - 8 {
+        return None
+    }
+    Some(machine.Sum(base: base, index: machine.NO_REG, shift: 0, offset: x.offset + span))
+}
+
+fn batch_op(op: machine.PackOp, d: u8, l: u8, r: u8) -> machine.Op {
+    machine.Pack(op: op, count: None, dst: d, left: l, right: r)
+}
+
+fn batch_reg(busy: u64) -> Option[u8] {
+    let free = 0xfffc0000u64 & ~busy
+    if free == 0 {
+        return None
+    }
+    Some(ir.narrow(int.trailing_zeros(free)))
+}
+
+fn batch_read(mut out: List[machine.Op], d: u8, lo: machine.Sum, hi: machine.Sum) {
+    ir.push(mut out, machine.LoadAt(dst: d, at: lo, width: 8, signed: false))
+    ir.push(mut out, machine.LoadAt(dst: machine.XMM1, at: hi, width: 8, signed: false))
+    ir.push(mut out, batch_op(machine.PackJoin, d, d, machine.XMM1))
+}
+
+fn batch_math(op: machine.FloatOp) -> Option[machine.PackOp] {
+    if op == machine.FAdd {
+        Some(machine.PackAddF64)
+    } else if op == machine.FSub {
+        Some(machine.PackSubF64)
+    } else if op == machine.FMul {
+        Some(machine.PackMulF64)
+    } else if op == machine.FDiv {
+        Some(machine.PackDivF64)
+    } else if op == machine.FSqrt {
+        Some(machine.PackSqrtF64)
+    } else {
+        None
+    }
+}
+
+// Apply two deltas in source order. The first result stays scalar and
+// cannot be observed except by the second arithmetic operation.
+fn batch_update(
+    mut out: List[machine.Op],
+    live: u64,
+    op: machine.FloatOp,
+    d: u8,
+    l: u8,
+    r: u8,
+) -> Option[()] {
+    if op == machine.FSqrt || l == r {
+        return None
+    }
+    let saved = batch_reg(live | reg_bit(l))?
+    ir.push(mut out, machine.Float(op: op, wide: true, dst: l, left: l, right: r))
+    ir.push(mut out, batch_op(machine.PackHigh, saved, r, r))
+    ir.push(mut out, machine.Float(op: op, wide: true, dst: d, left: l, right: saved))
+    Some(())
+}
+
+// A fixed field can accumulate only through a single read and write.
+// No other op can observe its intermediate value, even through an alias.
+type FixedField {
+    at: machine.Sum,
+    reg: u8,
+    after: u64,
+    splat: u64,
+}
+
+fn field_splat(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    fields: List[FixedField],
+    x: machine.Sum,
+    reg: u8,
+    end: u64,
+) -> Option[u64] {
+    for f in view fields {
+        if f.at != x || f.reg != reg {
+            continue
+        }
+        for z in f.after .. end {
+            let (reads, written) = reg_effect(p, ops, z)
+            if (reads | written) & reg_bit(reg) != 0 {
+                return None
+            }
+        }
+        return Some(f.splat)
+    }
+    None
+}
+
+// Require the entire fixed record to precede the stream, and verify
+// the last byte accessed by the stream cannot wrap around to it.
+fn batch_checks(
+    ins: List[u64],
+    s: DoubleLoop,
+    i: u64,
+    ptr: u8,
+    stable: u8,
+    wide: u64,
+    end: i32,
+    span: i32,
+) -> Option[List[machine.Op]] {
+    if stable == machine.NO_REG {
+        return Some([])
+    }
+    let tmp = free_reg(ins[s.head] | ins[i] | ins[s.exit] | reg_bit(ptr) | reg_bit(stable))?
+    let far = int.checked_mul(end, span)?
+    Some([
+        machine.CmpImm(left: ptr, imm: -far),
+        machine.Branch(cond: machine.Above, to: i),
+        machine.Move(dst: machine.Reg(tmp), src: machine.Reg(ptr)),
+        machine.Arith(op: machine.Sub, dst: tmp, src: stable),
+        machine.Branch(cond: machine.Below, to: i),
+        machine.CmpImm(left: tmp, imm: span),
+        machine.Branch(cond: machine.Below, to: i),
+        machine.Jump(to: wide),
+    ])
+}
+
+fn double_batch(
+    p: machine.Plan,
+    i: u64,
+    s: DoubleLoop,
+) -> Option[(machine.Op, List[machine.Op], List[machine.Op])] {
+    let machine.CmpImm(left: index, imm: end) = p.blocks[s.head].ops[s.test] else {
+        return None
+    }
+    if s.cond != machine.Below || end < 2 {
+        return None
+    }
+    let ops = view p.blocks[i].ops
+    if list.len(ops) > 512 {
+        return None
+    }
+    let bump = preceding_op(ops, s.at)?
+    let step = preceding_op(ops, bump)?
+    let machine.ArithImm(op: machine.Add, dst: ptr, imm: span) = ops[bump] else {
+        return None
+    }
+    let machine.ArithImm(op: machine.Add, dst: r, imm: 1) = ops[step] else {
+        return None
+    }
+    if index != r || ptr == r || ptr >= 16 || span < 8 || span > 1073741823 {
+        return None
+    }
+    for reg in [index, ptr] {
+        if reg == machine.RSP || reg == machine.RBP {
+            return None
+        }
+    }
+    // Pay for a second body only for short kernels with enough work
+    // on the divide/square-root unit to amortize the lane transfers.
+    let mut size = 0u64
+    let mut writes = 0u64
+    let mut costly = 0u64
+    for j in 0u64 .. step {
+        if silent(ops[j]) {
+            continue
+        }
+        size += 1
+        if let machine.Float(op: machine.FDiv | machine.FSqrt, ..) = ops[j] {
+            costly += 1
+        }
+        writes |= reg_effect(p, ops, j).1
+    }
+    if size > 64 || costly < 2 || writes & (reg_bit(ptr) | reg_bit(index)) != 0 {
+        return None
+    }
+    // Splat loop invariants in place only in a scalar plan, where no
+    // instruction can observe their high words. Reserve XMM0 and XMM1.
+    for block in view p.blocks {
+        for o in view block.ops {
+            if packs(o) {
+                return None
+            }
+            if let machine.StorePack(..) | machine.LoadPack(..) = o {
+                return None
+            }
+            if let machine.StoreAt(width: w, ..) | machine.LoadAt(width: w, ..) = o && w > 8 {
+                return None
+            }
+        }
+    }
+    let ins = live_ins(p)
+    let survive = ins[i] | ins[s.exit]
+    if writes & survive & ~s.carried != 0
+        || survive & (reg_bit(machine.XMM0) | reg_bit(machine.XMM1)) != 0 {
+        return None
+    }
+    let mut tail = no_live_tail()
+    let mut splat = 0u64
+    let mut stable = machine.NO_REG
+    let mut fields: List[FixedField] = []
+    let mut out: List[machine.Op] = []
+    let mut j = 0u64
+    while j < step {
+        let start = j
+        let (o, next) = word_load(ops, j)
+        j = next
+        if let machine.Origin(..) = o {
+            ir.push(mut out, o)
+            continue
+        }
+        if silent(o) {
+            continue
+        }
+        if let machine.LoadAt(dst: d, at: x, width: 8, signed: false) = o {
+            if !bank_value(d) {
+                return None
+            }
+            if x.base != ptr {
+                if stable == machine.NO_REG {
+                    stable = x.base
+                }
+                if stable >= 16 || stable == index || writes & reg_bit(stable) != 0 {
+                    return None
+                }
+                let _ = batch_high(x, stable, span)?
+                for prev in view fields {
+                    if !doubles_apart(x, prev.at) {
+                        return None
+                    }
+                }
+                ir.push(mut out, o)
+                ir.push(mut fields, FixedField(at: x, reg: d, after: j, splat: list.len(out)))
+                ir.push(mut out, batch_op(machine.PackSplatI64, d, d, d))
+            } else {
+                batch_read(mut out, d, x, batch_high(x, ptr, span)?)
+            }
+            continue
+        }
+        let live = live_at(p, ins, mut tail, i, start + 1)
+        let (op, d, l, r) = if let machine.Float(op: f, wide: true, dst: d, left: l, right: r) = o {
+            (f, d, l, r)
+        } else if let machine.FloatAt(op: f, wide: true, dst: d, left: l, at: x) = o {
+            let tmp = batch_reg(live | reg_bit(l) | reg_bit(d))?
+            batch_read(mut out, tmp, x, batch_high(x, ptr, span)?)
+            (f, d, l, tmp)
+        } else {
+            return None
+        }
+        if !bank_value(l) || !bank_value(r) {
+            return None
+        }
+        let math = batch_math(op)?
+        if op == machine.FSqrt && l != r {
+            return None
+        }
+        if s.carried & reg_bit(d) != 0 {
+            if d != l || writes & reg_bit(r) == 0 {
+                return None
+            }
+            batch_update(mut out, live, op, d, l, r)?
+            continue
+        }
+        let (read, _) = reg_effect(p, ops, start)
+        let mut broadcast = read & ~writes & ~splat & 0xfffc0000u64
+        let first = if broadcast & reg_bit(l) != 0 && bank_value(d) && d != r && l != r {
+            ir.push(mut out, batch_op(machine.PackSplatI64, d, l, l))
+            broadcast &= ~reg_bit(l)
+            d
+        } else {
+            l
+        }
+        while broadcast != 0 {
+            let reg: u8 = ir.narrow(int.trailing_zeros(broadcast))
+            ir.push(mut out, batch_op(machine.PackSplatI64, reg, reg, reg))
+            splat |= reg_bit(reg)
+            broadcast &= ~reg_bit(reg)
+        }
+        if bank_value(d) {
+            ir.push(mut out, batch_op(math, d, first, r))
+        } else {
+            let store = float_store(ops, start)?
+            if store.store >= step || live & reg_bit(l) != 0 {
+                return None
+            }
+            if live_at(p, ins, mut tail, i, store.store + 1) & reg_bit(d) != 0 {
+                return None
+            }
+            if store.at.base != ptr {
+                if store.at_src != None {
+                    return None
+                }
+                let copied = field_splat(p, ops, fields, store.at, l, start)?
+                out[copied] = machine.Term
+                batch_update(mut out, live, op, d, l, r)?
+                ir.push(mut out, machine.StoreAt(src: d, at: store.at, width: 8))
+                j = store.store + 1
+                continue
+            }
+            let hi = batch_high(store.at, ptr, span)?
+            let saved = batch_reg(live | reg_bit(l))?
+            ir.push(mut out, batch_op(math, l, l, r))
+            ir.push(mut out, batch_op(machine.PackHigh, saved, l, l))
+            ir.push(mut out, machine.CanonFloat(wide: true, dst: d, src: l))
+            ir.push(mut out, machine.StoreAt(src: d, at: store.at, width: 8))
+            ir.push(mut out, machine.CanonFloat(wide: true, dst: d, src: saved))
+            ir.push(mut out, machine.StoreAt(src: d, at: hi, width: 8))
+            j = store.store + 1
+        }
+    }
+    let both = machine.CmpImm(left: index, imm: end - 1)
+    ir.push(mut out, machine.ArithImm(op: machine.Add, dst: index, imm: 2))
+    ir.push(mut out, machine.ArithImm(op: machine.Add, dst: ptr, imm: span * 2))
+    ir.push(mut out, both)
+    ir.push(mut out, machine.Branch(cond: machine.Below, to: list.len(p.blocks)))
+    ir.push(mut out, machine.Branch(cond: machine.Equal, to: i))
+    let checks = batch_checks(ins, s, i, ptr, stable, list.len(p.blocks), end, span)?
+    Some((both, take out, take checks))
 }

@@ -344,11 +344,10 @@ fn tail_sum_fits(b: ir.Body, f: PrFlow, sites: List[TailSite]) -> bool {
     step <= (int.U64_MAX - base) / (int.U64_MAX / TAIL_FRAME_BYTES)
 }
 
-// Where the body calls itself last. Every site that combines does so by one operation.
-fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[TailSite]] {
+// The common stack check at the entry of a recursive body.
+fn recursive_entry(b: ir.Body) -> Option[(u64, ir.ValueId, ir.ValueId, ir.EdgeId, u64)] {
     let entry = b.blocks[0]
-    let arity: u64 = int.widen(entry.params.len)
-    if fixed > arity || entry.insts.len < 2 || b.packed.len != 0 || !list.is_empty(b.slot_words) {
+    if entry.insts.len < 2 {
         return None
     }
     let at = ir.end(entry.insts) - 2
@@ -359,19 +358,37 @@ fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[TailSite]] {
         return None
     }
     let here = b.pool[int.widen(b.calls[int.widen(sp.id)].results.start)]
-    let ir.Compare(op: ir.Lt, ty: ir.U64, left: lhs, result: past, ..) = b.insts[at + 1] else {
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        left: lhs,
+        right: floor,
+        result: past,
+    ) = b.insts[at + 1] else {
         return None
     }
-    let ir.Branch(condition: cond, yes: refused, ..) = entry.term else {
+    let ir.Branch(condition: cond, yes: refused, no: start) = entry.term else {
         return None
     }
-    let refusal = b.blocks[int.widen(b.edges[int.widen(refused.id)].target.id)]
+    let target: u64 = int.widen(b.edges[int.widen(refused.id)].target.id)
+    let refusal = b.blocks[target]
     let ir.Raise(cause: ir.Stack, ..) = refusal.term else {
         return None
     }
     if lhs != here || cond != past {
         return None
     }
+    Some((at, here, floor, start, target))
+}
+
+// Where the body calls itself last. Every site that combines does so by one operation.
+fn tail_sites(b: ir.Body, id: u32, fixed: u64) -> Option[List[TailSite]] {
+    let entry = b.blocks[0]
+    let arity: u64 = int.widen(entry.params.len)
+    if fixed > arity || b.packed.len != 0 || !list.is_empty(b.slot_words) {
+        return None
+    }
+    let (at, here, _, _, _) = recursive_entry(b)?
     for a in b.addresses {
         if let ir.SlotBase(_) | ir.StackBase = a.base {
             return None
@@ -543,7 +560,7 @@ fn one_tail_transfer(b: ir.Body, target: u64) -> Option[TailSite] {
     }
 }
 
-fn sibling_frame(b: ir.Body, target: Option[u32]) -> Option[u64] {
+fn sibling_frame(b: ir.Body, target: Option[(u32, u64)]) -> Option[u64] {
     let mut work = no_passes()
     let Ok(take trial) = compiled_body(b, mut work, no_clock) else {
         return None
@@ -552,6 +569,90 @@ fn sibling_frame(b: ir.Body, target: Option[u32]) -> Option[u64] {
         return x86_64.sibling_frame(body, target)
     }
     x86_64.sibling_frame(b, target)
+}
+
+// The nonzero arm does nothing but subtract a positive constant from
+// one u64 and tail-transfer. Every other argument passes through unchanged.
+fn countdown_step(b: ir.Body, site: TailSite) -> Option[(u64, u64)] {
+    let (_, _, _, start, _) = recursive_entry(b)?
+    let check = b.blocks[int.widen(b.edges[int.widen(start.id)].target.id)]
+    let first = int.widen::[u32, u64](check.insts.start)
+    if b.task_base != 0 || check.insts.len != 2 {
+        return None
+    }
+    let ir.Const(result: zero, bits: 0) = b.insts[first] else {
+        return None
+    }
+    let ir.Compare(op: ir.Eq, ty: ir.U64, result: ok, left: n, right: z) =
+        b.insts[first + 1] else {
+        return None
+    }
+    let ir.Branch(condition: tested, no: go, ..) = check.term else {
+        return None
+    }
+    let body = b.blocks[site.block]
+    let at = int.widen::[u32, u64](body.insts.start)
+    if tested != ok || z != zero || int.widen(b.edges[int.widen(go.id)].target.id) != site.block
+        || site.call != at + 2 {
+        return None
+    }
+    let ir.Const(result: amount, bits: step) = b.insts[at] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub, ty: ir.U64, left: x, right: by, result: next, fail: Some(_),
+    ) = b.insts[at + 1] else {
+        return None
+    }
+    let ir.Call(call: call) = b.insts[site.call] else {
+        return None
+    }
+    let args = b.calls[int.widen(call.id)].args
+    if n != x || by != amount || step == 0 || args.len != b.blocks[0].params.len {
+        return None
+    }
+    let mut slot: Option[u64] = None
+    for j in 0u64 .. int.widen(args.len) {
+        let v = ir.param(b, 0, j)
+        let expected = if v == n {
+            slot = Some(j)
+            next
+        } else {
+            v
+        }
+        if b.args[int.widen(args.start) + j] != ir.ByValue(expected) {
+            return None
+        }
+    }
+    Some((slot?, step))
+}
+
+// One complete round is pure and can run whenever n >= a + b.
+// Enter the unchanged loop with its remainder. The final zero exit
+// or checked underflow still occurs on the original side of the pair.
+fn countdown_remainder(b: ir.Body, g: ir.Body, outward: TailSite, back: TailSite)
+    -> Option[(u64, u64)] {
+    let (slot, a) = countdown_step(b, outward)?
+    let (peer, c) = countdown_step(g, back)?
+    if slot != peer || a > int.U64_MAX - c {
+        return None
+    }
+    let period = a + c
+    let mask = period - 1
+    if period & mask == 0 { Some((slot, mask)) } else { None }
+}
+
+fn reduce_countdown(mut b: ir.Body, head: u64, slot: u64, mask: u64, origin: ir.Origin) {
+    let original = ir.param(b, head, slot)
+    let input = fresh_value(mut b)
+    let bits = fresh_value(mut b)
+    b.pool[int.widen(b.blocks[head].params.start) + slot] = input
+    let at = list.len(b.insts)
+    ir.push(mut b.insts, ir.Const(result: bits, bits: mask))
+    ir.push(mut b.insts, word_op(ir.BitAnd, original, input, bits))
+    ir.push(mut b.origins, origin)
+    ir.push(mut b.origins, origin)
+    b.blocks[head].insts = pk_range(at, at + 2)
 }
 
 fn loop_tail_pair(
@@ -594,10 +695,10 @@ fn loop_tail_pair(
     if !tail_fits(g, growth, list.len(b.inlined)) {
         return Ok(false)
     }
-    let Some(frame) = sibling_frame(b, Some(ir.narrow(peer))) else {
+    let Some(frame) = sibling_frame(b, Some((ir.narrow(peer), 1))) else {
         return Ok(false)
     }
-    if sibling_frame(g, Some(ir.narrow(owner))) != Some(frame) {
+    if sibling_frame(g, Some((ir.narrow(owner), 1))) != Some(frame) {
         return Ok(false)
     }
     let mut pair = ir.dup(b)
@@ -607,7 +708,12 @@ fn loop_tail_pair(
     }
     let block = entry + back.block
     let offset = back.call - int.widen::[u32, u64](g.blocks[back.block].insts.start)
-    close_sibling_loop(mut pair, block, offset) ?=> ir.diagnostic
+    let guards = if fixed_sibling_guard(b, outward.call) && fixed_sibling_guard(g, back.call) {
+        Some((outward.block, entry, countdown_remainder(b, g, outward, back)))
+    } else {
+        None
+    }
+    close_sibling_loop(mut pair, block, offset, guards) ?=> ir.diagnostic
     if sibling_frame(pair, None) != Some(frame) {
         return Ok(false)
     }
@@ -615,35 +721,531 @@ fn loop_tail_pair(
     Ok(true)
 }
 
-// A sibling restores the caller's stack before entering its peer. Keep each guard
-// and fault site, using the same physical frame on every edge.
-fn close_sibling_loop(mut b: ir.Body, block: u64, offset: u64) -> Result[(), ir.Invalid] {
-    let index = int.widen::[u32, u64](b.blocks[block].insts.start) + offset
+// Verify that the entry consists of just the state-page guard. No argument
+// of the recursive call may be needed on either edge of a moved guard.
+fn fixed_stack_entry(b: ir.Body) -> Option[u64] {
+    let (at, _, floor, accepted, refused) = recursive_entry(b)?
+    let entry = b.blocks[0]
+    let begin = int.widen::[u32, u64](entry.insts.start)
+    if at != begin + 3 || stack_floor_start(b, begin, at, floor) == None {
+        return None
+    }
+    let ir.Branch(yes: refused_edge, ..) = entry.term else {
+        return None
+    }
+    let ir.Const(bits: address, ..) = b.insts[begin] else {
+        return None
+    }
+    if address != native.STACK_FLOOR
+        || b.edges[int.widen(refused_edge.id)].args.len != 0
+        || b.edges[int.widen(accepted.id)].args.len != 0 {
+        return None
+    }
+    Some(refused)
+}
+
+// A reciprocal pair cannot change the floor between transfers unless it
+// writes through an alias or calls out. Only the stack failure updates it.
+fn fixed_sibling_guard(b: ir.Body, transfer: u64) -> bool {
+    let Some(refused) = fixed_stack_entry(b) else {
+        return false
+    }
+    for t in 1u64 .. list.len(b.blocks) {
+        if t == refused {
+            continue
+        }
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let ir.Store(..) = b.insts[i] {
+                return false
+            }
+            if let ir.Call(..) = b.insts[i] && i != transfer {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// One descending self call and one or more tail transfers. The recursive
+// body has no stores or calls out, and every failed descent propagates.
+// Thus a successful return preserves the caller's stack floor.
+fn mixed_transfers(b: ir.Body, id: u32) -> Option[List[u64]] {
+    let entry = b.blocks[0]
+    if b.task_base != 0
+        || b.packed.len != 0
+        || !list.is_empty(b.slot_words)
+        || entry.params.len == 0
+        || !recipe_leaf_size(list.len(b.insts), list.len(b.blocks)) {
+        return None
+    }
+    let refused = fixed_stack_entry(b)?
+    let mut nested = false
+    let mut sites: List[u64] = []
+    for t in 1u64 .. list.len(b.blocks) {
+        if t == refused {
+            continue
+        }
+        let block = b.blocks[t]
+        let end = ir.end(block.insts)
+        for i in int.widen(block.insts.start) .. end {
+            match b.insts[i] {
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) => {}
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    let stop = row.fail?
+                    if row.callee != ir.Direct(id)
+                        || row.args.len != entry.params.len
+                        || b.blocks[int.widen(stop.id)].term != ir.Propagate
+                        || b.blocks[int.widen(stop.id)].insts.len != 0
+                        || ir.cleaning(b.origins[i])
+                        || b.origins[i].site != 0 {
+                        return None
+                    }
+                    for j in int.widen(row.args.start) .. ir.end(row.args) {
+                        if let ir.ByAddress(_) = b.args[j] {
+                            return None
+                        }
+                    }
+                    if i + 1 == end && returns_call(b, t, row, None) {
+                        let ir.Return(_) = block.term else {
+                            return None
+                        }
+                        ir.push(mut sites, t)
+                    } else {
+                        // Multiple descending calls can carry many live values across the loop.
+                        if nested {
+                            return None
+                        }
+                        nested = true
+                    }
+                }
+                ir.Literal(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return None,
+            }
+        }
+    }
+    if !nested || list.is_empty(sites) || !pr_single(b, word_defs(b)) {
+        return None
+    }
+    Some(take sites)
+}
+
+// A successful call can have a result of the form seed + delta(inputs).
+// If only the seed changes on a second descent, the first descent has
+// already proved the stack depth and every operation independent of seed.
+// A checked u64 increment at one site makes the intermediate sums monotone.
+type IncrementChild {
+    block: u64,
+    input: ir.ValueId,
+    value: ir.ValueId,
+    next: ir.ValueId,
+    answer: ir.ValueId,
+    stop: ir.BlockId,
+}
+
+fn repeated_increment(b: ir.Body, id: u32) -> Option[IncrementChild] {
+    let sites = mixed_transfers(b, id)?
+    if list.len(sites) != 1 {
+        return None
+    }
+    let block = sites[0]
+    let span = b.blocks[block].insts
+    if span.len < 3 {
+        return None
+    }
+    let last = ir.end(span) - 1
+    let ir.Call(call: outer) = b.insts[last] else { return None }
+    let ir.Binary(
+        op: ir.Add, ty: ir.U64, left: x, right: y, result: next, fail: Some(stop),
+    ) = b.insts[last - 1] else { return None }
+    let mut at = last - 1
+    while at > int.widen(span.start) {
+        at -= 1
+        if let ir.Call(..) = b.insts[at] { break }
+    }
+    let ir.Call(call: inner) = b.insts[at] else { return None }
+    let a = b.calls[int.widen(inner.id)]
+    let c = b.calls[int.widen(outer.id)]
+    if c.fail != Some(stop) || a.results.len != 1 || c.results.len != 1 {
+        return None
+    }
+    let value = b.pool[int.widen(a.results.start)]
+    let answer = b.pool[int.widen(c.results.start)]
+    if x != value && y != value {
+        return None
+    }
+    let mut seed: Option[ir.ValueId] = None
+    for j in 0u64 .. int.widen(a.args.len) {
+        let left = b.args[int.widen(a.args.start) + j]
+        let right = b.args[int.widen(c.args.start) + j]
+        if left != right {
+            let param = ir.param(b, 0, j)
+            if left != ir.ByValue(param) || right != ir.ByValue(next) || seed != None {
+                return None
+            }
+            seed = Some(param)
+        }
+    }
+    let input = seed?
+    let mut uses = 1u64
+    for t in 0u64 .. list.len(b.blocks) {
+        if t != block {
+            if let ir.Return(result) = b.blocks[t].term {
+                if result.len != 1 || b.pool[int.widen(result.start)] != input {
+                    return None
+                }
+                uses += 1
+            }
+        }
+    }
+    // No predicate, further argument or increment may depend on the seed.
+    // The returned value must reach the increment exactly once.
+    let counts = pr_uses(b)
+    if uses < 2 || counts[ir.value_name(input)] != uses || counts[ir.value_name(value)] != 1 {
+        return None
+    }
+    Some(IncrementChild(
+        block: block, input: input, value: value, next: next, answer: answer, stop: stop,
+    ))
+}
+
+fn reuse_increment(mut b: ir.Body, id: u32, frame: u64) -> Result[bool, ir.Invalid] {
+    let Some(step) = repeated_increment(b, id) else {
+        return Ok(false)
+    }
+    // The first result is at least the input. Preserve the checked add's
+    // exact origin if repeating this increment would overflow.
+    let delta = fresh_value(mut b)
+    let k = ir.end(b.blocks[step.block].insts) - 1
+    b.insts[k] = word_op(ir.Sub, delta, step.value, step.input)
+    b.origins[k] = b.origins[k - 1]
+    list.insert(mut b.insts, k + 1, ir.Binary(
+        op: ir.Add, ty: ir.U64, left: step.next, right: delta,
+        result: step.answer, fail: Some(step.stop),
+    ))
+    let site = b.origins[k]
+    list.insert(mut b.origins, k + 1, site)
+    b.blocks[step.block].insts.len += 1
+    for t in 0u64 .. list.len(b.blocks) {
+        if int.widen(b.blocks[t].insts.start) > k { b.blocks[t].insts.start += 1 }
+    }
+    order_leaf(mut b, true)?
+    Ok(sibling_frame(b, None) == Some(frame))
+}
+
+// Every converted edge must already be an actual machine sibling. Changing
+// the size of the remaining recursive frames would change a Stack refusal.
+fn loop_mixed_self(mut b: ir.Body, id: u32) -> Result[bool, ir.Invalid] {
+    let Some(sites) = mixed_transfers(b, id) else {
+        return Ok(false)
+    }
+    let mut work = no_passes()
+    let Ok(optimized) = compiled_body(b, mut work, no_clock) else { return Ok(false) }
+    let mut simple = match take optimized {
+        Some(take body) => take body,
+        None => ir.dup(b),
+    }
+    let Some(frame) = x86_64.sibling_frame(simple, Some((id, list.len(sites)))) else {
+        return Ok(false)
+    }
+    if reuse_increment(mut simple, id, frame)? {
+        b = take simple
+        return Ok(true)
+    }
+    let mut trial = ir.dup(b)
+    let (head, start) = split_sibling_entry(mut trial)
+    move_stack_entry(mut trial, head, start)
+    for t in sites {
+        let k = ir.end(trial.blocks[t].insts) - 1
+        jump_to_sibling_head(mut trial, head, t, k)
+    }
+    order_leaf(mut trial, true)?
+    if sibling_frame(trial, None) != Some(frame) {
+        return Ok(false)
+    }
+    b = take trial
+    Ok(true)
+}
+
+// Split the incoming arguments from those carried by a sibling transfer.
+fn split_sibling_entry(mut b: ir.Body) -> (u64, ir.EdgeId) {
+    let head = list.len(b.blocks)
+    let entry = b.blocks[0]
+    let mut initial: List[ir.ValueId] = []
+    for _ in 0u64 .. int.widen(entry.params.len) {
+        let v = fresh_value(mut b)
+        ir.push(mut initial, v)
+    }
+    let start = fresh_edge(mut b, head, initial)
+    let params = pk_pool(mut b, initial)
+    ir.push(mut b.blocks, entry)
+    ir.push(mut b.raises, 0u32)
+    b.blocks[0] = ir.Block(params: params, insts: pk_range(0, 0), term: ir.Jump(start))
+    (head, start)
+}
+
+fn jump_to_sibling_head(mut b: ir.Body, head: u64, block: u64, index: u64) {
     let ir.Call(call: c) = b.insts[index] else {
         fail("missing sibling transfer")
     }
     let args = b.calls[int.widen(c.id)].args
-    let mut initial: List[ir.ValueId] = []
     let mut again: List[ir.ValueId] = []
     for j in int.widen(args.start) .. ir.end(args) {
         let ir.ByValue(v) = b.args[j] else {
             fail("sibling argument by address")
         }
-        let first = fresh_value(mut b)
-        ir.push(mut initial, first)
         ir.push(mut again, v)
     }
-    let head = list.len(b.blocks)
-    let start = fresh_edge(mut b, head, initial)
     let next = fresh_edge(mut b, head, again)
-    let entry = b.blocks[0]
-    let params = pk_pool(mut b, initial)
-    ir.push(mut b.blocks, entry)
-    ir.push(mut b.raises, 0u32)
-    b.blocks[0] = ir.Block(params: params, insts: pk_range(0, 0), term: ir.Jump(start))
-    b.blocks[block].insts.len = ir.narrow(offset)
+    b.blocks[block].insts.len = ir.narrow(index - int.widen(b.blocks[block].insts.start))
     b.blocks[block].term = ir.Jump(next)
+}
+
+fn move_stack_entry(mut b: ir.Body, head: u64, after: ir.EdgeId) {
+    let entry = b.blocks[head]
+    let ir.Branch(condition: test, yes: refused, no: accepted) = entry.term else {
+        fail("missing stack guard")
+    }
+    b.blocks[0].insts = entry.insts
+    b.blocks[0].term = ir.Branch(condition: test, yes: refused, no: after)
+    b.blocks[head].insts.len = 0
+    b.blocks[head].term = ir.Jump(accepted)
+}
+
+fn close_sibling_loop(
+    mut b: ir.Body,
+    block: u64,
+    offset: u64,
+    guards: Option[(u64, u64, Option[(u64, u64)])],
+) -> Result[(), ir.Invalid] {
+    let index = int.widen::[u32, u64](b.blocks[block].insts.start) + offset
+    let (head, start) = split_sibling_entry(mut b)
+    jump_to_sibling_head(mut b, head, block, index)
+    if let Some((outward, peer, reduction)) = guards {
+        // Keep both failure paths and their original sites. The second test
+        // sees the same word as the first, so even a zero-trip call cannot
+        // fail there. Only the successful edges start the next activation.
+        let ir.Branch(condition: z, yes: peer_fail, no: peer_ok) = b.blocks[peer].term else {
+            fail("missing second stack guard")
+        }
+        let ir.Jump(check_peer) = b.blocks[outward].term else {
+            fail("missing peer transfer")
+        }
+        move_stack_entry(mut b, head, check_peer)
+        b.blocks[peer].term = ir.Branch(condition: z, yes: peer_fail, no: start)
+        b.blocks[outward].term = ir.Jump(peer_ok)
+        if let Some((slot, mask)) = reduction {
+            let origin = b.origins[index]
+            reduce_countdown(mut b, head, slot, mask, origin)
+        }
+    }
     order_leaf(mut b, true)
+}
+
+// A successful call has just checked the stack floor at this same depth.
+// In a pure scalar reduction the floor cannot change on a normal return.
+// Try the next child's leaf tests here, leaving the full call on a miss.
+// The original checked join still runs after both children, in source order.
+fn second_child(b: ir.Body, id: u32) -> Option[(u64, u64, ir.EdgeId)] {
+    let entry = b.blocks[0]
+    if b.task_base != 0
+        || b.packed.len != 0
+        || !list.is_empty(b.slot_words)
+        || entry.params.len == 0
+        || entry.insts.len < 5
+        || !recipe_leaf_size(list.len(b.insts), list.len(b.blocks)) {
+        return None
+    }
+    let (at, _, floor, start, refused) = recursive_entry(b)?
+    let (begin, _) = stack_floor_start(b, int.widen(entry.insts.start), at, floor)?
+    if begin != int.widen(entry.insts.start)
+        || b.edges[int.widen(start.id)].args.len != 0
+        || !pr_single(b, word_defs(b)) {
+        return None
+    }
+    let mut block = NO_INDEX
+    let mut second = NO_INDEX
+    let mut first = NO_INDEX
+    for t in 1u64 .. list.len(b.blocks) {
+        if t == refused {
+            continue
+        }
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            match b.insts[k] {
+                ir.Call(call: a) => {
+                    let row = b.calls[int.widen(a.id)]
+                    let Some(stop) = row.fail else {
+                        return None
+                    }
+                    if row.callee != ir.Direct(id)
+                        || row.results.len != 1
+                        || row.args.len != entry.params.len
+                        || b.blocks[int.widen(stop.id)].term != ir.Propagate
+                        || b.blocks[int.widen(stop.id)].insts.len != 0
+                        || ir.cleaning(b.origins[k])
+                        || second != NO_INDEX {
+                        return None
+                    }
+                    for j in int.widen(row.args.start) .. ir.end(row.args) {
+                        if let ir.ByAddress(_) = b.args[j] {
+                            return None
+                        }
+                    }
+                    if block == NO_INDEX {
+                        block = t
+                        first = ir.value_name(b.pool[int.widen(row.results.start)])
+                    } else {
+                        if t != block || k + 2 != ir.end(span) {
+                            return None
+                        }
+                        let ir.Return(sent) = b.blocks[t].term else {
+                            return None
+                        }
+                        let ir.Binary(
+                            left: l,
+                            right: r,
+                            result: z,
+                            fail: target,
+                            ..,
+                        ) = b.insts[k + 1] else {
+                            return None
+                        }
+                        if ir.value_name(l) != first
+                            || r != b.pool[int.widen(row.results.start)]
+                            || sent.len != 1
+                            || b.pool[int.widen(sent.start)] != z
+                            || (target != None && target != row.fail) {
+                            return None
+                        }
+                        second = k
+                    }
+                }
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) => {},
+                ir.Literal(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Store(..)
+                    | ir.Locate(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return None,
+            }
+        }
+    }
+    if second == NO_INDEX {
+        return None
+    }
+    Some((block, second, start))
+}
+
+// Keep only the entry comparisons that can reach an immediate scalar return.
+// All other paths re-enter the original function with the original arguments.
+fn child_tests(b: ir.Body, k: u64, start: ir.EdgeId, growth: u64) -> Option[ir.Body] {
+    let f = pr_flow(pr_exits(b))?
+    if !list.is_empty(f.headers) {
+        return None
+    }
+    let mut short: List[bool] = []
+    ir.fill(mut short, list.len(b.blocks), false)
+    let mut i = list.len(f.order)
+    while i != 0 {
+        i -= 1
+        let t = f.order[i]
+        let blk = b.blocks[t]
+        let mut pure = true
+        for j in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            let ir.Const(..) | ir.Compare(..) = b.insts[j] else {
+                pure = false
+                break
+            }
+        }
+        if !pure {
+            continue
+        }
+        if let ir.Return(sent) = blk.term {
+            short[t] = sent.len == 1
+        } else if let ir.Jump(..) | ir.Branch(..) = blk.term {
+            for next in f.succs[t] {
+                short[t] = short[t] || short[next]
+            }
+        }
+    }
+    if !short[int.widen(b.edges[int.widen(start.id)].target.id)] {
+        return None
+    }
+    let ir.Call(call: a) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(a.id)]
+    let mut g = ir.dup(b)
+    g.blocks[0].insts.len = 0
+    g.blocks[0].term = ir.Jump(start)
+    let slow = ir.BlockId(id: ir.narrow(list.len(g.blocks)))
+    for e in 0u64 .. list.len(g.edges) {
+        if !short[int.widen(g.edges[e].target.id)] {
+            g.edges[e].target = slow
+            g.edges[e].args.len = 0
+        }
+    }
+    for j in 0u64 .. int.widen(row.args.len) {
+        g.args[int.widen(row.args.start) + j] = ir.ByValue(ir.param(b, 0, j))
+    }
+    push_block(mut g, [], b.insts[k], b.origins[k], ir.Return(row.results))
+    let out = keep_reached(g, reached_blocks(g))
+    if list.len(out.calls) != 1 || !tail_fits(out, growth, list.len(b.inlined)) {
+        return None
+    }
+    Some(take out)
+}
+
+// Specialize a lone final operation on each short arm so that constant
+// identities can disappear while all other joins keep their checked site.
+fn child_returns(mut b: ir.Body, before: u64, done: u64) {
+    let end = b.blocks[done]
+    let at: u64 = int.widen(end.insts.start)
+    let ir.Binary(op: op, ty: ty, left: x, right: _, result: _, fail: target) = b.insts[at] else {
+        fail("missing recursive join")
+    }
+    let origin = b.origins[at]
+    // The full call is the last projected block. It still belongs to the caller.
+    for t in before .. done - 1 {
+        let ir.Jump(e) = b.blocks[t].term else {
+            continue
+        }
+        let edge = b.edges[int.widen(e.id)]
+        if int.widen(edge.target.id) != done || edge.args.len != 1 {
+            continue
+        }
+        let word = b.pool[int.widen(edge.args.start)]
+        let result = fresh_value(mut b)
+        let single = pk_pool(mut b, [result])
+        b.edges[int.widen(e.id)].target = ir.BlockId(id: ir.narrow(list.len(b.blocks)))
+        b.edges[int.widen(e.id)].args.len = 0
+        let inst = ir.Binary(op: op, ty: ty, left: x, right: word, result: result, fail: target)
+        push_block(mut b, [], inst, origin, ir.Return(single))
+    }
+}
+
+fn inline_second_child(mut b: ir.Body, id: u32, growth: u64) -> Result[(), ir.Invalid] {
+    let Some((block, k, start)) = second_child(b, id) else {
+        return Ok(())
+    }
+    let Some(g) = child_tests(b, k, start, growth) else {
+        return Ok(())
+    }
+    let before = list.len(b.blocks)
+    if let Some(done) = splice_body(mut b, block, k, g, 0, 0, SiblingSplice) {
+        b.origins[int.widen(b.blocks[done - 1].insts.start)] = b.origins[k]
+        child_returns(mut b, before, done)
+        order_leaf(mut b, true)?
+    }
+    Ok(())
 }
 
 fn loop_self_calls(

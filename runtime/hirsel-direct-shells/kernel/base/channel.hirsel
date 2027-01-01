@@ -571,7 +571,7 @@ fn ring_slot(p: u64, i: u64, header_bytes: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn ring_step(p: u64, cursor: u64, header_bytes: u64) -> u64 noalloc {
+fn ring_advance(p: u64, cursor: u64) -> u64 noalloc {
     let i = rt.load64(cursor)
     let next = i + 1
     rt.store64(
@@ -582,7 +582,29 @@ fn ring_step(p: u64, cursor: u64, header_bytes: u64) -> u64 noalloc {
             next
         },
     )
-    ring_slot(p, i, header_bytes)
+    i
+}
+
+@private_kernel
+fn ring_step(p: u64, cursor: u64, header_bytes: u64) -> u64 noalloc {
+    ring_slot(p, ring_advance(p, cursor), header_bytes)
+}
+
+// These leaves let ready plain channels move a word without a call to the
+// general copy path. As in ring_transfer, publish depth only after the copy.
+// Plain endpoints stay in one unit, so there is no intervening ring change.
+@private_kernel
+fn ring_put_word(p: u64, cursor: u64, n: u64, src: u64) noalloc {
+    let item = p + bytes[PlainChannel] + 8 * ring_advance(p, cursor)
+    rt.store64(item, rt.load64(src))
+    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
+}
+
+@private_kernel
+fn ring_take_word(p: u64, cursor: u64, n: u64, dest: u64) noalloc {
+    let item = p + bytes[PlainChannel] + 8 * ring_advance(p, cursor)
+    rt.store64(dest, rt.load64(item))
+    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
 }
 
 @private_kernel
@@ -603,9 +625,21 @@ pub fn hirsel_core_try_send(p: u64, src: u64) -> u8 noalloc {
     if rt.borrow(ChannelCommon, p).rows == 0 && rt.borrow(PlainChannel, p).try_sends != 0 {
         let previous = rt.atomic_fetch_add64(rt.borrow(PlainChannel, p).try_sends, 1, AcqRel)
     }
+    let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
     let slots = rt.borrow(ChannelCommon, p).capacity
-    if rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) == slots
-        && ring_full(p, slots) {
+    if n < slots
+        && rt.borrow(ChannelCommon, p).open != 0
+        && rt.borrow(ChannelCommon, p).stride == 8 {
+        ring_put_word(p, p + rt.offset_of(PlainChannel, tail), n, src)
+        let ctx = rt.tls_get()
+        if activity_watchers(ctx) != 0 {
+            publish_progress(ctx)
+        }
+        if plain_waiters(p) != 0 {
+            notify_owed(wake_plain(p, true, 0))
+        }
+        0u8
+    } else if n == slots && ring_full(p, slots) {
         let ctx = rt.tls_get()
         let tries = rt.load64(ctx + rt.offset_of(DirectContext, refused_tries)) + 1
         rt.store64(ctx + rt.offset_of(DirectContext, refused_tries), tries)
@@ -686,6 +720,26 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
     }
 }
 
+// Tries commonly have no waiters at all. Test both heads together.
+@private_kernel
+fn plain_waiters(p: u64) -> u64 noalloc {
+    let plain = rt.borrow(PlainChannel, p)
+    plain.ring.receivers | plain.senders
+}
+
+@private_kernel
+fn pending_ticket(at: u64) -> bool noalloc {
+    at != 0 && rt.atomic_load64(at + rt.offset_of(RingTicket, word), Acquire) == 0
+}
+
+// A blocking transfer often follows another before the waiter runs. A
+// signalled head stays linked, but wake_plain only visits unsignalled heads.
+@private_kernel
+fn pending_plain(p: u64) -> bool noalloc {
+    let plain = rt.borrow(PlainChannel, p)
+    pending_ticket(plain.ring.receivers) || pending_ticket(plain.senders)
+}
+
 @private_kernel
 fn wake_plain(p: u64, send: bool, unit: u64) -> u64 noalloc {
     let mut owed = 0
@@ -696,7 +750,7 @@ fn wake_plain(p: u64, send: bool, unit: u64) -> u64 noalloc {
             p + rt.offset_of(PlainChannel, senders)
         },
     )
-    if other != 0 && rt.atomic_load64(other + rt.offset_of(RingTicket, word), Acquire) == 0 {
+    if pending_ticket(other) {
         owed = channel_wake(p, !send, false, unit)
     }
     let same = rt.load64(
@@ -706,7 +760,7 @@ fn wake_plain(p: u64, send: bool, unit: u64) -> u64 noalloc {
             channel_receivers(p)
         },
     )
-    if same != 0 && rt.atomic_load64(same + rt.offset_of(RingTicket, word), Acquire) == 0 {
+    if pending_ticket(same) {
         let n = rt.borrow(ChannelCommon, p).depth
         if (send && n < rt.borrow(ChannelCommon, p).capacity) || (!send && n != 0) {
             owed = owed | channel_wake(p, send, false, unit)
@@ -763,7 +817,18 @@ fn try_send(p: u64, src: u64) -> u8 noalloc {
 
 @private_kernel
 pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
-    if rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) == 0 && ring_empty(p) {
+    let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
+    if n != 0 && rt.borrow(ChannelCommon, p).stride == 8 {
+        ring_take_word(p, channel_head(p), n, dest)
+        let ctx = rt.tls_get()
+        if activity_watchers(ctx) != 0 {
+            publish_progress(ctx)
+        }
+        if plain_waiters(p) != 0 {
+            notify_owed(wake_plain(p, false, 0))
+        }
+        0u8
+    } else if n == 0 && ring_empty(p) {
         let ctx = rt.tls_get()
         let tries = rt.load64(ctx + rt.offset_of(DirectContext, refused_tries)) + 1
         rt.store64(ctx + rt.offset_of(DirectContext, refused_tries), tries)
@@ -893,23 +958,54 @@ fn channel_retry(
     )
 }
 
+// A set cancellation flag, including in a shielded scope, takes the full
+// channel_wait path. A ready word with a clear flag needs no park or retry.
 @private_kernel
 pub fn hirsel_core_send(ctx: u64, p: u64, data: u64, site: u64) -> Transfer noalloc {
-    let result = channel_wait(ctx, p, true, data, 0, 0xffffffffffffffff)
-    if result == 0u8 {
+    let ready = rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+    let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
+    if ready
+        && rt.borrow(ChannelCommon, p).stride == 8
+        && n < rt.borrow(ChannelCommon, p).capacity
+        && rt.borrow(ChannelCommon, p).open != 0 {
+        ring_put_word(p, p + rt.offset_of(PlainChannel, tail), n, data)
+        if activity_watchers(ctx) != 0 {
+            publish_progress(ctx)
+        }
+        if pending_plain(p) {
+            notify_owed(wake_plain(p, true, rt.borrow(DirectContext, ctx).unit_root))
+        }
         Transfer(transferred: true, status: 0u8)
     } else {
-        channel_retry(ctx, p, true, data, site, result)
+        let result = channel_wait(ctx, p, true, data, 0, 0xffffffffffffffff)
+        if result == 0u8 {
+            Transfer(transferred: true, status: 0u8)
+        } else {
+            channel_retry(ctx, p, true, data, site, result)
+        }
     }
 }
 
 @private_kernel
 pub fn hirsel_core_receive(ctx: u64, p: u64, data: u64, site: u64) -> Transfer noalloc {
-    let result = channel_wait(ctx, p, false, data, 0, 0xffffffffffffffff)
-    if result == 0u8 {
+    let ready = rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+    let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
+    if ready && rt.borrow(ChannelCommon, p).stride == 8 && n != 0 {
+        ring_take_word(p, channel_head(p), n, data)
+        if activity_watchers(ctx) != 0 {
+            publish_progress(ctx)
+        }
+        if pending_plain(p) {
+            notify_owed(wake_plain(p, false, rt.borrow(DirectContext, ctx).unit_root))
+        }
         Transfer(transferred: true, status: 0u8)
     } else {
-        channel_retry(ctx, p, false, data, site, result)
+        let result = channel_wait(ctx, p, false, data, 0, 0xffffffffffffffff)
+        if result == 0u8 {
+            Transfer(transferred: true, status: 0u8)
+        } else {
+            channel_retry(ctx, p, false, data, site, result)
+        }
     }
 }
 
@@ -992,82 +1088,128 @@ fn takes_item(at: u64, unit: u64) -> bool noalloc {
         && hirsel_core_cancel_visible(ctx) == 0u8
 }
 
-// A try on a copy-only connection where nobody waits for room. False decides nothing and
-// changes nothing.
+// Both shells take the same admission and transfer path. Only the trace
+// hooks differ. Copy-only envelopes need just the ring lock. A posted
+// refund, a sender ahead in the queue, or a full ring takes send_item.
 @private_kernel
-fn send_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
-    let conn = rt.borrow_mut(ConnChannel, p)
-    if rt.atomic_cas64(channel_lock(p), 0, 1, SeqCst) != 0 {
-        spin_lock_slow(channel_lock(p))
+pub fn hirsel_core_conn_send(
+    ctx: u64,
+    p: u64,
+    data: u64,
+    site: u64,
+    wait: bool,
+) -> SendOutcome noalloc {
+    let conn = rt.borrow(ConnChannel, p)
+    let copy_only = conn.copy_only
+    let cost = if copy_only == 2 {
+        0
+    } else {
+        content_charge(ctx, conn.common.rows, data)
     }
-    // Close excludes new sends, then drains the depth outside the ring lock.
-    // A racing client can still get here before it observes the closed flag.
-    let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
-    let ready = n < conn.common.capacity
-        && conn.common.open != 0
-        && conn.room_waiters == 0
+    let depth = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed)
+    if !wait
+        && depth == conn.slots
+        && cost <= conn.limit
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
-    let mut owed = 0
-    if ready {
-        let front = conn.ring.receivers
-        progress(ctx)
-        if n == 0 && front != 0 && takes_item(front, rt.borrow(DirectContext, ctx).unit_root) {
-            copy_item(rt.borrow(RingTicket, front).data, data, conn.common.stride - 8)
-            dlist_unlink(channel_receivers(p), front, rt.offset_of(RingTicket, prev))
-            owed = signal_ticket(front, 2, false, rt.borrow(DirectContext, ctx).unit_root)
+        && ring_full(p, conn.slots) {
+        let tries = rt.load64(ctx + rt.offset_of(DirectContext, refused_tries)) + 1
+        rt.store64(ctx + rt.offset_of(DirectContext, refused_tries), tries)
+        if tries == 64 {
+            yield_refused(ctx)
+        }
+        trace_refused(0)
+        SendOutcome(kind: 2u8, status: 0u8)
+    } else {
+        let moved = if copy_only != 0
+            && (!wait || depth < conn.common.capacity)
+            && (
+                !wait
+                    || rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+                    || hirsel_core_cancel_visible(ctx) == 0u8
+            ) {
+            if rt.atomic_cas64(channel_lock(p), 0, 1, SeqCst) != 0 {
+                spin_lock_slow(channel_lock(p))
+            }
+            // Close excludes new sends, then drains the depth outside the ring lock.
+            // A racing client can still get here before it observes the closed flag.
+            let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
+            if n < conn.common.capacity
+                && conn.common.open != 0
+                && conn.room_waiters == 0
+                && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0 {
+                if activity_watchers(ctx) != 0 {
+                    publish_progress(ctx)
+                }
+                let front = conn.ring.receivers
+                if n == 0 && front != 0
+                    && takes_item(front, rt.borrow(DirectContext, ctx).unit_root) {
+                    deliver_copy(ctx, p, data, front)
+                } else {
+                    let item = connection_slot(p, n)
+                    rt.store64(item, 0)
+                    let size = conn.common.stride - 8
+                    if !copy_short_item(item + 8, data, size) {
+                        copy_other_item(item + 8, data, size)
+                    }
+                    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
+                    if (front | conn.watch) != 0 {
+                        wake_after_send(ctx, p)
+                    } else {
+                        spin_unlock(channel_lock(p))
+                    }
+                }
+                true
+            } else {
+                spin_unlock(channel_lock(p))
+                false
+            }
         } else {
-            let item = connection_slot(p, n)
-            rt.store64(item, 0)
-            let size = conn.common.stride - 8
-            if !copy_short_item(item + 8, data, size) {
-                copy_other_item(item + 8, data, size)
-            }
-            rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
-            if front != 0 {
-                owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
-            }
-            if conn.watch != 0 {
-                owed = owed | wake_watch(p)
-            }
+            false
+        }
+        if moved {
+            trace_envelope(0, conn.common.stride - 8)
+            SendOutcome(kind: 0u8, status: 0u8)
+        } else {
+            send_item(ctx, p, data, site, wait, conn.common.rows, cost)
         }
     }
-    spin_unlock(channel_lock(p))
-    if owed != 0 {
-        notify_pool(owed)
-    }
-    ready
+}
+
+// Each of these three paths consumes the ring lock. A caller with no
+// waiters or watches releases it directly after publishing the new depth.
+@private_kernel
+fn deliver_copy(ctx: u64, p: u64, data: u64, front: u64) noalloc {
+    let n = rt.borrow(ChannelCommon, p).stride - 8
+    copy_item(rt.borrow(RingTicket, front).data, data, n)
+    dlist_unlink(channel_receivers(p), front, rt.offset_of(RingTicket, prev))
+    let owed = signal_ticket(front, 2, false, rt.borrow(DirectContext, ctx).unit_root)
+    unlock_ring(p, owed)
 }
 
 @private_kernel
-fn receive_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
-    let conn = rt.borrow_mut(ConnChannel, p)
-    if rt.atomic_cas64(channel_lock(p), 0, 1, SeqCst) != 0 {
-        spin_lock_slow(channel_lock(p))
-    }
-    let n = conn.common.depth
-    let ready = n != 0
-        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+fn wake_after_send(ctx: u64, p: u64) noalloc {
+    let conn = rt.borrow(ConnChannel, p)
     let mut owed = 0
-    if ready {
-        let item = ring_step(p, channel_head(p), bytes[ConnChannel])
-        let size = conn.common.stride - 8
-        if !copy_short_item(data, item + 8, size) {
-            copy_other_item(data, item + 8, size)
-        }
-        rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
-        progress(ctx)
-        if conn.room_waiters != 0 {
-            owed = wake_room(p)
-        }
-        if n > 1 && conn.ring.receivers != 0 {
-            owed = owed | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
-        }
+    if conn.ring.receivers != 0 {
+        owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
     }
-    spin_unlock(channel_lock(p))
-    if owed != 0 {
-        notify_pool(owed)
+    if conn.watch != 0 {
+        owed = owed | wake_watch(p)
     }
-    ready
+    unlock_ring(p, owed)
+}
+
+@private_kernel
+fn wake_after_receive(ctx: u64, p: u64, n: u64) noalloc {
+    let conn = rt.borrow(ConnChannel, p)
+    let mut owed = 0
+    if conn.room_waiters != 0 {
+        owed = wake_room(p)
+    }
+    if n > 1 && conn.ring.receivers != 0 {
+        owed = owed | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+    }
+    unlock_ring(p, owed)
 }
 
 @private_kernel
@@ -1213,8 +1355,10 @@ pub fn hirsel_core_conn_receive(
     site: u64,
     wait: bool,
 ) -> ReceiveOutcome noalloc {
+    let conn = rt.borrow(ConnChannel, p)
+    let depth = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed)
     if !wait
-        && rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) == 0
+        && depth == 0
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
         && ring_empty(p) {
         let tries = rt.load64(ctx + rt.offset_of(DirectContext, refused_tries)) + 1
@@ -1223,18 +1367,47 @@ pub fn hirsel_core_conn_receive(
             yield_refused(ctx)
         }
         ReceiveOutcome(kind: 3, available: 0)
-    } else if rt.borrow(ConnChannel, p).copy_only != 0
-        && (
-            !wait
-                || (
-                    rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) != 0
-                        && hirsel_core_cancel_visible(ctx) == 0u8
-                )
-        )
-        && receive_copy(ctx, p, data) {
-        ReceiveOutcome(kind: 0, available: 0)
     } else {
-        receive_item(ctx, p, data, site, wait, false, 0, 0)
+        let moved = if conn.copy_only != 0
+            && (!wait || depth != 0)
+            && (
+                !wait
+                    || rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+                    || hirsel_core_cancel_visible(ctx) == 0u8
+            ) {
+            if rt.atomic_cas64(channel_lock(p), 0, 1, SeqCst) != 0 {
+                spin_lock_slow(channel_lock(p))
+            }
+            let n = conn.common.depth
+            if n != 0
+                && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0 {
+                let item = ring_step(p, channel_head(p), bytes[ConnChannel])
+                let size = conn.common.stride - 8
+                if !copy_short_item(data, item + 8, size) {
+                    copy_other_item(data, item + 8, size)
+                }
+                rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
+                if activity_watchers(ctx) != 0 {
+                    publish_progress(ctx)
+                }
+                if (conn.room_waiters | conn.ring.receivers) != 0 {
+                    wake_after_receive(ctx, p, n)
+                } else {
+                    spin_unlock(channel_lock(p))
+                }
+                true
+            } else {
+                spin_unlock(channel_lock(p))
+                false
+            }
+        } else {
+            false
+        }
+        if moved {
+            ReceiveOutcome(kind: 0, available: 0)
+        } else {
+            receive_item(ctx, p, data, site, wait, false, 0, 0)
+        }
     }
 }
 

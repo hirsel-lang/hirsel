@@ -13,6 +13,7 @@ type UnrollPlan: plain {
     start: u64,
     trip: u64,
     cap: u64,
+    folded_adds: (u64, u64),
     stay: u64,
     leave: u64
 }
@@ -91,6 +92,262 @@ fn tiny_unroll(b: ir.Body, q: Turning, trip: u64) -> bool {
     } else {
         packs * trip <= SHORT_PACKS && loop_size(b, q) * trip <= SHORT_INSTS
     }
+}
+
+// A constant multiple of the previous word, with optional additions or
+// subtractions on either side of the multiply. Reuse the loop's sum facts to
+// recover (x + inner) * scale + outer, including commuted operands.
+fn affine_turn(b: ir.Body, s: Sums, u: Turned, word: u64, next: u64) -> Option[(u64, u64, u64)] {
+    let root = s.root[next]
+    if root == PR_NONE || def_in(u, root) == PR_NONE {
+        return None
+    }
+    let at = def_in(u, root)
+    let ir.Binary(op: ir.Mul, left: l, right: r, ..) = b.insts[at] else {
+        return None
+    }
+    let (a, x) = if s.root[ir.value_name(l)] == PR_NONE {
+        (ir.value_name(l), ir.value_name(r))
+    } else {
+        (ir.value_name(r), ir.value_name(l))
+    }
+    if s.root[a] != PR_NONE || s.root[x] != word {
+        return None
+    }
+    let scale = s.offset[a]
+    let bias = int.wrapping_add(int.wrapping_mul(scale, s.offset[x]), s.offset[next])
+    Some((scale, bias, at))
+}
+
+// For a pure counted loop, compose a fixed group of wrapping word updates.
+// Doubling F(x) = a*x + b gives F(F(x)) = (a*a)*x + (a*b + b).
+// The original loop takes the remaining turns, including zero, and provides
+// every exit value. No failure, memory effect or task charge may be skipped.
+fn unroll_affine(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    mut notes: Option[Asker],
+) -> Option[ir.Body] {
+    if b.task_base != 0
+        || b.blocks[q.head].params.len != 2
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || !natural_loop(f, q)
+        || leaves_aside(f, q) {
+        return None
+    }
+    let c = counted(b, s, q, u)?
+    let FixedStep(1) = c.step else {
+        return None
+    }
+    let entry = q.into[0]
+    let start: u64 = int.widen(b.edges[entry].args.start)
+    if c.wraps
+        || c.lead != 1
+        || !word_is(words_of(s), ir.value_name(b.pool[start + c.at]), 0)
+        || (s.root[c.limit] == PR_NONE && s.offset[c.limit] <= UNROLL_MAX_TRIP)
+        || (s.root[c.limit] != PR_NONE && made_in(u, c.limit)) {
+        return None
+    }
+    let slot = 1 - c.at
+    let word = ir.value_name(ir.param(b, q.head, slot))
+    let next = b.pool[int.widen(b.edges[q.back[0]].args.start) + slot]
+    let (mut scale, mut bias, mult) = affine_turn(b, s, u, word, ir.value_name(next))?
+    let test = head_test(b, q, u)
+    let ir.Compare(ty: ir.U64, ..) = b.insts[test] else {
+        return None
+    }
+    for t in q.blocks {
+        if t != q.head {
+            let ir.Jump(_) = b.blocks[t].term else {
+                return None
+            }
+            if b.blocks[t].params.len != 0 {
+                return None
+            }
+        }
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            if i == test {
+                continue
+            }
+            let ir.Const(..)
+                | ir.Binary(
+                    op: ir.Add | ir.Sub | ir.Mul,
+                    ty: ir.I64,
+                    fail: None,
+                    ..,
+                ) = b.insts[i] else {
+                return None
+            }
+        }
+    }
+    let mut width = 1u64
+    while width <= UNROLL_MAX_TRIP / 2 {
+        bias = int.wrapping_add(int.wrapping_mul(scale, bias), bias)
+        scale = int.wrapping_mul(scale, scale)
+        width *= 2
+    }
+    // Leave constant or additive recurrences to the ordinary simplifier.
+    if scale < 2 {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut g = fresh_front(b, q)
+    g.origin = b.origins[test]
+    let setup = list.len(w.blocks)
+    let head = setup + 1
+    w.edges[entry].target = ir.BlockId(id: ir.narrow(setup))
+    w.edges[entry].args.len = 0
+    // Rounding down keeps the final increment in range even at u64::MAX.
+    let mask = ~(width - 1)
+    let stop = if s.root[c.limit] == PR_NONE {
+        front_constant(mut w, mut g, s.offset[c.limit] & mask)
+    } else {
+        let bits = front_constant(mut w, mut g, mask)
+        front_word(mut w, mut g, ir.BitAnd, c.limit, bits)
+    }
+    let step = front_constant(mut w, mut g, width)
+    let a = front_constant(mut w, mut g, scale)
+    let offset = front_constant(mut w, mut g, bias)
+    let begin = fresh_edge(mut w, head, [b.pool[start], b.pool[start + 1]])
+    close_block(mut w, mut g, ir.Jump(begin))
+    g.params = [fresh_value(mut w), fresh_value(mut w)]
+    g.opening = pk_pool(mut w, g.params)
+    let i = ir.value_name(g.params[c.at])
+    let x = ir.value_name(g.params[slot])
+    let mut more = PR_NONE
+    front_below(mut w, mut g, i, stop, mut more)
+    front_test(mut w, mut g, more)
+    g.origin = b.origins[mult]
+    let product = front_word(mut w, mut g, ir.Mul, x, a)
+    let state = front_word(mut w, mut g, ir.Add, product, offset)
+    g.origin = b.origins[test]
+    let count = front_word(mut w, mut g, ir.Add, i, step)
+    g.params[c.at] = value_of(count)
+    g.params[slot] = value_of(state)
+    let back = fresh_edge(mut w, head, g.params)
+    close_block(mut w, mut g, ir.Jump(back))
+    if option.is_some(view notes) {
+        note_decision(
+            mut notes,
+            unroll_head_place(b, q),
+            "direct_unroll",
+            "applied",
+            "loops",
+            "affine_recurrence",
+            Profitability,
+            evidence_cap("turns", width, UNROLL_MAX_TRIP),
+            0,
+            0,
+            0,
+            "compose wrapping affine updates and leave the last turns to the original loop",
+            "loops.unroll_affine",
+            "partial_unroll",
+        )
+    }
+    Some(take w)
+}
+
+// Once the counter is constant, direct_step can fold this table address
+// into the read's field. A word field can reach byte offset 32760.
+fn unroll_table_add(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    count: u64,
+    end: u64,
+    a: ir.AddressId,
+) -> Option[u64] {
+    let v = first_word_of(b, a)?
+    let at = def_in(u, v)
+    if at == PR_NONE || b.addresses[int.widen(a.id)].steps.len != 1 {
+        return None
+    }
+    let ir.Binary(op: ir.Add, left: base, right: off, ..) = b.insts[at] else {
+        return None
+    }
+    let root = ir.value_name(base)
+    if made_in(u, root) || s.root[root] != root {
+        return None
+    }
+    let (8, bias, _) = affine_turn(b, s, u, count, ir.value_name(off))? else {
+        return None
+    }
+    if bias % 8 != 0 || bias / 8 > 4096 - end {
+        return None
+    }
+    Some(at)
+}
+
+// Allow a short copy through a table of word-sized pointers. Count all
+// loads, comparisons and stores. Only the two folded adds are free.
+fn unroll_copy(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    count: u64,
+    end: u64,
+) -> Option[(u64, u64)] {
+    if b.task_base != 0
+        || b.blocks[q.head].params.len != 1
+        || list.len(q.back) != 1
+        || list.len(q.blocks) > 8
+        || end > 4096 {
+        return None
+    }
+    let mut store = false
+    let mut first = PR_NONE
+    let mut second = PR_NONE
+    for t in q.blocks {
+        let block = b.blocks[t]
+        if let ir.Branch(no: e, ..) = block.term && t != q.head {
+            let ir.Raise(cause: ir.Bounds, ..) = b.blocks[lane_target(b, e)].term else {
+                return None
+            }
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            match b.insts[i] {
+                ir.Const(..)
+                    | ir.Place(..)
+                    | ir.Compare(..)
+                    | ir.Binary(op: ir.Add | ir.Mul, fail: None, ..) => {}
+                ir.Read(address: a, ..) => {
+                    if let Some(at) = unroll_table_add(b, s, u, count, end, a) {
+                        if first == PR_NONE {
+                            first = at
+                        } else if at != first {
+                            second = at
+                        }
+                    }
+                }
+                ir.Store(value: x, ..) => {
+                    let at = def_in(u, ir.value_name(x))
+                    if store || at == PR_NONE {
+                        return None
+                    }
+                    let ir.Read(..) = b.insts[at] else {
+                        return None
+                    }
+                    store = true
+                }
+                ir.Binary(..)
+                    | ir.Literal(..)
+                    | ir.Call(..)
+                    | ir.Locate(..)
+                    | ir.Tick(..)
+                    | ir.Drop(..) => return None,
+            }
+        }
+    }
+    if !store || second == PR_NONE {
+        return None
+    }
+    Some((first, second))
 }
 
 fn unroll_plan(
@@ -226,7 +483,17 @@ fn unroll_plan(
     if trip == 0 {
         return None
     }
-    let cap = if trip > UNROLL_MAX_TRIP || trip > UNROLL_GENERAL_TRIP && tiny_unroll(b, q, trip) {
+    let folded_adds = if trip > UNROLL_GENERAL_TRIP
+        && trip <= UNROLL_MAX_TRIP
+        && step == 1
+        && start <= 4096 {
+        option.unwrap_or(unroll_copy(b, s, q, u, count, start + trip), (PR_NONE, PR_NONE))
+    } else {
+        (PR_NONE, PR_NONE)
+    }
+    let cap = if trip > UNROLL_MAX_TRIP
+        || folded_adds.0 != PR_NONE
+        || trip > UNROLL_GENERAL_TRIP && tiny_unroll(b, q, trip) {
         UNROLL_MAX_TRIP
     } else {
         UNROLL_GENERAL_TRIP
@@ -259,6 +526,9 @@ fn unroll_plan(
     if !exact_ne && (end_count > max_val - total_lead || end_count + total_lead <= lim) {
         return None
     }
+    if step == 1 && trip >= LOOP_TURNS && prefer_lane_accumulator(b, s, q, u) {
+        return None
+    }
     Some(UnrollPlan(
         at: at,
         count: count,
@@ -266,6 +536,7 @@ fn unroll_plan(
         start: start,
         trip: trip,
         cap: cap,
+        folded_adds: folded_adds,
         stay: stay,
         leave: leave,
     ))
@@ -316,11 +587,12 @@ fn unroll_exit_uses(
     q: Turning,
     u: Turned,
     skip: List[bool],
+    include_head: bool,
 ) -> List[(u64, u64)] {
     let mut pending: List[u64] = []
     for t in q.blocks {
         for x in f.succs[t] {
-            if !q.inside[x] && !skip[x] && t != q.head {
+            if !q.inside[x] && !skip[x] && (include_head || t != q.head) {
                 list.push(mut pending, x)
             }
         }
@@ -349,7 +621,7 @@ fn unroll_exit_uses(
 
 // The later vector pass copies a loop without preparing its exits.
 fn unroll_leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned, skip: List[bool]) -> bool {
-    list.is_empty(unroll_exit_uses(b, f, q, u, skip))
+    list.is_empty(unroll_exit_uses(b, f, q, u, skip, false))
 }
 
 // A use after a break needs a parameter at the first block on its dominator
@@ -360,8 +632,9 @@ fn unroll_exits(
     q: Turning,
     u: Turned,
     skip: List[bool],
+    include_head: bool,
 ) -> Option[List[(u64, u64)]] {
-    let mut needed = unroll_exit_uses(b, f, q, u, skip)
+    let mut needed = unroll_exit_uses(b, f, q, u, skip, include_head)
     let mut merges: List[(u64, u64)] = []
     while let Some((t, v)) = list.pop(mut needed) {
         let mut x = t
@@ -514,6 +787,9 @@ fn unroll_body_cost(
                         )
                     }
                     return None
+                }
+                ir.Binary(..) if i == plan.folded_adds.0 || i == plan.folded_adds.1 => {
+                    raw += 1
                 }
                 ir.Place(..) | ir.Locate(..) => {
                     raw += 1
@@ -874,19 +1150,357 @@ fn unroll_one(
     }
 }
 
-fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.Body] {
+// A loop can run one full period without testing its limit between turns
+// only if the comparison uses the unadjusted counter and an invariant limit.
+fn period_room(b: ir.Body, q: Turning, u: Turned, c: Counted) -> bool {
+    if c.wraps || c.lead != 1 || made_in(u, c.limit) || b.blocks[q.head].insts.len != 1 {
+        return false
+    }
+    let test = head_test(b, q, u)
+    let ir.Compare(ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
+        return false
+    }
+    ir.value_name(l) == c.count || ir.value_name(r) == c.count
+}
+
+type PeriodTest: plain {
+    at: u64,
+    divisor: u64,
+    expected: u64,
+    equal: bool
+}
+
+fn period_result(test: PeriodTest, value: u64) -> u64 {
+    if (value % test.divisor == test.expected) == test.equal {
+        1
+    } else {
+        0
+    }
+}
+
+// Find remainder tests executed on every way around the loop. A wrap can
+// change any remainder whose divisor does not divide the machine word range.
+fn period_tests(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    count: u64,
+    step: u64,
+    nowrap: bool,
+) -> List[PeriodTest] {
+    let mut tests: List[PeriodTest] = []
+    let mut known: List[u64] = []
+    for t in q.blocks {
+        let ir.Branch(condition: v, ..) = b.blocks[t].term else {
+            continue
+        }
+        let test = def_in(u, ir.value_name(v))
+        if test == PR_NONE {
+            continue
+        }
+        let ir.Compare(op: cmp, left: bit, right: limit, ..) = b.insts[test] else {
+            continue
+        }
+        let i = def_in(u, ir.value_name(bit))
+        if i == PR_NONE || s.root[ir.value_name(limit)] != PR_NONE || cmp != ir.Eq && cmp != ir.Ne {
+            continue
+        }
+        // Once a remainder is tested on every turn, also fold its subsequent cases.
+        if !pr_dominates(f.idom, t, f.src[q.back[0]]) && !list.contains(known, i) {
+            continue
+        }
+        let ir.Binary(op: op, ty: ty, left: x, right: y, fail: None, ..) = b.insts[i] else {
+            continue
+        }
+        let mask = ir.value_name(y)
+        if ir.value_name(x) != count || s.root[mask] != PR_NONE {
+            continue
+        }
+        let k = s.offset[mask]
+        let d = if op == ir.BitAnd && k < UNROLL_GENERAL_TRIP && k & (k + 1) == 0 {
+            k + 1
+        } else if op == ir.Rem && ty == ir.U64 {
+            k
+        } else {
+            continue
+        }
+        if d < 2
+            || d > UNROLL_GENERAL_TRIP
+            || s.offset[ir.value_name(limit)] >= d
+            || step % d == 0
+            || !nowrap && d & (d - 1) != 0 {
+            continue
+        }
+        list.push(mut known, i)
+        list.push(
+            mut tests,
+            PeriodTest(
+                at: test,
+                divisor: d,
+                expected: s.offset[ir.value_name(limit)],
+                equal: cmp == ir.Eq,
+            ),
+        )
+    }
+    take tests
+}
+
+// The smallest number of increments that restores every tested remainder.
+fn branch_period(tests: List[PeriodTest], step: u64) -> Option[u64] {
+    if list.is_empty(tests) {
+        return None
+    }
+    for n in 2u64 .. UNROLL_GENERAL_TRIP + 1 {
+        let mut repeats = true
+        for test in tests {
+            repeats = repeats && n * (step % test.divisor) % test.divisor == 0
+        }
+        if repeats {
+            return Some(n)
+        }
+    }
+    None
+}
+
+// Keep the original loop for the last incomplete period. Only enter the
+// copies when the unsigned distance proves that every header test will pass.
+fn period_guard(
+    b: ir.Body,
+    q: Turning,
+    c: Counted,
+    start: u64,
+    n: u64,
+    mut w: ir.Body,
+) -> (u64, u64) {
+    let entry = list.len(w.blocks)
+    let mut g = fresh_front(b, q)
+    for _ in 0u64 .. int.widen(b.blocks[q.head].params.len) {
+        ir.push(mut g.params, fresh_value(mut w))
+    }
+    g.opening = pk_pool(mut w, g.params)
+    let count = ir.value_name(g.params[c.at])
+    let left = front_word(mut w, mut g, ir.Sub, c.limit, count)
+    let width = front_constant(mut w, mut g, n)
+    let next = front_word(mut w, mut g, ir.Add, count, width)
+    let mut fits = PR_NONE
+    // A zero start is already below or at the limit. Each full period preserves that fact.
+    if start != 0 {
+        front_less(mut w, mut g, count, c.limit, mut fits)
+    }
+    front_less(mut w, mut g, width, left, mut fits)
+    let yes = fresh_edge(mut w, entry + 1, g.params)
+    let no = fresh_edge(mut w, q.head, g.params)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(fits), yes: yes, no: no))
+    w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(entry))
+    (int.widen(yes.id), next)
+}
+
+// Redirect the incoming edge to one copy, forwarding the arguments
+// directly. Its latch continues at head until the next copy redirects it.
+fn unroll_start(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    head: u64,
+    back: u64,
+    mut k: Copied,
+    mut w: ir.Body,
+) -> u64 {
+    for v in 0u64 .. int.widen(b.values) {
+        if made_in(u, v) {
+            k.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    let next = list.len(w.blocks)
+    for i in 0u64 .. list.len(q.blocks) {
+        k.block[q.blocks[i]] = next + i
+    }
+    let copied_head = k.block[q.head]
+    k.block[q.head] = head
+    let args = w.edges[back].args
+    for i in 0u64 .. int.widen(b.blocks[q.head].params.len) {
+        let v = ir.value_name(ir.param(b, q.head, i))
+        k.value[v] = ir.value_name(w.pool[int.widen(args.start) + i])
+    }
+    w.edges[back].target = ir.BlockId(id: ir.narrow(copied_head))
+    w.edges[back].args.len = 0
+    copied_head
+}
+
+fn unroll_continue(mut w: ir.Body, copied_head: u64, head: u64, made: u64) -> Option[u64] {
+    w.blocks[copied_head].params.len = 0
+    let mut back: Option[u64] = None
+    for e in made .. list.len(w.edges) {
+        if int.widen(w.edges[e].target.id) == head {
+            back = Some(e)
+        }
+    }
+    back
+}
+
+fn unroll_period(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Option[(ir.Body, u64)] {
+    if list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || list.len(q.blocks) > LOOP_INSTS
+        || !natural_loop(f, q) {
+        return None
+    }
+    let c = counted(b, s, q, u)?
+    let FixedStep(step) = c.step else {
+        return None
+    }
+    let initial = ir.value_name(b.pool[int.widen(b.edges[q.into[0]].args.start) + c.at])
+    // A dispatch may pass the initial constant through one extra block parameter.
+    let root = s.root[initial]
+    if root != PR_NONE && s.root[root] != PR_NONE {
+        return None
+    }
+    // A task keeps every header test, so it can stop or exhaust its budget between turns.
+    let guarded = b.task_base == 0
+    let nowrap = period_room(b, q, u, c)
+    if guarded && !nowrap {
+        return None
+    }
+    let tests = period_tests(b, f, s, q, u, c.count, step, nowrap)
+    let n = branch_period(tests, step)?
+    let (size, _) = short_turn(b, q, [])?
+    if size > LOOP_INSTS
+        || n * size > UNROLL_MAX_INSTS
+        || n * list.len(q.blocks) > UNROLL_MAX_INSTS {
+        return None
+    }
+    let mut raw = 0u64
+    for t in q.blocks {
+        raw += int.widen(b.blocks[t].insts.len)
+    }
+    if raw > UNROLL_MAX_INSTS || n * raw > UNROLL_MAX_RAW_INSTS {
+        return None
+    }
+    let mut skip: List[bool] = []
+    ir.fill(mut skip, list.len(b.blocks), false)
+    let merges = unroll_exits(b, f, q, u, skip, !guarded)?
+    let source = unroll_bind_exits(b, f, merges)
+    let mut w = ir.dup(source)
+    let mut k = Copied(value: [], address: [], block: [], out: [], flushes: PR_NONE)
+    pr_grow(mut k.value, int.widen(source.values))
+    pr_grow(mut k.address, list.len(source.addresses))
+    pr_grow(mut k.block, list.len(source.blocks))
+    let start = if root == PR_NONE {
+        s.offset[initial]
+    } else {
+        int.wrapping_add(s.offset[initial], s.offset[root])
+    }
+    let head = if guarded {
+        list.len(w.blocks)
+    } else {
+        q.head
+    }
+    let (entry, next_count) = if guarded {
+        period_guard(source, q, c, start, n, mut w)
+    } else {
+        (q.back[0], PR_NONE)
+    }
+    let mut back = entry
+    let first = if guarded {
+        0u64
+    } else {
+        1u64
+    }
+    for turn in first .. n {
+        let copied_head = unroll_start(b, q, u, head, back, mut k, mut w)
+        let made = list.len(w.edges)
+        let count = int.wrapping_add(start, int.wrapping_mul(turn, step))
+        for t in q.blocks {
+            let at = list.len(w.insts)
+            let block = source.blocks[t]
+            let term = if guarded && t == q.head {
+                ir.Jump(ir.EdgeId(id: ir.narrow(c.stay)))
+            } else {
+                block.term
+            }
+            unroll_block(source, t, term, mut k, mut w)
+            for test in tests {
+                let i = test.at
+                if int.widen(block.insts.start) <= i && i < ir.end(block.insts) {
+                    let pos = at + (i - int.widen::[u32, u64](block.insts.start))
+                    let result = value_of(word_result(b, b.insts[i]))
+                    if !guarded && turn == first {
+                        w.insts[i] = ir.Const(result: result, bits: period_result(test, start))
+                    }
+                    w.insts[
+                        pos
+                    ] = ir.Const(result: copied(k, result), bits: period_result(test, count))
+                }
+            }
+        }
+        back = unroll_continue(mut w, copied_head, head, made)?
+    }
+    // Expose the group stride directly. The original increments still own any failures.
+    if guarded {
+        let at = int.widen(w.edges[back].args.start) + c.at
+        w.pool[at] = value_of(next_count)
+    }
+    Some((take w, n))
+}
+
+// Run after invariant choices have separated their loops and before the
+// step pass looks for an equal charge on every way around a loop.
+fn periodic_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 {
         return None
     }
-    inspect_loops(b, mut known, mut input)
-    let WithLoops(loops, _) = view input else {
+    let mut possible = false
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.BitAnd | ir.Rem, fail: None, ..) = inst {
+            possible = true
+            break
+        }
+    }
+    if !possible || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
         return None
     }
-    let mut notes = replace(mut known.notes, None)
     let Some(f) = view known.flow else {
-        known.notes = take notes
         return None
     }
+    let s = unroll_sums(b, f)
+    let mut u = empty_turn()
+    for q in turning_loops(b, f, s, true, false) {
+        scan_turn(b, q, None, mut u)
+        if let Some((take period, n)) = unroll_period(b, f, s, q, u) {
+            let Ok(Simplified(body: Some(take w), ..)) = rw_simplify(period) else {
+                continue
+            }
+            if option.is_some(view known.notes) {
+                note_decision(
+                    mut known.notes,
+                    unroll_head_place(b, q),
+                    "direct_unroll",
+                    "applied",
+                    "loops",
+                    if n == 2 {
+                        "alternating_parity"
+                    } else {
+                        "periodic_branch"
+                    },
+                    Profitability,
+                    evidence_cap("period", n, UNROLL_GENERAL_TRIP),
+                    0,
+                    0,
+                    0,
+                    "one period specializes repeating branches while preserving the tail",
+                    "loops.unroll_period",
+                    "partial_unroll",
+                )
+            }
+            return Some(take w)
+        }
+    }
+    None
+}
+
+fn unroll_sums(b: ir.Body, f: PrFlow) -> Sums {
     let mut s = bare_sums(b)
     for e in 0u64 .. list.len(b.edges) {
         let edge = b.edges[e]
@@ -900,6 +1514,95 @@ fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
         }
     }
     follow_sums(b, f, mut s)
+    take s
+}
+
+// A changing divisor can still be a constant for the first few
+// turns. Keep their tests and failures, then rejoin the ordinary loop.
+fn unroll_divisors(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Option[ir.Body] {
+    if b.task_base != 0
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || b.blocks[q.head].params.len != 1
+        || list.len(q.blocks) > LOOP_INSTS
+        || !natural_loop(f, q) {
+        return None
+    }
+    let count = ir.param(b, q.head, 0)
+    let seed = entry_word(b, s, q, count)?
+    let name = ir.value_name(count)
+    let step = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start)])
+    if seed == 0
+        || seed > 0xffffffff
+        || s.root[step] != name
+        || s.offset[step] == 0
+        || s.offset[step] > 0xffffffff {
+        return None
+    }
+    let mut hits = 0u64
+    let mut cost = list.len(q.blocks)
+    for t in q.blocks {
+        let block = b.blocks[t]
+        cost += int.widen(block.insts.len)
+        if cost > LOOP_INSTS || f.exc[t] {
+            return None
+        }
+        let ir.Jump(..) | ir.Branch(..) = block.term else {
+            return None
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let inst = b.insts[i]
+            let ir.Const(..) | ir.Compare(..) | ir.Binary(..) = inst else {
+                return None
+            }
+            if let Some(to) = ir.fail_of(b, inst) && q.inside[int.widen(to.id)] {
+                return None
+            }
+            if let ir.Binary(
+                op: ir.Rem,
+                ty: ir.U64,
+                left: x,
+                right: d,
+                ..,
+            ) = inst && s.root[ir.value_name(d)] == name && !made_in(u, ir.value_name(x)) {
+                hits += 1
+            }
+        }
+    }
+    if hits < 2 || !list.is_empty(unroll_exit_uses(b, f, q, u, q.inside, true)) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut k = Copied(value: [], address: [], block: [], out: [], flushes: PR_NONE)
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    pr_grow(mut k.block, list.len(b.blocks))
+    let mut back = q.into[0]
+    for _ in 0u64 .. order.min(UNROLL_GENERAL_TRIP, UNROLL_MAX_INSTS / cost) {
+        let copied_head = unroll_start(b, q, u, q.head, back, mut k, mut w)
+        let made = list.len(w.edges)
+        for t in q.blocks {
+            unroll_block(b, t, b.blocks[t].term, mut k, mut w)
+        }
+        back = unroll_continue(mut w, copied_head, q.head, made)?
+    }
+    Some(take w)
+}
+
+fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.Body] {
+    if b.packed.len != 0 {
+        return None
+    }
+    inspect_loops(b, mut known, mut input)
+    let WithLoops(loops, _) = view input else {
+        return None
+    }
+    let mut notes = replace(mut known.notes, None)
+    let Some(f) = view known.flow else {
+        known.notes = take notes
+        return None
+    }
+    let s = unroll_sums(b, f)
     let mut selected: List[(u64, UnrollPlan, List[u64])] = []
     let mut merges: List[(u64, u64)] = []
     let mut owned: Option[ir.Body] = None
@@ -912,7 +1615,13 @@ fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
         scan_turn(b, q, None, mut u)
         let Some(plan) = unroll_plan(b, s, q, u, mut notes) else {
             if list.is_empty(selected) {
-                owned = unswitch_flag(b, f, q, u)
+                owned = unroll_affine(b, f, s, q, u, mut notes)
+                if option.is_none(view owned) {
+                    owned = unswitch_flag(b, f, q, u)
+                }
+                if option.is_none(view owned) {
+                    owned = unroll_divisors(b, f, s, q, u)
+                }
                 if option.is_some(view owned) {
                     break
                 }
@@ -920,7 +1629,7 @@ fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
             continue
         }
         let (leaf_exits, leaf_mask) = unroll_leaf_exits(b, f, q)
-        let Some(exits) = unroll_exits(b, f, q, u, leaf_mask) else {
+        let Some(exits) = unroll_exits(b, f, q, u, leaf_mask, false) else {
             if option.is_some(view notes) {
                 note_decision(
                     mut notes,

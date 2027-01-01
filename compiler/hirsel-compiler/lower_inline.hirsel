@@ -1307,6 +1307,41 @@ fn passes_result_on(m: source.syntax.Module, c: check.Checked, mut l: Lower, tar
     gives_back(m, body, l.program.source_start + (l.at - l.inline_row - 1), true)
 }
 
+fn has_bound_callback(l: Lower, target: u64) -> bool {
+    for (_, id) in l.callback_args {
+        if int.widen::[u32, u64](id) == target {
+            return true
+        }
+    }
+    false
+}
+
+fn forwards_callback(
+    m: source.syntax.Module,
+    c: check.Checked,
+    body: source.syntax.ExprId,
+) -> bool {
+    let Block(stmts: stmts, tail: Some(call), ..) = source.syntax.expr(m, body) else {
+        return false
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, call) else {
+        return false
+    }
+    if stmts.len != 0
+        || c.kind[int.widen(call.index)] != check.FUNCTION
+        || int.widen::[u32, u64](args.len) > machine.ARGS {
+        return false
+    }
+    for i in check.low(args) .. check.high(args) {
+        let arg = m.args[i]
+        if arg.mode != source.syntax.PLAIN && arg.mode != source.syntax.MUT
+            || c.kind[int.widen(arg.value.index)] != check.LOCAL {
+            return false
+        }
+    }
+    true
+}
+
 fn profitable_inline(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1472,6 +1507,7 @@ fn profitable_inline(
     let mut abi_bonus = skip
     let mut fixed_extent = false
     let mut scoped_indirect = false
+    let mut scoped_shared = false
     for i in 0u64 .. list.len(values) {
         let k = i + skip
         if k < list.len(sig.params) && types.inline_parts(c.tys, sig.params[k]) != None {
@@ -1481,6 +1517,9 @@ fn profitable_inline(
             && indirect[i]
             && types.has_view_field(m, c.tys, sig.params[k]) {
             scoped_indirect = true
+            if sig.modes[k] == source.syntax.PLAIN && shared_width(l, words(m, c, sig.params[k])) {
+                scoped_shared = true
+            }
         }
         if k < list.len(sig.params) && sig.modes[k] != source.syntax.MUT {
             let n = words(m, c, sig.params[k])
@@ -1500,6 +1539,20 @@ fn profitable_inline(
             }
         } else if indirect[i] || !list.is_empty(values[i]) {
             abi_args += 1
+        }
+    }
+    if tier == 0
+        && skip == 1
+        && !l.program.tasks
+        && l.program.component_headers == None
+        && list.is_empty(l.exits)
+        && sig.result == types.UNIT
+        && has_bound_callback(l, target)
+        && forwards_callback(m, c, embedded_body_of(m, c, mut l.program, target)) {
+        let growth = l.growth + 1 + abi_args
+        if growth <= INLINE_GROWTH || depth > 0 && growth <= INLINE_GROWTH + LEAF_RESERVE {
+            l.growth = growth
+            return true
         }
     }
     let result_words = words(m, c, sig.result)
@@ -1564,6 +1617,14 @@ fn profitable_inline(
         if let Ok(b) = view body {
             if calls_nothing(b) {
                 rate = loop_rate(depth)
+            } else if scoped_shared
+                && tier == 0
+                && facts & LEAF_SINGLE == 0
+                && list.is_empty(l.exits) {
+                // A shared record already passes by address. When a large helper keeps a call,
+                // copying it into several loops can grow the frame without removing the home.
+                // Keep the call here. An embedded caller may still forward its own argument.
+                return refuse_inline(mut l, "shared_scoped_call")
             }
         }
         tried = Some(take body)
@@ -1573,19 +1634,30 @@ fn profitable_inline(
     if moved && (rate > 1 || check.inline_wide(m, c, target)) {
         limit = INLINE_GROWTH
     }
-    if rate > 2 && limit < LOOPED_LIMIT {
-        limit = LOOPED_LIMIT
-    }
-    // A tagged result written through the caller's result pointer must lay out
-    // every arm. Inside the caller the tag selects only the live fields.
-    if tier == 0
-        && limit < LOOPED_LIMIT
+    // A wide tagged result written through the caller's result pointer must lay out
+    // every arm, even if the caller only reads one. In nested loops the eliminated
+    // stores and reloads repeat each turn, so use the same rate as a leaf there.
+    let tagged = tier == 0
         && !l.program.tasks
         && result_words > 4
-        && indirect_result(mut l, ir.narrow(target), result_words)
         && abi_args == 1
+        && indirect_result(mut l, ir.narrow(target), result_words)
         && types.tags(m, c.tys, sig.result) > 0
-        && types.plain(m, c.tys, c.field_ty, sig.result) {
+        && types.plain(m, c.tys, c.field_ty, sig.result)
+    if tagged && depth > 1 && list.is_empty(l.exits) && facts & LEAF_EMBEDS != 0 {
+        rate = loop_rate(depth)
+    }
+    // A group probe in a loop also has two levels of iteration. Apply
+    // the nested-loop limit, still charging each copy to caller growth.
+    let probe = tier == 0
+        && rate == 2
+        && limit < LOOPED_LIMIT
+        && facts & (LEAF_EMBEDS | LEAF_FAILS) == (LEAF_EMBEDS | LEAF_FAILS)
+        && !l.program.tasks
+        && target < nf
+        && types.is_integer(sig.result)
+        && check.inline_group_probe(m, c, target, embedded_body(m, mut l.program, target)) != None
+    if (rate > 2 || tagged || probe) && limit < LOOPED_LIMIT {
         limit = LOOPED_LIMIT
     }
     let remaining = if moved {
@@ -2457,14 +2529,7 @@ fn bound_builder(m: source.syntax.Module, c: check.Checked, mut l: Lower, target
         || list.len(l.inlined) >= INLINE_ROWS {
         return false
     }
-    let mut bound = false
-    for (_, id) in l.callback_args {
-        if int.widen::[u32, u64](id) == target {
-            bound = true
-            break
-        }
-    }
-    if !bound
+    if !has_bound_callback(l, target)
         || unread_here(m, c, l, target)
         || check.runs_check(c, target)
         || on_cycle(mut l.program, target)
@@ -2685,7 +2750,17 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
     let mut carries = receiver
     let mut first = 0u64
     let owner = if lifted {
-        if list.is_empty(l.exits) {
+        // A specialized receiver knows the scoped predicate even when the receiver
+        // itself stays out of line, as for a list of rows that need dropping.
+        if list.is_empty(l.exits)
+            && (
+                sig.result != types.BOOL
+                    || list.len(sig.params) != 2
+                    || sig.modes[1] != source.syntax.PLAIN
+                    || l.program.tasks
+                    || c.entry == None
+                    || !has_bound_callback(l, f)
+            ) {
             return None
         }
         let literal = lifted_of(m, c, mut l.program, f - list.len(m.functions))
@@ -3023,7 +3098,7 @@ fn callback_body_cost(
     list_receiver: bool,
 ) -> Option[(u64, bool)] {
     let nodes = check.written_nodes(m, body)
-    let cost = list.len(nodes.exprs) + list.len(nodes.pats)
+    let mut cost = list.len(nodes.exprs) + list.len(nodes.pats)
     if cost > INLINE_GROWTH {
         return None
     }
@@ -3098,6 +3173,17 @@ fn callback_body_cost(
                     if op == check.FUNCTION && c.target[k] == c.target[int.widen(x.index)] {
                         return None
                     }
+                }
+                // Price the compact scalar probe and its fallback alongside the predicate.
+                if !p.tasks
+                    && op == check.MAP_CALL
+                    && c.target[k] == check.MAP_OP_CONTAINS
+                    && types.is_integer(type_at(c, check.arg(m, r, 1).value)) {
+                    cost += 64
+                    if cost > INLINE_GROWTH {
+                        return None
+                    }
+                    continue
                 }
                 if op == check.CALL_VALUE {
                     invoked = true

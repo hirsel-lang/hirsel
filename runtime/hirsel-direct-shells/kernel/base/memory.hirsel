@@ -96,53 +96,59 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     block_fp(ctx, payer, n, a, charge, rt.frame_pointer(), 0)
 }
 
+// A plain block of 225 through 4096 bytes. Above 512 its transferable
+// header needs another 32 bytes and there is no unit cache.
 @private_kernel
-fn alloc_slab(ctx: u64, n: u64, a: u64, charge: u64, dirty: bool) -> u64 noalloc {
-    let small = if n > 512 {
+fn alloc_wide(ctx: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
+    let p = take_charge(ctx, charge)
+    if p == 0 {
         0
-    } else if dirty {
-        hirsel_core_alloc_small_dirty(ctx, n, charge)
     } else {
-        hirsel_core_alloc_small(ctx, n, charge)
-    }
-    if small != 0 || n <= 224 {
-        small
-    } else {
-        let p = take_charge(ctx, charge)
-        if p == 0 {
-            0
+        let unit = slab_owner(ctx)
+        let size = if n <= 512 {
+            n
         } else {
-            let slot = take_slot(
-                ctx,
-                if n <= 512 {
-                    n
-                } else {
-                    n + bytes[BlockHeader]
-                },
-            )
-            rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
-            let ptr = if n <= 512 {
-                slot + bytes[BlockHeader]
-            } else {
-                let payload = slot + 2 * bytes[BlockHeader]
-                describe_block(
-                    slot + rt.offset_of(ExtendedBlockHeader, block),
-                    payload,
-                    n,
-                    n + a + bytes[ExtendedBlockHeader],
-                    0,
-                )
-                payload
-            }
-            let header = rt.borrow_mut(BlockHeader, ptr - bytes[BlockHeader])
-            header.charge = charge
-            header.payer = p
-            trace_block(ctx, ptr, n)
-            if !dirty {
-                clear_payload(ptr, n)
-            }
-            ptr
+            n + bytes[BlockHeader]
         }
+        let offset = class_offset(size)
+        let mut ready = 0
+        if n <= 512 {
+            ready = pop_cached(cache_head(unit, offset))
+        }
+        let head = wide_head(unit, offset)
+        if ready == 0 {
+            let s = rt.load64(head)
+            if s != 0 {
+                ready = pop_slot(s)
+                if ready == 0 {
+                    ready = bump_slot(s)
+                }
+            }
+        }
+        let slot = if ready != 0 {
+            ready
+        } else {
+            refill_slot(unit, head, size)
+        }
+        rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+        let ptr = if n <= 512 {
+            slot + bytes[BlockHeader]
+        } else {
+            let payload = slot + 2 * bytes[BlockHeader]
+            describe_block(
+                slot + rt.offset_of(ExtendedBlockHeader, block),
+                payload,
+                n,
+                n + a + bytes[ExtendedBlockHeader],
+                0,
+            )
+            payload
+        }
+        let header = rt.borrow_mut(BlockHeader, ptr - bytes[BlockHeader])
+        header.charge = charge
+        header.payer = p
+        trace_block(ctx, ptr, n)
+        ptr
     }
 }
 
@@ -157,12 +163,13 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
                 rt.load64(ctx + rt.offset_of(DirectContext, payer))
                     + rt.offset_of(DirectPayer, room),
             ) {
-        let head = cache_head(rt.load64(ctx + rt.offset_of(DirectContext, unit_root)), n)
+        let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        let offset = class_offset(n)
+        let head = cache_head(unit, offset)
         let mut slot = cached_slot(rt.load64(head))
         if slot != 0 {
             rt.store64(head, rt.load64(slot + rt.offset_of(BlockHeader, charge)))
         } else {
-            let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
             let mut s = if n <= 32 {
                 rt.load64(unit + rt.offset_of(DirectContext, short_slab))
             } else if n <= 96 {
@@ -170,7 +177,7 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
             } else if n <= 224 {
                 rt.load64(unit + rt.offset_of(DirectContext, slab))
             } else {
-                rt.load64(slab_heads(unit) + (compact_class(n) << 3))
+                rt.load64(wide_head(unit, offset))
             }
             if s == 0 && n <= 96 {
                 let tiny = rt.load64(unit + rt.offset_of(DirectContext, tiny_slab))
@@ -191,12 +198,10 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
                 } else {
                     slot = bump_slot(s)
                 }
-                if slot != 0 {
-                    rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
-                }
             }
         }
         if slot != 0 {
+            rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
             rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
             let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
             rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
@@ -220,15 +225,16 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
                     memory_charge(ctx)
                 }
             }
-            trace_block(ctx, slot + bytes[BlockHeader], n)
+            let ptr = slot + bytes[BlockHeader]
+            trace_block(ctx, ptr, n)
             if n <= 32 {
-                rt.zero(slot + bytes[BlockHeader], 32)
+                rt.zero(ptr, 32)
             } else if n <= 64 {
-                rt.zero(slot + bytes[BlockHeader], 64)
+                rt.zero(ptr, 64)
             } else {
-                clear_payload(slot + bytes[BlockHeader], n)
+                clear_payload(ptr, n)
             }
-            slot + bytes[BlockHeader]
+            ptr
         } else {
             0
         }
@@ -247,12 +253,13 @@ pub fn hirsel_core_alloc_small_dirty(ctx: u64, n: u64, charge: u64) -> u64 noall
                 rt.load64(ctx + rt.offset_of(DirectContext, payer))
                     + rt.offset_of(DirectPayer, room),
             ) {
-        let head = cache_head(rt.load64(ctx + rt.offset_of(DirectContext, unit_root)), n)
+        let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        let offset = class_offset(n)
+        let head = cache_head(unit, offset)
         let mut slot = cached_slot(rt.load64(head))
         if slot != 0 {
             rt.store64(head, rt.load64(slot + rt.offset_of(BlockHeader, charge)))
         } else {
-            let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
             let mut s = if n <= 32 {
                 rt.load64(unit + rt.offset_of(DirectContext, short_slab))
             } else if n <= 96 {
@@ -260,7 +267,7 @@ pub fn hirsel_core_alloc_small_dirty(ctx: u64, n: u64, charge: u64) -> u64 noall
             } else if n <= 224 {
                 rt.load64(unit + rt.offset_of(DirectContext, slab))
             } else {
-                rt.load64(slab_heads(unit) + (compact_class(n) << 3))
+                rt.load64(wide_head(unit, offset))
             }
             if s == 0 && n <= 96 {
                 let tiny = rt.load64(unit + rt.offset_of(DirectContext, tiny_slab))
@@ -281,12 +288,10 @@ pub fn hirsel_core_alloc_small_dirty(ctx: u64, n: u64, charge: u64) -> u64 noall
                 } else {
                     slot = bump_slot(s)
                 }
-                if slot != 0 {
-                    rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
-                }
             }
         }
         if slot != 0 {
+            rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
             rt.store64(slot + rt.offset_of(BlockHeader, charge), charge)
             let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
             rt.store64(slot + rt.offset_of(BlockHeader, payer), p)
@@ -310,8 +315,9 @@ pub fn hirsel_core_alloc_small_dirty(ctx: u64, n: u64, charge: u64) -> u64 noall
                     memory_charge(ctx)
                 }
             }
-            trace_block(ctx, slot + bytes[BlockHeader], n)
-            slot + bytes[BlockHeader]
+            let ptr = slot + bytes[BlockHeader]
+            trace_block(ctx, ptr, n)
+            ptr
         } else {
             0
         }
@@ -331,7 +337,15 @@ pub fn hirsel_core_alloc(
     kind: u8,
 ) -> Allocation noalloc {
     let ptr = if n <= 4096 && a <= 32 && !overflow && (a != 0 || n <= 224) {
-        alloc_slab(ctx, n, a, charge, false)
+        if n <= 224 {
+            hirsel_core_alloc_small(ctx, n, charge)
+        } else {
+            let data = alloc_wide(ctx, n, a, charge)
+            if data != 0 {
+                clear_payload(data, n)
+            }
+            data
+        }
     } else {
         0
     }
@@ -399,7 +413,61 @@ pub fn hirsel_core_alloc_dirty(
     kind: u8,
 ) -> Allocation noalloc {
     let ptr = if n <= 4096 && a <= 32 && !overflow && (a != 0 || n <= 224) {
-        alloc_slab(ctx, n, a, charge, true)
+        if n <= 224 {
+            hirsel_core_alloc_small_dirty(ctx, n, charge)
+        } else if n <= 512 {
+            alloc_wide(ctx, n, a, charge)
+        } else {
+            // Transferable slots have no unit cache. The charge is final
+            // before a refill can take the class lock or request a new slab.
+            let cx = rt.borrow(DirectContext, ctx)
+            let payer = cx.payer
+            if !plain(ctx) || charge > rt.borrow(DirectPayer, payer).room {
+                0
+            } else {
+                if charge != 0 {
+                    let outstanding = charge_balance(payer, charge)
+                    if payer == cx.root_payer {
+                        let amount = outstanding + cx.charge.frame
+                        if amount > cx.charge.phase_peak {
+                            raise_peak(ctx, amount)
+                        }
+                        memory_charge(ctx)
+                    }
+                }
+                let unit = cx.unit_root
+                let size = n + bytes[BlockHeader]
+                let head = wide_head(unit, class_offset(size))
+                let s = rt.load64(head)
+                let mut slot = 0
+                if s != 0 {
+                    slot = rt.load64(s + rt.offset_of(DirectSlab, local_free))
+                    if slot != 0 {
+                        rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(slot))
+                        rt.store64(slot, s)
+                    } else {
+                        slot = bump_slot(s)
+                    }
+                }
+                if slot == 0 {
+                    slot = refill_slot(unit, head, size)
+                }
+                let ptr = slot + 2 * bytes[BlockHeader]
+                rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
+                describe_block(
+                    slot + rt.offset_of(ExtendedBlockHeader, block),
+                    ptr,
+                    n,
+                    n + a + bytes[ExtendedBlockHeader],
+                    0,
+                )
+                let header = rt.borrow_mut(BlockHeader, ptr - bytes[BlockHeader])
+                header.charge = charge
+                header.payer = payer
+                trace_block(ctx, ptr, n)
+                ptr
+            }
+        }
     } else {
         0
     }

@@ -6898,6 +6898,43 @@ fn half_clear_in_ops(
     false
 }
 
+// For a logical result that fits in 32 bits, the low operation itself sets
+// the sign flag that answers an unsigned comparison with the largest i32.
+fn logical_sign_branch(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+    limit: u64,
+    d: u8,
+) -> Option[(u64, machine.Cond)] {
+    let cmp = past(ops, j + 1)
+    if cmp >= limit {
+        return None
+    }
+    let machine.CmpImm(left: l, imm: n) = ops[cmp] else {
+        return None
+    }
+    let branch = past(ops, cmp + 1)
+    if l != d || n != int.I32_MAX || branch >= limit {
+        return None
+    }
+    let machine.Branch(cond: c, ..) = ops[branch] else {
+        return None
+    }
+    let test = if c == machine.Above {
+        machine.Negative
+    } else if c == machine.BelowEq {
+        machine.NotNegative
+    } else {
+        return None
+    }
+    let mut budget = 8u8
+    if !flags_dead(ops, branch) || !half_clear_in_ops(p, ops, cmp, d, mut budget) {
+        return None
+    }
+    Some((branch, test))
+}
+
 // Whether the high half of `r` is zero before op `j` of block `i`, which the block before can
 // have seen to when it alone leads there. `incoming` counts the jumps to each block.
 fn half_clear(p: machine.Plan, mut incoming: List[u64], i: u64, j: u64, r: u8) -> bool {
@@ -6981,11 +7018,43 @@ fn scalar_operand(
     limit: u64,
     v3: bool,
     mut incoming: List[u64],
+    origins: List[ir.Origin],
 ) -> Result[Option[u64], EncodeFault] {
     let ops = view p.blocks[i].ops
     let mut at = j + 1
     let Some(next) = next_op(ops, mut at) else {
         return Ok(None)
+    }
+    // A copy in and a copy back around a commutative operation
+    // are both redundant when only the other operand carries its result.
+    if let Some((tmp, src)) = word_move(ops, j) {
+        let machine.Arith(op: kind, dst: d, src: other) = ops[next] else {
+            return Ok(None)
+        }
+        if kind == machine.Sub
+            || tmp != d
+            || tmp == other
+            || other >= 16
+            || tmp == machine.RSP
+            || other == machine.RSP {
+            return Ok(None)
+        }
+        let Some(back) = next_op(ops, mut at) else {
+            return Ok(None)
+        }
+        if back >= limit
+            || word_move(ops, back) != Some((other, tmp))
+            || !dead_word(p, mut ins, mut scratch, i, at, tmp) {
+            return Ok(None)
+        }
+        // Attribute the instruction to the arithmetic, not its preceding copy.
+        for m in j + 1 .. next {
+            if let machine.Origin(inst: oi) = ops[m] {
+                member.mark_row(mut a.rows, list.len(a.bytes), member.inst_place(origins, oi))
+            }
+        }
+        op(mut a, p, At(block: i, op: next), machine.Arith(op: kind, dst: other, src: src))?
+        return Ok(Some(at))
     }
     let mut k = next
     let mut read = ops[j]
@@ -7126,6 +7195,19 @@ fn scalar_operand(
             return Ok(None)
         }
         if ao != machine.Mul {
+            // OR and XOR with a zero-extended byte leave the upper bits
+            // untouched. Only the flags can distinguish the byte operation.
+            if width == 1
+                && !signed
+                && (ao == machine.Or || ao == machine.Xor)
+                && r != machine.RSP
+                && d != machine.RSP
+                && valid_scalar_sum(x)
+                && flags_dead(ops, k)
+                && dead_word(p, mut ins, mut scratch, i, k + 1, r) {
+                sum_op(mut a, (false, false, [memory_opcode(ao) - 1]), d, x)?
+                return Ok(Some(k + 1))
+            }
             if width == 4 {
                 // A zero-extended dword load can feed a 32-bit logical ALU
                 // memory operand. Require the following zero-extension proof
@@ -7286,7 +7368,7 @@ pkg fn scalar_operand_for_test_limit(
     let mut incoming: List[u64] = []
     let Some(
         end,
-    ) = scalar_operand(mut a, p, mut ins, mut scratch, i, j, limit, v3, mut incoming)? else {
+    ) = scalar_operand(mut a, p, mut ins, mut scratch, i, j, limit, v3, mut incoming, [])? else {
         return Ok(None)
     }
     Ok(Some((clone(a.bytes), end)))

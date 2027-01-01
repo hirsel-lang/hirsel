@@ -1,5 +1,5 @@
 // The run owns a sharded list of tasks, including helpers before their first turn.
-// Shard locks protect membership. A task publishes and clears its wait
+// Once the pool starts, shard locks protect membership. A task publishes and clears its wait
 // word locklessly with a SeqCst Dekker handshake against `scan_word(root)`,
 // taking its guard only when a scan is active. A scan holds all shards,
 // sets `scan_word(root) = 1` (SeqCst), then takes every guard and loads each
@@ -128,6 +128,14 @@ fn unlock_registry(root: u64) noalloc {
     unlock(first)
 }
 
+// Only dispatchers edit or scan membership. Before the first unit, the root
+// dispatcher runs them all. start_pool publishes the existing registry under
+// its first shard lock before any worker or dedicated unit can run.
+@private_kernel
+fn registry_shared(root: u64) -> bool noalloc {
+    rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire) != 0
+}
+
 @private_kernel
 fn register_task(parent: u64, ctx: u64) noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
@@ -139,7 +147,10 @@ fn register_task(parent: u64, ctx: u64) noalloc {
     }
     cx.registry_shard = shard
     let node = idle_task(ctx)
-    lock(shard)
+    let shared = registry_shared(cx.root)
+    if shared {
+        lock(shard)
+    }
     let list = rt.borrow_mut(TaskShard, shard)
     let next = list.head
     rt.store64(node, next)
@@ -150,14 +161,19 @@ fn register_task(parent: u64, ctx: u64) noalloc {
         list.tail = node
     }
     list.head = ctx
-    unlock(shard)
+    if shared {
+        unlock(shard)
+    }
 }
 
 @private_kernel
 fn unregister_task(ctx: u64) noalloc {
     let root = rt.borrow(DirectContext, ctx).root
     let shard = member_shard(ctx)
-    lock(shard)
+    let shared = registry_shared(root)
+    if shared {
+        lock(shard)
+    }
     let node = rt.borrow(IdleTask, idle_task(ctx))
     rt.store64(node.previous, node.next)
     if node.next != 0 {
@@ -171,7 +187,9 @@ fn unregister_task(ctx: u64) noalloc {
         }
     }
     let busy = rt.atomic_load64(busy_word(root), Acquire)
-    unlock(shard)
+    if shared {
+        unlock(shard)
+    }
     if busy == 1 || busy == ctx {
         let mut owed = 0
         lock(idle_lock(root))
@@ -190,7 +208,23 @@ fn guard(ctx: u64) -> u64 noalloc {
     idle_task(ctx) + rt.offset_of(IdleTask, guard)
 }
 
-// Lockless fast path paired with `scan_begin`/`scan_end`:
+// A wait can straddle the first unit spawn. Check the root on both edges.
+@private_kernel
+fn publish_wait(root: u64, ctx: u64, word: u64) noalloc {
+    let slot = idle_task(ctx) + rt.offset_of(IdleTask, word)
+    if registry_shared(root) {
+        rt.atomic_store64(slot, word, SeqCst)
+        if rt.atomic_load64(scan_word(root), SeqCst) != 0 {
+            let mutex = guard(ctx)
+            spin_lock(mutex)
+            spin_unlock(mutex)
+        }
+    } else {
+        rt.atomic_store64(slot, word, Release)
+    }
+}
+
+// With a pool the following handshake pairs with `scan_begin`/`scan_end`.
 // 1. Store `node.word = 0` (SeqCst) while `node.predicate` and the stack wait
 //    word remain intact.
 // 2. Load `scan_word(root)` (SeqCst).
@@ -207,12 +241,7 @@ fn end_wait(ctx: u64) noalloc {
     // Ending a wait never turns the run quiet.
     let root = rt.borrow(DirectContext, ctx).root
     let idle = idle_task(ctx)
-    rt.atomic_store64(idle + rt.offset_of(IdleTask, word), 0, SeqCst)
-    if rt.atomic_load64(scan_word(root), SeqCst) != 0 {
-        let mutex = guard(ctx)
-        spin_lock(mutex)
-        spin_unlock(mutex)
-    }
+    publish_wait(root, ctx, 0)
     let node = rt.borrow_mut(IdleTask, idle)
     node.predicate = 0
 }
@@ -222,7 +251,7 @@ fn has_idling(root: u64) -> bool noalloc {
     rt.atomic_load64(busy_word(root), Acquire) != 0
 }
 
-// Lockless fast path paired with `scan_begin`/`wake_idling`:
+// With a pool the following handshake pairs with `scan_begin`/`wake_idling`.
 // 1. Write `expected` and `predicate` while `node.word == 0` (no nested waits;
 //    every scanner short-circuits on `word == 0`).
 // 2. Publish `node.word = word` (SeqCst), so any scanner loading `word` with
@@ -240,15 +269,9 @@ fn wait_for(ctx: u64, word: u64, expected: u64, predicate: u64) noalloc {
     let node = rt.borrow_mut(IdleTask, idle)
     node.expected = expected
     node.predicate = predicate
-    rt.atomic_store64(idle + rt.offset_of(IdleTask, word), word, SeqCst)
-    let flags = scan_word(root)
-    if rt.atomic_load64(flags, SeqCst) != 0 {
-        let mutex = guard(ctx)
-        spin_lock(mutex)
-        spin_unlock(mutex)
-    }
+    publish_wait(root, ctx, word)
     // A scan that found this task busy set `busy` (SeqCst) before reading `word`.
-    let busy = rt.atomic_load64(flags + 8, SeqCst)
+    let busy = rt.atomic_load64(busy_word(root), SeqCst)
     if busy == 1 || busy == ctx {
         let mut owed = 0
         lock(idle_lock(root))
@@ -681,10 +704,22 @@ fn force_progress(ctx: u64) noalloc {
     let old = rt.atomic_fetch_add64(activity(ctx), 1, SeqCst)
 }
 
+// Keep the watch read a leaf so ready channels only call into the counter
+// update when someone is watching. Check once per publication.
+@private_kernel
+fn activity_watchers(ctx: u64) -> u64 noalloc {
+    rt.atomic_load64(watched(rt.borrow(DirectContext, ctx).root), Relaxed)
+}
+
+@private_kernel
+fn publish_progress(ctx: u64) noalloc {
+    let old = rt.atomic_fetch_add64(activity(ctx), 1, Release)
+}
+
 @private_kernel
 fn progress(ctx: u64) noalloc {
-    if rt.atomic_load64(watched(rt.borrow(DirectContext, ctx).root), Relaxed) != 0 {
-        let old = rt.atomic_fetch_add64(activity(ctx), 1, Release)
+    if activity_watchers(ctx) != 0 {
+        publish_progress(ctx)
     }
 }
 

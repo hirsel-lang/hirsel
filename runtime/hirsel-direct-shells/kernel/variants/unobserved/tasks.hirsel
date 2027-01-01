@@ -50,7 +50,8 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
     // last woken fiber.
     let unit_ptr = idle_task(cx.unit_root)
     let unit = rt.borrow_mut(IdleTask, unit_ptr)
-    let promoted = t == rt.borrow(TaskQueue, q).head
+    let head = t == rt.borrow(TaskQueue, q).head
+    let promoted = head
         && (unit.front != 0 || (unit.compute_head != 0 && t != unit.compute_head))
     if single {
         // Until the first local spawn the running task has no siblings.
@@ -66,8 +67,14 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
         unit.compute_head = 0
         unit.clocks = 0
     } else {
-        detach_tier(unit_ptr, q, t, cx.unit_root)
-        unlink_child(q, t)
+        if t == unit.front || t == unit.compute_head {
+            detach_tier(unit_ptr, q, t, cx.unit_root)
+        }
+        if head {
+            unlink_task_head(q, t)
+        } else {
+            unlink_child(q, t)
+        }
     }
     let current = rt.tls_get()
     rt.tls_set(ctx)
@@ -140,8 +147,8 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
         if q != t + rt.offset_of(DirectTask, unit_queue) {
             complete_task(t)
             let waiter = tv.waiter
-            if indexed_queue(ctx) && waiter != 0 {
-                post_child(waiter)
+            if waiter != 0 && indexed_queue(ctx) {
+                post_join(q, waiter, current)
             }
         }
     }
@@ -152,41 +159,74 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
 
 @private_kernel
 fn run_one(q: u64) -> bool noalloc {
-    let clock = rt.stack_alloc(8, 8)
-    rt.store64(clock, 0)
-    let mut head = rt.borrow(TaskQueue, q).head
-    let mut single = false
-    let sim = if head == 0 {
-        0
+    let head = rt.borrow(TaskQueue, q).head
+    if head == 0 {
+        false
     } else {
-        test_sim(rt.borrow(DirectTask, head).child)
-    }
-    if head != 0 && sim == 0 {
-        let ctx = rt.borrow(DirectTask, head).child
+        let clock = rt.stack_alloc(8, 8)
+        rt.store64(clock, 0)
+        let tv = rt.borrow(DirectTask, head)
+        let ctx = tv.child
         if indexed_queue(ctx) {
-            head = dispatch_ready(q, ctx, clock)
-        } else if rt.borrow(DirectContext, ctx).test_run == 0 {
-            single = true
-            if !single_ready(head, ctx, clock) {
-                head = 0
+            let ready = dispatch_ready(q, ctx, clock)
+            if ready == 0 {
+                false
+            } else {
+                // One live queue belongs to one unit. With only the
+                // middle tier runnable, no other tier is owed a turn.
+                let unit = rt.borrow(DirectContext, ctx).unit_root
+                let state = rt.borrow_mut(IdleTask, idle_task(unit))
+                let chosen = if (state.front | state.compute_head) == 0 {
+                    state.spent = 0
+                    ready
+                } else {
+                    take_turn(q, ready, clock)
+                }
+                let t = if waits_on_ticket(rt.borrow(DirectTask, chosen).wait_word) {
+                    next_turn(q, chosen)
+                } else {
+                    chosen
+                }
+                if t == 0 {
+                    false
+                } else {
+                    run_task(q, t, false, 0)
+                    true
+                }
             }
+        } else if rt.borrow(DirectContext, ctx).test_run == 0 {
+            // The only live task needs no election. A task awaiting a
+            // provider still observes the unit's ended-wait ordering.
+            let t = if tv.wait_deadline != 0 && !single_ready(head, ctx, clock) {
+                0
+            } else if tv.wait_word != 0 {
+                ended_turn(head)
+            } else {
+                head
+            }
+            if t != 0 {
+                run_task(q, t, true, 0)
+            }
+            t != 0
         } else {
-            head = rotate_sleepers(q, clock)
+            // Only a cooperative test can have a simulator.
+            let sim = test_sim(ctx)
+            let t = if sim != 0 {
+                test_choose(sim, q)
+            } else {
+                let ready = rotate_sleepers(q, clock)
+                if ready == 0 {
+                    0
+                } else {
+                    next_turn(q, take_turn(q, ready, clock))
+                }
+            }
+            if t != 0 {
+                run_task(q, t, false, sim)
+            }
+            t != 0
         }
     }
-    let t = if head == 0 {
-        0
-    } else if single {
-        ended_turn(head)
-    } else if sim == 0 {
-        next_turn(q, take_turn(q, head, clock))
-    } else {
-        test_choose(sim, q)
-    }
-    if t != 0 {
-        run_task(q, t, single, sim)
-    }
-    t != 0
 }
 
 @private_kernel
@@ -300,7 +340,9 @@ fn spawn(
         )
         init_context(child, ctx, root, n, !unit)
         observe_spawn(ctx, child, n)
-        inherit_steps(ctx, child, unit)
+        if cx.step_account != 0 {
+            inherit_steps(ctx, child, unit)
+        }
         let ch = rt.borrow_mut(DirectContext, child)
         rt.store64(ch.payer + 56, r.ptr)
         ch.stack_reserve = cx.stack_reserve
@@ -330,7 +372,9 @@ fn spawn(
         } else {
             queue(ctx)
         }
-        test_spawn(ctx, t, unit)
+        if cx.test_run != 0 {
+            test_spawn(ctx, t, unit)
+        }
         ch.queue = q
         let tv = rt.borrow_mut(DirectTask, t)
         let mut f = rt.borrow_mut(Body, t + rt.offset_of(DirectTask, body))

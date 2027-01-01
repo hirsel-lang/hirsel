@@ -8,6 +8,10 @@ const MAX_PROMOTED_TOTAL: u64 = 8
 
 const MAX_LOOP_PARAMS: u64 = 12
 
+const MAX_FLOAT_PARAMS: u64 = 32
+
+const MAX_FLOAT_FIELDS: u64 = 48
+
 const RETAIN_INDEX_MIN: u64 = 64
 
 const RETAIN_INDEX_REM: u64 = 48
@@ -210,6 +214,161 @@ fn retain_finish(
     pr_apply(mut w, to, gone)
 }
 
+// A turn can temporarily shorten a list and then restore its original length.
+// Only the exits between those stores need to observe the shorter list. Keep
+// the read in place, even when the loop can skip the list entirely.
+type RestoredLength {
+    changed: u64,
+    restored: u64,
+    value: u64,
+    faults: List[(u64, u64)],
+    exits: List[u64]
+}
+
+type LengthState: plain + key = UnvisitedLength | BeforeLength | ReadLength | WrittenLength
+
+fn restored_length(b: ir.Body, f: PrFlow, s: Sums, q: Turning, ptr: u64) -> Option[RestoredLength] {
+    if b.task_base != 0 {
+        return None
+    }
+    let mut old = PR_NONE
+    let mut result = RestoredLength(
+        changed: PR_NONE,
+        restored: PR_NONE,
+        value: PR_NONE,
+        faults: [],
+        exits: [],
+    )
+    let mut after: List[LengthState] = []
+    ir.fill(mut after, list.len(b.blocks), UnvisitedLength)
+    for t in q.blocks {
+        let mut state = BeforeLength
+        if t != q.head {
+            if list.is_empty(f.preds[t]) {
+                return None
+            }
+            state = after[f.preds[t][0]]
+            for p in f.preds[t] {
+                if state == UnvisitedLength || after[p] != state {
+                    return None
+                }
+            }
+        }
+        let block = b.blocks[t]
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let inst = b.insts[i]
+            if let ir.Tick(..) | ir.Call(..) = inst {
+                return None
+            }
+            if state == WrittenLength && ir.fail_of(b, inst) != None {
+                list.push(mut result.faults, (t, i))
+            }
+            if let ir.Read(
+                address: a,
+                result: v,
+            ) = inst && retain_header_field(b, s, ptr, a) == Some(8) {
+                if old != PR_NONE {
+                    return None
+                }
+                old = ir.value_name(v)
+                state = ReadLength
+            }
+            if let ir.Store(
+                address: a,
+                value: v,
+            ) = inst && retain_header_field(b, s, ptr, a) == Some(8) {
+                if state == ReadLength && result.changed == PR_NONE {
+                    result.changed = i
+                    result.value = ir.value_name(v)
+                    state = WrittenLength
+                } else if state == WrittenLength
+                    && result.restored == PR_NONE
+                    && ir.value_name(v) == old {
+                    result.restored = i
+                    state = BeforeLength
+                } else {
+                    return None
+                }
+            }
+        }
+        after[t] = state
+        if state == WrittenLength {
+            let mut edges: List[u64] = []
+            rw_term_edges(b, t, mut edges)
+            if list.is_empty(edges) {
+                return None
+            }
+            for e in edges {
+                let target: u64 = int.widen(b.edges[e].target.id)
+                if target == q.head {
+                    return None
+                }
+                if !q.inside[target] {
+                    list.push(mut result.exits, e)
+                }
+            }
+        }
+    }
+    if result.restored == PR_NONE {
+        return None
+    }
+    Some(take result)
+}
+
+fn delay_length(
+    b: ir.Body,
+    q: Turning,
+    ptr: u64,
+    pair: RestoredLength,
+    mut w: ir.Body,
+    mut insts: List[List[ir.Inst]],
+    mut origins: List[List[ir.Origin]],
+) {
+    let none = ir.Range(start: 0, len: 0)
+    let origin = b.origins[pair.changed]
+    for e in pair.exits {
+        let edge = w.edges[e]
+        let flush = retain_flush_block(
+            mut w,
+            mut insts,
+            mut origins,
+            ptr,
+            pair.value,
+            int.widen(edge.target.id),
+            edge.args,
+            origin,
+        )
+        w.edges[e] = ir.Edge(target: flush, args: none)
+    }
+    for (t, i) in pair.faults {
+        let inst = b.insts[i]
+        let target = option.unwrap(ir.fail_of(b, inst))
+        let flush = retain_flush_block(
+            mut w,
+            mut insts,
+            mut origins,
+            ptr,
+            pair.value,
+            int.widen(target.id),
+            none,
+            origin,
+        )
+        insts[t][i - int.widen(b.blocks[t].insts.start)] = retain_rewrite_fail(mut w, inst, flush)
+    }
+    for t in q.blocks {
+        let r = b.blocks[t].insts
+        let mut end = ir.end(r)
+        let start = int.widen::[u32, u64](r.start)
+        while end > start {
+            end -= 1
+            if end == pair.changed || end == pair.restored {
+                let _ = list.remove(mut insts[t], end - start)
+                let _ = list.remove(mut origins[t], end - start)
+            }
+        }
+    }
+}
+
 // Retains one more list in each innermost loop, by its head and list one `done` doesn't have.
 fn retain_one_each(
     b: ir.Body,
@@ -274,13 +433,14 @@ fn retain_one_each(
         given_roots(b, s, mut known)
         let mut ptr = PR_NONE
         let mut has_reserve = false
+        let mut pair: Option[RestoredLength] = None
         for x in lists {
             if s.local_base[x] != PR_NONE {
                 continue
             }
             let mut again = false
-            for pair in done {
-                again = again || pair == (q.head, x)
+            for entry in done {
+                again = again || entry == (q.head, x)
             }
             if !again {
                 if let Some(grows) = retain_fits(b, f, s, q, x, mut defs) {
@@ -288,7 +448,13 @@ fn retain_one_each(
                         makers = made_at(b)
                     }
                     if !keeps_own_header(b, f, s, makers, q, x, grows, known) {
-                        continue
+                        if grows {
+                            continue
+                        }
+                        pair = restored_length(b, f, s, q, x)
+                        if option.is_none(view pair) {
+                            continue
+                        }
                     }
                     ptr = x
                     has_reserve = grows
@@ -302,25 +468,30 @@ fn retain_one_each(
         if list.is_empty(blk_insts) {
             w = retain_begin(b, mut to, mut blk_insts, mut blk_origins)
         }
-        let (
-            p,
-            entry_edge,
-        ) = retain_ensure_preheader(b, f, q, mut w, mut to, mut blk_insts, mut blk_origins)
-        if !retain_apply(
-            b,
-            f,
-            s,
-            q,
-            p,
-            entry_edge,
-            ptr,
-            has_reserve,
-            mut w,
-            mut to,
-            mut blk_insts,
-            mut blk_origins,
-        ) {
-            continue
+        if let Some(plan) = view pair {
+            delay_length(b, q, ptr, plan, mut w, mut blk_insts, mut blk_origins)
+        } else {
+            let (
+                p,
+                entry_edge,
+            ) = retain_ensure_preheader(b, f, q, mut w, mut to, mut blk_insts, mut blk_origins)
+            if !retain_apply(
+                b,
+                f,
+                s,
+                q,
+                p,
+                entry_edge,
+                ptr,
+                has_reserve,
+                makers,
+                mut w,
+                mut to,
+                mut blk_insts,
+                mut blk_origins,
+            ) {
+                continue
+            }
         }
         ir.push(mut done, (q.head, ptr))
         for e in q.into {
@@ -389,8 +560,28 @@ fn overlaps_header(b: ir.Body, s: Sums, ptr: u64, at: HeldWord) -> bool {
     false
 }
 
+// Moving list elements cannot read or overwrite a list header, even when
+// the two ranges overlap. The original move stays in place. Both sides
+// must be element addresses on every incoming edge.
+fn moves_elements(b: ir.Body, s: Sums, row: ir.CallRow) -> bool {
+    let ir.Runtime(r) = row.callee else {
+        return false
+    }
+    if row.args.len != 3 || row.results.len != 0 || !ir.spelled(b, r, "move_bytes") {
+        return false
+    }
+    let dst = pk_arg(b, row, 0)
+    let src = pk_arg(b, row, 1)
+    dst < list.len(s.element)
+        && src < list.len(s.element)
+        && s.element[dst]
+        && s.element[src]
+        && pk_arg(b, row, 2) != PR_NONE
+}
+
 // The lists defined outside the loop whose length it may change.
 fn retain_candidates(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Option[List[u64]] {
+    let mut moving = false
     let mut out: List[u64] = ir.empty_list()
     let mut seen_order: List[bool] = ir.empty_list()
     ir.fill(mut seen_order, list.len(b.blocks), false)
@@ -425,7 +616,17 @@ fn retain_candidates(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> O
                     }
                 }
                 ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
-                    let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
+                    let row = view b.calls[int.widen(c.id)]
+                    if moves_elements(b, s, row) {
+                        // Limit register pressure when several calls can
+                        // spill the retained header in one turn.
+                        if moving {
+                            return None
+                        }
+                        moving = true
+                        continue
+                    }
+                    let target = list_reserve_target(b, s, row)
                     if target == PR_NONE {
                         return None
                     }
@@ -512,7 +713,11 @@ fn retain_fits(
                     return None
                 },
                 ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
-                    let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
+                    let row = view b.calls[int.widen(c.id)]
+                    if moves_elements(b, s, row) {
+                        continue
+                    }
+                    let target = list_reserve_target(b, s, row)
                     if target == ptr {
                         has_reserve = true
                     } else if !two_lists(s, target, ptr) {
@@ -868,6 +1073,85 @@ fn retain_append_pool(mut w: ir.Body, range: ir.Range, extra: List[u64]) -> ir.R
     pk_pool(mut w, xs)
 }
 
+// A fresh list starts a fill with the same zero as its index. Follow
+// the handle through joins, stopping before any possible change to it.
+fn starts_empty(b: ir.Body, f: PrFlow, def: List[u64], entry: u64, root: u64) -> bool {
+    let mut pending: List[(u64, u64)] = [(entry, root)]
+    let mut left = FACT_CLIMB
+    while let Some((t, v)) = ir.pop(mut pending) {
+        if f.exc[t] || left == 0 {
+            return false
+        }
+        left -= 1
+        let mut found = false
+        let mut zeroed = false
+        let span = b.blocks[t].insts
+        let mut i = ir.end(span)
+        while i > int.widen(span.start) {
+            i -= 1
+            let inst = b.insts[i]
+            if let ir.Call(call: c) = inst {
+                let r = b.calls[int.widen(c.id)].results
+                if r.len != 1
+                    || ir.value_name(b.pool[int.widen(r.start)]) != v
+                    || !runtime_named(b, i, "list_new")
+                        && !(zeroed && runtime_named(b, i, "list_one_block")) {
+                    return false
+                }
+                found = true
+                break
+            }
+            if let ir.Store(address: a, value: x) = inst {
+                let row = b.addresses[int.widen(a.id)]
+                if let ir.SlotBase(..) = row.base && row.steps.len == 0 {
+                    continue
+                }
+                if bare_word(b, v, a) != Some(1) || bits_made(b, def, ir.value_name(x)) != Some(0) {
+                    return false
+                }
+                zeroed = true
+            }
+            if let ir.Tick(..) | ir.Drop(..) = inst {
+                return false
+            }
+            if def[v] == i {
+                if bits_made(b, def, v) != Some(native.EMPTY_LIST) {
+                    return false
+                }
+                found = true
+                break
+            }
+        }
+        if found {
+            continue
+        }
+        if t == 0 || f.headers[t] || list.is_empty(f.preds[t]) {
+            return false
+        }
+        let k = pr_param_index(b, t, value_of(v))
+        for p in f.preds[t] {
+            let mut edges: List[u64] = []
+            rw_term_edges(b, p, mut edges)
+            let mut normal = false
+            for e in edges {
+                if int.widen::[u32, u64](b.edges[e].target.id) == t {
+                    normal = true
+                    let x = if k == PR_NONE {
+                        v
+                    } else {
+                        arg_of(b, e, k)
+                    }
+                    list.push(mut pending, (p, x))
+                }
+            }
+            if !normal || list.len(pending) > left {
+                return false
+            }
+        }
+    }
+    true
+}
+
 fn retain_apply(
     b: ir.Body,
     f: PrFlow,
@@ -877,6 +1161,7 @@ fn retain_apply(
     entry_edge: u64,
     ptr: u64,
     has_reserve: bool,
+    def: List[u64],
     mut w: ir.Body,
     mut to: List[u64],
     mut blk_insts: List[List[ir.Inst]],
@@ -886,7 +1171,17 @@ fn retain_apply(
     let zero_orig = ir.origin(0, false, 0)
     let mut pre_is: List[ir.Inst] = ir.empty_list()
     let base0 = fresh_read(mut w, ptr, 0, mut pre_is)
-    let len0 = fresh_read(mut w, ptr, 8, mut pre_is)
+    let len0 = if has_reserve
+        && p < n
+        && b.task_base == 0
+        && b.edges[entry_edge].args.len != 0
+        && bits_made(b, def, arg_of(b, entry_edge, 0)) == Some(0)
+        && !machine.is_wide(b, value_of(arg_of(b, entry_edge, 0)))
+        && starts_empty(b, f, def, p, ptr) {
+        arg_of(b, entry_edge, 0)
+    } else {
+        fresh_read(mut w, ptr, 8, mut pre_is)
+    }
     let cap0 = if has_reserve {
         fresh_read(mut w, ptr, 16, mut pre_is)
     } else {
@@ -2843,6 +3138,63 @@ fn field_score(x: RetainField) -> u64 {
     }
 }
 
+// The ordinary pressure budget can leave field accesses between copies of an
+// otherwise packable sequence. Keep the entire group when the loop updates
+// one small record with repeated double-precision roots and divisions.
+fn retain_float_group(b: ir.Body, q: Turning, u: Turned, fields: List[RetainField]) -> bool {
+    if b.task_base != 0
+        || list.len(q.back) != 1
+        || list.len(q.blocks) > 3
+        || list.len(fields) <= MAX_PROMOTED_MUT
+        || list.len(fields) > MAX_FLOAT_FIELDS {
+        return false
+    }
+    let mut carried = 0u64
+    let mut accesses = 0u64
+    for field in fields {
+        if field.root != fields[0].root || field.width != 8 || field.barriers != 0 {
+            return false
+        }
+        if field.mutable {
+            carried += 1
+        }
+        accesses += field.reads + field.stores
+    }
+    if carried <= MAX_PROMOTED_MUT
+        || carried + int.widen(b.blocks[q.head].params.len) > MAX_FLOAT_PARAMS {
+        return false
+    }
+    let mut repeated = false
+    let mut seen = 0u64
+    for t in q.blocks {
+        let mut roots = 0u64
+        let mut divides = 0u64
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let ir.Call(..) = b.insts[k] {
+                let Some(step) = double_math(b, k) else {
+                    return false
+                }
+                if step.op == machine.FSqrt {
+                    roots += 1
+                } else if step.op == machine.FDiv {
+                    divides += 1
+                }
+            } else if let ir.Store(value: v, ..) = b.insts[k] {
+                let at = def_in(u, ir.value_name(v))
+                if at == PR_NONE || option.is_none(double_math(b, at)) {
+                    return false
+                }
+                seen += 1
+            } else if let ir.Read(..) = b.insts[k] {
+                seen += 1
+            }
+        }
+        repeated = repeated || roots >= 2 && divides >= 2
+    }
+    repeated && seen == accesses
+}
+
 fn collect_retain_fields(
     b: ir.Body,
     f: PrFlow,
@@ -3173,6 +3525,9 @@ fn collect_retain_fields(
     }
     if list.is_empty(valid) {
         return None
+    }
+    if retain_float_group(b, q, u, valid) {
+        return Some(take valid)
     }
     let existing_params: u64 = int.widen(b.blocks[q.head].params.len)
     let mut_cap = if existing_params >= MAX_LOOP_PARAMS {

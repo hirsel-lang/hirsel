@@ -317,6 +317,216 @@ fn keep_reached(b: ir.Body, reached: List[bool]) -> ir.Body {
     take w
 }
 
+// The coefficients of a wrapping sum of the parameters. Visit the tree
+// backwards from its only output. Single definitions and single uses make
+// each visit distinct. Counting the whole block also excludes a dead-looking
+// check, tick or effect and a value used past the join.
+fn sum_weights(
+    b: ir.Body,
+    t: u64,
+    result: ir.ValueId,
+    defs: List[u64],
+    uses: List[u64],
+) -> Option[List[u64]] {
+    let n: u64 = int.widen(b.blocks[t].params.len)
+    let mut weights: List[u64] = []
+    ir.fill(mut weights, n, 0)
+    let mut todo: List[(ir.ValueId, u64)] = [(result, 1u64)]
+    let mut count = 0u64
+    while let Some((v, scale)) = ir.pop(mut todo) {
+        if uses[ir.value_name(v)] != 1 || machine.is_wide(b, v) {
+            return None
+        }
+        count += 1
+        let k = defs[ir.value_name(v)]
+        if k == PR_NONE {
+            let at = pr_param_index(b, t, v)
+            if at == PR_NONE {
+                return None
+            }
+            weights[at] = scale
+            continue
+        }
+        if !room_inside(b, t, k) {
+            return None
+        }
+        if let Some(pair) = wrapping_sum(b, k) {
+            // Never distribute one multiply into several.
+            if scale != 1 {
+                return None
+            }
+            ir.push(mut todo, (pair.left, scale))
+            ir.push(mut todo, (pair.right, scale))
+            continue
+        }
+        let ir.Binary(
+            op: ir.Mul,
+            ty: ir.I64 | ir.U64,
+            left: l,
+            right: r,
+            fail: None,
+            ..,
+        ) = b.insts[k] else {
+            return None
+        }
+        let (x, factor) = constant_side(b, defs, Operands(left: l, right: r))?
+        let literal = if x == l {
+            r
+        } else {
+            l
+        }
+        let c = ir.value_name(literal)
+        if uses[c] != 1 || machine.is_wide(b, literal) || !room_inside(b, t, defs[c]) {
+            return None
+        }
+        count += 1
+        ir.push(mut todo, (x, int.wrapping_mul(scale, factor)))
+    }
+    if count != n + int.widen(b.blocks[t].insts.len) {
+        return None
+    }
+    Some(take weights)
+}
+
+// Add only to the end of the successful path. The loads, checks and other
+// work producing each argument stay in place, even for a zero coefficient.
+fn sum_on_jump(
+    b: ir.Body,
+    mut w: ir.Body,
+    defs: List[u64],
+    weights: List[u64],
+    p: u64,
+    edge: ir.Edge,
+    target: u64,
+    origin: ir.Origin,
+) {
+    let mut extra: List[ir.Inst] = []
+    let mut fixed = 0u64
+    let mut sum: Option[ir.ValueId] = None
+    for i in 0u64 .. list.len(weights) {
+        let v = b.pool[int.widen(edge.args.start) + i]
+        let scale = weights[i]
+        if let Some(bits) = word_const(b, defs, v) {
+            fixed = int.wrapping_add(fixed, int.wrapping_mul(bits, scale))
+            continue
+        }
+        let term = if scale == 1 {
+            v
+        } else {
+            let c = match_constant(mut w, mut extra, scale)
+            div_word(mut w, mut extra, ir.Mul, v, c)
+        }
+        sum = Some(
+            match sum {
+                None => term,
+                Some(prev) => div_word(mut w, mut extra, ir.Add, prev, term),
+            },
+        )
+    }
+    let out = match sum {
+        None => match_constant(mut w, mut extra, fixed),
+        Some(x) => if fixed == 0 {
+            x
+        } else {
+            let c = match_constant(mut w, mut extra, fixed)
+            div_word(mut w, mut extra, ir.Add, x, c)
+        },
+    }
+    crc_append(mut w, p, extra, origin)
+    let next = fresh_edge(mut w, target, [out])
+    w.blocks[p].term = ir.Jump(next)
+}
+
+// A wide join that immediately reduces its parameters to one word can
+// instead receive one word from each arm. Limit copying to small trees
+// with constants in every arm replacing at least a third of the terms in total.
+fn reduced_joins(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.doubled.len != 0 {
+        return None
+    }
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    let mut owned: Option[ir.Body] = None
+    for t in 1u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        let n: u64 = int.widen(blk.params.len)
+        let ops: u64 = int.widen(blk.insts.len)
+        if n < 4 || n > 16 || ops < n - 1 || ops >= 3 * n {
+            continue
+        }
+        let ir.Jump(out) = blk.term else {
+            continue
+        }
+        let next = b.edges[int.widen(out.id)]
+        if next.args.len != 1 {
+            continue
+        }
+        if list.is_empty(uses) {
+            if !rw_single_uses(b, mut uses) || !know_flow(b, mut known) {
+                return None
+            }
+            defs = made_at(b)
+        }
+        let Some(f) = view known.flow else {
+            return None
+        }
+        let arms = list.len(f.preds[t])
+        if f.exc[t] || arms < 2 || arms > 4 || !list.is_empty(f.headers) && f.headers[t] {
+            continue
+        }
+        let mut edges: List[ir.Edge] = []
+        let mut constants = 0u64
+        for p in view f.preds[t] {
+            let ir.Jump(e) = b.blocks[p].term else {
+                break
+            }
+            let edge = b.edges[int.widen(e.id)]
+            if int.widen(edge.args.len) != n || int.widen(edge.target.id) != t {
+                break
+            }
+            let prior = constants
+            for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+                if option.is_some(word_const(b, defs, b.pool[i])) {
+                    constants += 1
+                }
+            }
+            if constants == prior {
+                break
+            }
+            ir.push(mut edges, edge)
+        }
+        if list.len(edges) != arms || 3 * constants < n * arms {
+            continue
+        }
+        let result = b.pool[int.widen(next.args.start)]
+        let Some(weights) = sum_weights(b, t, result, defs, uses) else {
+            continue
+        }
+        let mut w = match replace(mut owned, None) {
+            Some(take prior) => take prior,
+            None => ir.dup(b),
+        }
+        let origin = b.origins[defs[ir.value_name(result)]]
+        for j in 0u64 .. arms {
+            sum_on_jump(
+                b,
+                mut w,
+                defs,
+                weights,
+                f.preds[t][j],
+                edges[j],
+                int.widen(next.target.id),
+                origin,
+            )
+        }
+        owned = Some(take w)
+    }
+    let Some(w) = view owned else {
+        return None
+    }
+    without_unreached(w, mut known)
+}
+
 // The block each block's jump goes on into, where nothing else enters that one.
 fn sole_ways(b: ir.Body) -> Option[List[u64]] {
     let n = list.len(b.blocks)

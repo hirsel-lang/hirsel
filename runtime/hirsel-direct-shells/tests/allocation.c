@@ -953,14 +953,13 @@ static void verify_slot_charges(Context *ctx, size_t n, unsigned char **blocks, 
     assert_room(ctx, 1UL << 20);
 }
 
-// Cross the first slab of each small class and fill two on each wide-class boundary.
+// Test both ends of each 32-byte interval, crossing slabs and recycling dirty slots.
 static void verify_class_edges(void) {
-    const size_t small[] = {1, 32, 33, 96, 97, 224};
-    for (size_t j = 0; j < sizeof(small) / sizeof(small[0]); ++j) {
+    for (size_t n = 0; n <= 224; n += n % 32 ? 31 : 1) {
         unsigned char *blocks[96];
         Context *ctx = block_context(1UL << 20);
         hirsel_core_task_bind(ctx);
-        verify_slot_charges(ctx, small[j], blocks, sizeof(blocks) / sizeof(blocks[0]));
+        verify_slot_charges(ctx, n, blocks, sizeof(blocks) / sizeof(blocks[0]));
         hirsel_core_context_free(ctx);
     }
     static const struct { size_t last, stride; } classes[] = {
@@ -970,9 +969,10 @@ static void verify_class_edges(void) {
         {2624, 2688}, {3136, 3200}, {3968, 4032}, {4096, 4160},
     };
     enum { MOST = 2 * (16128 / 288) };
-    for (size_t edge = 0; edge < 2 * sizeof(classes) / sizeof(classes[0]); ++edge) {
-        size_t e = edge / 2;
-        size_t n = edge % 2 ? classes[e].last : (e ? classes[e - 1].last + 1 : 225);
+    size_t e = 0;
+    for (size_t n = 225; n <= 4096; n += n % 32 ? 31 : 1) {
+        if (n > classes[e].last) ++e;
+        assert(e < sizeof(classes) / sizeof(classes[0]) && n <= classes[e].last);
         size_t slots = 16128 / classes[e].stride, count = 2 * slots;
         unsigned char *blocks[MOST];
         Context *ctx = block_context(1UL << 20);

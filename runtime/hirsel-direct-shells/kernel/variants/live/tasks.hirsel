@@ -372,6 +372,35 @@ fn clock_generation(ctx: u64) -> u64 noalloc {
     root_counters(rt.borrow(DirectContext, ctx).root) + rt.offset_of(RootCounters, generation)
 }
 
+// A local join has exactly one waiter, installed by suspend_wait until its
+// next turn. Completion is already published. An unparked waiter is still in
+// its original queue position, so mark it ready without parking it just to
+// undo that park on its next turn. Keep cross-thread notice ordering intact.
+@private_kernel
+fn post_join(q: u64, ctx: u64, current: u64) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    if current != 0
+        && (current & 1) == 0
+        && rt.borrow(DirectContext, current).unit_root == cx.unit_root {
+        let t = cx.task
+        let tv = rt.borrow_mut(DirectTask, t)
+        let notice = ctx + rt.offset_of(DirectContext, local_queue)
+        let gen = notice + rt.offset_of(TaskQueue, return_sp)
+        if rt.atomic_load64(gen, Relaxed) == 0 {
+            tv.wait_deadline = 0
+        } else if local_join_notice(ctx)
+            && rt.load64(notice + rt.offset_of(TaskQueue, tail)) == 0 {
+            rt.atomic_store64(gen, 0, Release)
+            finish_unpark(q, t)
+            requeue_runnable(q, t)
+        } else {
+            make_runnable(q, t)
+        }
+    } else {
+        post_child(ctx)
+    }
+}
+
 // Child wake posting paired with `park_child` and `take_notices`:
 // - Single-task units (`unit_indexed == 0`) bypass indexing altogether: no lock,
 //   no fence, no RMW. The one-time 0->1 transition in `spawn` runs while the
@@ -561,6 +590,20 @@ fn leave_timers(q: u64, t: u64, unit: u64) noalloc {
     }
 }
 
+// A plain join can only end by cancellation or by task completion. Before
+// the first unit, both happen on the root dispatcher. Exclude every helper
+// that could still post an earlier notice. Only that dispatcher can start
+// one while the registry is local. Recheck on unpark because the child may
+// have started a helper or a unit while its parent waited.
+@private_kernel
+fn local_join_notice(ctx: u64) -> bool noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let rs = rt.borrow(DirectRootState, root_state(root))
+    !registry_shared(root)
+        && rt.atomic_load64(poll_location(root), Acquire) == 0
+        && (rs.foreign_pool.started | rs.foreign_pool.pinned | rs.sync_pool.started) == 0
+}
+
 @private_kernel
 fn park_child(q: u64, t: u64) -> bool noalloc {
     let tv = rt.borrow(DirectTask, t)
@@ -577,7 +620,9 @@ fn park_child(q: u64, t: u64) -> bool noalloc {
         1
     }
     rt.atomic_store64(gen_slot, generation, Release)
-    rt.fence(SeqCst)
+    if tv.wait_target == 0 || !local_join_notice(ctx) {
+        rt.fence(SeqCst)
+    }
     let wait = !child_ready(t)
     if !wait {
         // Only this dispatcher drains notices. Undo any racing post before
@@ -684,7 +729,6 @@ fn requeue_runnable(q: u64, t: u64) noalloc {
     let unit_root = cx.unit_root
     let unit_ptr = idle_task(unit_root)
     detach_tier(unit_ptr, q, t, unit_root)
-    unlink_child(q, t)
     let state = rt.borrow_mut(IdleTask, unit_ptr)
     let target = if test_sim(ctx) == 0 && state.compute_head != 0 {
         state.spent = state.spent + 32
@@ -692,7 +736,11 @@ fn requeue_runnable(q: u64, t: u64) noalloc {
     } else {
         state.blocked
     }
-    insert_before(q, t, target)
+    // The first parked waiter already precedes the remaining blocked tasks.
+    if tv.next != target {
+        unlink_child(q, t)
+        insert_before(q, t, target)
+    }
 }
 
 @private_kernel
@@ -763,6 +811,28 @@ fn expired_batch() -> u64 noalloc {
     32
 }
 
+// The first deadline has already passed. Each wake updates the
+// parked prefix, so inspect its new head before taking another turn.
+@private_kernel
+fn wake_expired(q: u64, unit: u64, first: u64, now: u64) noalloc {
+    let state = rt.borrow(IdleTask, idle_task(unit))
+    let mut room = expired_batch()
+    let mut task = first
+    while task != 0 {
+        make_runnable(q, task)
+        warm_task(task)
+        room = room - 1
+        task = 0
+        if room != 0 && state.blocked != 0 {
+            let next = state.blocked
+            let due = rt.borrow(DirectTask, next).wait_deadline
+            if due != 0xffffffffffffffff && due <= pass_nanos(now) {
+                task = next
+            }
+        }
+    }
+}
+
 @private_kernel
 fn dispatch_ready(q: u64, ctx: u64, now: u64) -> u64 noalloc {
     let unit = rt.borrow(DirectContext, ctx).unit_root
@@ -782,20 +852,14 @@ fn dispatch_ready(q: u64, ctx: u64, now: u64) -> u64 noalloc {
     if state.clocks != 0 {
         check_clocks(q, ctx, state.clocks)
     }
-    let mut room = expired_batch()
-    while room != 0 && state.blocked != 0 {
-        let first = state.blocked
+    let first = state.blocked
+    if first != 0 {
         let due = rt.borrow(DirectTask, first).wait_deadline
         if due != 0xffffffffffffffff && due <= pass_nanos(now) {
+            wake_expired(q, unit, first, now)
+        } else if shared_pending(ctx) {
             make_runnable(q, first)
             warm_task(first)
-            room = room - 1
-        } else {
-            if room == expired_batch() && shared_pending(ctx) {
-                make_runnable(q, first)
-                warm_task(first)
-            }
-            room = 0
         }
     }
     if ready != 0 {

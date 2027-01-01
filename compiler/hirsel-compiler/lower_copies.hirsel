@@ -89,6 +89,198 @@ fn copied_address(b: ir.Body, mut k: Copied, a: ir.AddressId, mut w: ir.Body) {
     ir.push(mut w.addresses, ir.AddressRow(base: base, steps: pk_range(start, list.len(w.steps))))
 }
 
+// A unit-step checked product advances by a constant modulo its divisor.
+// Its extra parameter belongs to the bounded copy alone. On a slow tick or
+// a rejected multiply guard the original loop computes the product again.
+type Residue: plain {
+    word: u64,
+    initial: ir.ValueId,
+    step: ir.ValueId,
+    cut: ir.ValueId
+}
+
+fn carry_residue(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    settled: List[Option[bool]],
+    walked: List[bool],
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[Residue] {
+    for t in q.blocks {
+        if !walked[t] {
+            continue
+        }
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            let ir.Binary(
+                op: ir.Rem,
+                ty: ir.U64,
+                left: x,
+                right: d,
+                fail: None,
+                result: r,
+            ) = b.insts[i] else {
+                continue
+            }
+            let div = ir.value_name(d)
+            let width = s.offset[div]
+            let product = def_in(u, ir.value_name(x))
+            if s.root[div] != PR_NONE
+                || width < 3
+                || width & (width - 1) == 0
+                || product == PR_NONE
+                || settled[product] != Some(true) {
+                continue
+            }
+            let Some(scale) = checked_factor(s, c, b.insts[product]) else {
+                continue
+            }
+            let delta = scale % width
+            if delta == 0 || g.moved[ir.value_name(r)] != PR_NONE {
+                continue
+            }
+            let count = ir.value_name(g.params[c.at])
+            let factor = front_constant(mut w, mut g, scale)
+            let start = front_word(mut w, mut g, ir.Mul, count, factor)
+            let by = front_constant(mut w, mut g, width)
+            let initial = front_word(mut w, mut g, ir.Rem, start, by)
+            let step = front_constant(mut w, mut g, delta)
+            let cut = front_constant(mut w, mut g, width - delta)
+            return Some(Residue(
+                word: ir.value_name(r),
+                initial: value_of(initial),
+                step: value_of(step),
+                cut: value_of(cut),
+            ))
+        }
+    }
+    None
+}
+
+fn advance_residue(mut w: ir.Body, row: Residue, param: ir.ValueId, origin: ir.Origin) -> u64 {
+    // Both arms are unchecked. Only the selected arm must fit, including
+    // when the divisor is too large to represent twice its width.
+    let low = fresh_value(mut w)
+    let up = fresh_value(mut w)
+    let down = fresh_value(mut w)
+    let select = intrinsic_name(mut w, machine.SELECT_WORD)
+    let next = fresh_value(mut w)
+    let pick = pk_call(mut w, select, [low, up, down], next)
+    for inst in [
+        ir.Binary(op: ir.Add, ty: ir.I64, left: param, right: row.step, result: up, fail: None),
+        ir.Binary(op: ir.Sub, ty: ir.I64, left: param, right: row.cut, result: down, fail: None),
+        ir.Compare(op: ir.Lt, ty: ir.U64, left: param, right: row.cut, result: low),
+        pick,
+    ] {
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, origin)
+    }
+    ir.value_name(next)
+}
+
+// Address each element as row_start + count * scale. The grouped checks
+// have settled any trapping index. Only wrapping arithmetic moves.
+fn row_bases(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    settled: List[Option[bool]],
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    for t in q.blocks {
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64 | ir.U64,
+                left: base,
+                right: scaled,
+                fail: None,
+                ..,
+            ) = b.insts[i] else {
+                continue
+            }
+            let mul = def_in(u, ir.value_name(scaled))
+            if mul == PR_NONE {
+                continue
+            }
+            let ir.Binary(
+                op: ir.Mul,
+                ty: ir.I64 | ir.U64,
+                left: index,
+                right: stride,
+                fail: None,
+                ..,
+            ) = b.insts[mul] else {
+                continue
+            }
+            let scale = ir.value_name(stride)
+            let add = def_in(u, ir.value_name(index))
+            if add == PR_NONE || s.root[scale] != PR_NONE {
+                continue
+            }
+            let 2 | 4 | 8 = s.offset[scale] else {
+                continue
+            }
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64 | ir.U64,
+                left: x,
+                right: y,
+                fail: fail,
+                ..,
+            ) = b.insts[add] else {
+                continue
+            }
+            if fail != None && settled[add] != Some(true) {
+                continue
+            }
+            let a = ir.value_name(base)
+            let start = if ir.value_name(y) == c.count {
+                ir.value_name(x)
+            } else if ir.value_name(x) == c.count {
+                ir.value_name(y)
+            } else {
+                // Keep a small displacement outside a shared, advancing
+                // row index. Its original checked sums still run. Only the
+                // proven copy can use (root + advance) + displacement.
+                let fixed = ir.value_name(x)
+                let factor = def_in(u, ir.value_name(y))
+                let root = s.root[fixed]
+                let delta = s.offset[fixed]
+                if factor != PR_NONE
+                    && settled[factor] == Some(true)
+                    && checked_factor(s, c, b.insts[factor]) != None
+                    && root != PR_NONE
+                    && !made_in(u, root)
+                    && delta > 0
+                    && delta <= LOOP_REACH
+                    && !made_in(u, fixed) {
+                    let offset = front_constant(mut w, mut g, delta)
+                    ir.push(mut g.row_offsets, (add, root, offset))
+                }
+                continue
+            }
+            if !steady(b, s, u, g, a, LOOP_DEPTH) || !steady(b, s, u, g, start, LOOP_DEPTH) {
+                continue
+            }
+            let data = carry(b, s, u, mut g, mut w, a)
+            let row = carry(b, s, u, mut g, mut w, start)
+            let by = front_constant(mut w, mut g, s.offset[scale])
+            let offset = front_word(mut w, mut g, ir.Mul, row, by)
+            let ptr = front_word(mut w, mut g, ir.Add, data, offset)
+            ir.push(mut g.row_bases, (i, ptr, by))
+        }
+    }
+}
+
 // Copies a loop with what `settled` decides decided and what `g` moved before it gone. Its
 // head hands the count on to the loop itself where the loop would leave. Gives the name of
 // each value in the copy.
@@ -99,6 +291,7 @@ fn copy_loop(
     c: Counted,
     g: Front,
     settled: List[Option[bool]],
+    residue: Option[Residue],
     mut w: ir.Body,
 ) -> List[u64] {
     let mut k = Copied(
@@ -123,7 +316,7 @@ fn copy_loop(
     } else {
         head_test(b, q, u)
     }
-    let gone = unneeded(b, q, c, g, settled, test)
+    let gone = unneeded(b, q, c, g, settled, test, residue)
     for t in q.blocks {
         for i in int.widen(b.blocks[t].params.start) .. ir.end(b.blocks[t].params) {
             let v = fresh_value(mut w)
@@ -149,6 +342,33 @@ fn copy_loop(
                 k.value[c.limit] = g.bound
             }
             let mut inst = copied_inst(b, mut k, b.insts[i], settled[i], mut w)
+            if let ir.Binary(op: ir.Add, result: r, right: advance, fail: None, ..) = inst {
+                for (site, root, offset) in g.row_offsets {
+                    if site == i {
+                        let at = fresh_value(mut w)
+                        ir.push(mut w.insts, word_op(ir.Add, at, value_of(root), advance))
+                        ir.push(mut w.origins, b.origins[i])
+                        inst = word_op(ir.Add, r, at, value_of(offset))
+                        break
+                    }
+                }
+            }
+            if let ir.Binary(op: ir.Add, result: r, ..) = inst {
+                for (site, ptr, by) in g.row_bases {
+                    if site == i {
+                        let offset = fresh_value(mut w)
+                        let scale = word_op(
+                            ir.Mul,
+                            offset,
+                            value_of(k.value[c.count]),
+                            value_of(by),
+                        )
+                        ir.push(mut w.insts, scale)
+                        ir.push(mut w.origins, b.origins[i])
+                        inst = word_op(ir.Add, r, value_of(ptr), offset)
+                    }
+                }
+            }
             k.value[c.limit] = limit
             if k.flushes != PR_NONE {
                 if let Some(to) = ir.fail_of(w, inst) {
@@ -159,14 +379,22 @@ fn copy_loop(
             ir.push(mut w.insts, inst)
             ir.push(mut w.origins, b.origins[i])
         }
-        let end = list.len(w.insts)
         let mut params: List[ir.ValueId] = ir.empty_list()
         for i in int.widen(block.params.start) .. ir.end(block.params) {
             ir.push(mut params, copied(k, b.pool[i]))
         }
-        let ps = pk_pool(mut w, params)
         let term = match block.term {
-            ir.Jump(e) => ir.Jump(copied_edge(b, q, mut k, e, mut w)),
+            ir.Jump(e) => {
+                let edge = copied_edge(b, q, mut k, e, mut w)
+                if let Some(row) = residue && int.widen(e.id) == q.back[0] {
+                    let at: u64 = int.widen(edge.id)
+                    let args = w.edges[at].args
+                    let next = advance_residue(mut w, row, value_of(k.value[row.word]), g.origin)
+                    let more = retain_append_pool(mut w, args, [next])
+                    w.edges[at].args = more
+                }
+                ir.Jump(edge)
+            },
             ir.Branch(condition: v, yes: y, no: n) => {
                 let mut yes = y
                 let mut no = n
@@ -209,6 +437,12 @@ fn copy_loop(
             }
             ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => block.term,
         }
+        // A copy-only parameter never escapes via the original head's exit.
+        if let Some(row) = residue && t == q.head {
+            ir.push(mut params, value_of(k.value[row.word]))
+        }
+        let ps = pk_pool(mut w, params)
+        let end = list.len(w.insts)
         ir.push(mut w.blocks, ir.Block(params: ps, insts: pk_range(start, end), term: term))
         ir.push(mut w.raises, b.raises[t])
     }
@@ -332,6 +566,7 @@ fn unneeded(
     g: Front,
     settled: List[Option[bool]],
     test: u64,
+    residue: Option[Residue],
 ) -> List[bool] {
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(b.insts), false)
@@ -345,6 +580,9 @@ fn unneeded(
             match b.insts[i] {
                 ir.Read(result: r, ..) | ir.Binary(result: r, ..) => {
                     gone[i] = g.moved[ir.value_name(r)] != PR_NONE
+                    if let Some(row) = residue && row.word == ir.value_name(r) {
+                        gone[i] = true
+                    }
                 }
                 ir.Call(..) => {
                     gone[i] = is_tick(b, i)

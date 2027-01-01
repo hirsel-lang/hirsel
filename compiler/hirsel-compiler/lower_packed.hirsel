@@ -100,6 +100,7 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut any = false
     let mut any_canon = false
     let mut multiplies = 0u64
+    let mut roots = 0u64
     for row in b.calls {
         if let ir.Runtime(r) = row.callee {
             if machine.pack_spelled(b, r) != None {
@@ -108,6 +109,8 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 any_canon = true
             } else if r.len == 7 && ir.spelled(b, r, "f64_mul") {
                 multiplies += 1
+            } else if r.len == 8 && ir.spelled(b, r, "f64_sqrt") {
+                roots += 1
             }
         }
     }
@@ -117,8 +120,8 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
         }
     }
-    if !any && multiplies >= 4 {
-        if let Some(take lanes) = paired_scales(b) {
+    if !any && (multiplies >= 4 || roots >= 2) {
+        if let Some(take lanes) = paired_scales(b, roots >= 2) {
             let mut fresh = nothing_known()
             return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
         }
@@ -147,8 +150,21 @@ type DoubleStep: plain {
 }
 
 fn double_step(b: ir.Body, k: u64) -> Option[DoubleStep] {
+    let step = double_math(b, k)?
+    if step.op == machine.FSqrt || step.op == machine.FDiv {
+        return None
+    }
+    Some(step)
+}
+
+fn double_math(b: ir.Body, k: u64) -> Option[DoubleStep] {
     let (op, wide) = machine.inline_float(b, k)?
-    if !wide || op != machine.FMul && op != machine.FAdd && op != machine.FSub {
+    if !wide
+        || op != machine.FMul
+            && op != machine.FAdd
+            && op != machine.FSub
+            && op != machine.FDiv
+            && op != machine.FSqrt {
         return None
     }
     let ir.Call(call: c) = b.insts[k] else {
@@ -159,7 +175,11 @@ fn double_step(b: ir.Body, k: u64) -> Option[DoubleStep] {
         at: k,
         op: op,
         left: pk_arg(b, row, 0),
-        right: pk_arg(b, row, 1),
+        right: if op == machine.FSqrt {
+            PR_NONE
+        } else {
+            pk_arg(b, row, 1)
+        },
         out: ir.value_name(b.pool[int.widen(row.results.start)]),
     ))
 }
@@ -311,6 +331,10 @@ fn double_pair(mut w: ir.Body, pair: DoublePair, mut gone: List[bool]) {
         "add_f64"
     } else if x.op == machine.FSub {
         "sub_f64"
+    } else if x.op == machine.FDiv {
+        "div_f64"
+    } else if x.op == machine.FSqrt {
+        "sqrt_f64"
     } else {
         "mul_f64"
     }
@@ -318,7 +342,11 @@ fn double_pair(mut w: ir.Body, pair: DoublePair, mut gone: List[bool]) {
     let inst = intrinsic_call(
         mut w,
         callee,
-        [value_of(x.left), value_of(y.left), value_of(x.right), value_of(y.right)],
+        if x.op == machine.FSqrt {
+            [value_of(x.left), value_of(y.left)]
+        } else {
+            [value_of(x.left), value_of(y.left), value_of(x.right), value_of(y.right)]
+        },
         [value_of(x.out), value_of(y.out)],
     )
     let first = if pair.late {
@@ -330,7 +358,7 @@ fn double_pair(mut w: ir.Body, pair: DoublePair, mut gone: List[bool]) {
     gone[first] = false
 }
 
-fn paired_scales(b: ir.Body) -> Option[ir.Body] {
+fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
     if b.task_base != 0 || !single_words(b) {
         return None
     }
@@ -381,6 +409,12 @@ fn paired_scales(b: ir.Body) -> Option[ir.Body] {
         }
     }
     if list.is_empty(pairs) {
+        if roots {
+            let mut w = ir.dup(b)
+            if double_roots(mut w) {
+                return Some(take w)
+            }
+        }
         return None
     }
     let mut gone: List[bool] = []
@@ -397,7 +431,144 @@ fn paired_scales(b: ir.Body) -> Option[ir.Body] {
         double_pair(mut w, pair, mut gone)
     }
     pr_remove(mut w, [], gone)
+    if roots {
+        let _ = double_roots(mut w)
+    }
     Some(take w)
+}
+
+// Zip two copies of a straight-line arithmetic sequence. Keep accumulators in
+// source order when their results leave the sequence. A later copy can depend
+// on an earlier accumulator, but must never read a value moved past it.
+fn double_sequence(b: ir.Body, start: u64, stride: u64) -> Option[(List[DoublePair], List[u64])] {
+    let mid = start + stride
+    let mut pairs: List[DoublePair] = []
+    let mut order: List[u64] = []
+    let mut root = false
+    let mut divide = false
+    let mut first_pack = PR_NONE
+    for i in start .. mid {
+        let j = i + stride
+        let mut pair = false
+        if let Some(op) = machine.pack_call(b, i) {
+            // The only packed calls here are those just made by paired_scales.
+            if machine.pack_call(b, j) != Some(op) {
+                return None
+            }
+            if first_pack == PR_NONE {
+                first_pack = i
+            }
+            ir.push(mut order, i)
+        } else {
+            if first_pack != PR_NONE {
+                for k in first_pack .. i {
+                    ir.push(mut order, k + stride)
+                }
+                first_pack = PR_NONE
+            }
+            let a = double_math(b, i)?
+            let d = double_math(b, j)?
+            if a.op != d.op {
+                return None
+            }
+            root = root || a.op == machine.FSqrt
+            divide = divide || a.op == machine.FDiv
+            pair = a.op == machine.FSqrt
+                || a.op == machine.FDiv
+                || a.op == machine.FMul
+                || !double_later(b, a.out, i, mid - 1)
+                    && !double_later(b, d.out, j, mid + stride - 1)
+            ir.push(mut order, i)
+            if pair {
+                ir.push(mut pairs, DoublePair(lo: a, hi: d, late: false))
+            } else {
+                ir.push(mut order, j)
+            }
+        }
+        let ir.Call(call: c) = b.insts[j] else {
+            return None
+        }
+        let row = b.calls[int.widen(c.id)]
+        let from = if pair {
+            i
+        } else {
+            i + 1
+        }
+        for k in int.widen(row.args.start) .. ir.end(row.args) {
+            let ir.ByValue(v) = b.args[k] else {
+                return None
+            }
+            if !double_available(b, ir.value_name(v), from, mid) {
+                return None
+            }
+        }
+    }
+    if !root || !divide {
+        return None
+    }
+    if first_pack != PR_NONE {
+        for k in first_pack .. mid {
+            ir.push(mut order, k + stride)
+        }
+    }
+    Some((take pairs, take order))
+}
+
+// Use the distance between successive square roots as a candidate repeat
+// length, bounded to keep the dependence check local. Require the complete
+// opcode streams to agree, including already-packed operations.
+fn double_roots(mut w: ir.Body) -> bool {
+    let mut gone: List[bool] = []
+    for t in 0u64 .. list.len(w.blocks) {
+        let r = w.blocks[t].insts
+        let mut start = int.widen::[u32, u64](r.start)
+        let end = ir.end(r)
+        let mut first = PR_NONE
+        let mut stride = 0u64
+        for k in start .. end {
+            if k - start >= 64 {
+                break
+            }
+            if machine.inline_float(w, k) == Some((machine.FSqrt, true)) {
+                if first != PR_NONE {
+                    stride = k - first
+                    break
+                }
+                first = k
+            }
+        }
+        if stride == 0 || stride > 32 || first >= start + stride {
+            continue
+        }
+        while start + stride * 2 <= end {
+            let Some((take pairs, take order)) = double_sequence(w, start, stride) else {
+                break
+            }
+            if list.is_empty(gone) {
+                ir.fill(mut gone, list.len(w.insts), false)
+            }
+            for pair in pairs {
+                double_pair(mut w, pair, mut gone)
+            }
+            let mut steps: List[(ir.Inst, ir.Origin)] = []
+            for i in order {
+                ir.push(mut steps, (w.insts[i], w.origins[i]))
+            }
+            for i in 0u64 .. list.len(steps) {
+                w.insts[start + i] = steps[i].0
+                w.origins[start + i] = steps[i].1
+            }
+            for i in list.len(steps) .. stride * 2 {
+                gone[start + i] = true
+            }
+            start += stride * 2
+        }
+    }
+    if list.is_empty(gone) {
+        return false
+    }
+    pr_remove(mut w, [], gone)
+    true
 }
 
 fn pk_whole(
@@ -3068,15 +3239,21 @@ fn pk_begun(w: ir.Body, consts: List[Option[u64]], mut s: PkSources) {
             any = any || machine.is_wide(w, r)
         }
     }
+    // Joining two loaded words or repeating one preserves its bits, including
+    // any NaN payload the zero-trip path must leave untouched.
     for k in 0u64 .. list.len(w.insts) {
-        if let ir.Call(
-            call: c,
-        ) = w.insts[k] && machine.vector_pack(w, k) == Some(machine.PackJoin) {
-            let row = w.calls[int.widen(c.id)]
-            if loaded[pk_arg(w, row, 0)] && loaded[pk_arg(w, row, 1)] {
-                loaded[ir.value_name(w.pool[int.widen(row.results.start)])] = true
-                any = true
-            }
+        let ir.Call(call: c) = w.insts[k] else {
+            continue
+        }
+        let Some(op) = machine.vector_pack(w, k) else {
+            continue
+        }
+        let row = w.calls[int.widen(c.id)]
+        if op == machine.PackJoin && loaded[pk_arg(w, row, 0)] && loaded[pk_arg(w, row, 1)]
+            || (op == machine.PackSplatI32 || op == machine.PackSplatI64)
+                && loaded[pk_arg(w, row, 0)] {
+            loaded[ir.value_name(w.pool[int.widen(row.results.start)])] = true
+            any = true
         }
     }
     ir.fill(mut s.begun, n, (0, 0))
@@ -4042,6 +4219,8 @@ fn pk_magnitudes(w: ir.Body) -> PkMags {
             if results.len == 1 {
                 def[ir.value_name(w.pool[int.widen(results.start)])] = k
             }
+        } else if let ir.Read(result: v, ..) = w.insts[k] {
+            def[ir.value_name(v)] = k
         } else if let ir.Const(result: v, bits: bits) = w.insts[k] {
             consts[ir.value_name(v)] = Some(bits)
         }
@@ -4137,6 +4316,20 @@ fn pk_nan_source(w: ir.Body, f: PkMags, k: u64) -> Option[u64] {
         return None
     }
     let (x, y) = (pk_arg(w, row, 0), pk_arg(w, row, 1))
+    // Doubling and squaring one lane cannot combine opposite infinities
+    // or a zero and an infinity. The shared input must still be exact.
+    // Restrict this proof to a direct load. Merged values and bit conversions
+    // can still carry raw NaNs until a later normalization.
+    if x == y && x < list.len(f.def) && f.def[x] != PR_NONE {
+        if let ir.Read(..) = w.insts[f.def[x]] {
+            if let machine.PackAddF32
+                | machine.PackAddF64
+                | machine.PackMulF32
+                | machine.PackMulF64 = op {
+                return Some(x)
+            }
+        }
+    }
     if pk_tame(w, f, op, y, wide) {
         Some(x)
     } else if pk_tame(w, f, op, x, wide) {
@@ -4558,55 +4751,122 @@ fn pk_unread_homes(mut w: ir.Body) -> bool {
     any
 }
 
-// Removes what computes values nothing reads.
+// Trace backwards from observable uses. A packed loop parameter and the arithmetic
+// feeding its next iteration can keep each other alive even when no lane escapes.
 fn pk_unused(mut w: ir.Body) {
-    let mut defs: List[u64] = ir.empty_list()
-    let mut uses = word_uses(w, mut defs)
-    let mut gone: List[bool] = ir.empty_list()
-    ir.fill(mut gone, list.len(w.insts), false)
-    let mut used: List[u64] = ir.empty_list()
-    let mut again = true
-    while again {
-        again = false
-        let mut i = list.len(w.insts)
-        while i > 0 {
-            i -= 1
-            let plain = match w.insts[i] {
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Compare(..)
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Binary(fail: None, ..)
-                    | ir.Place(fail: None, ..) => true,
-                ir.Call(..) => machine.vector_pack(w, i) != None,
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
-                    | ir.Compare(..)
-                    | ir.Place(address: _, fail: None | Some(..))
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..)
-                    | ir.Drop(..)
-                    | ir.Tick(..)
-                    | ir.Call(..) => false,
-            }
-            if gone[i] || !plain {
-                continue
-            }
-            ir.clear(mut used)
-            ir.clear(mut defs)
-            ir.operands(w, w.insts[i], mut used, mut defs)
-            if uses[defs[0]] != 0 {
-                continue
-            }
-            gone[i] = true
-            again = true
+    let n = ir.names(w)
+    let mut live: List[u64] = []
+    let mut head: List[u64] = []
+    let mut links: List[(u64, u64)] = []
+    let mut result: List[u64] = []
+    ir.fill(mut live, n, 0)
+    ir.fill(mut head, n, PR_NONE)
+    ir.fill(mut result, list.len(w.insts), PR_NONE)
+    let mut used: List[u64] = []
+    let mut defs: List[u64] = []
+    for i in 0u64 .. list.len(w.insts) {
+        ir.clear(mut used)
+        ir.clear(mut defs)
+        ir.operands(w, w.insts[i], mut used, mut defs)
+        let plain = match w.insts[i] {
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Binary(fail: None, ..)
+                | ir.Place(fail: None, ..) => true,
+            ir.Call(..) => machine.vector_pack(w, i) != None,
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(op: _, ty: _, result: _, left: _, right: _, fail: None | Some(..))
+                | ir.Compare(..)
+                | ir.Place(address: _, fail: None | Some(..))
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => false,
+        }
+        if plain {
+            let d = defs[0]
+            result[i] = d
             for u in used {
-                uses[u] -= 1
+                ir.push(mut links, (u, head[d]))
+                head[d] = list.len(links) - 1
+            }
+        } else {
+            for u in used {
+                live[u] = 1
             }
         }
+    }
+    let mut edges: List[u64] = []
+    for t in 0u64 .. list.len(w.blocks) {
+        pr_term_direct_uses(w, t, mut live)
+        rw_term_edges(w, t, mut edges)
+        for i in 0u64 .. int.widen(w.blocks[t].params.len) {
+            let v = ir.param(w, t, i)
+            if t == 0 || !machine.is_wide(w, v) {
+                live[ir.value_name(v)] = 1
+            }
+        }
+    }
+    for e in edges {
+        let edge = w.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        for i in 0u64 .. int.widen(edge.args.len) {
+            let d = ir.value_name(ir.param(w, t, i))
+            let u = ir.value_name(w.pool[int.widen(edge.args.start) + i])
+            ir.push(mut links, (u, head[d]))
+            head[d] = list.len(links) - 1
+        }
+    }
+    let mut work: List[u64] = []
+    for d in 0u64 .. n {
+        if live[d] != 0 && head[d] != PR_NONE {
+            ir.push(mut work, d)
+        }
+    }
+    while let Some(d) = ir.pop(mut work) {
+        let mut j = head[d]
+        while j != PR_NONE {
+            let (u, next) = links[j]
+            if live[u] == 0 {
+                live[u] = 1
+                ir.push(mut work, u)
+            }
+            j = next
+        }
+    }
+    let mut trim: List[bool] = []
+    ir.fill(mut trim, list.len(w.blocks), false)
+    for t in 1u64 .. list.len(w.blocks) {
+        for i in 0u64 .. int.widen(w.blocks[t].params.len) {
+            if live[ir.value_name(ir.param(w, t, i))] == 0 {
+                trim[t] = true
+                break
+            }
+        }
+    }
+    for e in 0u64 .. list.len(w.edges) {
+        let edge = w.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        if trim[t] {
+            let ps = w.blocks[t].params
+            w.edges[e].args = pr_keep(mut w.pool, live, ps, edge.args)
+        }
+    }
+    for t in 1u64 .. list.len(w.blocks) {
+        if trim[t] {
+            let ps = w.blocks[t].params
+            w.blocks[t].params = pr_keep(mut w.pool, live, ps, ps)
+        }
+    }
+    let mut gone: List[bool] = list.with_capacity(list.len(result))
+    for d in result {
+        ir.push(mut gone, d != PR_NONE && live[d] == 0)
     }
     pr_apply(mut w, ir.empty_list(), gone)
 }
@@ -6167,18 +6427,6 @@ fn pk_inst_bound(
     }
 }
 
-fn pk_edge_dominates(flow: PrFlow, parent: u64, tgt: u64) -> bool {
-    if flow.exc[tgt] {
-        return false
-    }
-    for p in flow.preds[tgt] {
-        if p != parent && !pr_dominates(flow.idom, tgt, p) {
-            return false
-        }
-    }
-    true
-}
-
 fn pk_extract_guards(
     w: ir.Body,
     def_inst: List[u64],
@@ -6298,9 +6546,9 @@ fn pk_collect_guards(
             let yes_t: u64 = int.widen(w.edges[int.widen(yes_e.id)].target.id)
             let no_t: u64 = int.widen(w.edges[int.widen(no_e.id)].target.id)
             if yes_t != no_t {
-                if cur == yes_t && pk_edge_dominates(flow, parent, yes_t) {
+                if cur == yes_t && pr_edge_dominates(flow, parent, yes_t) {
                     pk_extract_guards(w, def_inst, consts, ir.value_name(cond), true, 4, mut out)
-                } else if cur == no_t && pk_edge_dominates(flow, parent, no_t) {
+                } else if cur == no_t && pr_edge_dominates(flow, parent, no_t) {
                     pk_extract_guards(w, def_inst, consts, ir.value_name(cond), false, 4, mut out)
                 }
             }
@@ -6701,6 +6949,62 @@ fn pk_bounds_at(
     pk_apply_guards(w, def_inst, consts, v, b, guards)
 }
 
+// An all-ones exponent is necessary for a NaN. A dominating guard that
+// rejects all ones in any nonempty subset of those bits rules it out,
+// whether the code masks the input or shifts the field down first.
+fn pk_exponent_guard(
+    w: ir.Body,
+    def: List[u64],
+    consts: List[Option[u64]],
+    guards: List[PkGuard],
+    v: u64,
+    wide: bool,
+) -> bool {
+    let exponent = if wide {
+        PK_INF64
+    } else {
+        PK_INF32
+    }
+    for g in guards {
+        if !g.rhs_const || g.op != ir.Ne || g.bound == 0 || def[g.value] == PR_NONE {
+            continue
+        }
+        let ir.Binary(op: ir.BitAnd, left: l, right: r, ty: ty, ..) = w.insts[def[g.value]] else {
+            continue
+        }
+        if !pk_int_unsigned(ty) || g.bound > pk_int_mask(ty) {
+            continue
+        }
+        let x = if pk_const_of(consts, ir.value_name(r)) == Some(g.bound) {
+            ir.value_name(l)
+        } else if pk_const_of(consts, ir.value_name(l)) == Some(g.bound) {
+            ir.value_name(r)
+        } else {
+            continue
+        }
+        let mut field = exponent
+        if x != v {
+            if def[x] == PR_NONE {
+                continue
+            }
+            let ir.Binary(op: ir.Shr, left: base, right: by, ty: t, ..) = w.insts[def[x]] else {
+                continue
+            }
+            let Some(n) = pk_const_of(consts, ir.value_name(by)) else {
+                continue
+            }
+            if ir.value_name(base) != v || !pk_int_unsigned(t) || n >= pk_int_width(t) {
+                continue
+            }
+            field = (exponent & pk_int_mask(t)) >> n
+        }
+        if (g.bound & field) == g.bound {
+            return true
+        }
+    }
+    false
+}
+
 // Elides scalar `f32_canonical` / `f64_canonical` calls whose input is provably non-NaN
 // (and zero-extended to 32 bits for `f32_canonical`).
 fn pk_elide_canonical(mut w: ir.Body, mut notes: Option[Asker]) -> bool {
@@ -6946,7 +7250,10 @@ fn pk_elide_canonical(mut w: ir.Body, mut notes: Option[Asker]) -> bool {
             guards,
             8,
         )
-        if pk_non_nan(wide, b) && pr_resolve(to, arg) != dst {
+        let safe = pk_non_nan(wide, b)
+            || (wide || b.max_u <= 0xffffffff)
+                && pk_exponent_guard(w, def_inst, consts, guards, arg, wide)
+        if safe && pr_resolve(to, arg) != dst {
             to[dst] = arg
             gone[k] = true
             any = true

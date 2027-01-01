@@ -614,6 +614,55 @@ fn call_memory_with_effects(b: ir.Body, effects: List[(u32, CalleeEffect)]) -> C
     )
 }
 
+// A constant index into a list of lists folds into a field offset. Recover the
+// parent only where its own length guards that exact slot, and a dynamic list
+// access already identified the handle read there. A pair of adjacent words
+// alone is not evidence that an arbitrary record is a list.
+fn guarded_parent(b: ir.Body, def: List[u64], lists: List[bool], t: u64) -> Option[u64] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let ir.Raise(
+        cause: ir.Bounds,
+        ..,
+    ) = b.blocks[int.widen(b.edges[int.widen(n.id)].target.id)].term else {
+        return None
+    }
+    let range = b.blocks[int.widen(b.edges[int.widen(y.id)].target.id)].insts
+    if range.len < 2 {
+        return None
+    }
+    let ir.Read(result: child, address: a) = b.insts[int.widen(range.start) + 1] else {
+        return None
+    }
+    if !lists[ir.value_name(child)] {
+        return None
+    }
+    let Order(low: index, high: length, strict: true) = order_when(b, def, c, true)? else {
+        return None
+    }
+    let slot = constant_at(b, def, index)?
+    if slot > 0xffffffff || def[length] == PR_NONE {
+        return None
+    }
+    let data = mask_field(b, a, ir.narrow(slot))?
+    if def[data] == PR_NONE {
+        return None
+    }
+    let ir.Read(address: d, ..) = b.insts[def[data]] else {
+        return None
+    }
+    let parent = first_word_of(b, d)?
+    let ir.Read(address: len, ..) = b.insts[def[length]] else {
+        return None
+    }
+    if mask_field(b, len, 1) == Some(parent) {
+        Some(parent)
+    } else {
+        None
+    }
+}
+
 fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
     let n: u64 = int.widen(b.values)
     let mut info = AliasInfo(
@@ -724,6 +773,11 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) -> AliasInfo {
         }
     }
     if found {
+        for t in 0u64 .. list.len(b.blocks) {
+            if let Some(parent) = guarded_parent(b, def, s.list, t) {
+                mark_handle(mut s.list, mut handles, parent)
+            }
+        }
         for (v, owner) in reads {
             if s.list[owner] {
                 s.element[v] = true
@@ -1216,6 +1270,9 @@ fn scan_words(b: ir.Body, roots: bool) -> WordScan {
             }
             ir.Compare(result: r, ..) => {
                 np[ir.value_name(r)] = true
+                if roots {
+                    def[ir.value_name(r)] = i
+                }
             }
             ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: fail) => {
                 if roots {
@@ -2483,6 +2540,30 @@ fn param_of(s: Sums, x: HeldWord) -> Option[u64] {
     None
 }
 
+fn record_lists(s: Sums, p: u64) -> Option[View[ListAlias]] in s {
+    let Some(info) = view s.aliases else {
+        return None
+    }
+    if info.given_ptr[p] && !s.list[p] {
+        list_alias(s)
+    } else {
+        None
+    }
+}
+
+fn record_list_field(s: Sums, p: u64, word: HeldWord) -> Option[u64] {
+    if !own_word(s, word) {
+        return None
+    }
+    let lists = record_lists(s, p)?
+    let (owner, field) = lists.home[word.root]
+    if owner == p && field % 8 == 0 {
+        Some(field)
+    } else {
+        None
+    }
+}
+
 fn root_apart(
     s: Sums,
     x: HeldWord,
@@ -2521,13 +2602,8 @@ fn root_apart(
         if let Some(p2) = py && p1 != p2 {
             return true
         }
-        if let Some(
-            lists,
-        ) = list_alias(
-            s,
-        ) && x.root == p1 && info.given_ptr[p1] && !s.list[p1] && whole_word(x) && own_word(s, y) {
-            let (owner, field) = lists.home[y.root]
-            if owner == p1 && x.offset != field && x.offset % 8 == 0 && field % 8 == 0 {
+        if x.root == p1 && whole_word(x) && x.offset % 8 == 0 {
+            if let Some(field) = record_list_field(s, p1, y) && x.offset != field {
                 return true
             }
         }
@@ -2718,29 +2794,92 @@ fn private_slot(s: Sums, x: HeldWord) -> bool {
     slot < list.len(s.access.private) && s.access.private[slot]
 }
 
+// A checked array store into the record may name many aligned words. Bound
+// every possible target, including the last byte, before retaining list facts.
+fn indexed_write_span(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    idom: List[u64],
+    to: List[u64],
+    facts: Facts,
+    at: HeldWord,
+    t: u64,
+) -> Option[(u64, u64, u64)] {
+    if !whole_word(at) {
+        return None
+    }
+    let p = param_of(s, at)?
+    let ix = indexed_ptr(b, facts.at, s, at.root)?
+    if ix.base_root != p || ix.stride % 8 != 0 {
+        return None
+    }
+    let _ = record_lists(s, p)?
+    let offset = int.checked_add(ix.base_off, at.offset)?
+    if offset % 8 != 0 {
+        return None
+    }
+    let cap = if facts.top[ix.idx] == int.U64_MAX {
+        most(b, f, idom, s, to, facts, ix.idx, t)
+    } else {
+        facts.top[ix.idx]
+    }
+    let last = int.checked_add(offset, int.checked_mul(cap, ix.stride)?)?
+    Some((p, offset, int.checked_add(last, at.width)?))
+}
+
+fn outside_write(s: Sums, word: HeldWord, span: Option[(u64, u64, u64)]) -> bool {
+    let Some((p, first, end)) = span else {
+        return false
+    }
+    if !whole_word(word) {
+        return false
+    }
+    let offset = if word.root == p {
+        word.offset
+    } else if let Some(field) = record_list_field(s, p, word) {
+        field
+    } else {
+        return false
+    }
+    offset % 8 == 0 && (offset < first || offset >= end)
+}
+
 fn forget(mut held: List[HeldWord], s: Sums, at: HeldWord) {
     if !list.is_empty(held) {
-        forget_at(mut held, s, at, access_root(s, at))
+        forget_at(mut held, s, at, access_root(s, at), None)
     }
 }
 
-fn forget_both(mut a: List[HeldWord], mut b: List[HeldWord], s: Sums, at: HeldWord) {
+fn forget_both(
+    mut a: List[HeldWord],
+    mut b: List[HeldWord],
+    s: Sums,
+    at: HeldWord,
+    first_span: Option[(u64, u64, u64)],
+) {
     if list.is_empty(a) && list.is_empty(b) {
         return
     }
     let target = access_root(s, at)
     if !list.is_empty(a) {
-        forget_at(mut a, s, at, target)
+        forget_at(mut a, s, at, target, first_span)
     }
     if !list.is_empty(b) {
-        forget_at(mut b, s, at, target)
+        forget_at(mut b, s, at, target, None)
     }
 }
 
-fn forget_at(mut held: List[HeldWord], s: Sums, at: HeldWord, target: AccessRoot) {
+fn forget_at(
+    mut held: List[HeldWord],
+    s: Sums,
+    at: HeldWord,
+    target: AccessRoot,
+    span: Option[(u64, u64, u64)],
+) {
     let mut kept = 0u64
     for i in 0u64 .. list.len(held) {
-        if !overlaps_at(s, held[i], at, target) {
+        if !overlaps_at(s, held[i], at, target) || outside_write(s, held[i], span) {
             if kept != i {
                 held[kept] = held[i]
             }
@@ -2862,6 +3001,29 @@ fn hold_cache(mut c: HeldCache, s: Sums, at: HeldWord, value: u64) {
     hold_cache_noted(mut c, s, at, value, false, 0, mut none)
 }
 
+// A list reference and its data, length and capacity occupy up to
+// four words. When a full cache holds at least a quarter references
+// or lengths, give each header the room of a whole list. This keeps
+// columns available across a row copy after unrolling.
+fn held_header_limit(s: Sums, held: List[HeldWord]) -> u64 {
+    if list.len(held) < HELD_HEADERS {
+        return HELD_HEADERS
+    }
+    if list.len(held) > HELD_HEADERS {
+        return 4 * HELD_HEADERS
+    }
+    let mut columns = 0u64
+    for word in held {
+        if (own_word(s, word) && word.offset == 8) || list_word(s, word) {
+            columns += 1
+            if columns == HELD_HEADERS / 4 {
+                return 4 * HELD_HEADERS
+            }
+        }
+    }
+    HELD_HEADERS
+}
+
 fn hold_cache_noted(
     mut c: HeldCache,
     s: Sums,
@@ -2874,7 +3036,8 @@ fn hold_cache_noted(
     let mut word = at
     word.value = value
     if is_header_word(s, word) {
-        hold_bounded(mut c.headers, HELD_HEADERS, word, absent, place, "held_headers", mut notes)
+        let cap = held_header_limit(s, c.headers)
+        hold_bounded(mut c.headers, cap, word, absent, place, "held_headers", mut notes)
     } else {
         hold_bounded(mut c.words, HELD_WORDS, word, absent, place, "held_words", mut notes)
     }
@@ -3098,7 +3261,7 @@ fn disturb_words(
         ir.Store(address: a, value: v) => match touched(b, s, a, v) {
             Some(mut at) => {
                 at.value = ir.value_name(v)
-                forget_both(mut headers, mut words, s, at)
+                forget_both(mut headers, mut words, s, at, None)
             }
             None => {
                 ir.clear(mut headers)
@@ -4057,6 +4220,120 @@ fn guarded_comparison(
     None
 }
 
+// Reserve on the miss edge of a one-list capacity test. The shared empty
+// header may take a separate allocation edge first.
+fn growth_on_miss(b: ir.Body, t: u64, v: ir.ValueId) -> Option[(u64, u64, u64)] {
+    let ir.Branch(condition: test, no: no, ..) = b.blocks[t].term else {
+        return None
+    }
+    let full = lane_target(b, no)
+    let room = if let ir.Branch(no: other, ..) = b.blocks[full].term {
+        lane_target(b, other)
+    } else {
+        full
+    }
+    let slow = b.blocks[room].insts
+    if test != v || slow.len == 0 {
+        return None
+    }
+    let end = ir.end(slow) - 1
+    let ir.Call(call: c) = b.insts[end] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    if row.args.len != 6 {
+        return None
+    }
+    let ptr = reserve_argument(b, row)
+    let stride = pk_arg(b, row, 1)
+    let count = pk_arg(b, row, 2)
+    if ptr == PR_NONE || stride == PR_NONE || count == PR_NONE {
+        return None
+    }
+    let size = const_in(b, int.widen(slow.start), end, value_of(stride).id)?
+    Some((ptr, size, count))
+}
+
+// A successful pop leaves its old last slot in the allocation. Only fold
+// reserve_few's one-element guard on the same mutable list, never a lookalike
+// record or a byte view whose capacity may be below its length.
+fn vacated_slot(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    to: List[u64],
+    facts: Facts,
+    held: HeldCache,
+    cmp: ir.Inst,
+    i: u64,
+    t: u64,
+) -> bool {
+    let ir.Compare(op: ir.Ne, ty: ir.I64 | ir.U64, result: r, left: x, right: y) = cmp else {
+        return false
+    }
+    let last = pr_resolve(to, ir.value_name(y))
+    if s.offset[last] != int.U64_MAX || list.is_empty(s.list) {
+        return false
+    }
+    let Some((ir.Sub, old, one)) = exact_parts(b, to, facts, last) else {
+        return false
+    }
+    if s.root[one] != PR_NONE || s.offset[one] != 1 {
+        return false
+    }
+    let Some((handle, size, count)) = growth_on_miss(b, t, r) else {
+        return false
+    }
+    let root = pr_resolve(to, handle)
+    if !s.list[root]
+        || size < 2
+        || !word_is(words_of(s), pr_resolve(to, count), 1)
+        || cache_lookup(held, list_header_at(root, 8)) != last
+        || cache_lookup(held, list_header_at(root, 16)) != pr_resolve(to, ir.value_name(x)) {
+        return false
+    }
+    // A clobber on any path, an exceptional entry or another turn of a
+    // loop invalidates the old capacity bound.
+    let mut remaining: List[HeldWord] = [list_header_at(root, 16)]
+    let mut todo: List[(u64, u64)] = [(t, i)]
+    let mut seen: List[u64] = []
+    while let Some((block, end)) = list.pop(mut todo) {
+        let start: u64 = int.widen(b.blocks[block].insts.start)
+        let mut j = end
+        let mut reached = false
+        while j > start {
+            j -= 1
+            if let ir.Read(
+                result: v,
+                address: a,
+            ) = b.insts[j] && ir.value_name(v) == old && mask_field(b, a, 1) == Some(root) {
+                reached = true
+                break
+            }
+            disturb_forward(b, s, b.insts[j], mut remaining)
+            if list.is_empty(remaining) {
+                return false
+            }
+        }
+        if reached {
+            continue
+        }
+        if f.exc[block] || list.is_empty(f.preds[block]) {
+            return false
+        }
+        for pred in f.preds[block] {
+            if f.rank[pred] >= f.rank[block] || list.len(seen) == FACT_CLIMB {
+                return false
+            }
+            if !list.contains(seen, pred) {
+                list.push(mut seen, pred)
+                list.push(mut todo, (pred, ir.end(b.blocks[pred].insts)))
+            }
+        }
+    }
+    true
+}
+
 fn reuse_pre_inst(
     cur: ir.Body,
     f: PrFlow,
@@ -4322,7 +4599,7 @@ fn reuse_main_inst(
     mut binary: Map[(ir.BinaryOp, ir.Int, u64, u64), (u64, u64, bool)],
     mut compare: Map[(ir.CompareOp, ir.Int, u64, u64), (u64, u64, bool)],
     mut calls: Map[(u64, u64, u64, u64), (u64, u64, bool)],
-    facts: Facts,
+    mut facts: Facts,
     mut uses: List[u64],
     mut held: HeldCache,
     mut narrow: Option[HeldWord],
@@ -4362,6 +4639,15 @@ fn reuse_main_inst(
                     )
                 }
                 None => {
+                    // In a wide table a column's base is already live. Reuse
+                    // the base and index independently so each access can
+                    // fold their sum instead of spilling another address.
+                    if op == ir.Add
+                        && list.len(held.headers) > HELD_HEADERS
+                        && result < list.len(s.element)
+                        && s.element[result] {
+                        return None
+                    }
                     found = same_operand(cur, f, k.idom, s, to, facts, cur.insts[i], t)
                     if found == PR_NONE && op == ir.Mul && ty == ir.I64 {
                         // A checked product that ran is the wrapping one.
@@ -4455,6 +4741,11 @@ fn reuse_main_inst(
             let ir.Compare(op: op, ty: ty, result: r, left: l, right: x) = cmp_inst else {
                 fail("missing comparison")
             }
+            if vacated_slot(cur, f, s, to, facts, held, cmp_inst, i, t) {
+                remember_constant(mut s, mut constants, ir.value_name(r), 1)
+                any = true
+                return Some(ir.Const(result: r, bits: 1))
+            }
             result = ir.value_name(r)
             let key = (op, ty, number_of(s, constants, to, l), number_of(s, constants, to, x))
             let e = map.update_or_insert(
@@ -4525,7 +4816,12 @@ fn reuse_main_inst(
                 // the resolved value, and no identical bytes survive the store.
                 let mut store = x
                 store.value = ir.value_name(v)
-                forget_both(mut held.headers, mut held.words, s, store)
+                let span = if list.is_empty(held.headers) {
+                    None
+                } else {
+                    indexed_write_span(cur, f, s, k.idom, to, facts, store, t)
+                }
+                forget_both(mut held.headers, mut held.words, s, store, span)
                 if x.width >= 8 {
                     hold_cache_noted(mut held, s, x, value, true, place_of(cur, i), mut notes)
                 } else if narrow_round_trip(x, facts, value)
@@ -4563,6 +4859,19 @@ fn reuse_main_inst(
                 clear_cache(mut held)
             }
         }
+        // A branchless 1-or-0 choice is its condition only when the whole word
+        // is known to be a bit, including where several comparisons joined.
+        ir.Call(call: c) if machine.inline_select(cur, i) => {
+            narrow = None
+            let row = cur.calls[int.widen(c.id)]
+            let cond = call_word(cur, to, row, 0)
+            if facts.top[cond] <= 1
+                && word_is(words_of(s), call_word(cur, to, row, 1), 1)
+                && word_is(words_of(s), call_word(cur, to, row, 2), 0) {
+                result = ir.value_name(cur.pool[int.widen(row.results.start)])
+                found = cond
+            }
+        }
         ir.Call(call: c) if machine.inline_narrow(cur, i) => {
             narrow = None
             let row = cur.calls[int.widen(c.id)]
@@ -4573,6 +4882,9 @@ fn reuse_main_inst(
                 || word_max(cur, f, k.idom, words_of(s), to, facts, input, t) <= facts.lo[limit] {
                 result = ir.value_name(cur.pool[int.widen(row.results.start)])
                 found = input
+            } else {
+                let cap = facts.top[limit]
+                hold_narrow(cur, to, mut facts, input, cap)
             }
         }
         ir.Call(call: c) => {
@@ -5080,7 +5392,7 @@ fn reuse_results(
                     mut binary,
                     mut compare,
                     mut calls,
-                    facts,
+                    mut facts,
                     mut uses,
                     mut held,
                     mut narrow,
@@ -5104,7 +5416,7 @@ fn reuse_results(
                     mut binary,
                     mut compare,
                     mut calls,
-                    facts,
+                    mut facts,
                     mut uses,
                     mut held,
                     mut narrow,
@@ -5994,7 +6306,7 @@ fn find_covered(
                 _ if list.is_empty(covered) && list.is_empty(half) => {}
                 ir.Read(result: r, address: a) => match touched(w, s, a, r) {
                     Some(at) => {
-                        forget_both(mut covered, mut half, s, at)
+                        forget_both(mut covered, mut half, s, at, None)
                     }
                     None => {
                         ir.clear(mut half)

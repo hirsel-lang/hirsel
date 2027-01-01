@@ -648,6 +648,34 @@ fn placed_field(
     field_start(l.field_words, first, fields, field)
 }
 
+// An exact header and in-range constant index identify one immutable pool byte.
+// Leave the original address available for every other use, including a failed bounds check.
+fn literal_byte_at(
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    index: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let cursor = ir.map_get(l.literal_cursors, ptr.id)?
+    let at = const_value(l, index)?
+    let data = view check.pooled(c, cursor)
+    if at < list.len(data) {
+        return Some(constant(mut l, int.widen(data[at])))
+    }
+    None
+}
+
+// Fold bytes carried to later uses, especially loop-invariant needles. An adjacent
+// comparison can already consume a load directly. Keep that pair together.
+fn typed_byte_test(b: source.closed_ops.TypedBlock, at: u64, id: u32) -> bool {
+    if at < list.len(b.insts) {
+        if let Compare(_, _, x, y) = b.insts[at] {
+            return x == id || y == id
+        }
+    }
+    false
+}
+
 fn typed_header(mut l: Lower, p: TypedPlace) -> ir.ValueId {
     if let Some(v) = p.handle {
         return v
@@ -684,12 +712,36 @@ fn typed_deref(c: check.Checked, mut l: Lower, mut p: TypedPlace, want: u32) -> 
     Ok(())
 }
 
+// The back edge of a forward range passes the old index plus one to its header.
+fn advancing_index(f: source.closed_ops.TypedBody, k: u64) -> Option[u32] {
+    let Jump(e) = f.blocks[k].term else {
+        return None
+    }
+    let at: u64 = int.widen(e.target)
+    let code = view f.blocks[k].insts
+    let n = list.len(code)
+    if at >= k || list.len(f.blocks[at].params) != 1 || list.len(e.args) != 1 || n < 2 {
+        return None
+    }
+    let IntOp(sum, None, 0, 0, i, one) = code[n - 1] else {
+        return None
+    }
+    if let Const(
+        unit,
+        1,
+    ) = code[n - 2] && unit == one && e.args[0] == sum && f.blocks[at].params[0] == i {
+        return Some(i)
+    }
+    None
+}
+
 fn typed_locate(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     rows: List[u32],
     kinds: List[source.closed_ops.ValueType],
+    advancing: List[u32],
     addr: source.closed_ops.AddrSpec,
     slots: List[u32],
     vs: List[ir.ValueId],
@@ -845,6 +897,23 @@ fn typed_locate(
                         vs[int.widen(idx)],
                         element_size(m, c, el),
                     )
+                    if let Some(
+                        b,
+                    ) = l
+                        .cur && list.contains(advancing, idx)
+                        && (el == types.U64 || el == types.I64)
+                        && c.tys[int.widen(p.ty)] == types.ListOf(el) {
+                        l.word_indices[1] = l.word_indices[0]
+                        l.word_indices[
+                            0
+                        ] = Some(WordIndex(
+                            block: b,
+                            after: list.len(l.drafts[int.widen(b)].insts),
+                            header: header,
+                            index: vs[int.widen(idx)],
+                            address: at,
+                        ))
+                    }
                     if !types.is_integer(el)
                         && index_packed(m, c, p.ty, el)
                         && types.is_product(c.tys, el) {
@@ -877,7 +946,13 @@ fn typed_locate(
                         loan: None,
                         row: None,
                         length: None,
-                        handle: None,
+                        handle: if el == types.U8
+                            && packed == types.U8
+                            && k + 1 == list.len(addr.steps) {
+                            literal_byte_at(c, mut l, header, vs[int.widen(idx)])
+                        } else {
+                            None
+                        },
                         base: ir.ValueBase(at),
                         at: 0,
                         packed: packed,
@@ -910,7 +985,7 @@ fn typed_locate(
                         }
                     }
                 }
-                if packed == 0 || !typed_row_elements(m, c, mut l, mut p, reading) {
+                if packed == 0 || !typed_row_elements(m, c, mut l, mut p) {
                     typed_load_row(m, c, mut l, mut p, reading)?
                 }
                 let kept = match p.row {
@@ -1006,8 +1081,7 @@ fn typed_locate(
     if !projected {
         if reading && row_unloaded(p) {
             if let Some((item, _)) = types.inline_parts(c.tys, t) {
-                if types.inline_packed_width(item) != 0
-                    && typed_row_elements(m, c, mut l, mut p, true) {
+                if types.inline_packed_width(item) != 0 && typed_row_elements(m, c, mut l, mut p) {
                     return Ok(p)
                 }
             }
@@ -1094,18 +1168,17 @@ fn typed_row_stride(
     Some(stride)
 }
 
-// Only an element access may use a partial last word in place.
+// An element access reads or writes exactly its own width, even in a partial final word.
 fn typed_row_elements(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     mut p: TypedPlace,
-    reading: bool,
 ) -> bool {
     let Some(row) = p.row else {
         return false
     }
-    if !row.lent && !reading || row.home != None {
+    if row.home != None {
         return false
     }
     let Some(offset) = row_elements(m, c, row.ty, int.widen(p.at), p.ty) else {
@@ -1629,6 +1702,7 @@ fn typed_memory(
     c: check.Checked,
     mut l: Lower,
     native: closed.NativeBody,
+    advancing: List[u32],
     cur: source.closed_ops.TypedBlock,
     at_inst: u64,
     inst: source.closed_ops.Inst,
@@ -1861,6 +1935,7 @@ fn typed_memory(
                 mut l,
                 native.rows,
                 native.body.values,
+                advancing,
                 native.body.addresses[k],
                 slots,
                 vs,
@@ -3936,7 +4011,13 @@ fn project_typed(
     ir.fill(mut seen, list.len(f.blocks), false)
     let mut merged = check.NONE
     let mut forwarders: List[u64] = ir.empty_list()
+    let mut advancing: List[u32] = ir.empty_list()
     for k in 0u64 .. list.len(f.blocks) {
+        if !l.program.tasks {
+            if let Some(i) = advancing_index(f, k) {
+                ir.push(mut advancing, i)
+            }
+        }
         let params = view f.blocks[k].params
         if k == 0 {
             if list.len(params) != list.len(inputs) {
@@ -4265,6 +4346,12 @@ fn project_typed(
                         }
                     }
                     let addr = view f.addresses[int.widen(id)]
+                    if p.packed == types.U8 {
+                        if let Some(byte) = p.handle && !typed_byte_test(b, j + 1, dst) {
+                            vs[int.widen(dst)] = byte
+                            continue
+                        }
+                    }
                     if list.len(addr.steps) == 1
                         && addr.steps[0] == source.closed_ops.HeaderStep(1) {
                         vs[int.widen(dst)] = one(typed_words(mut l, p, 1))
@@ -4407,6 +4494,7 @@ fn project_typed(
                             checked,
                             mut l,
                             native,
+                            advancing,
                             b,
                             j,
                             inst,

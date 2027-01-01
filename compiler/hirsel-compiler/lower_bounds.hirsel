@@ -3379,6 +3379,174 @@ fn stride_tested(g: Front, line: StrideLine, limit: u64) -> bool {
     false
 }
 
+// Two invariant checked products can pay for a split even in a short inner loop.
+fn row_products(b: ir.Body, q: Turning, u: Turned, c: Counted) -> bool {
+    let mut found = false
+    for t in q.blocks {
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            if let ir.Binary(
+                op: ir.Mul,
+                ty: ir.U64,
+                left: l,
+                right: r,
+                fail: Some(_),
+                ..,
+            ) = b.insts[i] {
+                let x = ir.value_name(l)
+                let y = ir.value_name(r)
+                if (x == c.limit && !made_in(u, y)) || (y == c.limit && !made_in(u, x)) {
+                    if found {
+                        return true
+                    }
+                    found = true
+                }
+            }
+        }
+    }
+    false
+}
+
+// A row whose width is the loop limit. `next` is the base of its
+// successor if that row already passed the product guard.
+type SteadyRow: plain {
+    row: u64,
+    width: u64,
+    base: u64,
+    next: u64
+}
+
+// Both factors fit half a word, so even (2^32 - 1)^2 + (2^32 - 1)
+// fits a word. With unit steps and a strict limit the greatest index
+// is width - 1. A miss goes back to the original loop at its start.
+fn test_row_span(b: ir.Body, s: Sums, u: Turned, x: Bound, mut g: Front, mut w: ir.Body) -> bool {
+    let line = x.line
+    if line.scale != 1 || line.right != 0 || line.cursor != PR_NONE || line.offset > 1 {
+        return false
+    }
+    let mut known = row_half(s, line.from)
+    for r in g.rows {
+        if line.from != r.base {
+            continue
+        }
+        known = true
+        if r.next != PR_NONE {
+            let mut upper = line
+            upper.from = r.next
+            if implied(g.tested, upper, x.limit) {
+                return true
+            }
+        }
+        break
+    }
+    if !known {
+        return false
+    }
+    if x.limit != PR_NONE {
+        let room = carry(b, s, u, mut g, mut w, x.limit)
+        let last = if line.offset == 1 {
+            g.rows[0].width
+        } else {
+            g.last
+        }
+        let from = carry(b, s, u, mut g, mut w, line.from)
+        let top = front_word(mut w, mut g, ir.Add, from, last)
+        front_require(mut w, mut g, top, room)
+    }
+    true
+}
+
+// A checked sum or product of loop invariants can anchor a contiguous span.
+// A wrapping sum is exact if it did not decrease. For multiplication we use a
+// sufficient half-word test. A miss takes the original loop in fault order.
+fn steady_arithmetic(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    mut g: Front,
+    mut w: ir.Body,
+    v: u64,
+) -> bool {
+    let at = def_in(u, v)
+    if at == PR_NONE {
+        return false
+    }
+    let ir.Binary(op: op, ty: ir.U64, left: l, right: r, fail: Some(_), ..) = b.insts[at] else {
+        return false
+    }
+    if op != ir.Mul && op != ir.Add {
+        return false
+    }
+    let x = ir.value_name(l)
+    let y = ir.value_name(r)
+    if !steady(b, s, u, g, x, LOOP_DEPTH) || !steady(b, s, u, g, y, LOOP_DEPTH) {
+        return false
+    }
+    let left = carry(b, s, u, mut g, mut w, x)
+    let right = carry(b, s, u, mut g, mut w, y)
+    if op == ir.Add {
+        let sum = front_word(mut w, mut g, ir.Add, left, right)
+        front_require(mut w, mut g, left, sum)
+        g.moved[v] = sum
+        return true
+    }
+    if let FixedStep(
+        1,
+    ) = c.step && b.task_base == 0 && c.lead == 1 && (x == c.limit || y == c.limit) {
+        let (row, factor, width) = if x == c.limit {
+            (y, right, left)
+        } else {
+            (x, left, right)
+        }
+        let mut next = PR_NONE
+        let mut above = PR_NONE
+        // The offsets prove adjacency modulo a word. The upper row must
+        // also be positive before we can subtract its width.
+        for r in g.rows {
+            if s.root[row] == s.root[r.row]
+                && int.wrapping_add(s.offset[row], 1) == s.offset[r.row] {
+                next = r.base
+                above = r.row
+                break
+            }
+        }
+        if next != PR_NONE {
+            let one = front_constant(mut w, mut g, 1)
+            let upper = carry(b, s, u, mut g, mut w, above)
+            front_require(mut w, mut g, one, upper)
+        } else if list.is_empty(g.rows) && !row_half(s, c.limit) {
+            let both = front_word(mut w, mut g, ir.BitOr, factor, width)
+            let half = front_constant(mut w, mut g, STRIDE_WORD)
+            front_require(mut w, mut g, both, half)
+        } else if !row_half(s, row) {
+            let half = front_constant(mut w, mut g, STRIDE_WORD)
+            front_require(mut w, mut g, factor, half)
+        }
+        let base = if next == PR_NONE {
+            front_word(mut w, mut g, ir.Mul, factor, width)
+        } else {
+            front_word(mut w, mut g, ir.Sub, next, width)
+        }
+        ir.push(mut g.rows, SteadyRow(row: row, width: width, base: base, next: next))
+        g.moved[v] = base
+        return true
+    }
+    let both = front_word(mut w, mut g, ir.BitOr, left, right)
+    let half = front_constant(mut w, mut g, STRIDE_WORD)
+    front_require(mut w, mut g, both, half)
+    let product = front_word(mut w, mut g, ir.Mul, left, right)
+    g.moved[v] = product
+    true
+}
+
+fn row_half(s: Sums, row: u64) -> bool {
+    if let Some(bounds) = view s.bounds {
+        return row < list.len(bounds.top) && bounds.top[row] <= STRIDE_WORD
+    }
+    false
+}
+
 // Tests a stride line at the greatest count, where it is greatest. Its three words each fit half
 // a word, so neither the product nor a sum with constants up to LOOP_REACH wraps.
 fn test_stride(
@@ -3394,6 +3562,9 @@ fn test_stride(
 ) -> bool {
     if g.last == PR_NONE {
         return false
+    }
+    if limit == PR_NONE && steady_arithmetic(b, s, u, c, mut g, mut w, v) {
+        return true
     }
     let Some(found) = stride_line(b, s, u, c, g, v) else {
         return false
@@ -3412,12 +3583,26 @@ fn test_stride(
     }
     let mut all = PR_NONE
     if !stride_tested(g, line, PR_NONE) {
-        let turns = front_constant(mut w, mut g, STRIDE_WORD - line.ahead)
-        front_less(mut w, mut g, last, turns, mut all)
         let half = front_constant(mut w, mut g, STRIDE_WORD)
-        front_less(mut w, mut g, by, half, mut all)
-        if from != PR_NONE {
-            front_less(mut w, mut g, from, half, mut all)
+        if line.ahead == 0 && !list.is_empty(g.rows) && by == g.rows[0].width {
+            // A guarded row proved the strict unit-step limit fits a half word.
+            // That covers both the stride and every count below that limit.
+            if from != PR_NONE {
+                front_require(mut w, mut g, from, half)
+            }
+        } else {
+            // A single high-half test covers every unshifted factor.
+            let mut words = by
+            if line.ahead == 0 {
+                words = front_word(mut w, mut g, ir.BitOr, words, last)
+            } else {
+                let turns = front_constant(mut w, mut g, STRIDE_WORD - line.ahead)
+                front_require(mut w, mut g, last, turns)
+            }
+            if from != PR_NONE {
+                words = front_word(mut w, mut g, ir.BitOr, words, from)
+            }
+            front_require(mut w, mut g, words, half)
         }
     }
     if limit != PR_NONE {
@@ -7125,10 +7310,296 @@ fn row_room(k: RowKey, mut rooms: List[RowRoom], mut added: List[ir.Inst], mut w
     ir.value_name(room)
 }
 
+// A row of checked byte and word accesses after the first index passed.
+// A short row must still perform every store preceding its first failure.
+type CheckedRow {
+    base: u64,
+    length: u64,
+    pass: ir.EdgeId,
+    blocks: List[u64],
+    copied: u64,
+    end: ir.EdgeId,
+    join: u64,
+    need: u64,
+}
+
+// Given base < length, the number of bytes still needed for a branch
+// to take its normal edge. A word access tests length >= width and
+// index <= length - width. A byte access tests index < length.
+fn row_need(
+    b: ir.Body,
+    defs: List[u64],
+    inst: ir.Inst,
+    base: u64,
+    length: u64,
+) -> Option[(u64, bool)] {
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = inst else {
+        return None
+    }
+    if op == ir.Ge && ir.value_name(l) == length {
+        let n = bits_made(b, defs, ir.value_name(r))?
+        return Some((n, false))
+    }
+    let (root, offset) = row_index(b, defs, ir.value_name(l))
+    if root != base {
+        return None
+    }
+    if op == ir.Lt && ir.value_name(r) == length {
+        return Some((offset + 1, false))
+    }
+    let at = defs[ir.value_name(r)]
+    if op != ir.Le || at == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64 | ir.U64,
+        left: whole,
+        right: width,
+        fail: None,
+        ..,
+    ) = b.insts[at] else {
+        return None
+    }
+    let n = bits_made(b, defs, ir.value_name(width))?
+    if ir.value_name(whole) != length || n == 0 || n > LOOP_REACH {
+        return None
+    }
+    Some((offset + n, true))
+}
+
+fn checked_row(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    base: u64,
+    length: u64,
+    pass: ir.EdgeId,
+) -> Option[CheckedRow] {
+    if b.task_base != 0 || b.packed.len != 0 || row_index(b, defs, base).0 != base {
+        return None
+    }
+    let mut blocks: List[u64] = []
+    let mut at = pass
+    let mut end = pass
+    let mut keep = 0u64
+    let mut tests = 0u64
+    let mut size = 0u64
+    let mut copied = 0u64
+    let mut need = 0u64
+    let mut wide = false
+    for _ in 0u64 .. ROW_STEPS {
+        let edge = b.edges[int.widen(at.id)]
+        let t: u64 = int.widen(edge.target.id)
+        let block = b.blocks[t]
+        if t == 0
+            || edge.args.len != 0
+            || block.params.len != 0
+            || f.exc[t]
+            || f.headers[t]
+            || list.len(f.preds[t]) != 1 {
+            break
+        }
+        size += int.widen(block.insts.len)
+        if size > PICK_LOOP {
+            break
+        }
+        let mut plain = true
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Store(..) | ir.Read(..) = b.insts[i] {
+                continue
+            }
+            if !guard_pure_stay_inst(b.insts[i]) {
+                plain = false
+                break
+            }
+        }
+        if !plain {
+            break
+        }
+        ir.push(mut blocks, t)
+        if let ir.Jump(e) = block.term {
+            at = e
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, no: n) = block.term else {
+            break
+        }
+        let i = defs[ir.value_name(v)]
+        if b.edges[int.widen(n.id)].args.len != 0
+            || i < int.widen(block.insts.start)
+            || i >= ir.end(block.insts) {
+            break
+        }
+        let ir.Raise(
+            cause: ir.Bounds,
+            ..,
+        ) = b.blocks[int.widen(b.edges[int.widen(n.id)].target.id)].term else {
+            break
+        }
+        let Some((required, word)) = row_need(b, defs, b.insts[i], base, length) else {
+            break
+        }
+        if required > LOOP_REACH {
+            break
+        }
+        need = order.max(need, required)
+        wide = wide || word
+        tests += 1
+        keep = list.len(blocks)
+        copied = size
+        end = y
+        at = y
+    }
+    let last = b.edges[int.widen(end.id)]
+    let join: u64 = int.widen(last.target.id)
+    if !wide
+        || tests <= ROW_SAVED
+        || copied > SPLIT_EACH * tests
+        || last.args.len != 0
+        || join == 0
+        || b.blocks[join].params.len != 0
+        || f.exc[join]
+        || f.headers[join]
+        || list.len(f.preds[join]) != 1 {
+        return None
+    }
+    ir.truncate(mut blocks, keep)
+    Some(CheckedRow(
+        base: base,
+        length: length,
+        pass: pass,
+        blocks: take blocks,
+        copied: copied,
+        end: end,
+        join: join,
+        need: need,
+    ))
+}
+
+// Both paths run the same instructions in the same order. Only the fast
+// path omits the intermediate branches. Their scalar outputs join as
+// parameters. No value made on a path may escape through a fault edge.
+fn share_row(
+    b: ir.Body,
+    uses: List[u64],
+    row: CheckedRow,
+    defs: List[u64],
+    t: u64,
+    origin: ir.Origin,
+    mut budget: u64,
+    mut w: ir.Body,
+) -> Option[List[ir.Inst]] {
+    let join = row.join
+    let base = row.base
+    let mut read: List[u64] = []
+    let mut made: List[u64] = []
+    let mut local: List[u64] = []
+    ir.fill(mut local, ir.names(b), 0)
+    for block in row.blocks {
+        let span = b.blocks[block].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            ir.operands(b, b.insts[i], mut read, mut made)
+        }
+        ir.terminator_uses(b, block, mut read)
+    }
+    for v in read {
+        local[v] += 1
+    }
+    let ir.Branch(condition: first, no: short, ..) = b.blocks[t].term else {
+        return None
+    }
+    let mut outputs: List[ir.ValueId] = []
+    let mut offsets: List[(u64, u64)] = []
+    for x in made {
+        if local[x] == uses[x] {
+            continue
+        }
+        if x >= int.widen(b.values) {
+            return None
+        }
+        let (source, offset) = row_index(b, defs, x)
+        if source == base && offset > 0 {
+            ir.push(mut offsets, (x, offset))
+        } else {
+            ir.push(mut outputs, value_of(x))
+        }
+    }
+    let cost = row.copied + 3 + list.len(offsets) * 2
+    if cost > budget {
+        return None
+    }
+    budget -= cost
+    // Keep the exact distance visible to a following counted loop.
+    // These additions have the same low word on both paths.
+    let mut setup: List[ir.Inst] = []
+    for (x, offset) in offsets {
+        let by = fresh_value(mut w)
+        ir.push(mut setup, ir.Const(result: by, bits: offset))
+        ir.push(mut setup, word_op(ir.Add, value_of(x), value_of(base), by))
+    }
+    let mut fast = CopiedNames(values: [], addresses: [])
+    ir.fill(mut fast.values, int.widen(b.values), check.NONE)
+    ir.fill(mut fast.addresses, list.len(b.addresses), check.NONE)
+    let mut slow = clone(fast)
+    let start = list.len(w.insts)
+    for block in row.blocks {
+        let span = b.blocks[block].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            let yes = copy_push_inst(mut w, mut fast, b.insts[i])
+            ir.push(mut w.insts, yes)
+            ir.push(mut w.origins, b.origins[i])
+            let no = copy_push_inst(mut w, mut slow, b.insts[i])
+            w.insts[i] = no
+        }
+        if let ir.Branch(condition: v, yes: y, no: n) = b.blocks[block].term {
+            w.blocks[block].term = ir.Branch(condition: push_value(slow, v), yes: y, no: n)
+        }
+    }
+    let mut direct: List[ir.ValueId] = []
+    let mut replay: List[ir.ValueId] = []
+    for v in outputs {
+        ir.push(mut direct, push_value(fast, v))
+        ir.push(mut replay, push_value(slow, v))
+    }
+    let args = pk_pool(mut w, outputs)
+    let last = pk_pool(mut w, replay)
+    w.blocks[join].params = args
+    w.edges[int.widen(row.end.id)].args = last
+    let next = fresh_edge(mut w, join, direct)
+    let fast_block = list.len(w.blocks)
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: pk_range(0, 0),
+            insts: pk_range(start, list.len(w.insts)),
+            term: ir.Jump(next),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    let room = fresh_value(mut w)
+    let need = fresh_value(mut w)
+    let fits = fresh_value(mut w)
+    let yes = fresh_edge(mut w, fast_block, [])
+    let guard = fresh_edge(mut w, fast_block + 1, [])
+    w.blocks[t].term = ir.Branch(condition: first, yes: guard, no: short)
+    row_block(
+        mut w,
+        [
+            word_op(ir.Sub, room, value_of(row.length), value_of(base)),
+            ir.Const(result: need, bits: row.need),
+            ir.Compare(op: ir.Ge, ty: ir.U64, result: fits, left: room, right: need),
+        ],
+        origin,
+        ir.Branch(condition: fits, yes: yes, no: row.pass),
+    )
+    Some(take setup)
+}
+
 // Tests each list of a run of reads once, against the furthest one. An index below a limit less
 // the furthest constant is that far below the limit, so no sum of the run wraps and every test
-// holds. The run only reads and computes: a miss makes its tests and checked sums again, in order,
-// and the first to fail fails as written.
+// holds. Mixed-width rows have a checked path for partial stores. For read-only rows a miss
+// repeats the tests and checked sums in order, preserving the first failure.
 fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> Option[ir.Body] {
     if list.len(b.origins) != list.len(b.insts) || !know_flow(b, mut known) || !looping(known) {
         return None
@@ -7140,7 +7611,9 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
         Some(take ready) => take ready,
         None => bound_sites(b, f)?,
     }
-    let uses = pr_uses(b)
+    // Match the operand counts in share_row without counting address rows again.
+    let mut spare: List[u64] = []
+    let uses = pr_counts_core(b, mut spare, false, true, false)
     let mut any = false
     for t in f.order {
         any = any || row_test(b, defs, uses, t) != None
@@ -7168,11 +7641,34 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
     ir.fill(mut opening, n, PR_NONE)
     let mut grows: List[bool] = ir.empty_list()
     ir.fill(mut grows, n, false)
+    let mut budget = PICK_BODY
     let mut w = ir.dup(b)
     let mut changed = false
     for t in f.order {
-        if taken[t] || f.exc[t] || within[t] == PR_NONE || row_test(b, defs, uses, t) == None {
+        if taken[t] || f.exc[t] || within[t] == PR_NONE {
             continue
+        }
+        let Some((i, base, length)) = row_test(b, defs, uses, t) else {
+            continue
+        }
+        let ir.Branch(yes: pass, ..) = b.blocks[t].term else {
+            continue
+        }
+        if let Some(row) = checked_row(b, f, defs, base, length, pass) {
+            let origin = b.origins[i]
+            if let Some(take setup) = share_row(b, uses, row, defs, t, origin, mut budget, mut w) {
+                if !list.is_empty(setup) {
+                    let join = row.join
+                    let next = replace(mut opening[join], list.len(made))
+                    ir.push(mut made, RowMade(insts: take setup, origin: origin, next: next))
+                    grows[join] = true
+                }
+                for x in row.blocks {
+                    taken[x] = true
+                }
+                changed = true
+                continue
+            }
         }
         let Some((steps, keys)) = row_steps(b, f, defs, uses, owner, t) else {
             continue

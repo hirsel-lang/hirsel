@@ -388,6 +388,10 @@ fn close_lookup(mut a: Asm, s: LookupStub) -> Result[(), EncodeFault] {
             canonical_lanes(mut a, wide, x, x)?
         }
     }
+    // Only the SSE2 movemask path borrows a word register.
+    if a.v3 {
+        return Ok(())
+    }
     zero_or_test(mut a, 0x31, s.y & 15)
 }
 
@@ -2836,7 +2840,7 @@ fn horizontal_sum(mut ops: List[machine.Op], first: u64, end: u64, x: u8, dst: u
     }
 }
 
-fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch) {
+fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch, v3: bool) {
     let mut ins: List[u64] = []
     for i in 0u64 .. list.len(p.blocks) {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
@@ -2896,7 +2900,7 @@ fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch) {
             break
         }
     }
-    branch_on_nans(mut p, mut ins, mut scratch)
+    branch_on_nans(mut p, mut ins, mut scratch, v3)
 }
 
 const NAN_WORDS: Inline[
@@ -2904,12 +2908,15 @@ const NAN_WORDS: Inline[
     6,
 ] = [machine.RDX, machine.RCX, machine.RSI, machine.RDI, machine.R8, machine.R9]
 
-// Name in `count` a register that each canonical operation may leave 0, where one is dead
-// after it and nothing reads the flags past it. The encoder then clears NaN lanes out of line.
-// No rewrite may follow this pass: `reg_effect` does not report that register as written, so
-// a later choice could hold a word there. r10 and r11 carry addresses and moves between
-// operations.
-fn branch_on_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+// A count marks a branch to out-of-line NaN repair. On v3 the vector
+// test and repair use no word register. SSE2 needs a dead one for movemask.
+// In either case the branch overwrites the flags.
+fn branch_on_nans(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    v3: bool,
+) {
     for i in 0u64 .. list.len(p.blocks) {
         let mut tail = no_live_tail()
         for j in 0u64 .. list.len(p.blocks[i].ops) {
@@ -2926,26 +2933,19 @@ fn branch_on_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendS
                 || !flags_dead(p.blocks[i].ops, j) {
                 continue
             }
-            if list.is_empty(ins) {
-                find_live_ins(p, mut ins, mut scratch)
-            }
-            let live = live_at(p, ins, mut tail, i, j + 1)
-            for free in NAN_WORDS {
-                if live & reg_bit(free) == 0 {
-                    p.blocks[i].ops[
-                        j
-                    ] = machine.Pack(
-                        op: op,
-                        count: Some(int.widen(free)),
-                        dst: d,
-                        left: l,
-                        right: r,
-                    )
-                    break
+            let free = if v3 {
+                Some(0u64)
+            } else {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
                 }
+                nan_word(live_at(p, ins, mut tail, i, j + 1))
+            }
+            if option.is_some(free) {
+                p.blocks[i].ops[j] = machine.Pack(op: op, count: free, dst: d, left: l, right: r)
             }
         }
-        group_nans(mut p, mut ins, mut scratch, i)
+        group_nans(mut p, mut ins, mut scratch, i, v3)
     }
 }
 
@@ -2984,7 +2984,13 @@ fn copied_vector(d: u8, s: u8) -> machine.Op {
 // the operation that makes its lanes, and those before it move down there, past operations that
 // only do float arithmetic on their lanes. A loop on one block is left to the wide loops, which
 // group their own, but a function that is all wide has none.
-fn group_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, i: u64) {
+fn group_nans(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    v3: bool,
+) {
     let mut found = 0u64
     for o in view p.blocks[i].ops {
         if let machine.Pack(
@@ -3048,7 +3054,7 @@ fn group_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScrat
                             machine.Pack(op: op, count: free, dst: t, left: t, right: t),
                         )
                         n += 1
-                    } else if let Some(free) = nan_register(p, ins, mut tail, i, m) {
+                    } else if let Some(free) = nan_register(p, ins, mut tail, i, m, v3) {
                         p.blocks[i].ops[k] = copied_vector(e, t)
                         let mut moved: List[u8] = [t]
                         for x in at .. at + n {
@@ -3159,19 +3165,27 @@ fn group_seen(p: machine.Plan, i: u64, from: u64, to: u64, group: u64) -> bool {
     false
 }
 
-// A register that a branch on NaN lanes may leave 0 before operation `m`, where the vectors it
-// works in hold nothing either.
+// Grouping moves the test, so its scratch vectors must still be free
+// at the new location even on v3.
 fn nan_register(
     p: machine.Plan,
     ins: List[u64],
     mut tail: LiveTail,
     i: u64,
     m: u64,
+    v3: bool,
 ) -> Option[u64] {
     let live = live_at(p, ins, mut tail, i, m)
     if live & (reg_bit(machine.XMM0) | reg_bit(machine.XMM1)) != 0 {
         return None
     }
+    if v3 {
+        return Some(0)
+    }
+    nan_word(live)
+}
+
+fn nan_word(live: u64) -> Option[u64] {
     for free in NAN_WORDS {
         if live & reg_bit(free) == 0 {
             return Some(int.widen(free))

@@ -497,3 +497,317 @@ fn test_signs(b: ir.Body, halves: List[u64], mut ops: List[machine.Op]) {
         ops[j] = machine.Test(l)
     }
 }
+
+// A checked unsigned product followed by a checked addition can use a single
+// address calculation for inputs below 2^60. Even 9*(2^60-1) + I32_MAX fits.
+fn checked_scale(ops: List[machine.Op], r: u8, mut at: u64) -> Option[machine.Sum] {
+    let machine.Imm(dst: d, bits: n) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let (a, x) = word_move(ops, next_op(ops, mut at)?)?
+    if x != r
+        || !((d == machine.RAX && a == machine.R10) || (d == machine.R10 && a == machine.RAX)) {
+        return None
+    }
+    let machine.Wide(op: machine.UMul) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Branch(cond: machine.Overflow, ..) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if word_move(ops, next_op(ops, mut at)?) != Some((r, machine.RAX)) {
+        return None
+    }
+    let machine.ArithImm(op: machine.Add, dst: y, imm: k) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Branch(cond: machine.Below, ..) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if y != r || k < 0 {
+        return None
+    }
+    let shift: u8 = match n {
+        2 | 3 => 1,
+        4 | 5 => 2,
+        8 | 9 => 3,
+        _ => return None,
+    }
+    let base = if n & 1 == 0 {
+        machine.NO_REG
+    } else {
+        r
+    }
+    Some(machine.Sum(base: base, index: r, shift: shift, offset: k))
+}
+
+// A pair of arms may repeat the same counter or stack updates before joining.
+// Execute them once, in order, and require the multiply's discarded registers
+// and the scratch used by the bit test to be dead on every successful edge.
+fn same_update_tail(
+    left: List[machine.Op],
+    right: List[machine.Op],
+    a: u64,
+    b: u64,
+    dead: u64,
+) -> Option[u64] {
+    let mut i = a
+    let mut j = b
+    loop {
+        let l = left[next_op(left, mut i)?]
+        let r = right[next_op(right, mut j)?]
+        if let machine.Jump(to: t) = l {
+            let machine.Jump(to: u) = r else {
+                return None
+            }
+            if t != u || i != list.len(left) || j != list.len(right) {
+                return None
+            }
+            return Some(t)
+        }
+        let machine.ArithImm(op: op, dst: d, imm: k) = l else {
+            return None
+        }
+        let machine.ArithImm(op: other, dst: e, imm: n) = r else {
+            return None
+        }
+        if (op != machine.Add && op != machine.Sub)
+            || other != op
+            || d != e
+            || k != n
+            || dead & reg_bit(d) != 0 {
+            return None
+        }
+    }
+}
+
+// Prefer a select on a recurrence that tests its result for termination.
+// Counted loops with a predictable bit pattern can be faster as branches.
+// A counter or stack check may stand between the join and the comparison.
+// In both cases the first operation after the join replaces the flags.
+fn tests_updated_word(p: machine.Plan, join: u64, head: u64, word: u8) -> bool {
+    let mut t = join
+    for _ in 0u64 .. 2 {
+        if t >= list.len(p.blocks) {
+            return false
+        }
+        let ops = view p.blocks[t].ops
+        let Some(no) = leaves_for(ops) else {
+            return false
+        }
+        let first = past(ops, 0)
+        let branch = past(ops, first + 1)
+        if branch >= list.len(ops) {
+            return false
+        }
+        let machine.Branch(to: yes, ..) = ops[branch] else {
+            return false
+        }
+        // A taken backedge can leave result moves on the exit path.
+        if yes == no || (yes != head && past(ops, branch + 1) + 1 != list.len(ops)) {
+            return false
+        }
+        let step = ops[first]
+        if yes == head || no == head {
+            if let machine.CmpImm(left: x, ..) | machine.Test(x) = step {
+                return x == word
+            }
+            if let machine.Cmp(left: l, right: r) = step {
+                return l != r && (l == word || r == word)
+            }
+            return false
+        }
+        if let machine.ArithImm(op: machine.Add | machine.Sub, dst: d, ..) = step {
+            if d == word {
+                return false
+            }
+        } else {
+            let machine.Cmp(..) | machine.CmpImm(..) = step else {
+                return false
+            }
+        }
+        t = no
+    }
+    false
+}
+
+// The last bit shifted out is exactly the condition when its mask is
+// 1 << (count-1). Keep the original branch for high inputs, including both
+// separate failure sites. The address and shift cannot trap.
+fn shifted_choice(p: machine.Plan, i: u64, mut ins: List[u64]) -> Option[List[machine.Op]] {
+    let ops = view p.blocks[i].ops
+    let yes = branches_for(ops)?
+    let no = leaves_for(ops)?
+    let mut at = 0u64
+    let first = next_op(ops, mut at)?
+    let (tmp, r) = word_move(ops, first)?
+    let machine.ArithImm(op: machine.And, dst: d, imm: mask) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Branch(cond: c, ..) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let dead = reg_bit(tmp) | reg_bit(machine.RAX) | reg_bit(machine.RDX) | reg_bit(machine.R10)
+    if at + 1 != list.len(ops)
+        || (c != machine.Equal && c != machine.NonZero)
+        || d != tmp
+        || mask <= 0
+        || tmp == machine.RSP
+        || tmp == machine.RBP
+        || r == machine.RSP
+        || r == machine.RBP
+        || dead & reg_bit(r) != 0
+        || yes >= list.len(p.blocks)
+        || no >= list.len(p.blocks) {
+        return None
+    }
+    let y = view p.blocks[yes].ops
+    let mut start = 0u64
+    let yes_shifts = if let machine.ShiftImm(..) = y[next_op(y, mut start)?] {
+        true
+    } else {
+        false
+    }
+    let (s, m) = if yes_shifts {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    let short = view p.blocks[s].ops
+    let long = view p.blocks[m].ops
+    let mut a = 0u64
+    let mut b = 0u64
+    let machine.ShiftImm(
+        op: machine.ShiftRight,
+        dst: word,
+        count: n,
+    ) = short[next_op(short, mut a)?] else {
+        return None
+    }
+    if word != r || n == 0 || n > 31 || mask != 1i32 << int.widen(n - 1) {
+        return None
+    }
+    let sum = checked_scale(long, r, mut b)?
+    let t = same_update_tail(short, long, a, b, dead | reg_bit(r))?
+    if !tests_updated_word(p, t, i, r) {
+        return None
+    }
+    if list.is_empty(ins) {
+        ins = live_ins(p)
+    }
+    if entry_live(ins, t) & dead != 0 {
+        return None
+    }
+    let choose = if yes_shifts == (c == machine.Equal) {
+        machine.Below
+    } else {
+        machine.AboveEq
+    }
+    let mut out = clone(ir.slice_list(ops, 0, first + 1))
+    ir.push(mut out, machine.ShiftImm(op: machine.ShiftRight, dst: tmp, count: 60))
+    ir.push(mut out, machine.Branch(cond: machine.NonZero, to: list.len(p.blocks)))
+    ir.push(mut out, machine.Address(dst: tmp, at: sum))
+    ir.push(mut out, machine.ShiftImm(op: machine.ShiftRight, dst: r, count: n))
+    ir.push(mut out, machine.Select(cond: choose, dst: r, src: tmp))
+    ir.extend(mut out, ir.slice_list(short, a, list.len(short)))
+    Some(take out)
+}
+
+pkg fn select_shifted_updates(mut p: machine.Plan) -> bool {
+    let n = list.len(p.blocks)
+    if n == 0 || !departs(p.blocks[n - 1].ops) {
+        return false
+    }
+    // The old paths stay reachable. Each new path uses only registers already
+    // read on an old one, so the original live-ins remain valid.
+    let mut ins: List[u64] = []
+    for i in 0u64 .. n {
+        let Some(take out) = shifted_choice(p, i, mut ins) else {
+            continue
+        }
+        let kind = p.blocks[i].kind
+        let cold = replace(mut p.blocks[i].ops, take out)
+        ir.push(mut p.blocks, machine.MBlock(kind: kind, ops: take cold))
+    }
+    list.len(p.blocks) != n
+}
+
+// For a nonnegative ceiling h, unsigned(x) <= h is exactly 0 <= x <= h.
+// The sign test then distinguishes the two out-of-range paths. Only move
+// the decision when no other edge can enter it and it has no other effects.
+pkg fn select_signed_ranges(mut p: machine.Plan) {
+    let n = list.len(p.blocks)
+    let mut entries: List[u64] = []
+    for i in 0u64 .. n {
+        let ops = view p.blocks[i].ops
+        let Some(no) = leaves_for(ops) else {
+            continue
+        }
+        let end = list.len(ops) - 1
+        if end < 2 {
+            continue
+        }
+        let machine.Branch(cond: c, to: yes) = ops[end - 1] else {
+            continue
+        }
+        if c != machine.Greater && c != machine.LessEq {
+            continue
+        }
+        let Some(j) = preceding_op(ops, end - 1) else {
+            continue
+        }
+        let machine.CmpImm(left: x, imm: h) = ops[j] else {
+            continue
+        }
+        let (high, k) = if c == machine.Greater {
+            (yes, no)
+        } else {
+            (no, yes)
+        }
+        if h < 0
+            || k == 0
+            || k >= n
+            || k == i
+            || high >= n
+            || high == k
+            || !departs(p.blocks[k - 1].ops) {
+            continue
+        }
+        let test = view p.blocks[k].ops
+        let first = past(test, 0)
+        let at = past(test, first + 1)
+        if at + 2 != list.len(test) {
+            continue
+        }
+        let machine.CmpImm(left: r, imm: 0) | machine.Test(r) = test[first] else {
+            continue
+        }
+        let machine.Branch(cond: sign, to: a) = test[at] else {
+            continue
+        }
+        let machine.Jump(to: b) = test[at + 1] else {
+            continue
+        }
+        if x != r || a >= n || b >= n || a == b {
+            continue
+        }
+        let (low, inside) = if sign == machine.Less || sign == machine.Negative {
+            (a, b)
+        } else if sign == machine.GreaterEq || sign == machine.NotNegative {
+            (b, a)
+        } else {
+            continue
+        }
+        // Each successor keeps the same number of incoming transfers.
+        if list.is_empty(entries) {
+            entries = arrivals(p)
+        }
+        if entries[k] != 1 {
+            continue
+        }
+        p.blocks[i].ops[end - 1] = machine.Branch(cond: machine.Above, to: k)
+        p.blocks[i].ops[end] = machine.Jump(to: inside)
+        p.blocks[k].ops[at] = machine.Branch(cond: machine.Less, to: low)
+        p.blocks[k].ops[at + 1] = machine.Jump(to: high)
+    }
+}

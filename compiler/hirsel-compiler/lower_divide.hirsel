@@ -1590,6 +1590,201 @@ fn div_fold_rem_cmp(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     Some(take w)
 }
 
+// Addition of two full words. An unchecked word operation wraps, and
+// div_rebase_sum also proves the checked unsigned additions cannot fail.
+fn div_addend(inst: ir.Inst, acc: ir.ValueId) -> Option[(ir.ValueId, ir.ValueId)] {
+    let ir.Binary(op: ir.Add, ty: ty, result: z, left: l, right: r, fail: err) = inst else {
+        return None
+    }
+    if ty != ir.U64 && (ty != ir.I64 || err != None) {
+        return None
+    }
+    if l == acc {
+        Some((z, r))
+    } else if r == acc {
+        Some((z, l))
+    } else {
+        None
+    }
+}
+
+// Each candidate has exactly two uses of acc. Index the two additions once,
+// even for a function reducing several independent inputs.
+type DivAddSites: plain {
+    first: (u64, u64),
+    second: (u64, u64),
+}
+
+fn div_sum_exit(
+    b: ir.Body,
+    f: PrFlow,
+    into: List[List[u64]],
+    mut sites: List[DivAddSites],
+    acc: ir.ValueId,
+    x: ir.ValueId,
+    add: u64,
+) -> Option[(u64, ir.ValueId)] {
+    if list.is_empty(sites) {
+        ir.fill(
+            mut sites,
+            int.widen(b.values),
+            DivAddSites(first: (PR_NONE, 0), second: (PR_NONE, 0)),
+        )
+        for t in f.order {
+            let body = b.blocks[t].insts
+            for j in int.widen(body.start) .. ir.end(body) {
+                if let ir.Binary(op: ir.Add, left: l, right: r, ..) = b.insts[j] {
+                    for v in [ir.value_name(l), ir.value_name(r)] {
+                        sites[v].second = sites[v].first
+                        sites[v].first = (j, t)
+                    }
+                }
+            }
+        }
+    }
+    let pair = sites[ir.value_name(acc)]
+    let (j, t) = if pair.first.0 == add {
+        pair.second
+    } else {
+        pair.first
+    }
+    if j == PR_NONE {
+        return None
+    }
+    let (result, last) = div_addend(b.insts[j], acc)?
+    // An exit may pass x through a join before adding it. Require the exact
+    // same input on its only incoming edge.
+    if last != x {
+        let p = pr_param_index(b, t, last)
+        if p == PR_NONE || t == 0 || f.exc[t] || list.len(into[t]) != 1 {
+            return None
+        }
+        let args = b.edges[into[t][0]].args
+        if b.pool[int.widen(args.start) + p] != x {
+            return None
+        }
+    }
+    Some((j, result))
+}
+
+// Where x becomes q = x/d and sum adds the remainder x - q*d, carry sum+x.
+// Initially this is x. With each step, sum + (x - q*d) + q = (sum + x) - q*(d - 1).
+// Since q*(d - 1) <= x, the carried word only decreases and stays at least q.
+// Thus neither sum nor sum+x ever overflows, even from the largest input.
+// Keep the quotient, loop tests, charges and all reachable failure paths.
+fn div_rebase_sum(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = sum_defs(b)
+    let uses = pr_uses(b)
+    let into = pk_incoming_edges(b, f)
+    let mut changed: Option[ir.Body] = None
+    let mut sites: List[DivAddSites] = []
+    for h in f.order {
+        if h == 0 || !f.headers[h] || f.exc[h] || list.len(into[h]) < 2 {
+            continue
+        }
+        for a in 0u64 .. int.widen(b.blocks[h].params.len) {
+            let acc = ir.param(b, h, a)
+            if uses[ir.value_name(acc)] != 2 {
+                continue
+            }
+            // Refill and fast edges may carry different step counts. The
+            // accumulator and quotient must agree on every returning edge.
+            let mut enter = PR_NONE
+            let mut back = PR_NONE
+            for edge in into[h] {
+                let v = b.pool[int.widen(b.edges[edge].args.start) + a]
+                if word_const(b, defs, v) == Some(0) {
+                    enter = edge
+                } else {
+                    back = edge
+                }
+            }
+            if enter == PR_NONE || back == PR_NONE {
+                continue
+            }
+            let init = b.edges[enter].args
+            let sent = b.edges[back].args
+            let zero = b.pool[int.widen(init.start) + a]
+            let next = b.pool[int.widen(sent.start) + a]
+            let add = defs[ir.value_name(next)]
+            if add == PR_NONE || uses[ir.value_name(next)] != list.len(into[h]) - 1 {
+                continue
+            }
+            let Some((_, rem)) = div_addend(b.insts[add], acc) else {
+                continue
+            }
+            let Some(
+                ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, left: x, right: product, fail: None, ..),
+            ) = room_inst(b, defs, rem) else {
+                continue
+            }
+            let i = pr_param_index(b, h, x)
+            if i == PR_NONE
+                || i == a
+                || uses[ir.value_name(rem)] != 1
+                || uses[ir.value_name(product)] != 1 {
+                continue
+            }
+            let q = b.pool[int.widen(sent.start) + i]
+            let Some(
+                ir.Binary(op: ir.Div, ty: ir.U64, left: num, right: by, ..),
+            ) = room_inst(b, defs, q) else {
+                continue
+            }
+            let Some(d) = word_const(b, defs, by) else {
+                continue
+            }
+            if num != x || d <= 1 || d & (d - 1) == 0 {
+                continue
+            }
+            let Some(
+                ir.Binary(op: ir.Mul, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..),
+            ) = room_inst(b, defs, product) else {
+                continue
+            }
+            if beside_const(b, defs, l, r) != Some((q, d)) {
+                continue
+            }
+            let mut matches = true
+            for edge in into[h] {
+                let first: u64 = int.widen(b.edges[edge].args.start)
+                if edge != enter && (b.pool[first + a] != next || b.pool[first + i] != q) {
+                    matches = false
+                    break
+                }
+            }
+            if !matches {
+                continue
+            }
+            let Some((out, z)) = div_sum_exit(b, f, into, mut sites, acc, x, add) else {
+                continue
+            }
+            // The product, remainder and every use of the accumulator belong
+            // to this update. Leave other reductions and shared pool rows alone.
+            if option.is_none(changed) {
+                changed = Some(ir.dup(b))
+            }
+            if let Some(mut w) = changed {
+                let old = w.edges[enter].args
+                let args = retain_append_pool(mut w, old, [])
+                w.pool[int.widen(args.start) + a] = b.pool[int.widen(init.start) + i]
+                w.edges[enter].args = args
+                w.insts[defs[ir.value_name(product)]] = ir.Const(result: product, bits: d - 1)
+                w.insts[defs[ir.value_name(rem)]] = word_op(ir.Mul, rem, q, product)
+                w.insts[add] = word_op(ir.Sub, next, acc, rem)
+                w.insts[out] = word_op(ir.Add, z, acc, zero)
+            }
+        }
+    }
+    take changed
+}
+
 fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut done = fold_order_tests(b, mut known)
     let mut ops = match view done {
@@ -1606,6 +1801,15 @@ fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         if let Some(take w) = take next {
             ops = division_ops(w)
+            done = Some(take w)
+        }
+    }
+    if ops.quotient && ops.round {
+        let rebased = match view done {
+            Some(w) => div_rebase_sum(w, mut known),
+            None => div_rebase_sum(b, mut known),
+        }
+        if let Some(take w) = take rebased {
             done = Some(take w)
         }
     }
@@ -1748,9 +1952,47 @@ fn div_ranges_of(
     (lo, hi, top)
 }
 
+// The same test that chose a divisor may also enter the loop that
+// divides by it. A backedge from inside the loop cannot change which
+// arm entered it. Do not infer the result from a join or a fault path.
+fn div_selected(
+    b: ir.Body,
+    f: PrFlow,
+    to: List[u64],
+    facts: Facts,
+    value: u64,
+    block: u64,
+) -> Option[u64] {
+    let (flag, yes, no) = select_word_parts(b, to, facts, value)?
+    let mut child = block
+    for _ in 0u64 .. 16u64 {
+        let parent = f.idom[child]
+        if parent == child || parent == PR_NONE {
+            break
+        }
+        if let Some(
+            (cond, holds),
+        ) = way_taken(b, to, parent, child) && cond == flag && pr_edge_dominates(f, parent, child) {
+            return Some(
+                if holds {
+                    yes
+                } else {
+                    no
+                },
+            )
+        }
+        child = parent
+    }
+    None
+}
+
 // Keep sign and width proofs at the division site. A test on one arm cannot
 // justify rounding down a negative dividend on another.
-fn div_spans(b: ir.Body, f: PrFlow) -> (Map[u64, (i64, i64)], Map[u64, u64]) {
+fn div_spans(
+    b: ir.Body,
+    f: PrFlow,
+    mut selected: List[(u64, ir.ValueId)],
+) -> (Map[u64, (i64, i64)], Map[u64, u64]) {
     let dom = split_idoms(f, list.len(b.blocks))
     let words = follow_word_sums(b, f)
     let s = sum_view(words)
@@ -1805,8 +2047,14 @@ fn div_spans(b: ir.Body, f: PrFlow) -> (Map[u64, (i64, i64)], Map[u64, u64]) {
         ranges_at[t] = ranges_here
         let range = b.blocks[t].insts
         for i in int.widen(range.start) .. ir.end(range) {
-            if let ir.Binary(op: ir.Div | ir.Rem, ty: ty, left: x, ..) = b.insts[i] {
+            if let ir.Binary(op: ir.Div | ir.Rem, ty: ty, left: x, right: d, ..) = b.insts[i] {
                 let xn = ir.value_name(x)
+                let dn = ir.value_name(d)
+                if let Some(v) = div_selected(b, f, to, facts, dn, t) {
+                    if let Some(bits) = consts[v] && bits != 0 && rw_extend(bits, ty) == bits {
+                        ir.push(mut selected, (i, ir.ValueId(id: int.narrow(v))))
+                    }
+                }
                 let (rlo, rhi, ru) = div_ranges_of(ranges, ranges_here, xn)
                 if rw_signed(ty) {
                     let (mut lo, mut hi) = held_span(facts, xn)
@@ -2476,19 +2724,22 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
     let mut shared = DivShared(quotients: map.new(), leading: [], later: map.new())
     let mut spans: Map[u64, (i64, i64)] = map.new()
     let mut umax: Map[u64, u64] = map.new()
+    let mut selected: List[(u64, ir.ValueId)] = []
     if single && divisions > 0 && know_flow(b, mut known) {
         if let Some(f) = view known.flow {
             if has_quotient && divisions > 1 {
                 shared = div_shared(b, f, def_at)
             }
-            let (sp, um) = div_spans(b, f)
+            let (sp, um) = div_spans(b, f, mut selected)
             spans = take sp
             umax = take um
         }
     }
     let mut rounded: Map[u64, (ir.ValueId, u64)] = map.new()
     let mut exact: Map[u64, u64] = map.new()
-    let mut any = !map.is_empty(shared.quotients) || !list.is_empty(shared.leading)
+    let mut any = !list.is_empty(selected)
+        || !map.is_empty(shared.quotients)
+        || !list.is_empty(shared.leading)
     for i in 0u64 .. list.len(b.insts) {
         if single && can_round {
             if let Some(pair) = div_round_mask(b, def_at, spans, b.insts[i]) {
@@ -2512,6 +2763,12 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
         return None
     }
     let mut w = ir.dup(b)
+    for (i, d) in selected {
+        let ir.Binary(op: op, ty: ty, result: r, left: x, fail: fault, ..) = b.insts[i] else {
+            return None
+        }
+        w.insts[i] = ir.Binary(op: op, ty: ty, result: r, left: x, right: d, fail: fault)
+    }
     // The quotient of each leading remainder, and what its dividend held back.
     let mut parts: Map[u64, (ir.ValueId, ir.ValueId)] = map.new()
     for i in shared.leading {
@@ -2548,7 +2805,7 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
                         left: x,
                         right: d_val,
                         ..,
-                    ) = b.insts[i] else {
+                    ) = w.insts[i] else {
                         continue
                     }
                     let dn = ir.value_name(d_val)

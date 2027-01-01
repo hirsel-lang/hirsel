@@ -106,17 +106,20 @@ fn early_return(b: ir.Body, live: liveness.Live, p: machine.Plan) -> Option[Earl
     None
 }
 
-pkg fn sibling_frame(b: ir.Body, target: Option[u32]) -> Option[u64] {
+pkg fn sibling_frame(b: ir.Body, target: Option[(u32, u64)]) -> Option[u64] {
     let Ok((take p, _, _)) = direct.native_selection(b) else {
         return None
     }
-    if let Some(peer) = target {
+    if let Some((peer, needed)) = target {
+        let mut count = 0u64
         for exit in tail_calls(b, p, true) {
             if let Some(TailExit(action: ForwardCall(target: f, ..), ..)) = exit && f == peer {
-                return Some(p.frame)
+                count += 1
             }
         }
-        return None
+        if count != needed {
+            return None
+        }
     }
     Some(p.frame)
 }
@@ -230,6 +233,9 @@ pkg fn encode_with_scratch(
     let inlined = !closed && inline_routines(mut p, v3, option.is_some(guard), pair, mut scratch)
     rewrite_arithmetic(b, live, mut p)
     clean_up(b, live, mut p, Native(guard, pair), mut scratch)
+    if b.task_base == 0 && b.packed.len == 0 && normalize_on_exit(mut p) {
+        scratch.tail.block = int.U64_MAX
+    }
     if inlined {
         lift_loop_vectors(mut p, mut scratch)
     }
@@ -243,6 +249,13 @@ pkg fn encode_with_scratch(
     if !closed {
         keep_spills(mut p, mut scratch, v3)
         drop_spill_stores(mut p)
+        if long && p.frame > frame.HOMES {
+            // Folding a whole-vector load and removing its spill can leave
+            // the old address computation with no reader. Layout changed
+            // since the first sweep, so solve register liveness anew.
+            let mut live_ins: List[u64] = []
+            drop_dead_words(mut p, mut live_ins, mut scratch, false)
+        }
     }
     let mut ins: List[u64] = []
     for i in 0u64 .. list.len(p.blocks) {
@@ -267,12 +280,12 @@ pkg fn encode_with_scratch(
         absorb_signs(mut p, mut scratch)
     }
     if b.packed.len != 0 {
-        register_reductions(mut p, mut scratch)
+        register_reductions(mut p, mut scratch, v3)
     }
     if !closed {
         frame_accesses(mut p, mut scratch)
     }
-    let siblings = sibling_calls(b, p, !closed)
+    let siblings = sibling_calls(b, p, !closed, id)
     let Some(g) = guard else {
         let out = encode_entry(
             p,
@@ -531,7 +544,7 @@ fn clean_up(
             version_division_loop(b, mut p)
         }
     }
-    let count = if let RuntimeArm = how {
+    let mut count = if let RuntimeArm = how {
         tighten_moves(mut p, mut scratch)
     } else {
         let mut none: Option[List[lower.DecisionNote]] = None
@@ -540,6 +553,12 @@ fn clean_up(
     if let Native(_, pair) = how {
         place_constants(mut p, mut scratch)
         drop_unread_constants(mut p, mut scratch.ins, machine.R11, pair)
+        if b.task_base == 0 && b.packed.len == 0 {
+            select_signed_ranges(mut p)
+            if select_shifted_updates(mut p) {
+                ir.clear(mut count)
+            }
+        }
     }
     let mut computed: List[u64] = []
     if list.is_empty(live.layout) {
@@ -955,6 +974,144 @@ fn unsigned_float_input(b: ir.Body, k: u64) -> Option[u64] {
     Some(ir.value_name(v))
 }
 
+// A latch reached only through one arm of an unsigned test has a hard
+// bound, even if the width of the tested counter is still growing. Include
+// failure edges when deciding whether that arm dominates the latch.
+fn latch_limit(
+    b: ir.Body,
+    made: List[u64],
+    f: direct.Flow,
+    up: List[u64],
+    t: u64,
+    head: u64,
+) -> Option[(ir.ValueId, u64)] {
+    let ir.Branch(condition: v, yes: y, no: z) = b.blocks[head].term else {
+        return None
+    }
+    let test = made[ir.value_name(v)]
+    if test == int.U64_MAX || f.at[t] == int.U64_MAX || f.at[t] <= f.at[head] {
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
+        return None
+    }
+    let mut arm = f.at[t]
+    while up[arm] > f.at[head] {
+        arm = up[arm]
+    }
+    let child = f.order[arm]
+    if up[arm] != f.at[head] || f.first[child + 1] != f.first[child] + 1 {
+        return None
+    }
+    let cmp = if int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == child {
+        op
+    } else if int.widen::[u32, u64](b.edges[int.widen(z.id)].target.id) == child {
+        ir.opposite(op)
+    } else {
+        return None
+    }
+    let (x, bound) = match cmp {
+        ir.Lt | ir.Le => (l, r),
+        ir.Gt | ir.Ge => (r, l),
+        ir.Eq | ir.Ne => return None,
+    }
+    let k = made[ir.value_name(bound)]
+    if k == int.U64_MAX {
+        return None
+    }
+    let ir.Const(bits: n, ..) = b.insts[k] else {
+        return None
+    }
+    let strict = cmp == ir.Lt || cmp == ir.Gt
+    if n == 0 || n > 0x100000000 {
+        return None
+    }
+    Some((
+        x,
+        if strict {
+            n - 1
+        } else {
+            n
+        },
+    ))
+}
+
+// Give a guarded increment or unsigned remainder its proven width up
+// front. Other seeds and backedges still join independently as usual.
+fn latch_widths(b: ir.Body, made: List[u64]) -> List[u64] {
+    let mut possible = false
+    for edge in b.edges {
+        if edge.args.len != 0 {
+            if let ir.Branch(..) = b.blocks[int.widen(edge.target.id)].term {
+                possible = true
+                break
+            }
+        }
+    }
+    if !possible {
+        return []
+    }
+    let f = direct.flow(b)
+    if !f.loops {
+        return []
+    }
+    let up = direct.dominators(f)
+    let mut out: List[u64] = []
+    for t in f.order {
+        let ir.Jump(e) = b.blocks[t].term else {
+            continue
+        }
+        let edge = b.edges[int.widen(e.id)]
+        if edge.args.len == 0 {
+            continue
+        }
+        let head: u64 = int.widen(edge.target.id)
+        let Some((x, max)) = latch_limit(b, made, f, up, t, head) else {
+            continue
+        }
+        let row = b.blocks[t].insts
+        for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+            let d = ir.value_name(b.pool[i])
+            let at = made[d]
+            if at < int.widen(row.start) || at >= ir.end(row) {
+                continue
+            }
+            let ir.Binary(op: op, ty: ty, left: l, right: r, ..) = b.insts[at] else {
+                continue
+            }
+            let limit = if op == ir.Rem && ty == ir.U64 && r == x {
+                max
+            } else if op == ir.Add && (ty == ir.U64 || ty == ir.I64) && (l == x || r == x) {
+                let by = if l == x {
+                    r
+                } else {
+                    l
+                }
+                let k = made[ir.value_name(by)]
+                if k == int.U64_MAX {
+                    continue
+                }
+                let ir.Const(bits: step, ..) = b.insts[k] else {
+                    continue
+                }
+                if step >= 0x100000000 {
+                    continue
+                }
+                max + step
+            } else {
+                continue
+            }
+            if limit <= 0xffffffff {
+                if list.is_empty(out) {
+                    ir.fill(mut out, int.widen(b.values), 64)
+                }
+                out[d] = bits_of(limit)
+            }
+        }
+    }
+    take out
+}
+
 // A parameter that keeps growing around a loop takes the whole word.
 pkg fn division_bits(b: ir.Body) -> List[u64] {
     let mut needed = false
@@ -972,6 +1129,7 @@ pkg fn division_bits(b: ir.Body) -> List[u64] {
         return []
     }
     let made = arithmetic_defs(b)
+    let bounds = latch_widths(b, made)
     let n: u64 = int.widen(b.values)
     let mut bits: List[u64] = []
     ir.fill(mut bits, n, 0)
@@ -1033,7 +1191,12 @@ pkg fn division_bits(b: ir.Body) -> List[u64] {
                 continue
             }
             for i in 0u64 .. int.widen(edge.args.len) {
-                let from = bits[ir.value_name(b.pool[int.widen(edge.args.start) + i])]
+                let v = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+                let from = if !list.is_empty(bounds) && bounds[v] < 64 {
+                    bounds[v]
+                } else {
+                    bits[v]
+                }
                 let to = ir.value_name(ir.param(b, t, i))
                 if from > bits[to] {
                     bits[to] = if round < 2 {

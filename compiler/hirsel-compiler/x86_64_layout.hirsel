@@ -10,10 +10,15 @@ fn plan_weights(p: machine.Plan, weight: List[u64]) -> List[u64] {
         out[p.body[t]] = weight[t]
     }
     let mut inherited = false
-    for blk in view p.blocks {
-        if let machine.Edge(..) | machine.Search(..) = blk.kind {
+    for i in 0u64 .. list.len(p.blocks) {
+        let kind = p.blocks[i].kind
+        // A versioned loop has more than one machine block for the
+        // same source block. Both copies need its fall-through weights.
+        if let machine.Body(block: t) = kind && t < list.len(weight) && out[i] == 0 {
+            out[i] = weight[t]
+        }
+        if let machine.Edge(..) | machine.Search(..) = kind {
             inherited = true
-            break
         }
     }
     if !inherited {
@@ -873,15 +878,30 @@ fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[TailExit] {
 }
 
 type NativeExits {
+    recursive: bool,
     siblings: List[Option[TailExit]],
     tables: List[Option[LookupExit]],
     omitted: List[bool],
 }
 
-fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> NativeExits {
+fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool, id: u32) -> NativeExits {
     let mut tails = tail_calls(b, p, enabled)
     let (take tables, take omitted) = table_exits(b, p, mut tails)
-    NativeExits(tables: take tables, omitted: take omitted, siblings: take tails)
+    let mut recursive = false
+    if enabled && b.task_base == 0 && p.frame != 0 && p.frame < 128 && machine.checks_stack(b) {
+        for row in view b.calls {
+            if row.callee == ir.Direct(id) {
+                recursive = true
+                break
+            }
+        }
+    }
+    NativeExits(
+        tables: take tables,
+        omitted: take omitted,
+        siblings: take tails,
+        recursive: recursive,
+    )
 }
 
 fn put_tail(mut tails: List[Option[TailExit]], count: u64, i: u64, take tail: TailExit) {
@@ -993,6 +1013,18 @@ fn bounded_lookup(b: ir.Body, p: machine.Plan, t: u64, exit: LookupExit) -> Opti
     ))
 }
 
+// ADD and POP let the next stack operation proceed without waiting on
+// the chain of frame-pointer loads during a long recursive unwind.
+fn release_frame(mut a: Asm, frame: u64, split: bool) -> Result[(), EncodeFault] {
+    if split && frame != 0 && frame < 128 {
+        insn(mut a, [0x48u8, 0x83, 0xc4, ir.narrow(frame)])?
+        insn(mut a, b"\x5d")?
+    } else if frame != 0 {
+        insn(mut a, b"\xc9")?
+    }
+    Ok(())
+}
+
 fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: TailExit) -> Result[(), EncodeFault] {
     let (restore, end, target) = match view s.action {
         ForwardCall(restore: restore, end: end, target: target) => (restore, end, target),
@@ -1027,12 +1059,7 @@ fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: TailExit) -> Result[(), Enc
     for j in restore .. end {
         op(mut a, p, At(block: i, op: j), p.blocks[i].ops[j])?
     }
-    if p.frame != 0 && p.frame < 128 {
-        insn(mut a, [0x48u8, 0x83, 0xc4, ir.narrow(p.frame)])?
-        insn(mut a, b"\x5d")?
-    } else if p.frame != 0 {
-        insn(mut a, b"\xc9")?
-    }
+    release_frame(mut a, p.frame, true)?
     let at = list.len(a.bytes)
     start(mut a)
     byte(mut a, 0xe9)?
@@ -1052,6 +1079,69 @@ fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: TailExit) -> Result[(), Enc
     le32(mut a, 0)
 }
 
+// If (x - 1) is below an unsigned limit, x was nonzero. A following
+// checked decrement in the same register can reuse the tested value.
+fn checked_predecessor(p: machine.Plan, ops: List[machine.Op], j: u64, step: u64) -> Option[u64] {
+    let cmp = preceding_op(ops, j)?
+    let machine.Cmp(left: d, ..) = ops[cmp] else {
+        return None
+    }
+    let add = preceding_op(ops, cmp)?
+    let machine.Address(dst: out, at: sum) = ops[add] else {
+        return None
+    }
+    if out != d
+        || d >= 16
+        || sum.base >= 16
+        || sum.base == d
+        || sum.index != machine.NO_REG
+        || sum.offset != -1 {
+        return None
+    }
+    if step >= list.len(p.blocks) {
+        return None
+    }
+    let body = view p.blocks[step].ops
+    let at = past(body, 0)
+    if word_move(body, at) != Some((d, sum.base)) {
+        return None
+    }
+    let sub = past(body, at + 1)
+    if sub >= list.len(body) {
+        return None
+    }
+    let machine.ArithImm(op: machine.Sub, dst: r, imm: 1) = body[sub] else {
+        return None
+    }
+    let check = past(body, sub + 1)
+    if r != d || check >= list.len(body) {
+        return None
+    }
+    let machine.Branch(cond: machine.Below, ..) = body[check] else {
+        return None
+    }
+    if past(body, check + 1) + 1 != list.len(body) {
+        return None
+    }
+    // The branch carries the comparison flags, so the destination must overwrite flags before reading them.
+    let to = leaves_for(body)?
+    if to >= list.len(p.blocks) {
+        return None
+    }
+    for o in view p.blocks[to].ops {
+        if let machine.Cmp(..) | machine.CmpImm(..) | machine.Test(..) = o {
+            return Some(to)
+        }
+        if let machine.LoadAt(..) | machine.Move(..) = o {
+            continue
+        }
+        if !silent(o) {
+            return None
+        }
+    }
+    None
+}
+
 // Branch on the condition that lets the other arm follow, or on the one that fails. Where
 // neither arm follows, the way back around a loop takes one jump, not a failed one before it.
 fn follow_branches(mut p: machine.Plan, runs: List[u64]) {
@@ -1060,11 +1150,18 @@ fn follow_branches(mut p: machine.Plan, runs: List[u64]) {
         if len < 2 {
             continue
         }
-        let machine.Branch(cond: c, to: yes) = p.blocks[i].ops[len - 2] else {
+        let machine.Branch(cond: c, to: target) = p.blocks[i].ops[len - 2] else {
             continue
         }
         let machine.Jump(to: no) = p.blocks[i].ops[len - 1] else {
             continue
+        }
+        let mut yes = target
+        if c == machine.Below {
+            if let Some(to) = checked_predecessor(p, p.blocks[i].ops, len - 2, yes) {
+                yes = to
+                p.blocks[i].ops[len - 2] = machine.Branch(cond: c, to: yes)
+            }
         }
         if c == machine.Overflow || failure_key(p, p.blocks[yes]) != None {
             continue

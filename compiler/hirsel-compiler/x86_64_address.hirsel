@@ -3105,7 +3105,11 @@ fn scaled_sum(x: machine.Sum, d: u8, n: u8) -> Option[machine.Sum] {
 }
 
 // The access at op `k`, through a field's address or its own sum, its place and its last op.
-fn whole_access(ops: List[machine.Op], k: u64) -> Option[(machine.Op, machine.Sum, u64)] {
+fn whole_access(
+    ops: List[machine.Op],
+    k: u64,
+    avoid: u64,
+) -> Option[(machine.Op, machine.Sum, u64)] {
     if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = ops[k] {
         return Some((ops[k], x, k))
     }
@@ -3117,6 +3121,19 @@ fn whole_access(ops: List[machine.Op], k: u64) -> Option[(machine.Op, machine.Su
         return None
     }
     let x = shifted(only(b), int.widen(off))?
+    // A raw single can cross from the float bank between the field and the store.
+    // Leave that transfer in place and keep all inputs to the folded address intact.
+    if let machine.Move(
+        dst: machine.Reg(d),
+        src: machine.Reg(s),
+    ) = ops[at] && d < 16 && s >= 16 && s < 32 && d != b && avoid & reg_bit(d) == 0 {
+        let then = past(ops, at + 1)
+        if then < list.len(ops) {
+            if let machine.StoreNarrow(src: r, width: 4) = ops[then] && r == d {
+                return Some((access_at(ops[then], x)?, x, then))
+            }
+        }
+    }
     Some((access_at(ops[at], x)?, x, at))
 }
 
@@ -3124,8 +3141,23 @@ fn whole_access(ops: List[machine.Op], k: u64) -> Option[(machine.Op, machine.Su
 // that leave the rest of the product there. Three, five and nine times a word are one sum.
 fn scaled_word(ops: List[machine.Op], j: u64) -> Option[(u8, u8, List[(u64, machine.Op)])] {
     if let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) = ops[j] {
-        if n == 0 || n > 3 {
+        if n == 0 || n > 6 {
             return None
+        }
+        // The access can scale by eight. Form the rest from the source
+        // of a copy in one instruction, including the doubled index.
+        if n > 3 {
+            let at = preceding_op(ops, j)?
+            let (to, from) = word_move(ops, at)?
+            if to != d || from == machine.RSP || from == d {
+                return None
+            }
+            let part = if n == 4 {
+                machine.Sum(base: from, index: from, shift: 0, offset: 0)
+            } else {
+                machine.Sum(base: machine.NO_REG, index: from, shift: n - 3, offset: 0)
+            }
+            return Some((d, 3, [(at, machine.Term), (j, machine.Address(dst: d, at: part))]))
         }
         return Some((d, n, [(j, machine.Term)]))
     }
@@ -3202,12 +3234,33 @@ fn scale_accesses(
     let mut named: Option[(u8, machine.Sum)] = None
     let mut moved = false
     let mut k = past(ops, j + 1)
+    if k < list.len(ops) {
+        if let machine.Arith(
+            op: machine.Add,
+            dst: to,
+            src: s,
+        ) = ops[k] && to != s && (to == d || s == d) && flags_dead(ops, k) {
+            if s == d && live_at(p, ins, mut tail, i, k + 1) & reg_bit(d) != 0 {
+                return None
+            }
+            let base = if to == d {
+                s
+            } else {
+                to
+            }
+            let at = machine.Sum(base: base, index: d, shift: n, offset: 0)
+            list.push(mut edits, (k, machine.Address(dst: to, at: at)))
+            return Some(take edits)
+        }
+    }
     for _ in 0u64 .. 24 {
         if k >= list.len(ops) {
             return None
         }
         let mut own = reg_bit(d)
-        if let Some((t, _)) = named {
+        let mut protected = 0u64
+        if let Some((t, whole)) = named {
+            protected = sum_regs(whole)
             own = own | reg_bit(t)
         }
         let mut end = k
@@ -3219,7 +3272,7 @@ fn scale_accesses(
             named = Some((t, y))
             own = own | reg_bit(t)
             list.push(mut edits, (k, machine.Term))
-        } else if let Some((access, x, at)) = whole_access(ops, k) {
+        } else if let Some((access, x, at)) = whole_access(ops, k, own | protected) {
             let mut y = x
             if let Some((t, whole)) = named && x.base == t && x.index == machine.NO_REG {
                 y = shifted(whole, int.widen(x.offset))?
@@ -3281,6 +3334,7 @@ fn scale_accesses(
             end = at
         } else if let machine.Move(..)
             | machine.Imm(..)
+            | machine.Float(..)
             | machine.Arith(..)
             | machine.ArithImm(..)
             | machine.ShiftImm(..)
@@ -3404,8 +3458,8 @@ fn fold_updates(
                 changed = true
                 continue
             }
-            if let machine.ShiftImm(op: machine.ShiftLeft, ..)
-                | machine.ArithImm(op: machine.Mul, ..) = p.blocks[i].ops[j] {
+            if let machine.ShiftImm(op: machine.ShiftLeft, dst: d, ..)
+                | machine.ArithImm(op: machine.Mul, dst: d, ..) = p.blocks[i].ops[j] {
                 if option.is_none(scaled_word(p.blocks[i].ops, j)) {
                     continue
                 }
@@ -3425,6 +3479,20 @@ fn fold_updates(
                 }
                 touch_block(mut scratch, i)
                 scratch.tail.block = int.U64_MAX
+                // Folding the scale can free the original index register. Substitute it
+                // only if all readers are accesses and its value survives to the last.
+                if let machine.Term = p.blocks[i].ops[j] && kinds[i] & FLOAT_USE != 0 {
+                    if let Some(at) = preceding_op(p.blocks[i].ops, j) {
+                        if let Some(
+                            (to, from),
+                        ) = word_move(p.blocks[i].ops, at) && to == d && to != from {
+                            if fold_forked(mut p, ins, mut scratch, i, at, to, only(from)) {
+                                ir.clear(mut ins)
+                                scratch.tail.block = int.U64_MAX
+                            }
+                        }
+                    }
+                }
                 changed = true
                 continue
             }
