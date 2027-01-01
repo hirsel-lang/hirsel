@@ -1,8 +1,11 @@
 # Unicode UAX #9 bidi resolution
 
-This workload measures the `hirsel.ai/ui_text` `ui_text.bidi` consumer at the
-pinned source revision `3c5047b3274ad99f1f8afdcfa378cf1e035d049a`. It compares
-pure-Hirsel screening, level resolution and visual reordering with the
+This workload measures the `ui_text.bidi` module in [`hirsel.ai/ui_text`](https://github.com/hirsel-lang/ui/tree/fb7c58f1c1af15ddd43de28fca91a4af0c759c74/ui_text).
+The checked-in archive `package/ui_text.hpkg` is pinned to package root
+`sha256:63831fccc2a019787bfb795f436a614150a4a19734381eeb8a378da95972dd78`.
+Hirsel links equal-level runs in visual order and reads the Unicode class of
+each one- or two-byte UTF-8 scalar from a table generated from Unicode 17.
+The peer for screening, level resolution and visual reordering uses the
 `servo/unicode-bidi` 0.3.18 source at
 `580b9c6c68fdb689916017e61d5052be3ed349b5`. Both release builds use Rust 2018
 or Hirsel release mode, fat LTO, one codegen unit and `x86-64-v3`.
