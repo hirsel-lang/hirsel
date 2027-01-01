@@ -818,9 +818,14 @@ fn from_register(o: machine.Op, r: u8) -> machine.Op {
     }
 }
 
-fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64, falls: bool) -> Option[u64] {
+fn loop_predecessor(
+    scratch: BackendScratch,
+    head: u64,
+    last: u64,
+    falls: bool,
+) -> Option[(u64, u64)] {
     let mut before = if falls {
-        Some(head - 1)
+        Some((head - 1, head))
     } else {
         None
     }
@@ -829,10 +834,10 @@ fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64, falls: bool) 
         while edge != int.U64_MAX {
             let pred = scratch.edges[edge].pred
             if pred < head || pred > last {
-                if i != head || before != None {
+                if before != None {
                     return None
                 }
-                before = Some(pred)
+                before = Some((pred, i))
             }
             edge = scratch.edges[edge].next
         }
@@ -840,11 +845,57 @@ fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64, falls: bool) 
     before
 }
 
+fn use_loop_base(
+    mut p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+    j: u64,
+    d: u8,
+    r: u8,
+) -> bool {
+    let bit = reg_bit(d)
+    let mut at = j + 1
+    for _ in 0u64 .. 12 {
+        let Some(k) = next_op(p.blocks[i].ops, mut at) else {
+            return false
+        }
+        let o = p.blocks[i].ops[k]
+        let (reads, writes) = reg_effect(p, p.blocks[i].ops, k)
+        if reads & bit != 0 {
+            if let machine.StoreAt(src: v, ..) = o && v == d {
+                return false
+            }
+            if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = o {
+                p.blocks[i].ops[k] = long_moved(o, sum_kept_in(x, d, r))
+            } else if let machine.Address(dst: dest, at: x) = o {
+                p.blocks[i].ops[k] = machine.Address(dst: dest, at: sum_kept_in(x, d, r))
+            } else {
+                return false
+            }
+        }
+        if may_leave(o) {
+            return false
+        }
+        if writes & bit != 0 || live_at(p, ins, mut tail, i, k + 1) & bit == 0 {
+            return true
+        }
+    }
+    false
+}
+
 fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre: u64, at: u64) {
     let mut busy = ins[head]
+    let mut active = 0u64
+    let mut packed = false
+    let mut exit = 0u64
     let mut slots: List[u64] = []
+    let mut operands: List[u64] = []
     let mut banks: Map[u64, u64] = map.new()
     for i in head .. last + 1 {
+        if let machine.Search(..) = p.blocks[i].kind {
+            return
+        }
         let ops = view p.blocks[i].ops
         for j in 0u64 .. list.len(ops) {
             let o = ops[j]
@@ -859,9 +910,25 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
                 return
             }
             busy = busy | reads | writes
+            active = active | reads | writes
+            if let machine.Pack(..) | machine.LoadPack(..) | machine.StorePack(..) = o {
+                packed = true
+            }
             match o {
                 machine.Branch(to: t, ..) | machine.Jump(to: t) => {
                     busy = busy | entry_live(ins, t)
+                    if t < head || t > last {
+                        if exit == 0 {
+                            active = active | entry_live(ins, t)
+                        }
+                    } else if i == last {
+                        if let machine.Branch(..) = o && t == head && exit == 0 {
+                            exit = j + 1
+                        } else {
+                            exit = 0
+                            active = int.U64_MAX
+                        }
+                    }
                 }
                 machine.Pack(op: op, ..) if machine.pack_third(op) => {
                     busy = busy | reg_bit(machine.XMM15)
@@ -937,7 +1004,11 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
                     if let Some(old) = ir.map_get(banks, s) {
                         ir.map_insert(mut banks, s, old & bank)
                     } else {
-                        ir.push(mut slots, s)
+                        if let machine.Move(..) = o {
+                            ir.push(mut slots, s)
+                        } else {
+                            ir.push(mut operands, s)
+                        }
                         ir.map_insert(mut banks, s, bank)
                     }
                 },
@@ -953,9 +1024,23 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
         | reg_bit(machine.R13)
     let xmm_regs = reg_bit(machine.XMM15 + 1) - reg_bit(machine.XMM1 + 1)
     let mut free = (gpr_regs | xmm_regs) & ~busy
+    let mut borrow = if exit != 0 && !packed {
+        ins[head]
+            & ~active
+            & (gpr_regs | reg_bit(machine.R11) | reg_bit(machine.R14) | reg_bit(machine.R15))
+    } else {
+        0
+    }
     let mut held: Map[u64, u8] = map.new()
-    for s in slots {
-        let choices = free & option.unwrap(ir.map_get(banks, s))
+    let moves = list.len(slots)
+    list.append(mut slots, operands)
+    for n in 0u64 .. list.len(slots) {
+        let s = slots[n]
+        let bank = option.unwrap(ir.map_get(banks, s))
+        let mut choices = free & bank
+        if choices == 0 && n < moves && borrow & bank != 0 && free & xmm_regs != 0 {
+            choices = borrow & bank
+        }
         if choices == 0 {
             continue
         }
@@ -967,15 +1052,40 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
             at,
             machine.Move(dst: machine.Reg(r), src: machine.Slot(s)),
         )
+        if reg_bit(r) & borrow != 0 {
+            let save: u8 = ir.narrow(int.trailing_zeros(free & xmm_regs))
+            free = free & ~reg_bit(save)
+            borrow = borrow & ~reg_bit(r)
+            list.insert(
+                mut p.blocks[pre].ops,
+                at,
+                machine.Move(dst: machine.Reg(save), src: machine.Reg(r)),
+            )
+            list.insert(
+                mut p.blocks[last].ops,
+                exit,
+                machine.Move(dst: machine.Reg(r), src: machine.Reg(save)),
+            )
+        }
     }
     if map.is_empty(held) {
         return
     }
+    let mut tail = no_live_tail()
     for i in head .. last + 1 {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if i == last && exit != 0 && j >= exit {
+                break
+            }
             let o = p.blocks[i].ops[j]
             if let Some((s, _)) = read_home(o) {
                 if let Some(r) = ir.map_get(held, s) {
+                    if let machine.Move(dst: machine.Reg(d), ..) = o && d < machine.XMM0 {
+                        if use_loop_base(mut p, ins, mut tail, i, j, d, r) {
+                            p.blocks[i].ops[j] = machine.Term
+                            continue
+                        }
+                    }
                     p.blocks[i].ops[j] = from_register(o, r)
                 }
             }
@@ -998,12 +1108,18 @@ fn loop_entry(p: machine.Plan, scratch: BackendScratch, head: u64) -> Option[(u6
     if last - head > 32 {
         return None
     }
-    let falls = !departs(p.blocks[head - 1].ops)
-    let pre = loop_predecessor(scratch, head, last, falls)?
+    let mut prev = head - 1
+    while prev > 0
+        && list.is_empty(p.blocks[prev].ops)
+        && scratch.links[prev].first == int.U64_MAX {
+        prev -= 1
+    }
+    let falls = !departs(p.blocks[prev].ops)
+    let (pre, entry) = loop_predecessor(scratch, head, last, falls)?
     if let machine.Search(..) = p.blocks[pre].kind {
         return None
     }
-    let at = preheader_insert_at(p.blocks[pre].ops, head, falls)?
+    let at = preheader_insert_at(p.blocks[pre].ops, entry, falls)?
     Some((last, pre, at))
 }
 
@@ -1030,7 +1146,11 @@ fn spill_bit(s: u64) -> u64 {
 
 // Native calls pass their arguments in registers. Imports can also use
 // stack words. An address made in the frame reaches its local alone.
-fn private_spills(p: machine.Plan, mut copies: List[(u64, u64, u8)], mut read: u64) -> u64 {
+fn private_spills(
+    p: machine.Plan,
+    mut copies: List[(u64, u64, machine.Sum)],
+    mut read: u64,
+) -> u64 {
     let stack = reg_bit(machine.RBP) | reg_bit(machine.RSP)
     let mut written = 0u64
     let mut repeated = 0u64
@@ -1113,14 +1233,14 @@ fn read_bits(o: machine.Op) -> u64 {
 }
 
 // A checked address can cross the successful edge of its bounds test. Only
-// follow a unique straight-line entry, and only cross register-only work.
+// follow a unique straight-line entry. The slot must be private and its inputs unchanged.
 fn stored_address(
     p: machine.Plan,
     i: u64,
     j: u64,
     slot: u64,
     mut incoming: List[u64],
-) -> Option[u8] {
+) -> Option[machine.Sum] {
     let mut block = i
     let mut at = j
     let mut changed = 0u64
@@ -1131,8 +1251,29 @@ fn stored_address(
             if let machine.Move(
                 dst: machine.Slot(s),
                 src: machine.Reg(r),
-            ) = o && slot == s && r < machine.XMM0 && changed & reg_bit(r) == 0 {
-                return Some(r)
+            ) = o && slot == s && r < machine.XMM0 {
+                if changed & reg_bit(r) == 0 {
+                    return Some(only(r))
+                }
+                let ops = view p.blocks[block].ops
+                let shift = preceding_op(ops, k)?
+                let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) = ops[shift] else {
+                    return None
+                }
+                let (t, src) = word_move(ops, preceding_op(ops, shift)?)?
+                let scale = machine.Sum(base: machine.NO_REG, index: src, shift: n, offset: 0)
+                if d == r
+                    && t == r
+                    && src != r
+                    && src != machine.R10
+                    && bare_scale(scale)
+                    && changed & reg_bit(src) == 0 {
+                    return Some(scale)
+                }
+                return None
+            }
+            if let machine.Move(dst: machine.Slot(s), ..) = o && s != slot && s % 8 == 0 {
+                continue
             }
             if let machine.Pack(
                 op: machine.PackOr | machine.PackAnd | machine.PackXor,
@@ -1143,6 +1284,12 @@ fn stored_address(
             }
             if let machine.MovePack(dst: machine.Reg(_), src: machine.Reg(_))
                 | machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+                | machine.Move(dst: machine.Reg(_), src: machine.Slot(_))
+                | machine.ArithSlot(..)
+                | machine.LoadAt(..)
+                | machine.StoreAt(..)
+                | machine.Select(..)
+                | machine.SetBit(..)
                 | machine.Arith(..)
                 | machine.ArithImm(..)
                 | machine.ShiftImm(..)
@@ -1188,7 +1335,7 @@ pkg fn drop_spill_stores(mut p: machine.Plan, mut scratch: BackendScratch) {
     if p.frame <= frame.HOMES {
         return
     }
-    let mut copies: List[(u64, u64, u8)] = []
+    let mut copies: List[(u64, u64, machine.Sum)] = []
     let mut read = 0u64
     let private = private_spills(p, mut copies, mut read)
     if private == 0 {
@@ -1201,12 +1348,24 @@ pkg fn drop_spill_stores(mut p: machine.Plan, mut scratch: BackendScratch) {
         if read_bits(o) & private == 0 {
             continue
         }
-        p.blocks[i].ops[j] = from_register(o, r)
         let k = past(p.blocks[i].ops, j + 1)
-        if k < list.len(p.blocks[i].ops) {
+        if bare_scale(r) {
+            p.blocks[i].ops[j] = machine.Address(dst: machine.R10, at: r)
+            if k < list.len(p.blocks[i].ops) {
+                let use = p.blocks[i].ops[k]
+                if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = use {
+                    if let Some(y) = guarded_sum(r, machine.R10, x) {
+                        p.blocks[i].ops[k] = long_moved(use, y)
+                    }
+                }
+            }
+        } else {
+            p.blocks[i].ops[j] = from_register(o, r.base)
+        }
+        if k < list.len(p.blocks[i].ops) && !bare_scale(r) {
             if let machine.Field(base: b, offset: off) = p.blocks[i].ops[k] && b == machine.R10 {
-                p.blocks[i].ops[k] = machine.Field(base: r, offset: off)
-            } else if let Some(access) = access_at(p.blocks[i].ops[k], only(r)) {
+                p.blocks[i].ops[k] = machine.Field(base: r.base, offset: off)
+            } else if let Some(access) = access_at(p.blocks[i].ops[k], r) {
                 p.blocks[i].ops[k] = access
             }
         }
