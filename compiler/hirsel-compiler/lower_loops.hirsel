@@ -5478,6 +5478,7 @@ type ClampPlan {
     stay1: ir.EdgeId,
     leave1: ir.EdgeId,
     stay2: ir.EdgeId,
+    fault: Option[(u64, ir.EdgeId, bool)],
     into: List[u64],
     idx: ir.ValueId,
     ty: ir.Int,
@@ -5638,9 +5639,6 @@ fn clamp_combine(
     }
 }
 
-// Combines a loop header's ordering test with an immediate pure early-exit guard on the same
-// value against another loop-invariant bound when both leave to the same exit with the same
-// arguments, e.g. `for i in 0 .. n { if i >= cap { break } ... }` -> `i < min(n, cap)`.
 fn loop_clamp(b: ir.Body, f: PrFlow, defs: List[u64], q: Turning) -> Option[ClampPlan] {
     if !natural_loop(f, q) || q.head == 0 || list.is_empty(q.into) {
         return None
@@ -5707,9 +5705,6 @@ fn loop_clamp(b: ir.Body, f: PrFlow, defs: List[u64], q: Turning) -> Option[Clam
     } else {
         (n2, y2, false)
     }
-    if !clamp_same_exit(b, f, leave1, leave2) {
-        return None
-    }
     let at1 = defs[ir.value_name(v1)]
     let at2 = defs[ir.value_name(v2)]
     if at1 == PR_NONE || at2 == PR_NONE {
@@ -5733,6 +5728,30 @@ fn loop_clamp(b: ir.Body, f: PrFlow, defs: List[u64], q: Turning) -> Option[Clam
         op2
     } else {
         ir.opposite(op2)
+    }
+    let mut fault: Option[(u64, ir.EdgeId, bool)] = None
+    if !clamp_same_exit(b, f, leave1, leave2) {
+        let span = b.blocks[mid].insts
+        if b.task_base != 0
+            || eff1 != ir.Lt
+            || eff2 != ir.Lt
+            || ty1 != ir.U64
+            || prev != h
+            || span.len != 1
+            || at2 != int.widen(span.start)
+            || at1 < int.widen(b.blocks[h].insts.start)
+            || at1 >= ir.end(b.blocks[h].insts)
+            || !is_raise_block(b, lane_target(b, leave2))
+            || holds_no_loop(f, h, q.blocks) {
+            return None
+        }
+        let mut uses: List[u64] = []
+        if !rw_single_uses(b, mut uses)
+            || uses[ir.value_name(v2)] != 1
+            || uses[ir.value_name(v1)] != 1 {
+            return None
+        }
+        fault = Some((at1, leave2, stay1_yes))
     }
     let u = turn_defs(b, q, None)
     let origin = if list.len(b.origins) == list.len(b.insts) {
@@ -5777,6 +5796,7 @@ fn loop_clamp(b: ir.Body, f: PrFlow, defs: List[u64], q: Turning) -> Option[Clam
             stay1: stay1,
             leave1: leave1,
             stay2: stay2,
+            fault: fault,
             into: clone(q.into),
             idx: idx,
             ty: ty1,
@@ -5860,6 +5880,9 @@ fn apply_clamp(b: ir.Body, plan: ClampPlan) -> ir.Body {
             let h_start = list.len(w.insts)
             let old_r = w.blocks[plan.head].insts
             for k in int.widen(old_r.start) .. ir.end(old_r) {
+                if let Some((at, _, _)) = plan.fault && k == at {
+                    continue
+                }
                 let inst = w.insts[k]
                 ir.push(mut w.insts, inst)
                 if keep_origins {
@@ -5876,7 +5899,26 @@ fn apply_clamp(b: ir.Body, plan: ClampPlan) -> ir.Body {
                 ir.push(mut w.origins, plan.origin)
             }
             w.blocks[plan.head].insts = pk_range(h_start, list.len(w.insts))
-            w.blocks[plan.head].term = ir.Branch(condition: v_new, yes: plan.stay1, no: plan.leave1)
+            if let Some((at, trap, stay_yes)) = plan.fault {
+                let k: u64 = int.widen(b.blocks[plan.mid].insts.start)
+                w.insts[k] = b.insts[at]
+                if keep_origins {
+                    w.origins[k] = plan.origin
+                }
+                let (yes, no) = if stay_yes {
+                    (trap, plan.leave1)
+                } else {
+                    (plan.leave1, trap)
+                }
+                if let ir.Branch(condition: v, ..) = b.blocks[plan.head].term {
+                    w.blocks[plan.mid].term = ir.Branch(condition: v, yes: yes, no: no)
+                }
+                w.blocks[plan.head]
+                    .term = ir.Branch(condition: v_new, yes: plan.stay2, no: plan.stay1)
+            } else {
+                w.blocks[plan.head]
+                    .term = ir.Branch(condition: v_new, yes: plan.stay1, no: plan.leave1)
+            }
             keep_reached(w, reached_blocks(w))
         }
     }
