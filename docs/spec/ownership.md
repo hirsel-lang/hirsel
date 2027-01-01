@@ -207,7 +207,7 @@ The bounds are:
   do. On a type parameter it is a bound the argument must have: a `noalloc` function that may
   drop a `T`, or a value that holds one, writes `[T: noalloc_drop]`. A parameter bounded
   `plain`, `shareable`, `inert` or `codec` has it too.
-- `integer` admits the eight signed and unsigned integer types. `float` admits `f32` and
+- `integer` admits the eight signed and unsigned integer types. `float` admits `f16`, `f32` and
   `f64`. Both bounds apply to function and type parameters in any package. A transparent
   alias of an admitted scalar satisfies its bound. A nominal declaration cannot promise
   either bound. Both imply `plain`, `shareable`, `send`, `cross`, `codec`, `inert`,
