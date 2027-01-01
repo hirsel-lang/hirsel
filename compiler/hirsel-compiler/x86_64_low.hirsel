@@ -3495,45 +3495,118 @@ fn combined_float_bits(ops: List[machine.Op], start: u64) -> Option[CombinedFloa
     Some(CombinedFloatBits(wide: a.wide, left: a.left, right: b.left, code, dst: d, dead, end: at))
 }
 
-fn float_bits_select(ops: List[machine.Op], t: CombinedFloatBits) -> Option[(u64, u64, u8)] {
+fn compare_select(
+    ops: List[machine.Op],
+    t: CombinedFloatBits,
+) -> Option[(u64, u64, u8, u8, u8, bool)] {
+    if t.left >= 16 || t.right >= 16 || t.dst >= 16 {
+        return None
+    }
     let mut at = t.end
-    for _ in 0u64 .. 9 {
+    loop {
         let j = next_op(ops, mut at)?
-        if let machine.Test(r) = ops[j] && r == t.dst {
-            let k = next_op(ops, mut at)?
+        if let machine.Test(b) = ops[j] && b == t.dst {
+            let mut k = next_op(ops, mut at)?
+            let mut prior = t.dst
+            if let Some((d, s)) = word_move(ops, k) {
+                if d == s || d == t.dst || s == t.dst {
+                    return None
+                }
+                prior = s
+                k = next_op(ops, mut at)?
+                let machine.Select(dst: dst, ..) = ops[k] else {
+                    return None
+                }
+                if d != dst {
+                    return None
+                }
+            }
             let machine.Select(cond: c, dst: d, src: s) = ops[k] else {
                 return None
             }
             if c != machine.Equal && c != machine.NonZero
                 || d >= 16
                 || s >= 16
-                || d == r
-                || s == r
+                || s == t.dst
+                || d == t.dst
                 || !flags_dead(ops, k) {
                 return None
             }
-            return Some((
-                j,
-                k,
-                if c == machine.Equal {
-                    t.code ^ 1
-                } else {
-                    t.code
-                },
-            ))
+            return Some((j, k, d, s, prior, c == machine.Equal))
         }
-        let (d, s) = if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
+        let (d, s) = if let machine.Arith(op: math, dst: d, src: s) = ops[j] && plain_bits(math) {
             (d, s)
-        } else if let machine.Arith(op: o, dst: d, src: s) = ops[j] && plain_bits(o) && s < 16 {
+        } else if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
             (d, s)
         } else {
             return None
         }
-        if d >= 16 || s >= 32 || d == t.dst || s == t.dst {
+        if d >= 16
+            || s >= 32
+            || s == machine.XMM0
+            || s == machine.XMM1
+            || d == t.dst
+            || s == t.dst {
             return None
         }
     }
-    None
+}
+
+fn emit_compare_select(
+    mut a: Asm,
+    p: machine.Plan,
+    i: u64,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    t: CombinedFloatBits,
+    limit: u64,
+) -> Result[u64, EncodeFault] {
+    let ops = view p.blocks[i].ops
+    let Some((test, choice, d, s, prior, invert)) = compare_select(ops, t) else {
+        return Ok(0)
+    }
+    if choice >= limit || !dead_word(p, mut ins, mut scratch, i, choice + 1, t.dst) {
+        return Ok(0)
+    }
+    let x = xmm_input(mut a, t.wide, t.left, 0)?
+    let y = if t.left == t.right {
+        x
+    } else {
+        xmm_input(mut a, t.wide, t.right, 1)?
+    }
+    for k in t.end .. choice {
+        if k != test && !silent(ops[k]) {
+            op(mut a, p, At(block: i, op: k), ops[k])?
+        }
+    }
+    ucomis(mut a, t.wide, y, x)?
+    let equal = t.code == cond_code(machine.Equal)
+    if equal && !invert && prior == t.dst {
+        reg_op(mut a, 0x89, d, prior)?
+    }
+    select_code(
+        mut a,
+        if invert {
+            t.code ^ 1
+        } else {
+            t.code
+        },
+        d,
+        s,
+    )?
+    if equal {
+        select_code(
+            mut a,
+            NOT_PARITY ^ 1,
+            d,
+            if invert {
+                s
+            } else {
+                prior
+            },
+        )?
+    }
+    Ok(choice + 1)
 }
 
 fn lower_float_comparisons(mut p: machine.Plan) {
@@ -4143,7 +4216,8 @@ fn keep_compared_word(
                 return false
             }
             let (reads, changed) = reg_effect(p, ops, k)
-            if (reads | changed) & reg_bit(bit) != 0 {
+            if (reads | changed) & (reg_bit(bit) | reg_bit(machine.XMM0) | reg_bit(machine.XMM1))
+                != 0 {
                 return false
             }
             writes = writes | changed
@@ -4153,20 +4227,25 @@ fn keep_compared_word(
         } else {
             r
         }
+        let tmp = if saved == l {
+            machine.XMM0
+        } else {
+            machine.XMM1
+        }
         if writes & (reg_bit(l) | reg_bit(r)) != reg_bit(saved)
-            || live_beyond(p, ins, ops, out, test) & reg_bit(bit) != 0
+            || live_beyond(p, ins, ops, out, test) & (reg_bit(bit) | reg_bit(tmp)) != 0
             || !rewrite_bool_flags(mut ops, test, cond) {
             return false
         }
-        ops[at] = machine.Move(dst: machine.Reg(bit), src: machine.Reg(saved))
+        ops[at] = machine.Move(dst: machine.Reg(tmp), src: machine.Reg(saved))
         ops[made] = machine.Term
         ops[
             test
         ] = machine.FloatFlags(
             op: op,
             wide: w,
-            left: other_register(l, saved, bit),
-            right: other_register(r, saved, bit),
+            left: other_register(l, saved, tmp),
+            right: other_register(r, saved, tmp),
         )
         return true
     }
