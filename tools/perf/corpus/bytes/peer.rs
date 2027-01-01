@@ -22,6 +22,13 @@ fn narrow16(x: u64) -> u16 {
     x as u16
 }
 
+fn clip(x: u32) -> u8 {
+    x.min(255) as u8
+}
+fn index8(x: u8) -> usize {
+    x as usize
+}
+
 fn small(x: u8) -> u16 {
     x as u16
 }
@@ -1246,6 +1253,720 @@ fn reduce_depth_2(a: &[u16], d: &mut [u8], n: usize) {
     }
 }
 
+fn expand_bgr(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i * 3];
+        d[i * 4 + 1] = a[i * 3 + 1];
+        d[i * 4 + 2] = a[i * 3 + 2];
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn expand_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i * 3 + 2];
+        d[i * 4 + 1] = a[i * 3 + 1];
+        d[i * 4 + 2] = a[i * 3];
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn alpha_first(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = 255;
+        d[i * 4 + 1] = a[i * 3 + 2];
+        d[i * 4 + 2] = a[i * 3 + 1];
+        d[i * 4 + 3] = a[i * 3];
+    }
+}
+
+fn swap_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 3] = a[i * 3 + 2];
+        d[i * 3 + 1] = a[i * 3 + 1];
+        d[i * 3 + 2] = a[i * 3];
+    }
+}
+
+fn drop_alpha(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 3] = a[i * 4];
+        d[i * 3 + 1] = a[i * 4 + 1];
+        d[i * 3 + 2] = a[i * 4 + 2];
+    }
+}
+
+fn reverse_drop_alpha(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 3] = a[i * 4 + 2];
+        d[i * 3 + 1] = a[i * 4 + 1];
+        d[i * 3 + 2] = a[i * 4];
+    }
+}
+
+fn gray_to_bgra(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i];
+        d[i * 4 + 1] = a[i];
+        d[i * 4 + 2] = a[i];
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn swap_uv(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 2] = a[i * 2 + 1];
+        d[i * 2 + 1] = a[i * 2];
+    }
+}
+
+fn copy_alpha(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4 + 3] = a[i * 4 + 3];
+    }
+}
+
+fn extract_alpha(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 4 + 3];
+    }
+}
+
+fn set_alpha(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4 + 3] = a[i];
+    }
+}
+
+fn extract_luma(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 4 + 2];
+    }
+}
+
+fn even_bytes(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 2];
+    }
+}
+
+fn odd_bytes(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 2 + 1];
+    }
+}
+
+fn shuffle_4(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i * 4 + index8(a[n * 4 + 0] & 3)];
+        d[i * 4 + 1] = a[i * 4 + index8(a[n * 4 + 1] & 3)];
+        d[i * 4 + 2] = a[i * 4 + index8(a[n * 4 + 2] & 3)];
+        d[i * 4 + 3] = a[i * 4 + index8(a[n * 4 + 3] & 3)];
+    }
+}
+
+fn shuffle_8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 8] = a[i * 8 + index8(a[n * 8 + 0] & 7)];
+        d[i * 8 + 1] = a[i * 8 + index8(a[n * 8 + 1] & 7)];
+        d[i * 8 + 2] = a[i * 8 + index8(a[n * 8 + 2] & 7)];
+        d[i * 8 + 3] = a[i * 8 + index8(a[n * 8 + 3] & 7)];
+        d[i * 8 + 4] = a[i * 8 + index8(a[n * 8 + 4] & 7)];
+        d[i * 8 + 5] = a[i * 8 + index8(a[n * 8 + 5] & 7)];
+        d[i * 8 + 6] = a[i * 8 + index8(a[n * 8 + 6] & 7)];
+        d[i * 8 + 7] = a[i * 8 + index8(a[n * 8 + 7] & 7)];
+    }
+}
+
+fn unpack_565(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let word = u32::from(a[i]);
+        let c0 = (word >> 0) & 31;
+        let c1 = (word >> 5) & 63;
+        let c2 = (word >> 11) & 31;
+        d[i * 4] = as8((c0 << 3) | (c0 >> 2));
+        d[i * 4 + 1] = as8((c1 << 2) | (c1 >> 4));
+        d[i * 4 + 2] = as8((c2 << 3) | (c2 >> 2));
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn pack_565(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16(
+            ((u32::from(a[i * 4]) >> 3) << 0)
+                | ((u32::from(a[i * 4 + 1]) >> 2) << 5)
+                | ((u32::from(a[i * 4 + 2]) >> 3) << 11),
+        );
+    }
+}
+
+fn dither_565(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let noise = a[n * 4 + (i & 3)] & 7;
+        d[i] = as16(
+            ((u32::from(u8::saturating_add(a[i * 4], noise)) >> 3) << 0)
+                | ((u32::from(u8::saturating_add(a[i * 4 + 1], noise)) >> 2) << 5)
+                | ((u32::from(u8::saturating_add(a[i * 4 + 2], noise)) >> 3) << 11),
+        );
+    }
+}
+
+fn unpack_1555(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let word = u32::from(a[i]);
+        let c0 = (word >> 0) & 31;
+        let c1 = (word >> 5) & 31;
+        let c2 = (word >> 10) & 31;
+        let c3 = (word >> 15) & 1;
+        d[i * 4] = as8((c0 << 3) | (c0 >> 2));
+        d[i * 4 + 1] = as8((c1 << 3) | (c1 >> 2));
+        d[i * 4 + 2] = as8((c2 << 3) | (c2 >> 2));
+        d[i * 4 + 3] = as8(c3 * 255);
+    }
+}
+
+fn pack_1555(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16(
+            ((u32::from(a[i * 4]) >> 3) << 0)
+                | ((u32::from(a[i * 4 + 1]) >> 3) << 5)
+                | ((u32::from(a[i * 4 + 2]) >> 3) << 10)
+                | ((u32::from(a[i * 4 + 3]) >> 7) << 15),
+        );
+    }
+}
+
+fn unpack_4444(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let word = u32::from(a[i]);
+        let c0 = (word >> 0) & 15;
+        let c1 = (word >> 4) & 15;
+        let c2 = (word >> 8) & 15;
+        let c3 = (word >> 12) & 15;
+        d[i * 4] = as8((c0 << 4) | (c0 >> 0));
+        d[i * 4 + 1] = as8((c1 << 4) | (c1 >> 0));
+        d[i * 4 + 2] = as8((c2 << 4) | (c2 >> 0));
+        d[i * 4 + 3] = as8((c3 << 4) | (c3 >> 0));
+    }
+}
+
+fn pack_4444(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16(
+            ((u32::from(a[i * 4]) >> 4) << 0)
+                | ((u32::from(a[i * 4 + 1]) >> 4) << 4)
+                | ((u32::from(a[i * 4 + 2]) >> 4) << 8)
+                | ((u32::from(a[i * 4 + 3]) >> 4) << 12),
+        );
+    }
+}
+
+fn expand_channels(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = small(a[i * 4]) * 257;
+        d[i * 4 + 1] = small(a[i * 4 + 1]) * 257;
+        d[i * 4 + 2] = small(a[i * 4 + 2]) * 257;
+        d[i * 4 + 3] = small(a[i * 4 + 3]) * 257;
+    }
+}
+
+fn reduce_channels(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = as8(u32::from(a[i * 4]) >> 8);
+        d[i * 4 + 1] = as8(u32::from(a[i * 4 + 1]) >> 8);
+        d[i * 4 + 2] = as8(u32::from(a[i * 4 + 2]) >> 8);
+        d[i * 4 + 3] = as8(u32::from(a[i * 4 + 3]) >> 8);
+    }
+}
+
+fn unpack_1010102(a: &[u32], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = as8((a[i] >> 2) & 255);
+        d[i * 4 + 1] = as8((a[i] >> 12) & 255);
+        d[i * 4 + 2] = as8((a[i] >> 22) & 255);
+        d[i * 4 + 3] = as8((a[i] >> 30) * 85);
+    }
+}
+
+fn pack_1010102(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let c0 = u32::from(a[i * 4]);
+        let c1 = u32::from(a[i * 4 + 1]);
+        let c2 = u32::from(a[i * 4 + 2]);
+        let c3 = u32::from(a[i * 4 + 3]);
+        d[i] = (((c0 << 2) | (c0 >> 6)) << 0)
+            | (((c1 << 2) | (c1 >> 6)) << 10)
+            | (((c2 << 2) | (c2 >> 6)) << 20)
+            | ((c3 >> 6) << 30);
+    }
+}
+
+fn expand_channels_swap(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = small(a[i * 4 + 2]) * 257;
+        d[i * 4 + 1] = small(a[i * 4 + 1]) * 257;
+        d[i * 4 + 2] = small(a[i * 4]) * 257;
+        d[i * 4 + 3] = small(a[i * 4 + 3]) * 257;
+    }
+}
+
+fn reduce_channels_swap(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = as8(u32::from(a[i * 4 + 2]) >> 8);
+        d[i * 4 + 1] = as8(u32::from(a[i * 4 + 1]) >> 8);
+        d[i * 4 + 2] = as8(u32::from(a[i * 4]) >> 8);
+        d[i * 4 + 3] = as8(u32::from(a[i * 4 + 3]) >> 8);
+    }
+}
+
+fn unpack_1010102_swap(a: &[u32], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = as8((a[i] >> 22) & 255);
+        d[i * 4 + 1] = as8((a[i] >> 12) & 255);
+        d[i * 4 + 2] = as8((a[i] >> 2) & 255);
+        d[i * 4 + 3] = as8((a[i] >> 30) * 85);
+    }
+}
+
+fn pack_1010102_swap(a: &[u8], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let c0 = u32::from(a[i * 4 + 2]);
+        let c1 = u32::from(a[i * 4 + 1]);
+        let c2 = u32::from(a[i * 4]);
+        let c3 = u32::from(a[i * 4 + 3]);
+        d[i] = (((c0 << 2) | (c0 >> 6)) << 0)
+            | (((c1 << 2) | (c1 >> 6)) << 10)
+            | (((c2 << 2) | (c2 >> 6)) << 20)
+            | ((c3 >> 6) << 30);
+    }
+}
+
+fn swap_10bit(a: &[u32], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let x = a[i];
+        d[i] = (x & 0xc00ffc00) | ((x & 1023) << 20) | ((x >> 20) & 1023);
+    }
+}
+
+fn split_uv(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 2];
+        d[i + n] = a[i * 2 + 1];
+    }
+}
+
+fn merge_uv(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 2] = a[i];
+        d[i * 2 + 1] = a[i + n];
+    }
+}
+
+fn split_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 3];
+        d[i + n] = a[i * 3 + 1];
+        d[i + n * 2] = a[i * 3 + 2];
+    }
+}
+
+fn merge_rgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 3] = a[i];
+        d[i * 3 + 1] = a[i + n];
+        d[i * 3 + 2] = a[i + n * 2];
+    }
+}
+
+fn split_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 4 + 2];
+        d[i + n] = a[i * 4 + 1];
+        d[i + n * 2] = a[i * 4];
+        d[i + n * 3] = a[i * 4 + 3];
+    }
+}
+
+fn merge_argb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i + n * 2];
+        d[i * 4 + 1] = a[i + n];
+        d[i * 4 + 2] = a[i];
+        d[i * 4 + 3] = a[i + n * 3];
+    }
+}
+
+fn split_xrgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 4 + 2];
+        d[i + n] = a[i * 4 + 1];
+        d[i + n * 2] = a[i * 4];
+    }
+}
+
+fn merge_xrgb(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i + n * 2];
+        d[i * 4 + 1] = a[i + n];
+        d[i * 4 + 2] = a[i];
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn split_high10(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 2] >> 6;
+        d[n + i] = a[i * 2 + 1] >> 6;
+    }
+}
+
+fn merge_high10(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i * 2] = (a[i] & 1023) << 6;
+        d[i * 2 + 1] = (a[n + i] & 1023) << 6;
+    }
+}
+
+fn merge_xr64(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let v0 = u32::from(a[n * 0 + i]);
+        let c0 = if v0 > 1023 { 1023 } else { v0 };
+        let v1 = u32::from(a[n + i]);
+        let c1 = if v1 > 1023 { 1023 } else { v1 };
+        let v2 = u32::from(a[n * 2 + i]);
+        let c2 = if v2 > 1023 { 1023 } else { v2 };
+        d[i * 4] = as16(c2 << 6);
+        d[i * 4 + 1] = as16(c1 << 6);
+        d[i * 4 + 2] = as16(c0 << 6);
+        d[i * 4 + 3] = 65535;
+    }
+}
+
+fn merge_ar64(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let v0 = u32::from(a[n * 0 + i]);
+        let c0 = if v0 > 1023 { 1023 } else { v0 };
+        let v1 = u32::from(a[n + i]);
+        let c1 = if v1 > 1023 { 1023 } else { v1 };
+        let v2 = u32::from(a[n * 2 + i]);
+        let c2 = if v2 > 1023 { 1023 } else { v2 };
+        let v3 = u32::from(a[n * 3 + i]);
+        let c3 = if v3 > 1023 { 1023 } else { v3 };
+        d[i * 4] = as16(c2 << 6);
+        d[i * 4 + 1] = as16(c1 << 6);
+        d[i * 4 + 2] = as16(c0 << 6);
+        d[i * 4 + 3] = as16(c3 << 6);
+    }
+}
+
+fn merge_xrgb16to8(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let v0 = u32::from(a[n * 0 + i]);
+        let c0 = if v0 > 1023 { 1023 } else { v0 };
+        let v1 = u32::from(a[n + i]);
+        let c1 = if v1 > 1023 { 1023 } else { v1 };
+        let v2 = u32::from(a[n * 2 + i]);
+        let c2 = if v2 > 1023 { 1023 } else { v2 };
+        d[i * 4] = as8(c2 >> 2);
+        d[i * 4 + 1] = as8(c1 >> 2);
+        d[i * 4 + 2] = as8(c0 >> 2);
+        d[i * 4 + 3] = 255;
+    }
+}
+
+fn merge_argb16to8(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let v0 = u32::from(a[n * 0 + i]);
+        let c0 = if v0 > 1023 { 1023 } else { v0 };
+        let v1 = u32::from(a[n + i]);
+        let c1 = if v1 > 1023 { 1023 } else { v1 };
+        let v2 = u32::from(a[n * 2 + i]);
+        let c2 = if v2 > 1023 { 1023 } else { v2 };
+        let v3 = u32::from(a[n * 3 + i]);
+        let c3 = if v3 > 1023 { 1023 } else { v3 };
+        d[i * 4] = as8(c2 >> 2);
+        d[i * 4 + 1] = as8(c1 >> 2);
+        d[i * 4 + 2] = as8(c0 >> 2);
+        d[i * 4 + 3] = as8(c3 >> 2);
+    }
+}
+
+fn merge_xr30(a: &[u16], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        let v0 = u32::from(a[n * 0 + i]);
+        let c0 = if v0 > 1023 { 1023 } else { v0 };
+        let v1 = u32::from(a[n + i]);
+        let c1 = if v1 > 1023 { 1023 } else { v1 };
+        let v2 = u32::from(a[n * 2 + i]);
+        let c2 = if v2 > 1023 { 1023 } else { v2 };
+        d[i] = c2 | (c1 << 10) | (c0 << 20) | 0xc0000000;
+    }
+}
+
+fn copy_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i];
+    }
+}
+
+fn detile_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        for j in 0usize..16 {
+            d[i * 16 + j] = a[i * 64 + j];
+        }
+    }
+}
+
+fn copy_u16(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i];
+    }
+}
+
+fn detile_u16(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        for j in 0usize..16 {
+            d[i * 16 + j] = a[i * 64 + j];
+        }
+    }
+}
+
+fn mirror_1_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = n - 1 - i;
+        d[i] = a[x];
+    }
+}
+
+fn mirror_1_u16(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        let x = n - 1 - i;
+        d[i] = a[x];
+    }
+}
+
+fn mirror_2_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = (n - 1 - i) * 2;
+        d[i * 2] = a[x];
+        d[i * 2 + 1] = a[x + 1];
+    }
+}
+
+fn mirror_4_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = (n - 1 - i) * 4;
+        d[i * 4] = a[x];
+        d[i * 4 + 1] = a[x + 1];
+        d[i * 4 + 2] = a[x + 2];
+        d[i * 4 + 3] = a[x + 3];
+    }
+}
+
+fn mirror_3_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = (n - 1 - i) * 3;
+        d[i * 3] = a[x];
+        d[i * 3 + 1] = a[x + 1];
+        d[i * 3 + 2] = a[x + 2];
+    }
+}
+
+fn reverse_split(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        let x = (n - 1 - i) * 2;
+        d[i] = a[x];
+        d[n + i] = a[x + 1];
+    }
+}
+
+fn detile_split(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        for j in 0usize..8 {
+            let x = i * 64 + j * 2;
+            d[i * 8 + j] = a[x];
+            d[(n + i) * 8 + j] = a[x + 1];
+        }
+    }
+}
+
+fn detile_interleave(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        for j in 0usize..16 {
+            let x = i * 64 + j;
+            let y = i * 32 + j * 2;
+            d[y] = a[x];
+            d[y + 1] = a[n * 64 + x];
+        }
+    }
+}
+
+fn unpack_tile(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        for j in 0usize..4 {
+            for lane in 0usize..16 {
+                let x = j * 16 + lane;
+                let hi = u32::from(a[i * 80 + 16 + x]);
+                let lo = (u32::from(a[i * 80 + lane]) >> (j * 2)) & 3;
+                d[i * 64 + x] = as16((hi << 8) | (lo << 6) | (hi >> 2));
+            }
+        }
+    }
+}
+
+fn fill_u8(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[0];
+    }
+}
+
+fn fill_u32(a: &[u32], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[0];
+    }
+}
+
+fn multiply_low(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16(u32::from(a[i]) * 64);
+    }
+}
+
+fn multiply_high(a: &[u16], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16((u32::from(a[i]) * 1024) >> 16);
+    }
+}
+
+fn clamp_depth(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = clip(u32::from(a[i]) >> 4);
+    }
+}
+
+fn high_byte(a: &[u16], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8(u32::from(a[i]) >> 8);
+    }
+}
+
+fn replicate_10(a: &[u8], d: &mut [u16], n: usize) {
+    for i in 0usize..n {
+        d[i] = as16((u32::from(a[i]) * 257) >> 6);
+    }
+}
+
+fn video_range(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8(((u32::from(a[i]) * 219) >> 8) + 16);
+    }
+}
+
+fn or_pixel(a: &[u32], d: &mut [u32], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i] | 0x80010100;
+    }
+}
+
+fn interleave_yuy2(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[i * 2];
+        d[i * 4 + 1] = a[n * 2 + i];
+        d[i * 4 + 2] = a[i * 2 + 1];
+        d[i * 4 + 3] = a[n * 3 + i];
+    }
+}
+
+fn chroma_yuy2(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 4 + 1];
+        d[n + i] = a[i * 4 + 3];
+    }
+}
+
+fn chroma_yuy2_mean(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8((u32::from(a[i * 4 + 1]) + u32::from(a[n * 4 + i * 4 + 1]) + 1) >> 1);
+        d[n + i] = as8((u32::from(a[i * 4 + 3]) + u32::from(a[n * 4 + i * 4 + 3]) + 1) >> 1);
+    }
+}
+
+fn chroma_pairs(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 2] = as8((u32::from(a[i * 4 + 1]) + u32::from(a[n * 4 + i * 4 + 1]) + 1) >> 1);
+        d[i * 2 + 1] = as8((u32::from(a[i * 4 + 3]) + u32::from(a[n * 4 + i * 4 + 3]) + 1) >> 1);
+    }
+}
+
+fn interleave_uyvy(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 4] = a[n * 2 + i];
+        d[i * 4 + 1] = a[i * 2];
+        d[i * 4 + 2] = a[n * 3 + i];
+        d[i * 4 + 3] = a[i * 2 + 1];
+    }
+}
+
+fn chroma_uyvy(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = a[i * 4];
+        d[n + i] = a[i * 4 + 2];
+    }
+}
+
+fn chroma_uyvy_mean(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i] = as8((u32::from(a[i * 4]) + u32::from(a[n * 4 + i * 4]) + 1) >> 1);
+        d[n + i] = as8((u32::from(a[i * 4 + 2]) + u32::from(a[n * 4 + i * 4 + 2]) + 1) >> 1);
+    }
+}
+
+fn chroma_box_uv(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 2] = as8((u32::from(a[i * 8 + 1])
+            + u32::from(a[i * 8 + 5])
+            + u32::from(a[n * 8 + i * 8 + 1])
+            + u32::from(a[n * 8 + i * 8 + 5])
+            + 2)
+            >> 2);
+        d[i * 2 + 1] = as8((u32::from(a[i * 8])
+            + u32::from(a[i * 8 + 4])
+            + u32::from(a[n * 8 + i * 8])
+            + u32::from(a[n * 8 + i * 8 + 4])
+            + 2)
+            >> 2);
+    }
+}
+
+fn chroma_box_vu(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 2] = as8((u32::from(a[i * 8])
+            + u32::from(a[i * 8 + 4])
+            + u32::from(a[n * 8 + i * 8])
+            + u32::from(a[n * 8 + i * 8 + 4])
+            + 2)
+            >> 2);
+        d[i * 2 + 1] = as8((u32::from(a[i * 8 + 1])
+            + u32::from(a[i * 8 + 5])
+            + u32::from(a[n * 8 + i * 8 + 1])
+            + u32::from(a[n * 8 + i * 8 + 5])
+            + 2)
+            >> 2);
+    }
+}
+
+fn expand_chroma(a: &[u8], d: &mut [u8], n: usize) {
+    for i in 0usize..n {
+        d[i * 6] = a[n * 2 + i * 2];
+        d[i * 6 + 1] = a[n * 2 + i * 2 + 1];
+        d[i * 6 + 2] = a[i * 2];
+        d[i * 6 + 3] = a[n * 2 + i * 2];
+        d[i * 6 + 4] = a[n * 2 + i * 2 + 1];
+        d[i * 6 + 5] = a[i * 2 + 1];
+    }
+}
+
 fn run<A: Copy, B: Copy + Default + Into<u64>>(
     rounds: usize,
     n: usize,
@@ -1280,7 +2001,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let arg = args.next().unwrap();
     if arg == "list" {
-        print!("sample2_u8\t1326\nbox2_u8\t388\nsample4_u8\t1404\nbox4_u8\t110\ncenter_four_u8\t280\nthree_of_4_u8\t572\nthree_of_8_u8\t585\nquarter_three_of_four_u8\t98\nhalf_three_of_four_u8\t97\nbox_three_of_eight_h2_u8\t97\nbox_three_of_eight_h3_u8\t66\npair_u8\t767\nlinear2_u8\t477\nbilinear2_u8\t115\nrepeat2_u8\t808\nnearest_u8\t607\nlinear_cols_u8\t276\nsample2_uv_u8\t614\nbox2_uv_u8\t189\nbox4_uv_u8\t46\nsample6_uv_u8\t731\nbox6_uv_u8\t182\npair_uv_u8\t408\nlinear2_uv_u8\t221\nbilinear2_uv_u8\t55\nrepeat2_uv_u8\t443\nnearest_uv_u8\t354\nlinear_cols_uv_u8\t177\nsample2_argb_u8\t432\nbox2_argb_u8\t108\nbox4_argb_u8\t24\nsample6_argb_u8\t431\nbox6_argb_u8\t101\nrepeat2_argb_u8\t223\nnearest_argb_u8\t245\nlinear_cols_argb_u8\t112\nvertical_mean_u8\t810\nvertical_mix_u8\t656\naccumulate_u8\t1218\nsample2_u16\t1307\nbox2_u16\t367\nsample4_u16\t1285\nbox4_u16\t96\ncenter_four_u16\t271\nthree_of_4_u16\t563\nthree_of_8_u16\t547\nquarter_three_of_four_u16\t97\nhalf_three_of_four_u16\t92\nbox_three_of_eight_h2_u16\t92\nbox_three_of_eight_h3_u16\t65\npair_u16\t801\nlinear2_u16\t442\nbilinear2_u16\t109\nrepeat2_u16\t840\nnearest_u16\t599\nlinear_cols_u16\t243\nbox2_uv_u16\t168\nbox4_uv_u16\t44\nbox6_uv_u16\t168\npair_uv_u16\t406\nlinear2_uv_u16\t229\nbilinear2_uv_u16\t54\nvertical_mean_u16\t740\nvertical_mix_u16\t609\naccumulate_u16\t1363\ncolumns_5_u8\t348\ncolumns_varying_u8\t119\ncolumns_3_u8\t498\ncolumns_4_u8\t422\ncolumns_wide_u8\t122\ncolumns_5_u16\t351\ncolumns_varying_u16\t114\ncolumns_wide_u16\t113\ncolumns_varying_uv_u8\t66\ncolumns_3_uv_u8\t214\ncolumns_varying_uv_u16\t59\nsum_tall_rows\t28\ntranspose_8_u8\t480\ntranspose_16_u8\t150\ntranspose_uv_8_u8\t208\ntranspose_uv_16_u8\t68\ntranspose_8_u16\t458\ntranspose_4_u32\t1233\ntranspose_7_u32\t650\ntranspose_rgb_7_u8\t96\nmean_merge_uv_1\t400\nmean_merge_uv_2\t400\nreduce_depth_1\t400\nreduce_depth_2\t400\n");
+        print!("sample2_u8\t1938\nbox2_u8\t575\nsample4_u8\t2050\nbox4_u8\t188\ncenter_four_u8\t447\nthree_of_4_u8\t965\nthree_of_8_u8\t956\nquarter_three_of_four_u8\t145\nhalf_three_of_four_u8\t139\nbox_three_of_eight_h2_u8\t150\nbox_three_of_eight_h3_u8\t115\npair_u8\t1059\nlinear2_u8\t692\nbilinear2_u8\t160\nrepeat2_u8\t1189\nnearest_u8\t755\nlinear_cols_u8\t397\nsample2_uv_u8\t1154\nbox2_uv_u8\t288\nbox4_uv_u8\t76\nsample6_uv_u8\t1129\nbox6_uv_u8\t258\npair_uv_u8\t697\nlinear2_uv_u8\t311\nbilinear2_uv_u8\t83\nrepeat2_uv_u8\t731\nnearest_uv_u8\t491\nlinear_cols_uv_u8\t240\nsample2_argb_u8\t720\nbox2_argb_u8\t184\nbox4_argb_u8\t40\nsample6_argb_u8\t704\nbox6_argb_u8\t168\nrepeat2_argb_u8\t345\nnearest_argb_u8\t385\nlinear_cols_argb_u8\t159\nvertical_mean_u8\t1252\nvertical_mix_u8\t902\naccumulate_u8\t1770\nsample2_u16\t2143\nbox2_u16\t569\nsample4_u16\t1928\nbox4_u16\t157\ncenter_four_u16\t435\nthree_of_4_u16\t923\nthree_of_8_u16\t935\nquarter_three_of_four_u16\t144\nhalf_three_of_four_u16\t136\nbox_three_of_eight_h2_u16\t154\nbox_three_of_eight_h3_u16\t112\npair_u16\t1196\nlinear2_u16\t634\nbilinear2_u16\t161\nrepeat2_u16\t1436\nnearest_u16\t707\nlinear_cols_u16\t352\nbox2_uv_u16\t318\nbox4_uv_u16\t76\nbox6_uv_u16\t269\npair_uv_u16\t703\nlinear2_uv_u16\t341\nbilinear2_uv_u16\t83\nvertical_mean_u16\t1178\nvertical_mix_u16\t910\naccumulate_u16\t2104\ncolumns_5_u8\t708\ncolumns_varying_u8\t134\ncolumns_3_u8\t879\ncolumns_4_u8\t867\ncolumns_wide_u8\t171\ncolumns_5_u16\t782\ncolumns_varying_u16\t135\ncolumns_wide_u16\t136\ncolumns_varying_uv_u8\t103\ncolumns_3_uv_u8\t383\ncolumns_varying_uv_u16\t100\nsum_tall_rows\t39\ntranspose_8_u8\t781\ntranspose_16_u8\t258\ntranspose_uv_8_u8\t342\ntranspose_uv_16_u8\t124\ntranspose_8_u16\t756\ntranspose_4_u32\t1822\ntranspose_7_u32\t1030\ntranspose_rgb_7_u8\t119\nmean_merge_uv_1\t373\nmean_merge_uv_2\t200\nreduce_depth_1\t836\nreduce_depth_2\t487\nexpand_bgr\t711\nexpand_rgb\t704\nalpha_first\t710\nswap_rgb\t965\ndrop_alpha\t960\nreverse_drop_alpha\t964\ngray_to_bgra\t714\nswap_uv\t1154\ncopy_alpha\t1925\nextract_alpha\t1999\nset_alpha\t1847\nextract_luma\t2031\neven_bytes\t2003\nodd_bytes\t1903\nshuffle_4\t337\nshuffle_8\t198\nunpack_565\t435\npack_565\t854\ndither_565\t254\nunpack_1555\t363\npack_1555\t645\nunpack_4444\t429\npack_4444\t597\nexpand_channels\t557\nreduce_channels\t702\nunpack_1010102\t704\npack_1010102\t447\nexpand_channels_swap\t554\nreduce_channels_swap\t702\nunpack_1010102_swap\t702\npack_1010102_swap\t453\nswap_10bit\t863\nsplit_uv\t676\nmerge_uv\t1093\nsplit_rgb\t510\nmerge_rgb\t892\nsplit_argb\t505\nmerge_argb\t633\nsplit_xrgb\t509\nmerge_xrgb\t714\nsplit_high10\t759\nmerge_high10\t754\nmerge_xr64\t371\nmerge_ar64\t300\nmerge_xrgb16to8\t398\nmerge_argb16to8\t291\nmerge_xr30\t389\ncopy_u8\t27147\ndetile_u8\t186\ncopy_u16\t20360\ndetile_u16\t186\nmirror_1_u8\t1497\nmirror_1_u16\t1475\nmirror_2_u8\t656\nmirror_4_u8\t485\nmirror_3_u8\t543\nreverse_split\t667\ndetile_split\t320\ndetile_interleave\t139\nunpack_tile\t43\nfill_u8\t22834\nfill_u32\t11105\nmultiply_low\t19703\nmultiply_high\t1152\nclamp_depth\t1192\nhigh_byte\t2138\nreplicate_10\t1267\nvideo_range\t1210\nor_pixel\t9695\ninterleave_yuy2\t614\nchroma_yuy2\t611\nchroma_yuy2_mean\t440\nchroma_pairs\t410\ninterleave_uyvy\t633\nchroma_uyvy\t662\nchroma_uyvy_mean\t439\nchroma_box_uv\t280\nchroma_box_vu\t267\nexpand_chroma\t470\n");
         return;
     }
     let rounds: usize = arg.parse().unwrap();
@@ -1714,6 +2435,307 @@ fn main() {
         }),
         "reduce_depth_2" => run(rounds, 4093, 16372, 4093, 4294967295, reduce_depth_2, |s| {
             s as u16
+        }),
+        "expand_bgr" => run(rounds, 4093, 12279, 16372, 4294967295, expand_bgr, |s| {
+            s as u8
+        }),
+        "expand_rgb" => run(rounds, 4093, 12279, 16372, 4294967295, expand_rgb, |s| {
+            s as u8
+        }),
+        "alpha_first" => run(rounds, 4093, 12279, 16372, 4294967295, alpha_first, |s| {
+            s as u8
+        }),
+        "swap_rgb" => run(rounds, 4093, 12279, 12279, 4294967295, swap_rgb, |s| {
+            s as u8
+        }),
+        "drop_alpha" => run(rounds, 4093, 16372, 12279, 4294967295, drop_alpha, |s| {
+            s as u8
+        }),
+        "reverse_drop_alpha" => run(
+            rounds,
+            4093,
+            16372,
+            12279,
+            4294967295,
+            reverse_drop_alpha,
+            |s| s as u8,
+        ),
+        "gray_to_bgra" => run(rounds, 4093, 4093, 16372, 4294967295, gray_to_bgra, |s| {
+            s as u8
+        }),
+        "swap_uv" => run(rounds, 4093, 8186, 8186, 4294967295, swap_uv, |s| s as u8),
+        "copy_alpha" => run(rounds, 4093, 16372, 16372, 4294967295, copy_alpha, |s| {
+            s as u8
+        }),
+        "extract_alpha" => run(rounds, 4093, 16372, 4093, 4294967295, extract_alpha, |s| {
+            s as u8
+        }),
+        "set_alpha" => run(rounds, 4093, 4093, 16372, 4294967295, set_alpha, |s| {
+            s as u8
+        }),
+        "extract_luma" => run(rounds, 4093, 16372, 4093, 4294967295, extract_luma, |s| {
+            s as u8
+        }),
+        "even_bytes" => run(rounds, 4093, 8186, 4093, 4294967295, even_bytes, |s| {
+            s as u8
+        }),
+        "odd_bytes" => run(rounds, 4093, 8186, 4093, 4294967295, odd_bytes, |s| s as u8),
+        "shuffle_4" => run(rounds, 4093, 16376, 16372, 4294967295, shuffle_4, |s| {
+            s as u8
+        }),
+        "shuffle_8" => run(rounds, 4093, 32752, 32744, 4294967295, shuffle_8, |s| {
+            s as u8
+        }),
+        "unpack_565" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_565, |s| {
+            s as u16
+        }),
+        "pack_565" => run(rounds, 4093, 16372, 4093, 4294967295, pack_565, |s| s as u8),
+        "dither_565" => run(rounds, 4093, 16376, 4093, 4294967295, dither_565, |s| {
+            s as u8
+        }),
+        "unpack_1555" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_1555, |s| {
+            s as u16
+        }),
+        "pack_1555" => run(rounds, 4093, 16372, 4093, 4294967295, pack_1555, |s| {
+            s as u8
+        }),
+        "unpack_4444" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_4444, |s| {
+            s as u16
+        }),
+        "pack_4444" => run(rounds, 4093, 16372, 4093, 4294967295, pack_4444, |s| {
+            s as u8
+        }),
+        "expand_channels" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            expand_channels,
+            |s| s as u8,
+        ),
+        "reduce_channels" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            reduce_channels,
+            |s| s as u16,
+        ),
+        "unpack_1010102" => run(rounds, 4093, 4093, 16372, 4294967295, unpack_1010102, |s| {
+            s as u32
+        }),
+        "pack_1010102" => run(rounds, 4093, 16372, 4093, 4294967295, pack_1010102, |s| {
+            s as u8
+        }),
+        "expand_channels_swap" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            expand_channels_swap,
+            |s| s as u8,
+        ),
+        "reduce_channels_swap" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            reduce_channels_swap,
+            |s| s as u16,
+        ),
+        "unpack_1010102_swap" => run(
+            rounds,
+            4093,
+            4093,
+            16372,
+            4294967295,
+            unpack_1010102_swap,
+            |s| s as u32,
+        ),
+        "pack_1010102_swap" => run(
+            rounds,
+            4093,
+            16372,
+            4093,
+            4294967295,
+            pack_1010102_swap,
+            |s| s as u8,
+        ),
+        "swap_10bit" => run(rounds, 4093, 4093, 4093, 4294967295, swap_10bit, |s| {
+            s as u32
+        }),
+        "split_uv" => run(rounds, 4093, 8186, 8186, 4294967295, split_uv, |s| s as u8),
+        "merge_uv" => run(rounds, 4093, 8186, 8186, 4294967295, merge_uv, |s| s as u8),
+        "split_rgb" => run(rounds, 4093, 12279, 12279, 4294967295, split_rgb, |s| {
+            s as u8
+        }),
+        "merge_rgb" => run(rounds, 4093, 12279, 12279, 4294967295, merge_rgb, |s| {
+            s as u8
+        }),
+        "split_argb" => run(rounds, 4093, 16372, 16372, 4294967295, split_argb, |s| {
+            s as u8
+        }),
+        "merge_argb" => run(rounds, 4093, 16372, 16372, 4294967295, merge_argb, |s| {
+            s as u8
+        }),
+        "split_xrgb" => run(rounds, 4093, 16372, 12279, 4294967295, split_xrgb, |s| {
+            s as u8
+        }),
+        "merge_xrgb" => run(rounds, 4093, 12279, 16372, 4294967295, merge_xrgb, |s| {
+            s as u8
+        }),
+        "split_high10" => run(rounds, 4093, 8186, 8186, 4294967295, split_high10, |s| {
+            s as u16
+        }),
+        "merge_high10" => run(rounds, 4093, 8186, 8186, 4294967295, merge_high10, |s| {
+            s as u16
+        }),
+        "merge_xr64" => run(rounds, 4093, 12279, 16372, 4294967295, merge_xr64, |s| {
+            s as u16
+        }),
+        "merge_ar64" => run(rounds, 4093, 16372, 16372, 4294967295, merge_ar64, |s| {
+            s as u16
+        }),
+        "merge_xrgb16to8" => run(
+            rounds,
+            4093,
+            12279,
+            16372,
+            4294967295,
+            merge_xrgb16to8,
+            |s| s as u16,
+        ),
+        "merge_argb16to8" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            merge_argb16to8,
+            |s| s as u16,
+        ),
+        "merge_xr30" => run(rounds, 4093, 12279, 4093, 4294967295, merge_xr30, |s| {
+            s as u16
+        }),
+        "copy_u8" => run(rounds, 4093, 4093, 4093, 4294967295, copy_u8, |s| s as u8),
+        "detile_u8" => run(rounds, 1021, 65344, 16336, 4294967295, detile_u8, |s| {
+            s as u8
+        }),
+        "copy_u16" => run(rounds, 4093, 4093, 4093, 4294967295, copy_u16, |s| s as u16),
+        "detile_u16" => run(rounds, 1021, 65344, 16336, 4294967295, detile_u16, |s| {
+            s as u16
+        }),
+        "mirror_1_u8" => run(rounds, 4093, 4093, 4093, 4294967295, mirror_1_u8, |s| {
+            s as u8
+        }),
+        "mirror_1_u16" => run(rounds, 4093, 4093, 4093, 4294967295, mirror_1_u16, |s| {
+            s as u16
+        }),
+        "mirror_2_u8" => run(rounds, 4093, 8186, 8186, 4294967295, mirror_2_u8, |s| {
+            s as u8
+        }),
+        "mirror_4_u8" => run(rounds, 4093, 16372, 16372, 4294967295, mirror_4_u8, |s| {
+            s as u8
+        }),
+        "mirror_3_u8" => run(rounds, 4093, 12279, 12279, 4294967295, mirror_3_u8, |s| {
+            s as u8
+        }),
+        "reverse_split" => run(rounds, 4093, 8186, 8186, 4294967295, reverse_split, |s| {
+            s as u8
+        }),
+        "detile_split" => run(rounds, 1021, 65344, 16336, 4294967295, detile_split, |s| {
+            s as u8
+        }),
+        "detile_interleave" => run(
+            rounds,
+            1021,
+            130688,
+            32672,
+            4294967295,
+            detile_interleave,
+            |s| s as u8,
+        ),
+        "unpack_tile" => run(rounds, 509, 40720, 32576, 4294967295, unpack_tile, |s| {
+            s as u8
+        }),
+        "fill_u8" => run(rounds, 4093, 1, 4093, 4294967295, fill_u8, |s| s as u8),
+        "fill_u32" => run(rounds, 4093, 1, 4093, 4294967295, fill_u32, |s| s as u32),
+        "multiply_low" => run(rounds, 4093, 4093, 4093, 4294967295, multiply_low, |s| {
+            s as u16
+        }),
+        "multiply_high" => run(rounds, 4093, 4093, 4093, 4294967295, multiply_high, |s| {
+            s as u16
+        }),
+        "clamp_depth" => run(rounds, 4093, 4093, 4093, 4294967295, clamp_depth, |s| {
+            s as u16
+        }),
+        "high_byte" => run(rounds, 4093, 4093, 4093, 4294967295, high_byte, |s| {
+            s as u16
+        }),
+        "replicate_10" => run(rounds, 4093, 4093, 4093, 4294967295, replicate_10, |s| {
+            s as u8
+        }),
+        "video_range" => run(rounds, 4093, 4093, 4093, 4294967295, video_range, |s| {
+            s as u8
+        }),
+        "or_pixel" => run(rounds, 4093, 4093, 4093, 4294967295, or_pixel, |s| s as u32),
+        "interleave_yuy2" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            interleave_yuy2,
+            |s| s as u8,
+        ),
+        "chroma_yuy2" => run(rounds, 4093, 16372, 8186, 4294967295, chroma_yuy2, |s| {
+            s as u8
+        }),
+        "chroma_yuy2_mean" => run(
+            rounds,
+            4093,
+            32744,
+            8186,
+            4294967295,
+            chroma_yuy2_mean,
+            |s| s as u8,
+        ),
+        "chroma_pairs" => run(rounds, 4093, 32744, 8186, 4294967295, chroma_pairs, |s| {
+            s as u8
+        }),
+        "interleave_uyvy" => run(
+            rounds,
+            4093,
+            16372,
+            16372,
+            4294967295,
+            interleave_uyvy,
+            |s| s as u8,
+        ),
+        "chroma_uyvy" => run(rounds, 4093, 16372, 8186, 4294967295, chroma_uyvy, |s| {
+            s as u8
+        }),
+        "chroma_uyvy_mean" => run(
+            rounds,
+            4093,
+            32744,
+            8186,
+            4294967295,
+            chroma_uyvy_mean,
+            |s| s as u8,
+        ),
+        "chroma_box_uv" => run(rounds, 4093, 65488, 8186, 4294967295, chroma_box_uv, |s| {
+            s as u8
+        }),
+        "chroma_box_vu" => run(rounds, 4093, 65488, 8186, 4294967295, chroma_box_vu, |s| {
+            s as u8
+        }),
+        "expand_chroma" => run(rounds, 4093, 16372, 24558, 4294967295, expand_chroma, |s| {
+            s as u8
         }),
         _ => std::process::exit(2),
     };
