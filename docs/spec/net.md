@@ -480,6 +480,14 @@ or an attacker sent.
 pub type Rule = Rule(dir: NetDirection, prefix: Ip, bits: u8, ports: (u16, u16), except: List[(Ip, u8)]) | Tls(names: String, ports: (u16, u16), trust: TlsPin) | Resolve(names: String) | Unix(dir: UnixDirection, root: String, path: String) | TlsClient(names: String, ports: (u16, u16), roots: Bytes) | SocketCeiling(max_recv_bytes: u32, max_send_bytes: u32, max_busy_poll_us: u32, allow_tcp_tuning: bool, allow_sw_stamps: bool, allow_hw_stamps: bool, allowed_dscp: u64, allow_tls_tunnel: bool)
 ```
 
+For numeric grants, construct an opaque `net.AddressRule` with
+`net.connect_rule(prefix, bits, ports, except)`, `net.listen_rule(prefix, bits, ports)`,
+`net.udp_bind_rule(prefix, bits, ports)` or `net.udp_send_rule(prefix, bits, ports, except)`.
+Each returns `None` on an invalid network or interval. Only the two destination
+constructors take ownership of an exclusion list. Move the checked grant into
+the compact provider row with `net.wire_rule(take address)` at the point of
+narrowing. A provider independently validates each serialized row.
+
 `net.narrow(n: Net, rules: List[Rule]) -> Result[Net, RuleError]` limits `n` to the
 union of `rules`: each parent rule is kept as its intersection with every listed rule of
 its kind, and empty intersections are dropped. A kind the list lacks is dropped, so a

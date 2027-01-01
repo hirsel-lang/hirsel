@@ -16,13 +16,18 @@
 pub opaque type Schema: shareable + send {
     cur: Bytes,
     saved: List[Enclosing],
-    keys: List[Bytes],
     slots: List[u64],
-    defs: List[Bytes],
+    defs: List[SchemaDefinition],
     defaults: List[SchemaDefault],
     aliases: List[SchemaAlias],
     storage: Option[codec_storage.Graph],
     can_refuse: bool
+}
+
+type SchemaDefinition: shareable + send {
+    bytes: Bytes,
+    key_len: u64,
+    depth: u64
 }
 
 type Enclosing: shareable + send {
@@ -454,29 +459,33 @@ const FIRST_SLOTS: u64 = 64
 // one is a reference in the enclosing type; a new one takes the next index, its
 // reference goes to the enclosing type and its body follows.
 fn body(mut s: Schema, kind: u8, n: u64) -> Result[bool, EncodeError] {
-    let count = list.len(s.keys)
+    let count = list.len(s.defs)
     let mut index: u64 = 0
     let scanned = if count < SCANNED_KEYS {
         count
     } else {
         SCANNED_KEYS
     }
-    while index < scanned && s.keys[index] != s.cur {
+    while index < scanned && !same_key(s.defs[index], s.saved, s.cur) {
         index += 1
     }
     if index == SCANNED_KEYS {
-        index = indexed_key(mut s.slots, s.keys, s.cur)
+        index = indexed_key(mut s.slots, s.defs, s.saved, s.cur)
     }
     if index < count {
         restore(mut s)
         reference(mut s.cur, index)?
         return Ok(true)
     }
-    let mut key: Bytes = list.with_capacity(list.len(s.cur))
-    let _ = list.append(mut key, s.cur)
-    push_own(mut s.keys, take key)
-    push_own(mut s.defs, list.new())
     let depth = list.len(s.saved)
+    list.push(
+        mut s.defs,
+        SchemaDefinition(
+            bytes: list.new(),
+            key_len: list.len(s.cur),
+            depth: order.max(depth, 1u64),
+        ),
+    )
     if depth == 0 {
         list.push(mut s.saved, Enclosing(text: list.new(), def: index))
     } else {
@@ -490,8 +499,28 @@ fn body(mut s: Schema, kind: u8, n: u64) -> Result[bool, EncodeError] {
     Ok(false)
 }
 
-cold fn indexed_key(mut slots: List[u64], keys: List[Bytes], key: Bytes) -> u64 {
-    let count = list.len(keys)
+// A definition's path and arguments are the prefix of its final bytes. A
+// nested define saves an open definition's bytes at its declaring depth.
+fn same_key(d: SchemaDefinition, saved: List[Enclosing], key: Bytes) -> bool noalloc {
+    let n = d.key_len
+    if n != list.len(key) {
+        return false
+    }
+    if !list.is_empty(d.bytes) {
+        return list.slice(d.bytes, 0, n) == key
+    }
+    d.depth < list.len(saved)
+        && n <= list.len(saved[d.depth].text)
+        && list.slice(saved[d.depth].text, 0, n) == key
+}
+
+cold fn indexed_key(
+    mut slots: List[u64],
+    defs: List[SchemaDefinition],
+    saved: List[Enclosing],
+    key: Bytes,
+) -> u64 {
+    let count = list.len(defs)
     if 2 * (count - SCANNED_KEYS) >= list.len(slots) {
         widen_slots(mut slots)
     }
@@ -502,7 +531,7 @@ cold fn indexed_key(mut slots: List[u64], keys: List[Bytes], key: Bytes) -> u64 
         let entry = slots[at]
         if entry >> 32 == hash {
             let index = entry & 0xffffffff
-            if keys[index] == key {
+            if same_key(defs[index], saved, key) {
                 return index
             }
         }
@@ -578,7 +607,7 @@ pub fn close(mut s: Schema) noalloc {
         return
     }
     let done = replace(mut s.cur, take parent)
-    let _ = list.set(mut s.defs, index, take done)
+    let _ = replace(mut s.defs[index].bytes, take done)
 }
 
 /// A field of the record being defined, in declaration order; its type follows (a
@@ -721,10 +750,6 @@ pub fn variant(mut s: Schema, path: String, n: u64) -> Result[(), EncodeError] {
     codec_sink.put_count(mut s.cur, n)
 }
 
-fn push_own[T](mut xs: List[T], take x: T) {
-    list.push(mut xs, take x)
-}
-
 fn push_plain(mut xs: List[u64], x: u64) {
     list.push(mut xs, x)
 }
@@ -733,7 +758,6 @@ fn builder() -> Schema noalloc {
     Schema(
         cur: list.new(),
         saved: list.new(),
-        keys: list.new(),
         slots: list.new(),
         defs: list.new(),
         defaults: list.new(),
@@ -750,18 +774,18 @@ fn built[T](c: Codec[T]) -> Result[Schema, EncodeError] {
 }
 
 fn finish(s: Schema, version: u8, mut out: Bytes) -> Result[(), EncodeError] {
-    let _ = codec_sink.checked_count(list.len(s.defs))?
+    let count = codec_sink.checked_count(list.len(s.defs))?
     let mut size: u64 = 5 + list.len(s.cur)
     for d in s.defs {
-        size += list.len(d)
+        size += list.len(d.bytes)
     }
     list.reserve(mut out, size)
-    put_byte(mut out, version)
-    result.unwrap(codec_sink.put_count(mut out, list.len(s.defs)))
+    assert(list.push_within(mut out, version))
+    assert(list.put_word_le_within(mut out, count))
     for d in s.defs {
-        list.append(mut out, d)
+        assert(list.append_within(mut out, d.bytes))
     }
-    list.append(mut out, s.cur)
+    assert(list.append_within(mut out, s.cur))
     Ok(())
 }
 
@@ -792,14 +816,14 @@ pub fn schema_definitions(s: Schema) -> u64 noalloc {
 /// A definition's whole description: its u32-prefixed nominal path, its u32 argument count and
 /// argument types, then the kind byte and body that `schema_definition` returns.
 pub fn schema_nominal(s: Schema, index: u64) -> View[Bytes] in s noalloc {
-    let d = s.defs[index]
+    let d = s.defs[index].bytes
     list.slice(d, 0, list.len(d))
 }
 
 /// Definition bytes starting with the kind byte, after the nominal path and arguments.
 pub fn schema_definition(s: Schema, index: u64) -> View[Bytes] in s noalloc {
     let d = s.defs[index]
-    list.slice(d, kind_at(d, 0), list.len(d))
+    list.slice(d.bytes, d.key_len, list.len(d.bytes))
 }
 
 /// Reads a u32 count, byte length or definition index from a description.
@@ -834,7 +858,7 @@ pub fn restore_schema(
 ) -> Result[Schema, DecodeError] {
     let mut offsets: List[u64] = list.new()
     let root = scan(raw, 0u64, list.len(raw), mut offsets) ?=> Schema
-    let mut defs: List[Bytes] = list.with_capacity(list.len(offsets))
+    let mut defs: List[SchemaDefinition] = list.with_capacity(list.len(offsets))
     for i in 0 .. list.len(offsets) {
         let start = offsets[i]
         let end = if i + 1u64 < list.len(offsets) {
@@ -844,7 +868,8 @@ pub fn restore_schema(
         }
         let mut row: Bytes = list.with_capacity(end - start)
         list.append(mut row, list.slice(raw, start, end))
-        list.push(mut defs, take row)
+        let key_len = kind_at(row, 0)
+        list.push(mut defs, SchemaDefinition(bytes: take row, key_len, depth: 0))
     }
     for item in defaults {
         if item.def >= list.len(defs) {
@@ -856,7 +881,6 @@ pub fn restore_schema(
     Ok(Schema(
         cur: take expression,
         saved: list.new(),
-        keys: list.new(),
         slots: list.new(),
         defs: take defs,
         defaults: take defaults,
@@ -882,6 +906,6 @@ pub fn fingerprint_of(b: Bytes) -> u64 noalloc {
 /// A definition's nominal path, as SEM-10 writes it: the package, module and type names
 /// joined by `.`. Ex: `fixture.main.Order`.
 pub fn schema_path(s: Schema, index: u64) -> View[Bytes] in s noalloc {
-    let d = s.defs[index]
+    let d = s.defs[index].bytes
     list.slice(d, 4, 4 + count_at(d, 0))
 }

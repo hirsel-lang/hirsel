@@ -630,6 +630,8 @@ fn opening(s: String, mut i: u64, expected: u8) -> Result[(), Error] noalloc {
     Ok(())
 }
 
+const QUOTE_COLON: u16 = 0x3a22
+
 // Validate the quoted key and its colon before any decoder takes ownership of it.
 fn member_name(s: String, mut i: u64) -> Result[(u64, u64, u64), Error] noalloc {
     let b = string.as_bytes(s)
@@ -646,16 +648,13 @@ fn member_name_bytes(
         return Error(Syntax(i))
     }
     let start = i + 1
-    if n - start >= 8 {
-        let word: u64 = list.word_le(b, start)
-        let run = json_scan.string_word_prefix(word)
-        if run < 7 && (word >> (run * 8)) & 0xffff == 0x3a22 {
-            let end = start + run
-            i = end + 2
-            return Ok((start, end, run))
-        }
+    let stop = json_scan.next_quote_escape(b, start, n)
+    if n - stop >= 2 && (list.word_le(b, stop) : u16) == QUOTE_COLON {
+        i = stop + 2
+        return Ok((start, stop, stop - start))
     }
-    let width = string_size_in(s, b, n, mut i)?
+    i = stop
+    let width = string_size_rest(s, stop - start, mut i)?
     let end = i - 1
     if next_byte_in(b, n, mut i) != b':' {
         return Error(Syntax(i))
@@ -869,7 +868,11 @@ pub fn as_text(x: Json) -> Option[View[String]] in x noalloc {
 
 /// Reads a numeric node as an exact canonical i64.
 pub fn as_i64(x: Json) -> Option[i64] noalloc {
-    let Some(s) = integer_spelling(x) else {
+    let Num(spelling) = x else {
+        return None
+    }
+    let s = text.as_string(spelling)
+    if !canonical_decimal(s) {
         return None
     }
     let parsed: Result[i64, ParseError] = int.parse(s)
@@ -881,14 +884,10 @@ pub fn as_i64(x: Json) -> Option[i64] noalloc {
 
 /// Reads a numeric node as an exact canonical u64.
 pub fn as_u64(x: Json) -> Option[u64] noalloc {
-    let Some(s) = integer_spelling(x) else {
+    let Num(spelling) = x else {
         return None
     }
-    parse_json_u64(s)
-}
-
-fn parse_json_u64(s: String) -> Option[u64] noalloc {
-    let b = string.as_bytes(s)
+    let b = string.as_bytes(text.as_string(spelling))
     let end = list.len(b)
     if end == 0 || !int.is_ascii_digit(b[0]) {
         return None
@@ -948,18 +947,6 @@ fn json_dom_is_eight_digits(w: u64) -> bool noalloc {
             & 0x8080808080808080
     )
         == 0
-}
-
-fn integer_spelling(x: Json) -> Option[View[String]] in x noalloc {
-    let Num(spelling) = x else {
-        return None
-    }
-    let s = text.as_string(spelling)
-    if canonical_decimal(s) {
-        Some(s)
-    } else {
-        None
-    }
 }
 
 /// Reads a numeric node as a finite binary64.
@@ -1344,83 +1331,78 @@ fn value_from(s: String, mut i: u64, c: u8) -> Result[ValueKind, Error] noalloc 
     }
 }
 
-// Each 128-container chunk keeps its closing brackets in two words. Deeper values
+// Each chunk keeps the next 128 closing brackets on the stack. Deeper values
 // start a new chunk with only the unused portion of the caller's budget.
 fn sized_value_at(s: String, from: u64, remaining: u64) -> Result[(u64, u64), Error] noalloc {
     let b = string.as_bytes(s)
     let len = list.len(b)
     let mut i = from
     let mut n: u64 = 0
-    let mut close: u8 = 0
     let mut depth: u64 = 0
-    let mut low: u64 = 0
-    let mut high: u64 = 0
+    let mut closes: Inline[u8, 128] = [0; 128]
     loop {
-        let first = next_byte_in(b, len, mut i)
-        let opened: u8 = if depth == 128 && (first == b'[' || first == b'{') {
-            let (size, after) = sized_value_at(s, i, remaining - depth)?
-            n += size
-            i = after
-            0
-        } else {
-            match value_from(s, mut i, first)? {
-                JsonNull => {
-                    n += 1
-                    0
-                },
-                JsonBool => {
-                    n += 1
-                    0
-                },
-                JsonString => {
-                    n += 5 + string_size_in(s, b, len, mut i)?
-                    0
-                },
-                JsonNumber => {
-                    n += 5 + number_size(s, mut i)?
-                    0
-                },
-                JsonArray => b']',
-                JsonObject => b'}',
+        if depth != 0 {
+            n += 4
+            if closes[depth - 1] == b'}' {
+                let mut consumed = false
+                if len >= 18 && i <= len - 18 && b[i] == b'"' {
+                    let start = i + 1
+                    let mask = json_scan.quote_escape_mask(list.lanes(b, start))
+                    if mask != 0 {
+                        let width: u64 = int.widen(int.trailing_zeros(mask))
+                        let stop = start + width
+                        if (list.word_le(b, stop) : u16) == QUOTE_COLON {
+                            i = stop + 2
+                            n += 4 + width
+                            consumed = true
+                        }
+                    }
+                }
+                if !consumed {
+                    let (_, _, width) = member_name_bytes(s, b, len, mut i)?
+                    n += 4 + width
+                }
             }
         }
-        if opened != 0 {
+        let first = next_byte_in(b, len, mut i)
+        if first == b'[' || first == b'{' {
             if depth >= remaining {
                 return Error(Depth)
             }
-            n += 9
-        }
-        if opened != 0 && !ends(s, mut i, opened) {
-            let bit: u64 = if close == b'}' {
-                1
+            if depth == 128 {
+                let (size, after) = sized_value_at(s, i, remaining - depth)?
+                n += size
+                i = after
             } else {
-                0
-            }
-            high = (high << 1) | (low >> 63)
-            low = (low << 1) | bit
-            depth += 1
-            close = opened
-        } else {
-            while close != 0 && after_item_in(b, len, mut i, close)? {
-                depth -= 1
-                close = if depth == 0 {
-                    0
-                } else if low & 1 == 1 {
+                i += 1
+                n += 9
+                let close = if first == b'{' {
                     b'}'
                 } else {
                     b']'
                 }
-                low = (low >> 1) | (high << 63)
-                high = high >> 1
+                if !ends(s, mut i, close) {
+                    closes[depth] = close
+                    depth += 1
+                    continue
+                }
             }
+        } else if first == b'"' {
+            n += 5 + string_size_in(s, b, len, mut i)?
+        } else if first == b'-' || int.is_ascii_digit(first) {
+            n += 5 + number_size(s, mut i)?
+        } else {
+            let _ = value_from(s, mut i, first)?
+            n += 1
         }
-        if close == 0 {
-            return Ok((n, i))
-        }
-        n += 4
-        if close == b'}' {
-            let (_, _, width) = member_name_bytes(s, b, len, mut i)?
-            n += 4 + width
+        loop {
+            if depth == 0 {
+                return Ok((n, i))
+            }
+            if !after_item_in(b, len, mut i, closes[depth - 1])? {
+                break
+            }
+            depth -= 1
         }
     }
 }
@@ -1857,7 +1839,14 @@ fn validated_byte(s: String, mut i: u64) -> u8 noalloc {
 }
 
 fn more_items(s: String, mut i: u64) -> bool noalloc {
-    let more = validated_byte(s, mut i) == b','
+    let b = string.as_bytes(s)
+    let start = i
+    let separator = b[start]
+    if separator > b' ' {
+        i = start + 1
+        return separator == b','
+    }
+    let more = next_byte_slow(b, list.len(b), mut i) == b','
     i += 1
     more
 }
@@ -1867,9 +1856,12 @@ fn emit_member[in r](
     mut i: u64,
     take m: core.Writer[Member, in r],
 ) -> Result[Child[Member], BuildError] {
+    let b = string.as_bytes(s)
     let start = i + 1
     let end = string_run_end(s, start)
-    if at(s, end) == b'\\' {
+    if (list.word_le(b, end) : u16) == QUOTE_COLON {
+        i = end + 2
+    } else if b[end] == b'\\' {
         i = end
         return emit(
             take m,
@@ -1888,13 +1880,12 @@ fn emit_member[in r](
                 ),
             ),
         )
+    } else {
+        i = end + 1
+        skip(s, mut i)
+        i += 1
     }
     let key = string.slice(s, start, end)
-    i = end + 1
-    if at(s, i) != b':' {
-        skip(s, mut i)
-    }
-    i += 1
     emit(
         take m,
         Member(

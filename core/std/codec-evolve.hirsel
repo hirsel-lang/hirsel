@@ -128,6 +128,9 @@ fn type_end(b: Bytes, at: u64, end: u64, defs: u64) -> Result[u64, u64] noalloc 
         let x = b[i]
         owed -= 1
         i += 1
+        if x <= 13 || x == 20 {
+            continue
+        }
         if x == 14 || x == 16 {
             owed += 1
         } else if x == 15 || x == 17 {
@@ -147,7 +150,7 @@ fn type_end(b: Bytes, at: u64, end: u64, defs: u64) -> Result[u64, u64] noalloc 
                 owed += n
             }
             i += 4
-        } else if x > 13 && x != 20 {
+        } else {
             return Error(i - 1)
         }
     }
@@ -186,7 +189,8 @@ fn payload_end(b: Bytes, at: u64, end: u64, defs: u64, n: u64) -> Result[u64, u6
         if n <= 16 {
             for k in 0 .. j {
                 let (lo, hi) = first[k]
-                if list.slice(b, lo, hi) == list.slice(b, i + 4, after) {
+                if hi - lo == after - (i + 4)
+                    && list.slice(b, lo, hi) == list.slice(b, i + 4, after) {
                     return Error(i)
                 }
             }
@@ -347,17 +351,6 @@ fn entries(b: Bytes, k: u64, mut out: List[(bool, u64, u64)]) {
             }
         }
     }
-}
-
-fn find(b: Bytes, es: List[(bool, u64, u64)], name_at: u64) -> u64 noalloc {
-    let mut i: u64 = 0
-    for (_, n, _) in es {
-        if same_name(b, n, name_at) {
-            return i
-        }
-        i += 1
-    }
-    SKIP
 }
 
 fn emit(mut p: Plan, x: u64) {
@@ -893,28 +886,44 @@ fn payload_node(
     r: (bool, u64, u64),
 ) -> Option[(u64, List[(u64, u64, u64, u64)])] {
     let before = list.len(p.faults)
-    let mut wanted: List[(bool, u64, u64)] = list.new()
-    payload_entries(p.all, r.2, mut wanted)
-    let mut stored: List[(bool, u64, u64)] = list.new()
-    payload_entries(p.all, w.2, mut stored)
-    let mut pairs: List[(u64, u64, u64, u64)] = list.with_capacity(list.len(stored))
+    let n = count_at(p.all, w.2)
+    let wanted = payload_entries(p.all, r.2)
+    let index = entry_index(p.all, wanted, list.len(wanted), n)
+    let mut pairs: List[(u64, u64, u64, u64)] = list.with_capacity(n)
     let mut ordered = true
-    for (_, label, type_at) in stored {
-        let q = find(p.all, wanted, label)
+    let mut at = w.2 + 4
+    for i in 0 .. n {
+        let label = at
+        let type_at = payload_type(p.all, label)
+        at = skip(p.all, type_at)
+        let q = if i < list.len(wanted) && same_name(p.all, wanted[i].1, label) {
+            i
+        } else {
+            locate(p.all, wanted, index, label).0
+        }
         if q == SKIP {
             let path = payload_place(p, w.1, label)
             let text = type_text(p, type_at)
             fault(mut p, label, take path, FieldNotDeclared, take text, string.new())
             continue
         }
-        ordered = ordered && q == list.len(pairs)
+        ordered = ordered && q == i
         list.push(mut pairs, (q, type_at, wanted[q].2, label))
     }
-    for (_, label, type_at) in wanted {
-        if find(p.all, stored, label) == SKIP {
-            let path = payload_place(p, w.1, label)
-            let text = type_text(p, type_at)
-            fault(mut p, w.1 - 1, take path, FieldNotStored, string.new(), take text)
+    // Both sets of names passed payload_end's uniqueness check. A match for
+    // every reader position leaves no missing fields to report.
+    if list.len(pairs) != list.len(wanted) {
+        let mut present = list.filled(list.len(wanted), false)
+        for (q, _, _, _) in pairs {
+            present[q] = true
+        }
+        for i in 0 .. list.len(wanted) {
+            if !present[i] {
+                let (_, label, type_at) = wanted[i]
+                let path = payload_place(p, w.1, label)
+                let text = type_text(p, type_at)
+                fault(mut p, w.1 - 1, take path, FieldNotStored, string.new(), take text)
+            }
         }
     }
     if list.len(p.faults) != before {
@@ -938,13 +947,16 @@ fn payload_node(
 }
 
 // The named fields of the variant whose field count is at `at`, as record entries.
-fn payload_entries(b: Bytes, at: u64, mut out: List[(bool, u64, u64)]) {
+fn payload_entries(b: Bytes, at: u64) -> List[(bool, u64, u64)] {
     let mut i = at + 4
-    for _ in 0 .. count_at(b, at) {
+    let n = count_at(b, at)
+    let mut out: List[(bool, u64, u64)] = list.with_capacity(n)
+    for _ in 0 .. n {
         let type_at = payload_type(b, i)
         list.push(mut out, (true, i, type_at))
         i = skip(b, type_at)
     }
+    take out
 }
 
 // The path of the field named at `label` of the variant named at `name_at`.
@@ -1262,6 +1274,24 @@ pub fn resolve[T](c: Codec[T], writer: Bytes) -> Result[Reader[T], List[Mismatch
     Ok(Reader(c, same, ops: take ops, defaults: take defaults))
 }
 
+// Compare the canonical segments in place. Only an evolved writer needs a
+// contiguous copy for the two-schema planner.
+fn same_schema(s: Schema, writer: Bytes) -> bool noalloc {
+    let end = list.len(writer)
+    if end < 5 || writer[0] != 3 || count_at(writer, 1) != list.len(s.defs) {
+        return false
+    }
+    let mut at = 5u64
+    for d in s.defs {
+        let n = list.len(d.bytes)
+        if n > end - at || list.slice(writer, at, at + n) != d.bytes {
+            return false
+        }
+        at += n
+    }
+    list.slice(writer, at, end) == s.cur
+}
+
 // What resolve plans from the reader's built schema: whether the writer's schema is the
 // same, else the transcoder's ops and defaults. Nothing here names T, so every codec's
 // resolve shares one copy.
@@ -1271,11 +1301,11 @@ fn read_plan(
     mut ops: List[u64],
     mut kept: List[SchemaDefault],
 ) -> Result[bool, List[Mismatch]] {
-    let mut mine: Bytes = list.new()
-    finish(s, 3, mut mine) ?=> |_| malformed(0)
-    if mine == writer {
+    if same_schema(s, writer) {
         return Ok(true)
     }
+    let mut mine: Bytes = list.new()
+    finish(s, 3, mut mine) ?=> |_| malformed(0)
     let defaults = replace(mut s.defaults, list.new())
     let aliases = replace(mut s.aliases, list.new())
     let mut p = planned(writer, mine, take defaults, take aliases)?
@@ -1635,9 +1665,13 @@ pub fn read[T](r: Reader[T], b: Bytes) -> Result[T, DecodeError] {
 /// Reads b from `start` to its end, as read does; offsets are into b. A stored value
 /// behind a header is read in place. Ex: `codec.read_at(r, row, 2)?`
 pub fn read_at[T](r: Reader[T], b: Bytes, start: u64) -> Result[T, DecodeError] {
-    if r.same {
-        return decode_at(r.c, b, start)
+    if !r.same {
+        return read_evolved(r, b, start)
     }
+    decode_at(r.c, b, start)
+}
+
+fn read_evolved[T](r: Reader[T], b: Bytes, start: u64) -> Result[T, DecodeError] {
     if start > list.len(b) {
         return Error(Truncated(list.len(b)))
     }

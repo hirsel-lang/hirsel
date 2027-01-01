@@ -59,8 +59,10 @@ pub fn trigger(mut t: StopTrigger)
   the room is held until the port is sealed and nothing can still use it (Sealing, below),
   or until that limit ends, when the port is withdrawn (Cell lifetime, below). Each operation on the capability waits after issue as a `Call`
   queued on the port, in the order the operations were issued. `provide.next` returns the
-  first queued call, and `provide.dir_op`, `net_op` and `stream_op` read its `Op`, which holds
-  only scalars: a path, name or data field is its byte length, which `provide.payload(c,
+  first queued call. `provide.dir_op`, `net_op`, `exec_op` and `stream_op` read its `Op`.
+  The runtime supplies the operation and its selectors through the opaque call.
+  An unknown operation or invalid selector raises `Fail` in the server. Each
+  path, name or data field holds its byte length, which `provide.payload(c,
   field, mut out)` appends to `out` (fields numbered from 0 in declaration order;
   `Bounds` when `out`'s spare capacity is short). `provide.payload_prefix` appends only the
   first `max` bytes and returns the number of bytes omitted. It checks spare capacity
