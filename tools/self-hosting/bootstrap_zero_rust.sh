@@ -37,21 +37,79 @@ if [[ ${1:-} == --reader ]]; then
     # compiling the reader. Keep its std for that check. Only this disposable
     # reader needs to recognise both sets of pinned codec and JSON sources.
     std=${verifiers%/*}
-    if [[ -f $std/variants.hirsel ]] && ! grep -q 'F16 =>' "$std/variants.hirsel"; then
+    if [[ -f $std/variants.hirsel ]] && ! grep -q 'BF16 =>' "$std/variants.hirsel"; then
         cp "$std"/*.hirsel "$std/hirsel.hdata" "$scratch/core/std/"
         cp -R "$std/json" "$scratch/core/std/"
+        # The launcher's manifest names this checkout's std files. Drop those the seed's std lacks.
+        for file in core/std/*.hirsel; do
+            [[ -f $std/${file##*/} ]] ||
+                edit "$scratch/tools/self-hosting/launcher.hdata" "/\/core\/std\/${file##*/}\"/d"
+        done
         edit "$scratch/core/std/json_schema.hirsel" '/Leaf(Bool) => Atom(1),/,/Leaf(U16 .* => Atom(4),/c\
         FrozenOctets => Atom(2),\
         Leaf(s) => if s == description.Bool { Atom(1) } else if s == description.Char || s == description.Octets { Atom(2) } else if s == description.Str { Atom(13) } else if s == description.U8 { Atom(3) } else { Atom(4) },'
         edit "$scratch/core/std/variants.hirsel" '/Leaf(s) => match s {/,/^        },/c\
         Leaf(s) => if s == description.Bool { "bool scalar" } else { "scalar" },'
-        # Old std cannot read a half. Refuse such data in the reader.
-        guest=$scratch/compiler/hirsel-guest-eval
-        edit "$guest/validate_core.hirsel" '/let Ok(x) = float.parse16(text)/,/Some(int.widen(float.to_bits16(v)))/c\
-            None'
-        edit "$guest/plan.hirsel" '/(Leaf(F16), Spelled(s)) => {/,/Bits(int.widen(float.to_bits16(x)))/c\
-        (Leaf(F16), Spelled(_)) => { return Error(bad(r))'
+        # Old std cannot parse the narrow formats. Refuse such data in the reader.
+        edit "$scratch/compiler/hirsel-guest-eval/validate_core.hirsel" '/^pkg fn parse_narrow_bits(/,/^}/c\
+pkg fn parse_narrow_bits(text: String, kind: source.schema.Scalar) -> Option[u64] { None }'
         compiler=$scratch/compiler/hirsel-compiler
+        # The seed's std calls core functions that this checkout made generic. Rename them as
+        # the reader loads that std, after the seed has checked and compiled the old calls.
+        cat >>"$compiler/check_package.hirsel" <<'RENAME'
+fn renamed(data: Bytes, old: Bytes, new: Bytes) -> Bytes {
+    let n = list.len(old)
+    let mut out: Bytes = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        if at + n <= list.len(data) && list.slice(data, at, at + n) == old {
+            for b in new { list.push(mut out, b) }
+            at += n
+        } else {
+            list.push(mut out, data[at])
+            at += 1
+        }
+    }
+    take out
+}
+fn current_names(data: Bytes) -> Bytes {
+    take data
+}
+fn current_units(
+    data: Bytes,
+    owners: List[source.syntax.Owner],
+    ends: List[u64],
+) -> (Bytes, List[u64]) {
+    let mut out: Bytes = []
+    let mut cuts: List[u64] = []
+    let mut start = 0u64
+    for i in 0u64 .. list.len(ends) {
+        let part = ir.dup(ir.slice_list(data, start, ends[i]))
+        ir.extend(mut out, if owners[i].package == STD_PACKAGE {
+            current_names(part)
+        } else {
+            take part
+        })
+        list.push(mut cuts, list.len(out))
+        start = ends[i]
+    }
+    (take out, take cuts)
+}
+RENAME
+        edit "$compiler/check_package.hirsel" 's/ir\.dup(path), captured_file(mut files, path)?))$/ir.dup(path), current_names(captured_file(mut files, path)?)))/'
+        edit "$compiler/check_names.hirsel" '/^fn reread_sources(/,/^}/s/^    let mut staged: /    let (text, ends) = current_units(text, owners, ends)\
+&/'
+        renames=()
+        while read -r old new; do
+            edit "$compiler/check_package.hirsel" "/^fn current_names(/,/^}/s/^    take data/    let data = renamed(data, b\"$old\", b\"$new\")\\
+&/"
+            renames+=(-e "s/$old/$new/g")
+        done <<'NAMES'
+float.narrow64_to16 float.narrow::[f64,f16]
+float.widen16_to64 float.widen::[f16,f64]
+float.from_bits16( float.from_bits16::[f16](
+core_ryu.shortest16(float.to_bits16(x)) core_ryu.shortest_narrow(int.widen(float.to_bits16(x)),0x110001f000f0a)
+NAMES
         {
             echo 'fn reader_std(text: Bytes, spans: List[(u64, u64)], name: String) -> bool {'
             for module in codec json; do
@@ -59,8 +117,9 @@ if [[ ${1:-} == --reader ]]; then
                 echo "    if name == \"$module\" {"
                 while read -r file; do
                     src=$std/$file
-                    words=$(shasum -a 256 "$src" | cut -d' ' -f1 | sed -E 's/([0-9a-f]{8})/0x\1,/g')
-                    echo "        if list.len(spans) <= $i || !pinned_digest(text, spans[$i].0, spans[$i].1, $(wc -c <"$src"), [$words]) { return false }"
+                    sed "${renames[@]}" "$src" >"$scratch/renamed"
+                    words=$(shasum -a 256 "$scratch/renamed" | cut -d' ' -f1 | sed -E 's/([0-9a-f]{8})/0x\1,/g')
+                    echo "        if list.len(spans) <= $i || !pinned_digest(text, spans[$i].0, spans[$i].1, $(wc -c <"$scratch/renamed"), [$words]) { return false }"
                     i=$((i + 1))
                 done < <(sed -n "s/^ *(\"\([^\"]*\)\", \"$module\"),.*/\1/p" "$std/hirsel.hdata")
                 ((i > 0)) || exit 1
@@ -105,7 +164,7 @@ if [[ ${1:-} == --reader ]]; then
         cp "$file" "$scratch/$cli/$copy"
         edit "$scratch/$cli/hirsel.hdata" "s/.*(\"test_controls.hirsel\", \"test_controls\"),.*/        (\"$copy\", \"$module\"),\\
 &/"
-    done < <(sed -n 's/^ *("\([^"]*\.hirsel\)", "\([^"]*\)"),$/tools\/self-hosting\/\1:\2/p' "$rows" |
+    done < <(sed -n 's/^ *("\([^"]*\.hirsel\)", "\([^"]*\)"),$/tools\/self-hosting\/\1:\2/p' "$scratch/$rows" |
         sed -e 's/^tools\/self-hosting\/\.\.\/\.\.\///' -e 's/^tools\/self-hosting\/\.\.\//tools\//')
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
