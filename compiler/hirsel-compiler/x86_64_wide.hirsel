@@ -5875,6 +5875,129 @@ fn wide_kept(w: WideLoop, i: u64, s: u64, side: u8) -> bool {
     false
 }
 
+fn wide_displace(w: WideLoop, mut group: WideLoop, d: u8, limit: u8, delta: i64) -> Option[()] {
+    for i in 0u64 .. list.len(w.steps) {
+        let o = w.steps[i].op
+        if let WideLoad(x) | WideTwice(x) | WideBroadcast(_, x) = o {
+            if limit != machine.NO_REG && touches(x, limit) {
+                return None
+            }
+            let y = wide_shift_sum(x, d, delta)?
+            group.steps[i].op = if let WideBroadcast(op, _) = o {
+                WideBroadcast(op, y)
+            } else if let WideTwice(_) = o {
+                WideTwice(y)
+            } else {
+                WideLoad(y)
+            }
+        } else if let WideApart(x, z) = o {
+            if limit != machine.NO_REG && (touches(x, limit) || touches(z, limit)) {
+                return None
+            }
+            group.steps[i]
+                .op = WideApart(wide_shift_sum(x, d, delta)?, wide_shift_sum(z, d, delta)?)
+        } else if let WideSplat(_, g) = o && (g == d || g == limit) {
+            return None
+        }
+    }
+    for i in 0u64 .. list.len(w.sinks) {
+        let WideStore(x, l, h) = w.sinks[i].1 else {
+            return None
+        }
+        if limit != machine.NO_REG && touches(x, limit) {
+            return None
+        }
+        group.sinks[i].1 = WideStore(wide_shift_sum(x, d, delta)?, l, h)
+    }
+    Some(())
+}
+
+fn wide_batch(
+    mut a: Asm,
+    p: machine.Plan,
+    w: WideLoop,
+    items: List[WideItem],
+    starts: List[u64],
+    prefix: u64,
+    row: u32,
+    mut mends: List[WideMend],
+) -> Result[bool, EncodeFault] {
+    let n = list.len(w.events)
+    if n < 4 || n > 96 || list.len(items) > 10 || w.single || !list.is_empty(w.masks) {
+        return Ok(false)
+    }
+    let WideLeave(machine.Above, _, _) = view w.events[n - 1].1 else {
+        return Ok(false)
+    }
+    if starts[n - 2] + 1 != list.len(items) || list.contains(w.skip, n - 3) {
+        return Ok(false)
+    }
+    let WideRun(bump) = w.events[n - 3].1 else {
+        return Ok(false)
+    }
+    let WideRun(test) = w.events[n - 2].1 else {
+        return Ok(false)
+    }
+    let Some((d, stride, cmp, limit)) = vector_batch(bump, test) else {
+        return Ok(false)
+    }
+    for e in 0u64 .. n - 3 {
+        let WideRun(o) = w.events[e].1 else {
+            return Ok(false)
+        }
+        if !wide_vector(o) && !list.contains(w.skip, e) {
+            return Ok(false)
+        }
+    }
+    let amount = stride * 4
+    let mut group = clone(w)
+    let step: i64 = int.widen(stride)
+    if wide_displace(w, mut group, d, limit, 3 * step) == None {
+        return Ok(false)
+    }
+    let home = At(block: w.entry, op: 0)
+    let mut small: Option[u64] = None
+    if limit != machine.NO_REG {
+        adjust(mut a, limit, 5, amount)?
+        insn(mut a, b"\x0f\x82")?
+        small = Some(list.len(a.bytes))
+        le32(mut a, 0)?
+    }
+    op(mut a, p, home, cmp)?
+    insn(mut a, b"\x0f\x87")?
+    let leave = list.len(a.bytes)
+    le32(mut a, 0)?
+    pad_loop(mut a, prefix)?
+    let top = list.len(a.bytes)
+    let mut waits: List[u64] = []
+    for part in 0i64 .. 4 {
+        if wide_displace(w, mut group, d, limit, part * step) == None {
+            return Error(Shape(block: w.entry, op: 0))
+        }
+        for item in view items {
+            match item {
+                WideMake(i) => wide_make(mut a, home, group, i, false, mut waits, mut mends)?,
+                WideDrain(i) => {
+                    let WideStore(x, _, _) = group.sinks[i].1 else {
+                        return Error(Shape(block: w.entry, op: 0))
+                    }
+                    ymm_memory(mut a, 1, 0x7F, group.steps[group.drains[i].0].reg, 0x7E, x)?
+                }
+                WideGo(_) => {}
+            }
+        }
+    }
+    adjust(mut a, d, 0, amount)?
+    op(mut a, p, home, cmp)?
+    branch_back(mut a, machine.BelowEq, top)?
+    patch_stub(mut a, home, leave, row)?
+    if let Some(field) = small {
+        patch_stub(mut a, home, field, row)?
+        adjust(mut a, limit, 0, amount)?
+    }
+    Ok(true)
+}
+
 // The whole loop from its head pairs to its exits, or None when registers run out.
 fn wide_body(
     mut a: Asm,
@@ -5918,15 +6041,17 @@ fn wide_body(
         enter = Some(list.len(a.bytes))
         le32(mut a, 0)?
     }
+    let (items, starts) = wide_items(w)
+    let mut mends: List[WideMend] = []
     if let Some(before) = prefix {
-        pad_loop(mut a, before)?
+        if moved || turn != 0 || !wide_batch(mut a, p, w, items, starts, before, row, mut mends)? {
+            pad_loop(mut a, before)?
+        }
     }
     let top = list.len(a.bytes)
     let opened = list.len(a.insns)
-    let (items, starts) = wide_items(w)
     let mut after: List[(u64, u64)] = []
     let mut spent: Option[(u64, u64)] = None
-    let mut mends: List[WideMend] = []
     let mut waits: List[u64] = []
     let mut end: Option[u64] = None
     for step in 0u64 .. n {

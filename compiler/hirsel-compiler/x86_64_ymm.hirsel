@@ -446,3 +446,122 @@ fn legacy_vector(a: Asm) -> Option[u64] {
     }
     None
 }
+
+fn vector_batch(bump: machine.Op, test: machine.Op) -> Option[(u8, i32, machine.Op, u8)] {
+    let machine.ArithImm(op: machine.Add, dst: d, imm: stride) = bump else {
+        return None
+    }
+    if !shift_gp(d) || stride <= 0 || stride > 1024 {
+        return None
+    }
+    if let machine.Cmp(left: l, right: r) = test && l == d && shift_gp(r) && r != d {
+        return Some((d, stride, test, r))
+    }
+    if let machine.CmpImm(left: l, imm: k) = test && l == d && k >= 4 * stride {
+        let cmp = machine.CmpImm(left: d, imm: k - 4 * stride)
+        return Some((d, stride, cmp, machine.NO_REG))
+    }
+    None
+}
+
+fn long_batch(p: machine.Plan, i: u64, blocks: u64) -> Option[List[machine.MBlock]] {
+    let n = list.len(p.blocks)
+    let ops = view p.blocks[i].ops
+    let mut end = preceding_op(ops, list.len(ops))?
+    let mut out = i + 1
+    if let machine.Jump(to: t) = ops[end] {
+        out = t
+        end = preceding_op(ops, end)?
+    }
+    let machine.Branch(cond: cond, to: t) = ops[end] else {
+        return None
+    }
+    if cond == machine.Above && out == i {
+        out = t
+    } else if cond != machine.BelowEq || t != i {
+        return None
+    }
+    if out == i || out >= blocks {
+        return None
+    }
+    let test = preceding_op(ops, end)?
+    let bump = preceding_op(ops, test)?
+    let (d, stride, cmp, limit) = vector_batch(ops[bump], ops[test])?
+    let amount = stride * 4
+    let mut count = 0u64
+    let mut body: List[machine.Op] = []
+    for k in 0u64 .. bump {
+        let o = ops[k]
+        ir.push(mut body, o)
+        if silent(o) {
+            continue
+        }
+        if !long_op(o) || count >= 6 {
+            return None
+        }
+        if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = o {
+            if limit != machine.NO_REG && touches(x, limit) {
+                return None
+            }
+        } else if let machine.Pack(left: l, right: r, ..) = o && (l < 16 || r < 16) {
+            return None
+        }
+        count += 1
+    }
+    if count == 0 {
+        return None
+    }
+    let mut guard: List[machine.Op] = []
+    let mut restore: List[machine.Op] = []
+    if limit != machine.NO_REG {
+        ir.push(mut guard, machine.ArithImm(op: machine.Sub, dst: limit, imm: amount))
+        ir.push(mut guard, machine.Branch(cond: machine.Below, to: n + 1))
+        ir.push(mut restore, machine.ArithImm(op: machine.Add, dst: limit, imm: amount))
+    }
+    ir.push(mut guard, cmp)
+    ir.push(mut guard, machine.Branch(cond: machine.Above, to: n + 1))
+    ir.push(mut guard, machine.Jump(to: n))
+    let mut batch: List[machine.Op] = []
+    for r in 0i64 .. 4 {
+        for o in view body {
+            if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = o {
+                let y = wide_shift_sum(x, d, int.widen::[i32, i64](stride) * r)?
+                ir.push(mut batch, long_moved(o, y))
+            } else {
+                ir.push(mut batch, o)
+            }
+        }
+    }
+    ir.push(mut batch, machine.ArithImm(op: machine.Add, dst: d, imm: amount))
+    ir.push(mut batch, cmp)
+    ir.push(mut batch, machine.Branch(cond: machine.BelowEq, to: n))
+    for k in bump .. end {
+        ir.push(mut body, ops[k])
+    }
+    ir.push(mut body, machine.Branch(cond: machine.BelowEq, to: n + 2))
+    ir.push(mut body, machine.Jump(to: out))
+    let kind = p.blocks[i].kind
+    Some([
+        machine.MBlock(kind: kind, ops: take guard),
+        machine.MBlock(kind: kind, ops: take batch),
+        machine.MBlock(kind: kind, ops: take restore),
+        machine.MBlock(kind: kind, ops: take body),
+    ])
+}
+
+fn long_batches(mut p: machine.Plan) {
+    let n = list.len(p.blocks)
+    for i in 0u64 .. n {
+        if let Some(take blocks) = long_batch(p, i, n) {
+            let mut first = true
+            for take block in take blocks {
+                if first {
+                    p.blocks[i] = take block
+                    first = false
+                } else {
+                    ir.push(mut p.blocks, take block)
+                }
+            }
+        }
+    }
+}
