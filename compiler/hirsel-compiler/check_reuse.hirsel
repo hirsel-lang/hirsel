@@ -33,6 +33,8 @@ pub type Session {
     stubs: List[Stub],
     // The structure of each ordinary body of the last tree, when that was refused.
     shapes: List[Option[Digest]],
+    // Syntax digests from the latest accepted read, without any node or type IDs.
+    written_keys: List[Option[WrittenKey]],
     stats: compile_stats.CheckStats,
     // For the first of several programs, whether to leave the state in `held` for the others.
     shares: bool,
@@ -141,6 +143,7 @@ pub fn session() -> Session {
         kept_headers: None,
         stubs: ir.empty_list(),
         shapes: ir.empty_list(),
+        written_keys: [],
         stats: compile_stats.no_check_stats(),
         shares: false,
         held: no_shared_check(),
@@ -307,12 +310,125 @@ pub type SavedPat: codec {
 // function rows keep their source, owner, anchors and type ID meanings.
 type RoundKey {
     standard_codec: bool,
+    waits: bool,
+    signature_context: Digest,
     signature: Signature,
     external: Digest,
     environment: Digest,
     local_signature: Digest,
     structure: Digest,
     lookup: Digest
+}
+
+// The checkpoint gives an exact text digest only to ordinary bodies with a
+// complete source span. Generic copies, synthesized bodies and stubs have
+// no such witness. A lookup digest describes the sites, never their answers.
+type WrittenKey: plain {
+    text: Digest,
+    unit: u32,
+    standard_codec: bool,
+    waits: bool,
+    signature_context: Digest,
+    external: Digest,
+    local_signature: Digest,
+    structure: Digest,
+    lookup: Digest
+}
+
+fn written_keys(
+    m: source.syntax.Module,
+    texts: List[Digest],
+    keys: List[Option[RoundKey]],
+) -> List[Option[WrittenKey]] {
+    let mut saved: List[Option[WrittenKey]] = list.with_capacity(list.len(texts))
+    for i in 0u64 .. list.len(texts) {
+        if i >= list.len(keys) {
+            break
+        }
+        if let Some(key) = view keys[i] && texts[i] != [0; 8] {
+            ir.push(
+                mut saved,
+                Some(WrittenKey(
+                    text: texts[i],
+                    unit: m.functions[i].unit,
+                    standard_codec: key.standard_codec,
+                    waits: key.waits,
+                    signature_context: key.signature_context,
+                    external: key.external,
+                    local_signature: key.local_signature,
+                    structure: key.structure,
+                    lookup: key.lookup,
+                )),
+            )
+        } else {
+            ir.push(mut saved, None)
+        }
+    }
+    take saved
+}
+
+// On an ordinary declaration without outer anchors, signature_hash reads
+// the same written type dependencies as own_signature, plus the resolved
+// types. The input outline binds the spelling (including parameter names)
+// that the external signature abstracts over. Wait inference can change
+// the local contract alone, so the key compares the raw waits flag too.
+fn signature_context(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    i: u64,
+    texts: List[Digest],
+) -> Digest {
+    if idx.naming
+        || !idx.stable_headers
+        || idx.input_context == [0; 8]
+        || i >= c.generic.functions
+        || i >= list.len(texts)
+        || texts[i] == [0; 8] {
+        return [0; 8]
+    }
+    let f = m.functions[i]
+    if f.generics.len != 0
+        || f.codec_value
+        || f.name == source.syntax.NO_TOKEN
+        || source.lex.kind_of(source.syntax.token(m, f.name)) == source.lex.EOF {
+        return [0; 8]
+    }
+    if let Some(result) = f.result && result.anchor != source.syntax.NO_TOKEN {
+        return [0; 8]
+    }
+    let sig = view c.signatures[i]
+    if list.len(sig.params) != int.widen(f.params.len) || !portable_spelling(c, sig.result, 0) {
+        return [0; 8]
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if m.params[low(f.params) + k].ty.anchor != source.syntax.NO_TOKEN
+            || !portable_spelling(c, sig.params[k], 0) {
+            return [0; 8]
+        }
+    }
+    idx.input_context
+}
+
+fn matching_written_key(
+    i: u64,
+    texts: List[Digest],
+    written: List[Option[WrittenKey]],
+    unit: u32,
+    standard_codec: bool,
+    external: Digest,
+) -> Option[WrittenKey] {
+    if i >= list.len(texts) || i >= list.len(written) {
+        return None
+    }
+    let old = written[i]?
+    if old.text != texts[i]
+        || old.unit != unit
+        || old.standard_codec != standard_codec
+        || old.external != external {
+        return None
+    }
+    Some(old)
 }
 
 fn compute_body_key(
@@ -322,84 +438,120 @@ fn compute_body_key(
     i: u64,
     mut work: LookupWork,
     same_bindings: bool,
+    texts: List[Digest],
+    written: List[Option[WrittenKey]],
     mut prior: Option[BodyNodes],
 ) -> BodyKey {
     let f = m.functions[i]
     let name = ir.dup(idx.fn_names[i])
     let sig = view c.signatures[i]
     let external = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
-    let mut scratch: Bytes = list.with_capacity(128)
-    put_digest(mut scratch, own_signature(m, c, mut idx, i))
-    hash_contract(mut scratch, m, f, function_scope(m, c, i), true)
-    let self_sig_hash = digest_bytes(scratch)
-    if let Some(old) = view work.keys[i] {
-        if old.standard_codec == c.standard_codec
+    let same_row = if let Some(old) = view work.keys[i] {
+        old.standard_codec == c.standard_codec
             && old.external == external
-            && old.local_signature == self_sig_hash
             && old.signature.result == sig.result
             && old.signature.params == sig.params
-            && old.signature.modes == sig.modes {
-            work.reused += 1
-            return BodyKey(
-                name: name,
-                env_hash: old.environment,
-                self_sig_hash: old.local_signature,
-                body_hash: old.structure,
-                lookup_hash: old.lookup,
-                lookups: ir.empty_list(),
-                deps: ir.empty_list(),
-            )
-        }
+            && old.signature.modes == sig.modes
+    } else {
+        false
+    }
+    let saved = if same_bindings && i < c.generic.functions {
+        matching_written_key(i, texts, written, f.unit, c.standard_codec, external)
+    } else {
+        None
+    }
+    let context = signature_context(m, c, idx, i, texts)
+    let known = context != [0; 8]
+    let mut scratch: Bytes = []
+    let self_sig_hash = if let Some(
+        old,
+    ) = view work.keys[
+        i
+    ] && same_row && known && old.signature_context == context && old.waits == f.waits {
+        old.local_signature
+    } else if let Some(
+        old,
+    ) = saved && known && old.signature_context == context && old.waits == f.waits {
+        old.local_signature
+    } else {
+        scratch = list.with_capacity(128)
+        put_digest(mut scratch, own_signature(m, c, mut idx, i))
+        hash_contract(mut scratch, m, f, function_scope(m, c, i), true)
+        digest_bytes(scratch)
+    }
+    if let Some(old) = view work.keys[i] && same_row && old.local_signature == self_sig_hash {
+        work.reused += 1
+        return BodyKey(
+            name: name,
+            env_hash: old.environment,
+            self_sig_hash: old.local_signature,
+            body_hash: old.structure,
+            lookup_hash: old.lookup,
+            lookups: ir.empty_list(),
+            deps: ir.empty_list(),
+        )
     }
     work.built += 1
     let env_hash = unit_environment(m, c, mut idx, f.unit)
 
-    let body_hash = if let Some(old) = view work.keys[i] {
-        old.structure
-    } else if i < list.len(work.shapes) && option.is_some(work.shapes[i]) {
-        option.unwrap_or(work.shapes[i], env_hash)
+    // Parameter names enter the local signature and seed the body's lexical
+    // scope. Even on a hit, body_nodes supplies this read's IDs and formats,
+    // and the caller checks every dependency before replay.
+    let (
+        body_hash,
+        lookup_hash,
+    ) = if let Some(old) = saved && old.local_signature == self_sig_hash {
+        (old.structure, old.lookup)
     } else {
-        ir.clear(mut scratch)
-        hash_expr_structure(mut scratch, m, f.body)
-        digest_bytes(scratch)
-    }
-
-    // Structural equality permits trivia changes. Skipping lookup also needs
-    // the external and local signatures, parsed expression shape, and path
-    // grouping used by name lookup. NameSite stores token text and grouping,
-    // rather than source offsets, so comments and whitespace remain reusable.
-    ir.clear(mut scratch)
-    put_digest(mut scratch, external)
-    put_digest(mut scratch, self_sig_hash)
-    put_digest(mut scratch, body_hash)
-    put_u32(mut scratch, f.unit)
-    put_bool(mut scratch, c.standard_codec)
-    let keep = same_bindings && option.is_none(view prior)
-    let mut nodes = if keep {
-        empty_body_nodes(m, c, idx, i, f, body_hash)
-    } else {
-        bare_nodes(0)
-    }
-    let sites = body_sites(m, c, mut idx, i, mut nodes)
-    if keep {
-        prior = Some(take nodes)
-    }
-    put_u64(mut scratch, list.len(sites))
-    for site in sites {
-        put_tok(mut scratch, m, site.first)
-        put_tok(mut scratch, m, site.last)
-        put_tok(mut scratch, m, site.name)
-        match site.how {
-            Read => put_u8(mut scratch, 0),
-            Binds => put_u8(mut scratch, 1),
-            Matches => put_u8(mut scratch, 2),
+        let body_hash = if let Some(old) = view work.keys[i] {
+            old.structure
+        } else if i < list.len(work.shapes) && option.is_some(work.shapes[i]) {
+            option.unwrap_or(work.shapes[i], env_hash)
+        } else {
+            ir.clear(mut scratch)
+            hash_expr_structure(mut scratch, m, f.body)
+            digest_bytes(scratch)
         }
+
+        // Structural equality permits trivia changes. Skipping lookup also needs
+        // the external and local signatures, parsed expression shape, and path
+        // grouping used by name lookup. NameSite stores token text and grouping,
+        // rather than source offsets, so comments and whitespace remain reusable.
+        ir.clear(mut scratch)
+        put_digest(mut scratch, external)
+        put_digest(mut scratch, self_sig_hash)
+        put_digest(mut scratch, body_hash)
+        put_u32(mut scratch, f.unit)
+        put_bool(mut scratch, c.standard_codec)
+        let keep = same_bindings && option.is_none(view prior)
+        let mut nodes = if keep {
+            empty_body_nodes(m, c, idx, i, f, body_hash)
+        } else {
+            bare_nodes(0)
+        }
+        let sites = body_sites(m, c, mut idx, i, mut nodes)
+        if keep {
+            prior = Some(take nodes)
+        }
+        put_u64(mut scratch, list.len(sites))
+        for site in sites {
+            put_tok(mut scratch, m, site.first)
+            put_tok(mut scratch, m, site.last)
+            put_tok(mut scratch, m, site.name)
+            match site.how {
+                Read => put_u8(mut scratch, 0),
+                Binds => put_u8(mut scratch, 1),
+                Matches => put_u8(mut scratch, 2),
+            }
+        }
+        (body_hash, digest_bytes(scratch))
     }
-    let lookup_hash = digest_bytes(scratch)
     work.keys[
         i
     ] = Some(RoundKey(
         standard_codec: c.standard_codec,
+        waits: f.waits,
+        signature_context: context,
         signature: ir.dup(sig),
         external: external,
         environment: env_hash,
@@ -1077,23 +1229,49 @@ fn read_index(idx: RevIndex, kind: u64, name: String) -> Option[u32] {
     None
 }
 
+// A changed concrete proof stops replay before any signature reads count.
+// Keep the function and record rows it resolved for that second comparison.
 fn reads_match(
     m: source.syntax.Module,
     c: Ctx,
     mut idx: RevIndex,
-    declarations: List[(u64, String)],
-    signatures: Digest,
+    i: u64,
+    cached: CachedBody,
+    mut rows: List[u32],
     mut asked: u64,
 ) -> bool {
-    let mut buf: Bytes = ir.empty_list()
-    for (kind, name) in declarations {
-        asked += 1
-        let Some(i) = read_index(idx, kind, name) else {
-            return false
+    let mut buf: Bytes = list.with_capacity(32 + 33 * list.len(cached.declarations))
+    put_digest(mut buf, borrow_summary_hash(c, ir.narrow(i)))
+    let unit = Some(m.functions[i].unit)
+    for (kind, name) in view cached.declarations {
+        if kind == DECL_FUNCTION || kind == DECL_RECORD {
+            let Some(row) = read_index(idx, kind, name) else {
+                return false
+            }
+            put_concrete(mut buf, m, c, kind, row, unit)
+            ir.push(mut rows, row)
         }
-        put_read(m, c, mut idx, mut buf, kind, i, name)
     }
-    digest_bytes(buf) == signatures
+    if digest_bytes(buf) != cached.concrete {
+        return false
+    }
+    ir.clear(mut buf)
+    let mut next = 0u64
+    for (kind, name) in view cached.declarations {
+        asked += 1
+        let row = if kind == DECL_FUNCTION || kind == DECL_RECORD {
+            let resolved = rows[next]
+            next += 1
+            resolved
+        } else {
+            let Some(index) = read_index(idx, kind, name) else {
+                return false
+            }
+            index
+        }
+        put_read(m, c, mut idx, mut buf, kind, row, name)
+    }
+    digest_bytes(buf) == cached.signatures
 }
 
 fn capture_body(
@@ -1664,23 +1842,21 @@ fn replay_body(
     if !ready {
         return Ok(true)
     }
-    if missing
-        || !named
-            && (
-                concrete_proof(m, c, idx, i, cached.declarations, Some(m.functions[i].unit))
-                    != Some(cached.concrete)
-                    || !reads_match(
-                        m,
-                        c,
-                        mut idx,
-                        cached.declarations,
-                        cached.signatures,
-                        mut asked,
-                    )
-            ) {
+    if missing {
         return Ok(false)
     }
-    if requested(c) && list.is_empty(nodes.formats) {
+    let discovery = requested(c) && list.is_empty(nodes.formats)
+    let n_targets = if discovery {
+        0u64
+    } else {
+        list.len(cached.exprs) + list.len(cached.pats)
+    }
+    let capacity = order.max(n_targets, list.len(cached.declarations))
+    let mut targets: List[u32] = list.with_capacity(capacity)
+    if !named && !reads_match(m, c, mut idx, i, cached, mut targets, mut asked) {
+        return Ok(false)
+    }
+    if discovery {
         // A settled body need not restore its columns in a discovery round.
         // Its calls still participate in the first inference.
         if c.waits.collect && list.is_empty(c.waits.known) {
@@ -1704,16 +1880,13 @@ fn replay_body(
         // Recheck to report the exact literal that crosses the limit.
         return Ok(false)
     }
-    let numbered = map.contains(c.unread.callables, m.functions[i].body.index)
-    let lifted_base = if let Some(
-        (base, _),
-    ) = view map.get(c.unread.callables, m.functions[i].body.index) {
-        base
-    } else {
-        list.len(c.item.lifted)
+    let root = m.functions[i].body.index
+    let (lifted_base, numbered) = match view map.get(c.unread.callables, root) {
+        Some((base, _)) => (base, true),
+        None => (list.len(c.item.lifted), false),
     }
     // Validate all symbol targets before mutating `c` so a missing target falls back cleanly.
-    let mut expr_targets: List[u32] = list.with_capacity(list.len(cached.exprs))
+    ir.clear(mut targets)
     for j in 0u64 .. list.len(cached.exprs) {
         let se = view cached.exprs[j]
         let target = match se.target {
@@ -1744,9 +1917,9 @@ fn replay_body(
                 rid
             },
         }
-        ir.push(mut expr_targets, target)
+        ir.push(mut targets, target)
     }
-    let mut pat_targets: List[u32] = list.with_capacity(list.len(cached.pats))
+    let first_pat = list.len(targets)
     for j in 0u64 .. list.len(cached.pats) {
         let sp = view cached.pats[j]
         let target = match sp.target {
@@ -1759,9 +1932,9 @@ fn replay_body(
                 rid
             },
         }
-        ir.push(mut pat_targets, target)
+        ir.push(mut targets, target)
     }
-    let mut called_ids: List[(u32, u32)] = ir.empty_list()
+    let mut called_ids: List[(u32, u32)] = list.with_capacity(list.len(cached.called))
     for j in 0u64 .. list.len(cached.called) {
         let Some(fn_id) = name_index(idx.fn_by_name, cached.called[j].0) else {
             return Ok(false)
@@ -1777,29 +1950,38 @@ fn replay_body(
     }
     for j in 0u64 .. list.len(cached.local_ty) {
         let flags = cached.local_flags[j]
+        let at = local_base + j
+        let ty = remap_saved_type(remapped, cached.local_ty[j])
+        let binding = flagged_binding(flags)
+        let is_view = flags & LOCAL_VIEW != 0
         // A body read late has its locals numbered already.
-        if local_base + j == list.len(c.item.local_ty) {
-            ir.push(mut c.item.local_ty, types.NO_TYPE)
-            ir.push(mut c.item.local_binding, Immutable)
-            ir.push(mut c.item.local_view, false)
+        if at == list.len(c.item.local_ty) {
+            ir.push(mut c.item.local_ty, ty)
+            ir.push(mut c.item.local_binding, binding)
+            ir.push(mut c.item.local_view, is_view)
+        } else {
+            c.item.local_ty[at] = ty
+            c.item.local_binding[at] = binding
+            c.item.local_view[at] = is_view
         }
-        c.item.local_ty[local_base + j] = remap_saved_type(remapped, cached.local_ty[j])
-        c.item.local_binding[local_base + j] = flagged_binding(flags)
-        c.item.local_view[local_base + j] = flags & LOCAL_VIEW != 0
         if flags & LOCAL_VIEW_LITERAL != 0 {
-            ir.map_insert(mut c.item.view_literals, ir.narrow(local_base + j), true)
+            ir.map_insert(mut c.item.view_literals, ir.narrow(at), true)
         }
     }
+    let ordinary = c.waits.collect
+        && match view cached.waits {
+            OrdinaryCalls => true,
+            WaitInputs(..) => false,
+        }
     for j in 0u64 .. list.len(cached.exprs) {
         let se = view cached.exprs[j]
         let at: u64 = int.widen(nodes.exprs[j])
         c.item.types[at] = remap_saved_type(remapped, se.ty)
         c.item.kind[at] = se.kind
-        c.item.target[at] = expr_targets[j]
-        if c.waits.collect && se.kind == FUNCTION {
-            if let OrdinaryCalls = view cached.waits {
-                ir.push(mut c.waits.uses, (expr_targets[j], ir.narrow(i)))
-            }
+        let target = targets[j]
+        c.item.target[at] = target
+        if ordinary && se.kind == FUNCTION {
+            ir.push(mut c.waits.uses, (target, ir.narrow(i)))
         }
         c.item.constant[at] = se.constant
         c.item.bits[at] = if se.is_static_bits {
@@ -1826,7 +2008,7 @@ fn replay_body(
         c.item.pat_ty[p] = remap_saved_type(remapped, sp.ty)
         c.item.pat_kind[p] = sp.kind
         c.item.pat_high[p] = sp.high
-        c.item.pat_target[p] = pat_targets[j]
+        c.item.pat_target[p] = targets[first_pat + j]
         c.item.pat_bits[p] = if sp.is_static_bits {
             cursors[sp.bits]
         } else {
@@ -1843,9 +2025,7 @@ fn replay_body(
         for sl in view cached.lifted {
             restore_lifted(mut c, sl, remapped, nodes, local_base)
         }
-        for pair in called_ids {
-            ir.push(mut c.item.called, pair)
-        }
+        ir.extend_take(mut c.item.called, take called_ids)
     }
     if c.item.prelude_resource == NONE {
         if let Some(off) = cached.prelude_resource_off {
@@ -2705,6 +2885,7 @@ fn round_with_session(
     mut c: Ctx,
     schemas: List[source.syntax.Range],
     mut s: Session,
+    texts: List[Digest],
     mut bodies: List[Option[BodyNodes]],
     mut work: LookupWork,
     mut headers: HeaderPass,
@@ -3031,6 +3212,8 @@ fn round_with_session(
             i,
             mut work,
             same_bindings,
+            texts,
+            s.written_keys,
             mut prior,
         )
         compile_stats.spent(mut s.stats, compile_stats.BODY_KEYS, 1, 0)
@@ -3491,6 +3674,8 @@ fn round_with_session(
                             local_base,
                             take scope,
                             take walk,
+                            [],
+                            [],
                             names,
                             mut s.recording.own,
                             s.shares,
@@ -3506,7 +3691,18 @@ fn round_with_session(
                     compile_stats.leave(mut s.stats.sections, "authority")
                 } else if let Some(row) = selected {
                     compile_stats.enter(mut s.stats.sections)
-                    c.served = member_authority(m, c, row, local_base, names, mut s.recording.own)?
+                    c
+                        .served = member_authority(
+                        m,
+                        c,
+                        row,
+                        local_base,
+                        false,
+                        bodies,
+                        captures,
+                        names,
+                        mut s.recording.own,
+                    )?
                     compile_stats.leave(mut s.stats.sections, "authority")
                 }
                 compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
@@ -3836,6 +4032,17 @@ fn check_session_product(
     // Instantiation only appends syntax. Node IDs survive these rounds,
     // but never another read, even when every body replays.
     let mut bodies: List[Option[BodyNodes]] = ir.empty_list()
+    // Sealing headers can move the input checkpoint before the first body.
+    let texts = if s.recording.mode == Resident {
+        r.idx.input_context = if list.is_empty(s.recording.next.texts) {
+            [0; 8]
+        } else {
+            s.recording.next.context
+        }
+        ir.dup(s.recording.next.bodies)
+    } else {
+        []
+    }
     let written = source.syntax.extent(m)
     let written_bytes = list.len(m.source)
     if purpose == InspectAside {
@@ -3905,6 +4112,7 @@ fn check_session_product(
             mut c,
             schemas,
             mut s,
+            texts,
             mut bodies,
             mut r.work,
             mut r.headers,
@@ -4089,6 +4297,7 @@ fn check_session_product(
                 selected,
                 s.recipe,
                 None,
+                bodies,
                 mut s.held.walked,
                 mut numbering,
                 mut s.stats,
@@ -4115,6 +4324,9 @@ fn check_session_product(
             compile_stats.enter(mut s.stats.sections)
             let near = settle_member(m, mut checked, arc.new(take bodies), None, lending)?
             compile_stats.leave(mut s.stats.sections, "settle_member")
+            if s.recording.mode == Resident {
+                s.written_keys = written_keys(m, texts, r.work.keys)
+            }
             if s.shares {
                 keep_scan(m, mut s.held, mut checked, take lending, take near)
             }

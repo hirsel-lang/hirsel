@@ -1911,17 +1911,16 @@ fn std_launch_mask(m: source.syntax.Module, c: Ctx, callee: u64) -> GrantSet {
     )
 }
 
-// Use syntax ownership for locals, including generic instances, and the
-// original source span for operations. A dependency answers to its rows alone.
-fn member_authority(
+fn selected_authority(
     m: source.syntax.Module,
     c: Ctx,
     entry: MemberEntry,
     local_base: List[u32],
+    recipe: bool,
     names: List[String],
     mut saved: Bytes,
 ) -> Result[ServedSet, Refusal] {
-    selected_authority(m, c, entry, local_base, false, names, mut saved)
+    member_authority(m, c, entry, local_base, recipe, [], [], names, mut saved)
 }
 
 // What a function of package `from` answers for of all that function `ci` it names reaches, or
@@ -1929,24 +1928,31 @@ fn member_authority(
 fn inherited_authority(
     m: source.syntax.Module,
     c: Ctx,
-    is_test: bool,
-    owner: u32,
     from: u32,
     ci: u64,
+    mut w: FactsWalk,
 ) -> Option[GrantSet] {
     let to = m.units[int.widen(m.functions[ci].unit)].package
-    if to > STD_PACKAGE && (from != owner || to != owner) {
+    if to > STD_PACKAGE && (from != w.owner || to != w.owner) {
         return None
     }
-    let mut inherited = if from == owner && to == STD_PACKAGE {
+    if from != w.owner {
+        return Some(all_grants())
+    }
+    if list.is_empty(w.owner_masks) {
+        ir.fill(mut w.owner_masks, list.len(m.functions), None)
+    } else if let Some(mask) = w.owner_masks[ci] {
+        return Some(mask)
+    }
+    let mut inherited = if to == STD_PACKAGE {
         std_launch_mask(m, c, ci)
-    } else if from == owner && to == CORE_PACKAGE {
+    } else if to == CORE_PACKAGE {
         // The caller answers for the Dir it passes (CAP-10).
         grants_without_kind(all_grants(), GrantDir)
     } else {
         all_grants()
     }
-    if !is_test && from == owner {
+    if !w.is_test {
         // std consumes the Cred passed by its caller (possibly
         // obtained from a dependency), never a second grant.
         if to == STD_PACKAGE && list.contains(c.signatures[ci].params, types.CRED) {
@@ -1956,16 +1962,19 @@ fn inherited_authority(
             inherited = grants_without_kind(inherited, GrantTelemetry)
         }
     }
+    w.owner_masks[ci] = Some(inherited)
     Some(inherited)
 }
 
 // Leaves the facts it judged in `saved` when `names`, the canonical name of each function, are given.
-fn selected_authority(
+fn member_authority(
     m: source.syntax.Module,
     c: Ctx,
     entry: MemberEntry,
     local_base: List[u32],
     recipe: bool,
+    bodies: List[Option[BodyNodes]],
+    captures: List[PendingCapture],
     names: List[String],
     mut saved: Bytes,
 ) -> Result[ServedSet, Refusal] {
@@ -1982,6 +1991,8 @@ fn selected_authority(
         local_base,
         take scope,
         take w,
+        bodies,
+        captures,
         names,
         mut saved,
         false,
@@ -2017,6 +2028,8 @@ fn judge_walked(
     local_base: List[u32],
     take scope: AuthorityScope,
     take walked: FactsWalk,
+    bodies: List[Option[BodyNodes]],
+    captures: List[PendingCapture],
     names: List[String],
     mut saved: Bytes,
     keeps: bool,
@@ -2030,6 +2043,7 @@ fn judge_walked(
         dependency_refusal(
             m,
             c,
+            bodies,
             entry.ceilings,
             c.item.inspection.enabled && !list.is_empty(names),
             mut cards,
@@ -2037,6 +2051,25 @@ fn judge_walked(
     }
     if w.wanted {
         let mut nodes = bare_nodes(0)
+        // The current round keeps replayed bodies by slot and new ones in function order.
+        // Borrow their node IDs, always reading authority from this check's columns.
+        let mut fresh = 0u64
+        for fi in 0u64 .. order.min(list.len(bodies), list.len(m.functions)) {
+            let checked = fresh < list.len(captures) && captures[fresh].fn_index == fi
+            let position = fresh
+            if checked {
+                fresh += 1
+            }
+            if !map.is_empty(c.spans.rows)
+                && map.contains(c.spans.rows, m.functions[fi].body.index) {
+                continue
+            }
+            if checked {
+                walked_facts(m, c, fi, captures[position].nodes, mut nodes, mut w)
+            } else if let Some(known) = view bodies[fi] {
+                walked_facts(m, c, fi, known, mut nodes, mut w)
+            }
+        }
         facts_before(m, c, list.len(m.functions), mut nodes, mut w)
     }
     if option.is_some(w.earlier) {
@@ -2305,6 +2338,8 @@ type FactsWalk {
     next: u64,
     // The records whose finalizers the body being read reaches.
     ended: List[u32],
+    // Only calls from the owner, for the fixed signatures and test mode of this walk.
+    owner_masks: List[Option[GrantSet]],
     // The bodies to read, or none for all of them, and what answers for the others.
     read: List[bool],
     local_base: List[u32],
@@ -2361,6 +2396,7 @@ fn begin_facts(
         wanted: true,
         next: 0,
         ended: list.new(),
+        owner_masks: [],
         read: list.new(),
         local_base: ir.dup(local_base),
         earlier: None,
@@ -2396,6 +2432,7 @@ fn no_walk() -> FactsWalk {
         wanted: false,
         next: 0,
         ended: list.new(),
+        owner_masks: [],
         read: list.new(),
         local_base: ir.empty_list(),
         earlier: None,
@@ -2523,7 +2560,7 @@ fn unread_facts(m: source.syntax.Module, c: Ctx, fi: u64, mut w: FactsWalk) -> b
                 ir.push(mut w.facts.reach, (int.narrow(fi), int.narrow(glue)))
             }
         }
-        let Some(inherited) = inherited_authority(m, c, w.is_test, w.owner, fpkg, ci) else {
+        let Some(inherited) = inherited_authority(m, c, fpkg, ci, mut w) else {
             ir.push(mut w.facts.reach, (int.narrow(fi), t))
             continue
         }
@@ -2657,7 +2694,7 @@ fn code_facts(
         if k == FUNCTION || k == FUNCTION_VALUE {
             let ci: u64 = int.widen(c.item.target[i])
             if ci < n_fn && ci != fi {
-                if let Some(inherited) = inherited_authority(m, c, w.is_test, owner, fpkg, ci) {
+                if let Some(inherited) = inherited_authority(m, c, fpkg, ci, mut w) {
                     if fpkg == owner && m.units[int.widen(m.functions[ci].unit)].package == owner {
                         let src = if k == FUNCTION {
                             secret_source(m, c, nodes, f, ei)

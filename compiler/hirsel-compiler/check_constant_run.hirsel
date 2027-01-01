@@ -1,5 +1,170 @@
 // Constants run on the shared closed evaluator (LANG-20, MEM-34) before anything reads their words.
 
+// Only an accepted package can supply these values. The empty marker and values without a
+// complete proof apply to that exact capture alone.
+pub opaque type PackageRuns: key {
+    values: ResidentValues,
+    proof: Option[RunProof],
+}
+
+type RunProof: key {
+    bodies: List[u32],
+    seal: Digest,
+}
+
+// The checkpoint context covers the selection, packages, units, declarations, initializers,
+// templates and every part of the text outside the numbered ordinary bodies. Include the
+// implementations that evaluating an initializer can reach, by their source rows.
+fn run_seal(input: Checkpoint, bodies: List[u32]) -> Option[Digest] {
+    if list.is_empty(input.texts) || input.build != None {
+        return None
+    }
+    let mut buf: Bytes = []
+    put_digest(mut buf, input.context)
+    for row in bodies {
+        let i: u64 = int.widen(row)
+        if i >= list.len(input.bodies) {
+            return None
+        }
+        put_u32(mut buf, row)
+        put_digest(mut buf, input.bodies[i])
+    }
+    Some(digest_bytes(buf))
+}
+
+// Follow references, not just calls made by the last execution. A function value can be invoked
+// through a callback, and a finalizer can run even if a body never constructs its receiver.
+fn run_proof(
+    m: source.syntax.Module,
+    c: Checked,
+    input: Checkpoint,
+    values: ResidentValues,
+) -> Option[RunProof] {
+    let fixed = list.len(values.data) + 32
+    let n = list.len(m.functions)
+    let declared = list.len(input.bodies)
+    if list.is_empty(values.data)
+        || fixed > RESIDENT_RUN_BYTES
+        || list.is_empty(input.texts)
+        || declared > n
+        || any_unread(c) {
+        return None
+    }
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, n, false)
+    let mut work: List[source.syntax.ExprId] = []
+    for def in m.constants {
+        if def.value.index != source.syntax.NO_BODY {
+            ir.push(mut work, def.value)
+        }
+    }
+    for rec in m.records {
+        if let Some(dropper) = rec.finalizer && rec.generics.len == 0 {
+            ir.push(mut work, dropper.body)
+        }
+        if rec.validate != source.syntax.NO_TOKEN {
+            if let Some(hook) = function_in(m, rec.unit, rec.validate) {
+                reach_body(m, mut seen, mut work, int.widen(hook))
+            }
+        }
+    }
+    while let Some(body) = ir.pop(mut work) {
+        if body.index == source.syntax.NO_BODY {
+            return None
+        }
+        for id in body_expressions(m, body) {
+            let at: u64 = int.widen(id)
+            if at >= list.len(c.kind) || at >= list.len(c.target) {
+                return None
+            }
+            if c.kind[at] == FUNCTION || c.kind[at] == FUNCTION_VALUE {
+                let i: u64 = int.widen(c.target[at])
+                if i >= n {
+                    return None
+                }
+                if !seen[i] && data_operation(m, i, "decode") {
+                    for glue in data_decoder_fns(m) {
+                        reach_body(m, mut seen, mut work, glue)
+                    }
+                }
+                reach_body(m, mut seen, mut work, i)
+            }
+            if let Some(plan) = map.get(c.formats, id) {
+                for helper in format_helpers(plan) {
+                    if int.widen::[u32, u64](helper) >= n {
+                        return None
+                    }
+                    reach_body(m, mut seen, mut work, int.widen(helper))
+                }
+            }
+        }
+    }
+    // The copy schedule is matched separately by capture_runs before replay.
+    for i in declared .. n {
+        if seen[i] && !ir.map_contains(c.function_args, ir.narrow::[u64, u32](i)) {
+            return None
+        }
+    }
+    let mut bodies: List[u32] = []
+    for i in 0u64 .. declared {
+        if seen[i] {
+            if list.len(bodies) >= (RESIDENT_RUN_BYTES - fixed) / 4 {
+                return None
+            }
+            ir.push(mut bodies, ir.narrow(i))
+        }
+    }
+    let seal = run_seal(input, bodies)?
+    Some(RunProof(bodies: take bodies, seal: seal))
+}
+
+pkg fn check_package_runs(
+    mut s: Session,
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    mut saved: Option[PackageRuns],
+    edited: bool,
+    mut rechecked: u64,
+) -> Result[(Checked, RevisionDiagnosis), List[Refusal]] {
+    let input = if edited && !list.is_empty(m.constants) && list.is_empty(m.faults) {
+        // The check starts with this same tree and selection. Its header pass can move the input
+        // into the kept headers, so hold a copy for the proof of the accepted run.
+        let next = resident_input(m, selected, s.kept_headers)
+        s.recording.next = ir.dup(next)
+        s.recording.mode = PreparedInput
+        take next
+    } else {
+        no_checkpoint()
+    }
+    let mut values: Option[ResidentValues] = None
+    let mut proof: Option[RunProof] = None
+    let mut matched: Option[Digest] = None
+    if let Some(PackageRuns(values: take old, proof: take prior)) = replace(mut saved, None) {
+        let stands = !edited
+            || match view prior {
+                Some(p) => run_seal(input, p.bodies) == Some(p.seal),
+                None => false,
+            }
+        if stands {
+            matched = Some(old.schedule)
+            proof = take prior
+            values = Some(take old)
+        } else {
+            saved = Some(PackageRuns(values: take old, proof: take prior))
+        }
+    }
+    let outcome = check_captured_session(mut s, mut m, selected, mut values, mut rechecked)
+    if let Some(take runs) = take values {
+        if let Ok((c, _)) = view outcome && matched != Some(runs.schedule) {
+            proof = run_proof(m, c, input, runs)
+        }
+        saved = Some(PackageRuns(values: take runs, proof: take proof))
+    } else if let Ok(_) = view outcome {
+        saved = None
+    }
+    take outcome
+}
+
 type RunEnd {
     answer: closed.ConstantAnswer,
     // The static leaves of `answer`, collected once when the run ends.
