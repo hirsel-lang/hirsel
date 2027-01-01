@@ -126,8 +126,11 @@ correction at working precision, including for perfect cubes. On this
 scaled interval its two fused products retain both rounding residuals of
 r³. The error in the correction is of order 2^−106 relative to r. For binary32 hypotenuse both squares are exact in binary64, even at
 the extremes. Only the sum, square root and final conversion need rounding.
-Binary64 hypotenuse scales the larger magnitude into [1/2,1) before forming squares, then
-corrects the square root with the residual of the sum of squares. The
+Binary64 hypotenuse corrects the square root with the residual of the sum
+of squares. When the larger magnitude is in [2^−400,2^400) and the exponent
+gap is at most 28, the products and their nonzero residuals stay normal.
+Outside that range it scales the larger magnitude into [1/2,1) before
+forming squares. The
 subtraction of the rounded major square from the rounded root square
 is exact by Sterbenz when their ratio is at most two. Just above two
 the subtraction error is at most half an ulp of their difference. Dividing

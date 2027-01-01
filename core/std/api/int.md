@@ -103,8 +103,9 @@ caller. It allocates nothing.
 
 `ilog10(x: u64)` and `ilog(x: u64, base: u64)` return the floor of the
 logarithm as `Some(u32)`. Both return `None` for zero. `ilog` also
-returns `None` for a base below 2. `ilog10` is O(1), using `leading_zeros`
-and one comparison with `POW10`, with no division. For a power-of-two base,
+returns `None` for a base below 2. `ilog10` uses `leading_zeros` to select
+a bias that produces a carry at the next power of ten. It takes constant
+time and uses no division. For a power-of-two base,
 `ilog` uses the bit length.
 For other bases it squares the base until the next power would exceed the
 argument, then combines the smaller powers in descending order.
