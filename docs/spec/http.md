@@ -309,6 +309,11 @@ are checked when it returns, before its result is looked at. An expired handler 
 503 for a reply, a returned error and a trap alike. After `D` the connection closes without a
 reply, and `serve` returns only once the handler has.
 
+`router.direct_if_buffered(handler, steps, fallback)` chooses once per request after
+route admission and body limits. It uses the direct call above when `body_ms` is nonzero
+and `http.inline_body` holds the entire body. Otherwise it runs `fallback` under the raw
+handler rules, including `route.steps`. A failed direct call never retries the fallback.
+The choice is local to this head, even for consecutive requests on the same route.
 
 ### HTTP-3: Head parsing, once and resumable
 

@@ -12,6 +12,15 @@ reservation on the route. `raw(handler)` creates an ordinary response route.
 Set `steps` to bound the handler's source steps. Exhaustion closes that
 connection and releases the request region and responder.
 
+Use `direct(handler, steps)` for a whole reply that cannot wait. It runs in
+the connection task. `direct_if_buffered(handler, steps, fallback)` does
+this only when `http.inline_body(req)` contains the complete body and
+`body_ms` is nonzero. A request without an inline body, including a split
+body, chunked framing or `Expect: 100-continue`, uses the raw fallback.
+Give both handlers the same semantics, since the wire can split at any byte.
+The direct step limit applies only to the direct call. Set `route.steps`
+separately for the fallback. The route's body limit applies to both.
+
 `set_admission(mut builder, method, pattern, admission)` sets limits on an
 existing registration and returns false if the method and pattern are absent.
 `RouteAdmission.requests_max` counts handlers through reply and drain, including
