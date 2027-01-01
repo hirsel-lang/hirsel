@@ -208,6 +208,193 @@ fn search_mask(b: ir.Body, s: Sums, u: Turned, x: u64, read: u64) -> Option[u64]
     Some(s.offset[mask])
 }
 
+fn zero_path(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    state: u64,
+) -> Option[(LaneStream, u64)] {
+    let mut zeros: List[u64] = [ir.value_name(ir.param(b, q.head, state))]
+    let mut input: Option[LaneStream] = None
+    let mut read = PR_NONE
+    let mut key = PR_NONE
+    let mut pattern = PR_NONE
+    let mut miss = PR_NONE
+    let mut t = q.head
+    let mut visited: List[u64] = []
+    for _ in q.blocks {
+        if !q.inside[t] || listed_in(visited, t) {
+            return None
+        }
+        ir.push(mut visited, t)
+        let block = b.blocks[t]
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let inst = b.insts[k]
+            if ir.fail_of(b, inst) != None {
+                return None
+            }
+            match inst {
+                ir.Read(result: x, address: a) => {
+                    if t == q.head {
+                        return None
+                    }
+                    if let Some(stream) = lane_stream(b, s, u, c, g, a) {
+                        if read != PR_NONE || stream.width != 1 {
+                            return None
+                        }
+                        input = Some(stream)
+                        read = ir.value_name(x)
+                    } else {
+                        let at = held_at(b, s, a)?
+                        if at.width != 1
+                            || at.signed
+                            || at.offset != 0
+                            || at.index != PR_NONE
+                            || at.root >= SLOT_ROOTS
+                            || key != PR_NONE {
+                            return None
+                        }
+                        let ir.Binary(
+                            op: ir.Add,
+                            ty: ir.I64 | ir.U64,
+                            left: base,
+                            right: index,
+                            ..,
+                        ) = lane_def(b, u, at.root)? else {
+                            return None
+                        }
+                        pattern = ir.value_name(base)
+                        if !listed_in(zeros, ir.value_name(index)) || made_in(u, pattern) {
+                            return None
+                        }
+                        key = ir.value_name(x)
+                    }
+                }
+                ir.Compare(result: v, op: ir.Eq, ty: ir.U8, left: a, right: d, ..) => {
+                    let x = ir.value_name(a)
+                    let y = ir.value_name(d)
+                    if miss != PR_NONE || !(x == read && y == key || x == key && y == read) {
+                        return None
+                    }
+                    miss = ir.value_name(v)
+                }
+                ir.Call(..) if machine.inline_select(b, k) => {
+                    let (cond, _, no, out) = select_picked(b, k)
+                    if ir.value_name(cond) != miss || !listed_in(zeros, ir.value_name(no)) {
+                        return None
+                    }
+                    ir.push(mut zeros, ir.value_name(out))
+                }
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
+                ir.Call(..)
+                    | ir.Store(..)
+                    | ir.Locate(..)
+                    | ir.Literal(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return None,
+            }
+        }
+        let edge = if t == q.head {
+            c.stay
+        } else if let ir.Jump(e) = block.term {
+            int.widen(e.id)
+        } else {
+            let ir.Branch(condition: v, yes: yes, no: no) = block.term else {
+                return None
+            }
+            let ir.Compare(
+                left: l,
+                right: r,
+                ty: ir.U64,
+                op: op,
+                ..,
+            ) = lane_def(b, u, ir.value_name(v))? else {
+                return None
+            }
+            if !listed_in(zeros, ir.value_name(l)) || s.root[ir.value_name(r)] != PR_NONE {
+                return None
+            }
+            if rw_order(op, s.offset[ir.value_name(r)] != 0, s.offset[ir.value_name(r)] == 0) {
+                int.widen(yes.id)
+            } else {
+                int.widen(no.id)
+            }
+        }
+        t = int.widen(b.edges[edge].target.id)
+        if t == q.head {
+            if miss == PR_NONE || !listed_in(zeros, block_arg(b, edge, state)) {
+                return None
+            }
+            return Some((input?, pattern))
+        }
+        for i in 0u64 .. int.widen(b.edges[edge].args.len) {
+            if listed_in(zeros, block_arg(b, edge, i)) {
+                ir.push(mut zeros, ir.value_name(ir.param(b, t, i)))
+            }
+        }
+    }
+    None
+}
+
+fn skip_unmatched(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    mut out: Option[ir.Body],
+) {
+    let mut g = fresh_front(b, q)
+    g.rising = rising_words(b, s, q, c)
+    let n: u64 = int.widen(b.blocks[q.head].params.len)
+    if n != list.len(g.rising) + 2 || made_in(u, c.limit) || short_range(b, s, q, c, 16) {
+        return
+    }
+    let mut state = PR_NONE
+    for i in 0u64 .. n {
+        if i != c.at && rises_with(g, ir.value_name(ir.param(b, q.head, i))) == None {
+            if state != PR_NONE {
+                return
+            }
+            state = i
+        }
+    }
+    if state == PR_NONE {
+        return
+    }
+    let Some((stream, pattern)) = zero_path(b, s, q, u, c, g, state) else {
+        return
+    }
+    if option.is_none(view out) {
+        out = Some(ir.dup(b))
+    }
+    if let Some(mut w) = out {
+        let entry = list.len(w.blocks)
+        for _ in 0u64 .. n {
+            ir.push(mut g.params, fresh_value(mut w))
+        }
+        g.opening = pk_pool(mut w, g.params)
+        let zero = front_constant(mut w, mut g, 0)
+        let matched = ir.value_name(g.params[state])
+        if !start_count(b, s, q, u, c, mut g, mut w) {
+            return
+        }
+        front_require(mut w, mut g, matched, zero)
+        let first = straight_load(mut w, mut g, pattern, 0, 1)
+        let mut scan = lane_search()
+        scan.needles[0] = ir.value_name(first)
+        search_prefix(b, s, u, c, stream, scan, mut g, mut w)
+        for e in q.into {
+            w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
+        }
+        w.edges[q.back[0]].target = ir.BlockId(id: ir.narrow(entry))
+    }
+}
+
 fn search_resume(mut w: ir.Body, mut g: Front, at: u64, next: u64) -> ir.EdgeId {
     let mut args = clone(g.params)
     let count = ir.value_name(args[at])
