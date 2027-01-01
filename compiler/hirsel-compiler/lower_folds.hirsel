@@ -6,6 +6,7 @@ type FoldAtom: plain + key =
     | FoldIndex
     | FoldOp(ir.BinaryOp, u64, u64)
     | FoldShift(u64, u64)
+    | FoldSquare(u64, u64)
     | FoldSaturate(u64, u64)
     | FoldMagnitude(u64)
     | FoldCast(u64, bool)
@@ -207,6 +208,15 @@ fn fold_load(mut tree: FoldTree, src: LaneStream, signed: bool) -> Option[u64] {
         return None
     }
     let ty = fold_kind(src.width * 2, signed)
+    if src.offset == 1 {
+        let mut first = src
+        first.offset = 0
+        for i in 0u64 .. list.len(tree.nodes) {
+            if tree.nodes[i].atom == FoldLoad(first) && tree.nodes[i].ty == ty {
+                return Some(fold_node(mut tree, ty, FoldShift(i, src.width * 8)))
+            }
+        }
+    }
     let pair = fold_node(mut tree, ty, FoldLoad(src))
     if src.offset == 1 {
         return Some(fold_node(mut tree, ty, FoldShift(pair, src.width * 8)))
@@ -421,6 +431,24 @@ fn fold_magnitude_input(
     Some(fold_node(mut tree, ty, FoldMagnitude(source)))
 }
 
+fn fold_half_terms(nodes: List[WidthNode], ranges: List[(i64, i64)], output: WidthResult, root: u64) -> bool {
+    if ranges[root].0 < output.low || ranges[root].1 > output.high {
+        return false
+    }
+    let WidthBinary(ir.Add | ir.Sub, _, _) = nodes[root].op else {
+        return false
+    }
+    for i in 0u64 .. list.len(nodes) {
+        if !within(ranges[i], ir.I16) {
+            return false
+        }
+        if let WidthScale(op, _, _, by) = nodes[i].op && (op != ir.Shr || by >= 16) {
+            return false
+        }
+    }
+    true
+}
+
 fn fold_wide(
     b: ir.Body,
     s: Sums,
@@ -444,14 +472,16 @@ fn fold_wide(
     }
     let root = width_tree(b, s, u, c, g, tree.aliases, source, TREE_DEPTH, mut nodes)?
     let ranges = width_ranges(b, s, u, nodes, 0, 1u64 << 32, ir.I32)?
+    let half = ty == ir.I64 && fold_half_terms(nodes, ranges, output, root)
     let mut ids: List[u64] = []
     for node in nodes {
         let id = match node.op {
             WidthRead(src, signed) => fold_load(mut tree, src, signed)?,
+            WidthInput if half => fold_node(mut tree, ir.I16, FoldBits(s.offset[node.value])),
             WidthInput => fold_node(mut tree, ir.I32, FoldWord(node.value)),
             WidthBinary(op, l, r) => {
                 let at = list.len(ids)
-                let kind = if at != root
+                let kind = if half || at != root
                     && (op == ir.Add || op == ir.Sub)
                     && within(ranges[at], ir.I16) {
                     ir.I16
@@ -674,6 +704,24 @@ fn fold_expr(
         let bits = fold_resize(mut tree, mask, ty)
         return Some(fold_node(mut tree, ty, FoldOp(ir.BitAnd, bits, one)))
     }
+    if let ir.Binary(op: ir.Shr, ty: ir.I64, left: a, right: n, fail: None, ..) = inst
+        && s.root[ir.value_name(n)] == PR_NONE && s.offset[ir.value_name(n)] < 64 {
+        let ir.Binary(op: ir.Mul, ty: ir.I64, left: l, right: r, ..) =
+            lane_def(b, u, ir.value_name(a))? else {
+            return None
+        }
+        let ir.Read(address: address, ..) = lane_def(b, u, ir.value_name(l))? else {
+            return None
+        }
+        let at = held_at(b, s, address)?
+        if l != r || !at.signed || at.width != 4 {
+            return None
+        }
+        let x = fold_read(b, s, u, c, g, address, mut tree)?
+        let shifted = fold_node(mut tree, ir.U64, FoldSquare(x, s.offset[ir.value_name(n)]))
+        ir.push(mut tree.proofs, ir.value_name(a))
+        return Some(fold_resize(mut tree, shifted, ty))
+    }
     if let ir.Binary(
         op: ir.Shr,
         ty: ir.I32,
@@ -892,6 +940,7 @@ fn fold_upper(nodes: List[FoldNode], bounds: SplitBounds, term: u64) -> u64 {
                 | FoldSwap(..)
                 | FoldLookup(..)
                 | FoldShift(..)
+                | FoldSquare(..)
                 | FoldMagnitude(..)
                 | FoldLimit(..)
                 | FoldReverse(..)
@@ -1061,6 +1110,8 @@ fn fold_check(tree: FoldTree, bounds: SplitBounds, f: FoldTotal, single: bool) -
         1u64
     } else if let Some((node, low, high)) = tree.bound && node == f.term && !signed && low >= 0 {
         int.truncate(high)
+    } else if let FoldSquare(_, by) = tree.nodes[f.term].atom {
+        (1u64 << 62) >> by
     } else if let Some(n) = fold_magnitude(tree.nodes, f.term, signed) {
         n
     } else if let FoldOp(ir.Mul, a, d) = tree.nodes[f.term].atom {
@@ -2243,9 +2294,15 @@ fn fold_body(
     } else {
         1u64
     }
+    let mut literals = 0u64
+    for node in tree.nodes {
+        if let FoldBits(_) = node.atom {
+            literals += 1
+        }
+    }
     if list.is_empty(totals)
         || !first && list.len(totals) + fixed + carried != list.len(g.params)
-        || list.len(tree.nodes) > TREE_GROUP_NODES {
+        || list.len(tree.nodes) - literals > TREE_GROUP_NODES {
         return None
     }
     if position != None {
@@ -2699,6 +2756,16 @@ fn fold_values(
                 FoldReverse(l) => lane_reverse_bits(mut w, mut g, data[l][i], width),
                 FoldUnary(op, l) if op == machine.FFromU64 => unsigned_doubles(mut w, mut g, data[l][i], option.unwrap(inputs.doubles)),
                 FoldUnary(op, l) => map_transform(mut w, mut g, op, width, data[l][i], false),
+                FoldSquare(l, by) => {
+                    let x = data[l][i / 2]
+                    let zero = lane_op2(mut w, mut g, "zero", [])
+                    let neg = lane_binary(mut w, mut g, "sub_i32", zero, x)
+                    let magnitude = lane_binary(mut w, mut g, "max_i32", x, neg)
+                    let part = if i % 2 == 0 { "low_i32" } else { "high_i32" }
+                    let word = lane_binary(mut w, mut g, part, magnitude, zero)
+                    let square = fold_binary(mut w, mut g, ir.Mul, ir.U64, word, word)
+                    width_shifted(mut w, mut g, "shr_i64", square, by)
+                }
                 FoldShift(
                     l,
                     by,
@@ -3368,6 +3435,7 @@ fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
         FoldCast(x, _)
             | FoldField(x, _)
             | FoldShift(x, _)
+            | FoldSquare(x, _)
             | FoldSwap(x)
             | FoldLookup(x, _, _)
             | FoldMagnitude(x)
