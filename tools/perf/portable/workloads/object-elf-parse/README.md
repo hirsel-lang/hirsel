@@ -15,13 +15,16 @@ ELF reader. The files are synthetic parser inputs. No command executes them.
 ## Implementations
 
 The [Hirsel driver](hirsel/main.hirsel) depends on the [MIT-licensed](hirsel/LICENSE)
-[object package](https://github.com/hirsel-lang/object/tree/6e7601c28b9186523182d6780bbd9509ad71e2f1)
+[object package](https://github.com/hirsel-lang/object/tree/1f1f638129d606b8d107524d7bfa872ebdcbdeb5)
 pinned in [hirsel.hdata](hirsel/hirsel.hdata). The build uses
 `--release --target-cpu x86-64-v3`. In config epoch 2, `symbols` and `full` use
 `object.elf.visit_symbols`. Each symbol borrows a validated name for the
 callback. The `-owned` rows use `object.elf.parse_symbols` and include
 allocation and release of its list and names, as the original rows did.
-Both paths use the same decoder and accumulate the same fields.
+For `sections`, `symbols` and `full`, `object.elf.section_table` decodes
+the section headers once and `section_name_view` borrows each validated
+name. The `-owned` rows keep `parse_sections` and `section_name`. Both
+paths use the same section decoder and accumulate the same fields.
 
 The [Rust driver](peer.rs) uses gimli-rs/object 0.41.1 at
 `7b4437848e7a6fb622a1437a756ad56eeffb17b9`. The [Makefile](Makefile)
