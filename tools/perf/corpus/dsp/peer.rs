@@ -269,7 +269,7 @@ fn run_f32_f32_to_f32(name: &str, rounds: u64, work: fn(&[f32], &[f32], &mut [f3
 fn run_f32_to_f32(name: &str, rounds: u64, work: fn(&[f32], &mut [f32])) {
     let mut a = samples_f32(16384, 31);
     let mut z = vec![0.0f32; 16384];
-    if name == "sqrt_f32" {
+    if name == "sqrt_f32" || name == "inverse_root" || name == "reciprocal_root" {
         for x in &mut a {
             *x = x.abs()
         }
@@ -3679,6 +3679,579 @@ fn run_i8_to_i64_16384_256_16384(name: &str, rounds: u64, work: fn(&[i8], &mut [
         rounds * 16384,
         elapsed,
         digest_i64(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_16384_24_16384_8192(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(16384, 31);
+    let b: [f32; 24] = [
+        1.0,
+        0.0,
+        0.9238795325112867,
+        0.3826834323650898,
+        0.7071067811865476,
+        0.7071067811865475,
+        0.38268343236508984,
+        0.9238795325112867,
+        0.0,
+        1.0,
+        -0.3826834323650897,
+        0.9238795325112867,
+        -0.7071067811865475,
+        0.7071067811865476,
+        -0.9238795325112867,
+        0.3826834323650899,
+        -1.0,
+        0.0,
+        -0.9238795325112868,
+        -0.38268343236508967,
+        -0.7071067811865477,
+        -0.7071067811865475,
+        -0.38268343236509034,
+        -0.9238795325112865,
+    ];
+    let mut z = vec![0.0f32; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 8192,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_i16_i16_to_i16_16384_24_16384_8192(
+    name: &str,
+    rounds: u64,
+    work: fn(&[i16], &[i16], &mut [i16]),
+) {
+    let mut a = samples_i16(16384, 31);
+    let b: [i16; 24] = [
+        32767, 0, 30273, 12539, 23170, 23170, 12539, 30273, 0, 32767, -12540, 30273, -23171, 23170,
+        -30274, 12539, -32768, 0, -30274, -12540, -23171, -23171, -12540, -30274,
+    ];
+    let mut z = vec![0i16; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 8192,
+        elapsed,
+        digest_i16(&z, 14695981039346656037u64),
+    );
+}
+fn run_i32_i32_to_i32_16384_24_16384_8192(
+    name: &str,
+    rounds: u64,
+    work: fn(&[i32], &[i32], &mut [i32]),
+) {
+    let mut a = samples_i32(16384, 31);
+    let b: [i32; 24] = [
+        2147483647,
+        0,
+        1984016188,
+        821806413,
+        1518500249,
+        1518500249,
+        821806413,
+        1984016188,
+        0,
+        2147483647,
+        -821806414,
+        1984016188,
+        -1518500250,
+        1518500249,
+        -1984016189,
+        821806413,
+        -2147483648,
+        0,
+        -1984016189,
+        -821806414,
+        -1518500250,
+        -1518500250,
+        -821806414,
+        -1984016189,
+    ];
+    let mut z = vec![0i32; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 8192,
+        elapsed,
+        digest_i32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_1024_512_512_512(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(1024, 31);
+    let b = samples_f32(512, 32);
+    let mut z = vec![0.0f32; 512];
+    for i in 0..32 {
+        a[i * 33] = 33.0;
+    }
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[1] = a[1 + r as usize % 31];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 512,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_to_f32_1024_1024_1024(name: &str, rounds: u64, work: fn(&[f32], &mut [f32])) {
+    let mut a = samples_f32(1024, 31);
+    let mut z = vec![0.0f32; 1024];
+    for i in 0..32 {
+        a[i * 33] = 33.0;
+    }
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[1] = a[1 + r as usize % 31];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 1024,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f64_f64_to_f64_1024_512_512_512(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f64], &[f64], &mut [f64]),
+) {
+    let mut a = samples_f64(1024, 31);
+    let b = samples_f64(512, 32);
+    let mut z = vec![0.0f64; 512];
+    for i in 0..32 {
+        a[i * 33] = 33.0;
+    }
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[1] = a[1 + r as usize % 31];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 512,
+        elapsed,
+        digest_f64(&z, 14695981039346656037u64),
+    );
+}
+fn run_f64_to_f64_1024_1024_1024(name: &str, rounds: u64, work: fn(&[f64], &mut [f64])) {
+    let mut a = samples_f64(1024, 31);
+    let mut z = vec![0.0f64; 1024];
+    for i in 0..32 {
+        a[i * 33] = 33.0;
+    }
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[1] = a[1 + r as usize % 31];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 1024,
+        elapsed,
+        digest_f64(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_16384_256_64_16384(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(16384, 31);
+    let b = samples_f32(256, 32);
+    let mut z = vec![0.0f32; 64];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_i8_to_i8_u32_16384_16384_1_16384(
+    name: &str,
+    rounds: u64,
+    work: fn(&[i8], &mut [i8], &mut [u32]),
+) {
+    let mut a = samples_i8(16384, 31);
+    let mut z = vec![0i8; 16384];
+    let mut v = vec![0u32; 1];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &mut z, &mut v);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_u32(&v, digest_i8(&z, 14695981039346656037u64)),
+    );
+}
+fn run_i16_to_i16_u32_16384_16384_1_16384(
+    name: &str,
+    rounds: u64,
+    work: fn(&[i16], &mut [i16], &mut [u32]),
+) {
+    let mut a = samples_i16(16384, 31);
+    let mut z = vec![0i16; 16384];
+    let mut v = vec![0u32; 1];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &mut z, &mut v);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_u32(&v, digest_i16(&z, 14695981039346656037u64)),
+    );
+}
+fn run_i32_to_i32_u32_16384_16384_1_16384(
+    name: &str,
+    rounds: u64,
+    work: fn(&[i32], &mut [i32], &mut [u32]),
+) {
+    let mut a = samples_i32(16384, 31);
+    let mut z = vec![0i32; 16384];
+    let mut v = vec![0u32; 1];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &mut z, &mut v);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_u32(&v, digest_i32(&z, 14695981039346656037u64)),
+    );
+}
+fn run_i16_i16_to_i8(name: &str, rounds: u64, work: fn(&[i16], &[i16], &mut [i8])) {
+    let mut a = samples_i16(16384, 31);
+    let b = samples_i16(16384, 32);
+    let mut z = vec![0i8; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_i8(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_2064_192_2048_2048(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(2064, 31);
+    let b = samples_f32(192, 32);
+    let mut z = vec![0.0f32; 2048];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 2064];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 2048,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_16400_24_16384_16384(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(16400, 31);
+    let b = samples_f32(24, 32);
+    let mut z = vec![0.0f32; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16400];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_to_f32_2592_18432_18432(name: &str, rounds: u64, work: fn(&[f32], &mut [f32])) {
+    let mut a = samples_f32(2592, 31);
+    let mut z = vec![0.0f32; 18432];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 2592];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 18432,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_u16_to_u16_2592_18432_18432(name: &str, rounds: u64, work: fn(&[u16], &mut [u16])) {
+    let mut a = samples_u16(2592, 31);
+    let mut z = vec![0u16; 18432];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 2592];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 18432,
+        elapsed,
+        digest_u16(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_9216_144_1024_1024(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(9216, 31);
+    let b = samples_f32(144, 32);
+    let mut z = vec![0.0f32; 1024];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 9216];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 1024,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_1024_144_1296_1296(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(1024, 31);
+    let b = samples_f32(144, 32);
+    let mut z = vec![0.0f32; 1296];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 1024];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 1296,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_i8_i8_to_i8_i32_1024_144_1296_1296_1296(
+    name: &str,
+    rounds: u64,
+    work: fn(&[i8], &[i8], &mut [i8], &mut [i32]),
+) {
+    let mut a = samples_i8(1024, 31);
+    let b = samples_i8(144, 32);
+    let mut z = vec![0i8; 1296];
+    let mut v = vec![0i32; 1296];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 1024];
+        std::hint::black_box(work)(&a, &b, &mut z, &mut v);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 1296,
+        elapsed,
+        digest_i32(&v, digest_i8(&z, 14695981039346656037u64)),
+    );
+}
+fn run_u8_to_f32(name: &str, rounds: u64, work: fn(&[u8], &mut [f32])) {
+    let mut a = samples_u8(16384, 31);
+    let mut z = vec![0.0f32; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_u8_to_i32_16384_1_16384(name: &str, rounds: u64, work: fn(&[u8], &mut [i32])) {
+    let mut a = samples_u8(16384, 31);
+    let mut z = vec![0i32; 1];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_i32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_16384_128_16384_16384(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(16384, 31);
+    let b = samples_f32(128, 32);
+    let mut z = vec![0.0f32; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 16384];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_f32_f32_to_f32_9216_1024_10240_10240(
+    name: &str,
+    rounds: u64,
+    work: fn(&[f32], &[f32], &mut [f32]),
+) {
+    let mut a = samples_f32(9216, 31);
+    let b = samples_f32(1024, 32);
+    let mut z = vec![0.0f32; 10240];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 9216];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 10240,
+        elapsed,
+        digest_f32(&z, 14695981039346656037u64),
+    );
+}
+fn run_u16_u16_to_u16_8192_8192_16384_8192(
+    name: &str,
+    rounds: u64,
+    work: fn(&[u16], &[u16], &mut [u16]),
+) {
+    let mut a = samples_u16(8192, 31);
+    let b = samples_u16(8192, 32);
+    let mut z = vec![0u16; 16384];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 8192];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 8192,
+        elapsed,
+        digest_u16(&z, 14695981039346656037u64),
+    );
+}
+fn run_u16_u16_to_u16_9216_1024_10240_10240(
+    name: &str,
+    rounds: u64,
+    work: fn(&[u16], &[u16], &mut [u16]),
+) {
+    let mut a = samples_u16(9216, 31);
+    let b = samples_u16(1024, 32);
+    let mut z = vec![0u16; 10240];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 9216];
+        std::hint::black_box(work)(&a, &b, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 10240,
+        elapsed,
+        digest_u16(&z, 14695981039346656037u64),
+    );
+}
+fn run_u8_to_u8_49152_49152_16384(name: &str, rounds: u64, work: fn(&[u8], &mut [u8])) {
+    let mut a = samples_u8(49152, 31);
+    let mut z = vec![0u8; 49152];
+    let start = Instant::now();
+    for r in 0..rounds {
+        a[0] = a[r as usize % 49152];
+        std::hint::black_box(work)(&a, &mut z);
+    }
+    let elapsed = start.elapsed().as_nanos();
+    report(
+        name,
+        rounds * 16384,
+        elapsed,
+        digest_u8(&z, 14695981039346656037u64),
     );
 }
 fn sat8(x: i32) -> i8 {
@@ -8242,10 +8815,1130 @@ fn offset_sums_i64(a: &[i8], z: &mut [i64]) {
         z[i] = sum * 3;
     }
 }
+#[inline(never)]
+fn radix2_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..a.len() {
+        z[i] = a[i];
+    }
+    for block in 0usize..a.len() / 32 {
+        let base = block * 32;
+        for stage in 0usize..4 {
+            let span = 8usize >> stage;
+            for column in 0usize..span {
+                let tw = 2 * column * (8 / span);
+                let c = b[tw];
+                let s = b[tw + 1];
+                for group in 0usize..8 / span {
+                    let left = base + 2 * (column + group * 2 * span);
+                    let right = left + 2 * span;
+                    let x = z[left];
+                    let y = z[left + 1];
+                    let u = z[right];
+                    let v = z[right + 1];
+                    let dr = x - u;
+                    let di = y - v;
+                    z[left] = x + u;
+                    z[left + 1] = y + v;
+                    z[right] = dr * c + di * s;
+                    z[right + 1] = di * c - dr * s;
+                }
+            }
+        }
+    }
+}
+#[inline(never)]
+fn radix2_q15(a: &[i16], b: &[i16], z: &mut [i16]) {
+    for i in 0usize..a.len() {
+        z[i] = a[i];
+    }
+    for block in 0usize..a.len() / 32 {
+        let base = block * 32;
+        for stage in 0usize..4 {
+            let span = 8usize >> stage;
+            for column in 0usize..span {
+                let tw = 2 * column * (8 / span);
+                let c: i32 = ((b[tw]) as i32);
+                let s: i32 = ((b[tw + 1]) as i32);
+                for group in 0usize..8 / span {
+                    let left = base + 2 * (column + group * 2 * span);
+                    let right = left + 2 * span;
+                    let x_in: i32 = ((z[left]) as i32);
+                    let x = if stage == 0 { x_in >> 1 } else { x_in };
+                    let y_in: i32 = ((z[left + 1]) as i32);
+                    let y = if stage == 0 { y_in >> 1 } else { y_in };
+                    let u_in: i32 = ((z[right]) as i32);
+                    let u = if stage == 0 { u_in >> 1 } else { u_in };
+                    let v_in: i32 = ((z[right + 1]) as i32);
+                    let v = if stage == 0 { v_in >> 1 } else { v_in };
+                    let dr = x - u;
+                    let di = y - v;
+                    if stage == 3 {
+                        z[left] = ((x + u) as i16);
+                        z[left + 1] = ((y + v) as i16);
+                        z[right] = ((dr) as i16);
+                        z[right + 1] = ((di) as i16);
+                    } else {
+                        let re = (x + u) >> 1;
+                        let im = (y + v) >> 1;
+                        z[left] = ((re) as i16);
+                        z[left + 1] = ((im) as i16);
+                        let rot_re = ((dr * c) >> 16) + ((di * s) >> 16);
+                        let rot_im = ((di * c) >> 16) - ((dr * s) >> 16);
+                        z[right] = ((rot_re) as i16);
+                        z[right + 1] = ((rot_im) as i16);
+                    }
+                }
+            }
+        }
+    }
+}
+#[inline(never)]
+fn radix2_q31(a: &[i32], b: &[i32], z: &mut [i32]) {
+    for i in 0usize..a.len() {
+        z[i] = a[i];
+    }
+    for block in 0usize..a.len() / 32 {
+        let base = block * 32;
+        for stage in 0usize..4 {
+            let span = 8usize >> stage;
+            for column in 0usize..span {
+                let tw = 2 * column * (8 / span);
+                let c: i64 = ((b[tw]) as i64);
+                let s: i64 = ((b[tw + 1]) as i64);
+                for group in 0usize..8 / span {
+                    let left = base + 2 * (column + group * 2 * span);
+                    let right = left + 2 * span;
+                    let x_in: i64 = ((z[left]) as i64);
+                    let x = if stage == 0 { x_in >> 1 } else { x_in };
+                    let y_in: i64 = ((z[left + 1]) as i64);
+                    let y = if stage == 0 { y_in >> 1 } else { y_in };
+                    let u_in: i64 = ((z[right]) as i64);
+                    let u = if stage == 0 { u_in >> 1 } else { u_in };
+                    let v_in: i64 = ((z[right + 1]) as i64);
+                    let v = if stage == 0 { v_in >> 1 } else { v_in };
+                    let dr = x - u;
+                    let di = y - v;
+                    if stage == 3 {
+                        z[left] = ((x + u) as i32);
+                        z[left + 1] = ((y + v) as i32);
+                        z[right] = ((dr) as i32);
+                        z[right + 1] = ((di) as i32);
+                    } else {
+                        let re = (x + u) >> 1;
+                        let im = (y + v) >> 1;
+                        z[left] = ((re) as i32);
+                        z[left + 1] = ((im) as i32);
+                        let rot_re = ((dr * c + 2147483648) >> 32) + ((di * s + 2147483648) >> 32);
+                        let rot_im = ((di * c + 2147483648) >> 32) + ((2147483648 - dr * s) >> 32);
+                        z[right] = ((rot_re) as i32);
+                        z[right + 1] = ((rot_im) as i32);
+                    }
+                }
+            }
+        }
+    }
+}
+#[inline(never)]
+fn radix4_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..a.len() {
+        z[i] = a[i];
+    }
+    for block in 0usize..a.len() / 32 {
+        for stage in 0usize..2 {
+            let gap = if stage == 0 { 4usize } else { 1usize };
+            for index in 0usize..4 {
+                let start = 32 * block + 2 * (index / gap * gap * 4 + index % gap);
+                let tw = 2 * (index % gap);
+                let second = start + 2 * gap;
+                let third = start + 4 * gap;
+                let fourth = start + 6 * gap;
+                let even_re = z[start] + z[third];
+                let even_im = z[start + 1] + z[third + 1];
+                let odd_re = z[second] + z[fourth];
+                let odd_im = z[second + 1] + z[fourth + 1];
+                let dx = z[start] - z[third];
+                let dy = z[start + 1] - z[third + 1];
+                let du = z[second] - z[fourth];
+                let dv = z[second + 1] - z[fourth + 1];
+                z[start] = even_re + odd_re;
+                z[start + 1] = even_im + odd_im;
+                let re1 = dx + dv;
+                let im1 = dy - du;
+                z[third] = re1 * b[tw * 1] + im1 * b[tw * 1 + 1];
+                z[third + 1] = im1 * b[tw * 1] - re1 * b[tw * 1 + 1];
+                let re2 = even_re - odd_re;
+                let im2 = even_im - odd_im;
+                z[second] = re2 * b[tw * 2] + im2 * b[tw * 2 + 1];
+                z[second + 1] = im2 * b[tw * 2] - re2 * b[tw * 2 + 1];
+                let re3 = dx - dv;
+                let im3 = dy + du;
+                z[fourth] = re3 * b[tw * 3] + im3 * b[tw * 3 + 1];
+                z[fourth + 1] = im3 * b[tw * 3] - re3 * b[tw * 3 + 1];
+            }
+        }
+    }
+}
+#[inline(never)]
+fn solve_lower_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for col in 0usize..16 {
+        for step in 0usize..32 {
+            let i = step;
+            let mut x = b[i * 16 + col];
+            for j in 0usize..step {
+                let k = j;
+                x -= a[i * 32 + k] * z[k * 16 + col];
+            }
+            z[i * 16 + col] = x / a[i * 32 + i];
+        }
+    }
+}
+#[inline(never)]
+fn solve_upper_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for col in 0usize..16 {
+        for step in 0usize..32 {
+            let i = 31 - step;
+            let mut x = b[i * 16 + col];
+            for j in 0usize..step {
+                let k = 31 - j;
+                x -= a[i * 32 + k] * z[k * 16 + col];
+            }
+            z[i * 16 + col] = x / a[i * 32 + i];
+        }
+    }
+}
+#[inline(never)]
+fn cholesky_f32(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..32 {
+        for j in i..32 {
+            let mut x = a[32 * j + i];
+            for k in 0usize..i {
+                x -= z[32 * i + k] * z[32 * j + k];
+            }
+            z[32 * j + i] = x;
+        }
+        let scale = 1.0 / (z[i * 32 + i]).sqrt();
+        for j in i..32 {
+            z[j * 32 + i] *= scale;
+        }
+    }
+}
+#[inline(never)]
+fn solve_lower_f64(a: &[f64], b: &[f64], z: &mut [f64]) {
+    for col in 0usize..16 {
+        for step in 0usize..32 {
+            let i = step;
+            let mut x = b[i * 16 + col];
+            for j in 0usize..step {
+                let k = j;
+                x -= a[i * 32 + k] * z[k * 16 + col];
+            }
+            z[i * 16 + col] = x / a[i * 32 + i];
+        }
+    }
+}
+#[inline(never)]
+fn solve_upper_f64(a: &[f64], b: &[f64], z: &mut [f64]) {
+    for col in 0usize..16 {
+        for step in 0usize..32 {
+            let i = 31 - step;
+            let mut x = b[i * 16 + col];
+            for j in 0usize..step {
+                let k = 31 - j;
+                x -= a[i * 32 + k] * z[k * 16 + col];
+            }
+            z[i * 16 + col] = x / a[i * 32 + i];
+        }
+    }
+}
+#[inline(never)]
+fn cholesky_f64(a: &[f64], z: &mut [f64]) {
+    for i in 0usize..32 {
+        for j in i..32 {
+            let mut x = a[32 * j + i];
+            for k in 0usize..i {
+                x -= z[32 * i + k] * z[32 * j + k];
+            }
+            z[32 * j + i] = x;
+        }
+        let scale = 1.0 / (z[i * 32 + i]).sqrt();
+        for j in i..32 {
+            z[j * 32 + i] *= scale;
+        }
+    }
+}
+#[inline(never)]
+fn weighted_average(a: &[f32], b: &[f32], z: &mut [f32]) {
+    let mut sum = 0.0f32;
+    let mut weight = 0.0f32;
+    for i in 0usize..a.len() {
+        sum += a[i] * b[i];
+        weight += b[i];
+    }
+    z[0] = sum / weight;
+}
+#[inline(never)]
+fn barycenter(a: &[f32], b: &[f32], z: &mut [f32]) {
+    let mut total = 0.0f32;
+    for i in 0usize..z.len() {
+        z[i] = 0.0;
+    }
+    for i in 0usize..b.len() {
+        let weight = b[i];
+        total += weight;
+        for j in 0usize..64 {
+            z[j] += a[i * 64 + j] * weight;
+        }
+    }
+    for j in 0usize..z.len() {
+        z[j] /= total;
+    }
+}
+#[inline(never)]
+fn circular_read_i8(a: &[i8], z: &mut [i8], v: &mut [u32]) {
+    let mut offset = 123usize;
+    for i in 0usize..a.len() {
+        z[i] = a[offset];
+        offset += 3;
+        if offset >= 16384 {
+            offset -= 16384
+        }
+    }
+    v[0] = ((offset) as u32);
+}
+#[inline(never)]
+fn circular_write_i8(a: &[i8], z: &mut [i8], v: &mut [u32]) {
+    let mut offset = 123usize;
+    for i in 0usize..a.len() {
+        z[offset] = a[i];
+        offset += 3;
+        if offset >= 16384 {
+            offset -= 16384
+        }
+    }
+    v[0] = ((offset) as u32);
+}
+#[inline(never)]
+fn circular_read_i16(a: &[i16], z: &mut [i16], v: &mut [u32]) {
+    let mut offset = 123usize;
+    for i in 0usize..a.len() {
+        z[i] = a[offset];
+        offset += 3;
+        if offset >= 16384 {
+            offset -= 16384
+        }
+    }
+    v[0] = ((offset) as u32);
+}
+#[inline(never)]
+fn circular_write_i16(a: &[i16], z: &mut [i16], v: &mut [u32]) {
+    let mut offset = 123usize;
+    for i in 0usize..a.len() {
+        z[offset] = a[i];
+        offset += 3;
+        if offset >= 16384 {
+            offset -= 16384
+        }
+    }
+    v[0] = ((offset) as u32);
+}
+#[inline(never)]
+fn circular_read_i32(a: &[i32], z: &mut [i32], v: &mut [u32]) {
+    let mut offset = 123usize;
+    for i in 0usize..a.len() {
+        z[i] = a[offset];
+        offset += 3;
+        if offset >= 16384 {
+            offset -= 16384
+        }
+    }
+    v[0] = ((offset) as u32);
+}
+#[inline(never)]
+fn circular_write_i32(a: &[i32], z: &mut [i32], v: &mut [u32]) {
+    let mut offset = 123usize;
+    for i in 0usize..a.len() {
+        z[offset] = a[i];
+        offset += 3;
+        if offset >= 16384 {
+            offset -= 16384
+        }
+    }
+    v[0] = ((offset) as u32);
+}
+#[inline(never)]
+fn biquad_df1_f32(a: &[f32], z: &mut [f32]) {
+    let mut x1 = 0.0f32;
+    let mut x2 = 0.0f32;
+    let mut y1 = 0.0f32;
+    let mut y2 = 0.0f32;
+    for i in 0usize..a.len() {
+        let x = a[i];
+        let y = 0.125 * x + 0.25 * x1 + 0.125 * x2 + 0.125 * y1 - 0.0625 * y2;
+        z[i] = y;
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+    }
+}
+#[inline(never)]
+fn biquad_df1_q15(a: &[i16], z: &mut [i16]) {
+    let mut x1 = 0i64;
+    let mut x2 = 0i64;
+    let mut y1 = 0i64;
+    let mut y2 = 0i64;
+    for i in 0usize..a.len() {
+        let x: i64 = ((a[i]) as i64);
+        let acc = x * 4096 + x1 * 8192 + x2 * 4096 + y1 * 4096 + y2 * -2048;
+        let y = acc >> 15;
+        z[i] = ((y) as i16);
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+    }
+}
+#[inline(never)]
+fn biquad_df1_q31(a: &[i32], z: &mut [i32]) {
+    let mut x1 = 0i64;
+    let mut x2 = 0i64;
+    let mut y1 = 0i64;
+    let mut y2 = 0i64;
+    for i in 0usize..a.len() {
+        let x: i64 = ((a[i]) as i64);
+        let acc =
+            x * 268435456 + x1 * 536870912 + x2 * 268435456 + y1 * 268435456 + y2 * -134217728;
+        let y = acc >> 31;
+        z[i] = ((y) as i32);
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+    }
+}
+#[inline(never)]
+fn biquad_df1_fast_q15(a: &[i16], z: &mut [i16]) {
+    let mut x1 = 0i32;
+    let mut x2 = 0i32;
+    let mut y1 = 0i32;
+    let mut y2 = 0i32;
+    for i in 0usize..a.len() {
+        let x: i32 = ((a[i]) as i32);
+        let acc = x * 4096 + x1 * 8192 + x2 * 4096 + y1 * 4096 + y2 * -2048;
+        let y = acc >> 15;
+        z[i] = ((y) as i16);
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+    }
+}
+#[inline(never)]
+fn biquad_df1_fast_q31(a: &[i32], z: &mut [i32]) {
+    let mut x1 = 0i64;
+    let mut x2 = 0i64;
+    let mut y1 = 0i64;
+    let mut y2 = 0i64;
+    for i in 0usize..a.len() {
+        let x: i64 = ((a[i]) as i64);
+        let acc = ((x * 268435456 + 2147483648) >> 32)
+            + ((x1 * 536870912 + 2147483648) >> 32)
+            + ((x2 * 268435456 + 2147483648) >> 32)
+            + ((y1 * 268435456 + 2147483648) >> 32)
+            + ((y2 * -134217728 + 2147483648) >> 32);
+        let y = acc * 2;
+        z[i] = ((y) as i32);
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+    }
+}
+#[inline(never)]
+fn tan_f32(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        z[i] = (a[i]).tan();
+    }
+}
+#[inline(never)]
+fn atan_f32(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        z[i] = (a[i]).atan();
+    }
+}
+#[inline(never)]
+fn tanh_f32(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        z[i] = (a[i]).tanh();
+    }
+}
+#[inline(never)]
+fn elu_f32(a: &[f32], z: &mut [f32]) {
+    for (dst, &x) in z.iter_mut().zip(a) {
+        *dst = if x > 0.0 { x } else { x.exp_m1() }
+    }
+}
+#[inline(never)]
+fn inverse_root(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        z[i] = (1.0 / a[i]).sqrt();
+    }
+}
+#[inline(never)]
+fn quantized_add_i8(a: &[i8], b: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let p = shrink((x + 3) * 65536);
+        let q = shrink((y - 5) * 65536);
+        z[i] = sat8(shrink(p + q) + 2);
+    }
+}
+#[inline(never)]
+fn quantized_add_i16(a: &[i16], b: &[i16], z: &mut [i16]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let p = shrink(x * 32768);
+        let q = shrink(y * 32768);
+        z[i] = sat16(shrink(p + q));
+    }
+}
+#[inline(never)]
+fn narrow_product(a: &[i16], b: &[i16], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        z[i] = sat8(shrink(x * y) + 4);
+    }
+}
+#[inline(never)]
+fn add_product(a: &[i16], b: &[i16], z: &mut [i16]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let old: i32 = ((z[i]) as i32);
+        z[i] = sat16(shrink(x * y) + old);
+    }
+}
+#[inline(never)]
+fn filter_3_packed(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let channel = i % 8;
+        let pixel = i / 8;
+        let mut sum = 0.0f32;
+        for inner in 0usize..8 {
+            for tap in 0usize..3 {
+                let src = (pixel + tap) * 8 + inner;
+                let pos = (tap * 8 + inner) * 8 + channel;
+                sum += a[src] * b[pos];
+            }
+        }
+        z[i] = sum;
+    }
+}
+#[inline(never)]
+fn filter_3_nhwc(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let channel = i % 8;
+        let pixel = i / 8;
+        let mut sum = 0.0f32;
+        for inner in 0usize..8 {
+            for tap in 0usize..3 {
+                let src = (pixel + tap) * 8 + inner;
+                let pos = (channel * 3 + tap) * 8 + inner;
+                sum += a[src] * b[pos];
+            }
+        }
+        z[i] = sum;
+    }
+}
+#[inline(never)]
+fn filter_5_packed(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let channel = i % 8;
+        let pixel = i / 8;
+        let mut sum = 0.0f32;
+        for inner in 0usize..8 {
+            for tap in 0usize..5 {
+                let src = (pixel + tap) * 8 + inner;
+                let pos = (tap * 8 + inner) * 8 + channel;
+                sum += a[src] * b[pos];
+            }
+        }
+        z[i] = sum;
+    }
+}
+#[inline(never)]
+fn filter_5_nhwc(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let channel = i % 8;
+        let pixel = i / 8;
+        let mut sum = 0.0f32;
+        for inner in 0usize..8 {
+            for tap in 0usize..5 {
+                let src = (pixel + tap) * 8 + inner;
+                let pos = (channel * 5 + tap) * 8 + inner;
+                sum += a[src] * b[pos];
+            }
+        }
+        z[i] = sum;
+    }
+}
+#[inline(never)]
+fn channel_filter_three(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let c = i % 8;
+        let mut sum = 0.0f32;
+        for j in 0usize..3 {
+            sum += a[i + j * 8] * b[c + j * 8];
+        }
+        z[i] = sum;
+    }
+}
+#[inline(never)]
+fn pack_patch_f32(a: &[f32], z: &mut [f32]) {
+    for row in 0usize..16 {
+        for col in 0usize..16 {
+            let start = (row * 16 + col) * 72;
+            for y in 0usize..3 {
+                for x in 0usize..3 {
+                    let src = ((row + y) * 18 + col + x) * 8;
+                    for c in 0usize..8 {
+                        z[start + y * 24 + x * 8 + c] = a[src + c];
+                    }
+                }
+            }
+        }
+    }
+}
+#[inline(never)]
+fn pack_patch_u16(a: &[u16], z: &mut [u16]) {
+    for row in 0usize..16 {
+        for col in 0usize..16 {
+            let start = (row * 16 + col) * 72;
+            for y in 0usize..3 {
+                for x in 0usize..3 {
+                    let src = ((row + y) * 18 + col + x) * 8;
+                    for c in 0usize..8 {
+                        z[start + y * 24 + x * 8 + c] = a[src + c];
+                    }
+                }
+            }
+        }
+    }
+}
+#[inline(never)]
+fn dense_transposed(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for row in 0usize..64 {
+        for col in 0usize..16 {
+            let mut sum = 0.0f32;
+            for j in 0usize..32 {
+                sum += a[row * 32 + j] * b[col * 32 + j];
+            }
+            z[row * 16 + col] = clip_unit(sum);
+        }
+    }
+}
+#[inline(never)]
+fn dense_blocked(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for row in 0usize..64 {
+        for col in 0usize..16 {
+            let mut sum = 0.0f32;
+            for j in 0usize..32 {
+                sum += a[row * 32 + j] * b[col / 4 * 128 + j * 4 + col % 4];
+            }
+            z[row * 16 + col] = clip_unit(sum);
+        }
+    }
+}
+#[inline(never)]
+fn channel_dot(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for row in 0usize..64 {
+        for col in 0usize..16 {
+            let mut sum = 0.0f32;
+            for j in 0usize..9 {
+                sum += a[row * 144 + j * 16 + col] * b[j * 16 + col];
+            }
+            z[row * 16 + col] = clip_unit(sum);
+        }
+    }
+}
+#[inline(never)]
+fn transpose_conv_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        z[i] = 0.0;
+    }
+    for pixel in 0usize..256 {
+        let origin = (pixel / 16 * 18 + pixel % 16) * 4;
+        for c in 0usize..4 {
+            let x = a[4 * pixel + c];
+            for tap in 0usize..9 {
+                let dst = origin + (tap / 3 * 18 + tap % 3) * 4;
+                for lane in 0usize..4 {
+                    z[dst + lane] += x * b[lane * 36 + tap * 4 + c];
+                }
+            }
+        }
+    }
+    for i in 0usize..z.len() {
+        z[i] = clip_unit(z[i]);
+    }
+}
+#[inline(never)]
+fn transpose_conv_s8(a: &[i8], b: &[i8], z: &mut [i8], v: &mut [i32]) {
+    for i in 0usize..z.len() {
+        v[i] = 0;
+    }
+    for pixel in 0usize..256 {
+        let origin = (pixel / 16 * 18 + pixel % 16) * 4;
+        for c in 0usize..4 {
+            let x: i32 = ((a[4 * pixel + c]) as i32);
+            for tap in 0usize..9 {
+                let dst = origin + (tap / 3 * 18 + tap % 3) * 4;
+                for lane in 0usize..4 {
+                    let y: i32 = ((b[lane * 36 + tap * 4 + c]) as i32);
+                    v[dst + lane] += (x + 3) * y;
+                }
+            }
+        }
+    }
+    for i in 0usize..z.len() {
+        z[i] = sat8(shrink(v[i]) - 2);
+    }
+}
+#[inline(never)]
+fn rescale_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        z[i] = sat8((16384 + x * 24576) >> 15);
+    }
+}
+#[inline(never)]
+fn dequantize_i8(a: &[i8], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let raw: i32 = ((a[i]) as i32);
+        let x: f32 = ((raw - 0) as f32);
+        z[i] = x * 0.0078125;
+    }
+}
+#[inline(never)]
+fn quantize_i8(a: &[f32], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x = a[i] * 175.0;
+        let bounded = if x < -128.0 {
+            -128.0
+        } else if x > 127.0 {
+            127.0
+        } else {
+            x
+        };
+        let y = (bounded).round_ties_even();
+        let v: i32 = ((y) as i32);
+        z[i] = ((v + 0) as i8);
+    }
+}
+#[inline(never)]
+fn leaky_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let raw: i32 = ((a[i]) as i32);
+        let x = raw - 0;
+        let slope = if x < 0 { 32i32 } else { 256i32 };
+        z[i] = sat8((128 + slope * x) >> 8);
+    }
+}
+#[inline(never)]
+fn weighted_add_i8(a: &[i8], b: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        z[i] = sat8(((128 + x * 192 + y * 128) >> 8) + 0);
+    }
+}
+#[inline(never)]
+fn weighted_mul_fp32_i8(a: &[i8], b: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let product = (x - 0) * (y - 0);
+        let v: f32 = ((product) as f32);
+        let rounded = (v * 0.015625).round_ties_even();
+        let vout: i32 = ((rounded) as i32);
+        z[i] = sat8(vout + 0);
+    }
+}
+#[inline(never)]
+fn weighted_mul_rndnu_i8(a: &[i8], b: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let product = (x - 0) * (y - 0);
+        let vout = (product + 32) >> 6;
+        z[i] = sat8(vout + 0);
+    }
+}
+#[inline(never)]
+fn weighted_addc_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y = 31i32;
+        z[i] = sat8(((128 + x * 192 + y * 128) >> 8) + 0);
+    }
+}
+#[inline(never)]
+fn weighted_mulc_fp32_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y = 31i32;
+        let product = (x - 0) * (y - 0);
+        let v: f32 = ((product) as f32);
+        let rounded = (v * 0.015625).round_ties_even();
+        let vout: i32 = ((rounded) as i32);
+        z[i] = sat8(vout + 0);
+    }
+}
+#[inline(never)]
+fn weighted_mulc_rndnu_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y = 31i32;
+        let product = (x - 0) * (y - 0);
+        let vout = (product + 32) >> 6;
+        z[i] = sat8(vout + 0);
+    }
+}
+#[inline(never)]
+fn prelu_i8(a: &[i8], b: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let first: i32 = ((a[i]) as i32);
+        let second: i32 = ((b[i]) as i32);
+        let x = first - 0;
+        let slope = second - 0;
+        let product = if x < 0 { x * slope } else { x };
+        let scale = if x < 0 { 0.0078125f32 } else { 1.0f32 };
+        let v: f32 = ((product) as f32);
+        let rounded = (v * scale).round_ties_even();
+        let y: i32 = ((rounded) as i32);
+        z[i] = sat8(y + 0);
+    }
+}
+#[inline(never)]
+fn preluc_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let first: i32 = ((a[i]) as i32);
+        let x = first - 0;
+        let slope = 16i32;
+        let product = if x < 0 { x * slope } else { x };
+        let scale = if x < 0 { 0.0078125f32 } else { 1.0f32 };
+        let v: f32 = ((product) as f32);
+        let rounded = (v * scale).round_ties_even();
+        let y: i32 = ((rounded) as i32);
+        z[i] = sat8(y + 0);
+    }
+}
+#[inline(never)]
+fn rpreluc_i8(a: &[i8], z: &mut [i8]) {
+    for i in 0usize..z.len() {
+        let first: i32 = ((a[i]) as i32);
+        let x = -17i32;
+        let slope = first - 0;
+        let product = if x < 0 { x * slope } else { x };
+        let scale = if x < 0 { 0.0078125f32 } else { 1.0f32 };
+        let v: f32 = ((product) as f32);
+        let rounded = (v * scale).round_ties_even();
+        let y: i32 = ((rounded) as i32);
+        z[i] = sat8(y + 0);
+    }
+}
+#[inline(never)]
+fn sum_i8(a: &[i8], z: &mut [i32]) {
+    let mut total = 0i32;
+    for i in 0usize..a.len() {
+        total += ((a[i]) as i32);
+    }
+    z[0] = total;
+}
+fn unsigned_byte(x: i32) -> u8 {
+    x.clamp(0, 255) as u8
+}
+#[inline(never)]
+fn rescale_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        z[i] = unsigned_byte((1064960 + x * 24576) >> 15);
+    }
+}
+#[inline(never)]
+fn dequantize_u8(a: &[u8], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let raw: i32 = ((a[i]) as i32);
+        let x: f32 = ((raw - 128) as f32);
+        z[i] = x * 0.0078125;
+    }
+}
+#[inline(never)]
+fn quantize_u8(a: &[f32], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x = a[i] * 175.0;
+        let bounded = if x < -128.0 {
+            -128.0
+        } else if x > 127.0 {
+            127.0
+        } else {
+            x
+        };
+        let y = (bounded).round_ties_even();
+        let v: i32 = ((y) as i32);
+        z[i] = ((v + 128) as u8);
+    }
+}
+#[inline(never)]
+fn leaky_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let raw: i32 = ((a[i]) as i32);
+        let x = raw - 128;
+        let slope = if x < 0 { 32i32 } else { 256i32 };
+        z[i] = unsigned_byte((32896 + slope * x) >> 8);
+    }
+}
+#[inline(never)]
+fn weighted_add_u8(a: &[u8], b: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        z[i] = unsigned_byte(((-40832 + x * 192 + y * 128) >> 8) + 128);
+    }
+}
+#[inline(never)]
+fn weighted_mul_fp32_u8(a: &[u8], b: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let product = (x - 128) * (y - 128);
+        let v: f32 = ((product) as f32);
+        let rounded = (v * 0.015625).round_ties_even();
+        let vout: i32 = ((rounded) as i32);
+        z[i] = unsigned_byte(vout + 128);
+    }
+}
+#[inline(never)]
+fn weighted_mul_rndnu_u8(a: &[u8], b: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y: i32 = ((b[i]) as i32);
+        let product = (x - 128) * (y - 128);
+        let vout = (product + 32) >> 6;
+        z[i] = unsigned_byte(vout + 128);
+    }
+}
+#[inline(never)]
+fn weighted_addc_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y = 159i32;
+        z[i] = unsigned_byte(((-40832 + x * 192 + y * 128) >> 8) + 128);
+    }
+}
+#[inline(never)]
+fn weighted_mulc_fp32_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y = 159i32;
+        let product = (x - 128) * (y - 128);
+        let v: f32 = ((product) as f32);
+        let rounded = (v * 0.015625).round_ties_even();
+        let vout: i32 = ((rounded) as i32);
+        z[i] = unsigned_byte(vout + 128);
+    }
+}
+#[inline(never)]
+fn weighted_mulc_rndnu_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let x: i32 = ((a[i]) as i32);
+        let y = 159i32;
+        let product = (x - 128) * (y - 128);
+        let vout = (product + 32) >> 6;
+        z[i] = unsigned_byte(vout + 128);
+    }
+}
+#[inline(never)]
+fn prelu_u8(a: &[u8], b: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let first: i32 = ((a[i]) as i32);
+        let second: i32 = ((b[i]) as i32);
+        let x = first - 128;
+        let slope = second - 128;
+        let product = if x < 0 { x * slope } else { x };
+        let scale = if x < 0 { 0.0078125f32 } else { 1.0f32 };
+        let v: f32 = ((product) as f32);
+        let rounded = (v * scale).round_ties_even();
+        let y: i32 = ((rounded) as i32);
+        z[i] = unsigned_byte(y + 128);
+    }
+}
+#[inline(never)]
+fn preluc_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let first: i32 = ((a[i]) as i32);
+        let x = first - 128;
+        let slope = 16i32;
+        let product = if x < 0 { x * slope } else { x };
+        let scale = if x < 0 { 0.0078125f32 } else { 1.0f32 };
+        let v: f32 = ((product) as f32);
+        let rounded = (v * scale).round_ties_even();
+        let y: i32 = ((rounded) as i32);
+        z[i] = unsigned_byte(y + 128);
+    }
+}
+#[inline(never)]
+fn rpreluc_u8(a: &[u8], z: &mut [u8]) {
+    for i in 0usize..z.len() {
+        let first: i32 = ((a[i]) as i32);
+        let x = -17i32;
+        let slope = first - 128;
+        let product = if x < 0 { x * slope } else { x };
+        let scale = if x < 0 { 0.0078125f32 } else { 1.0f32 };
+        let v: f32 = ((product) as f32);
+        let rounded = (v * scale).round_ties_even();
+        let y: i32 = ((rounded) as i32);
+        z[i] = unsigned_byte(y + 128);
+    }
+}
+#[inline(never)]
+fn sum_u8(a: &[u8], z: &mut [i32]) {
+    let mut total = 0i32;
+    for i in 0usize..a.len() {
+        total += ((a[i]) as i32);
+    }
+    z[0] = total;
+}
+#[inline(never)]
+fn affine_hard_swish(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let v = a[i] * 0.16666666666666666 + 0.5;
+        let gate = if v < 0.0 {
+            0.0
+        } else if v > 1.0 {
+            1.0
+        } else {
+            v
+        };
+        z[i] = gate * a[i];
+    }
+}
+#[inline(never)]
+fn reciprocal_root(a: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        z[i] = 1.0 / (a[i]).sqrt();
+    }
+}
+#[inline(never)]
+fn channel_affine(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for i in 0usize..z.len() {
+        let j = 2 * (i % 64);
+        z[i] = clip_unit(a[i] * b[j] + b[j + 1]);
+    }
+}
+#[inline(never)]
+fn pack_affine_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for tile in 0usize..1024 {
+        for lane in 0usize..8 {
+            z[tile * 16 + lane] = a[tile * 8 + lane];
+            z[tile * 16 + 8 + lane] = b[tile * 8 + lane];
+        }
+    }
+}
+#[inline(never)]
+fn pack_chw_ghw_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for ch in 0usize..1024 {
+        z[ch * 10] = b[ch];
+        for k in 0usize..9 {
+            z[ch * 10 + k + 1] = a[ch * 9 + k];
+        }
+    }
+}
+#[inline(never)]
+fn pack_chw_hwg_f32(a: &[f32], b: &[f32], z: &mut [f32]) {
+    for ch in 0usize..1024 {
+        z[ch * 10] = b[ch];
+        for k in 0usize..9 {
+            z[ch * 10 + k + 1] = a[k * 1024 + ch];
+        }
+    }
+}
+#[inline(never)]
+fn pack_affine_u16(a: &[u16], b: &[u16], z: &mut [u16]) {
+    for tile in 0usize..1024 {
+        for lane in 0usize..8 {
+            z[tile * 16 + lane] = a[tile * 8 + lane];
+            z[tile * 16 + 8 + lane] = b[tile * 8 + lane];
+        }
+    }
+}
+#[inline(never)]
+fn pack_chw_ghw_u16(a: &[u16], b: &[u16], z: &mut [u16]) {
+    for ch in 0usize..1024 {
+        z[ch * 10] = b[ch];
+        for k in 0usize..9 {
+            z[ch * 10 + k + 1] = a[ch * 9 + k];
+        }
+    }
+}
+#[inline(never)]
+fn pack_chw_hwg_u16(a: &[u16], b: &[u16], z: &mut [u16]) {
+    for ch in 0usize..1024 {
+        z[ch * 10] = b[ch];
+        for k in 0usize..9 {
+            z[ch * 10 + k + 1] = a[k * 1024 + ch];
+        }
+    }
+}
+#[inline(never)]
+fn transpose_u8(a: &[u8], z: &mut [u8]) {
+    for row in 0usize..128 {
+        for col in 0usize..128 {
+            z[col * 128 + row] = a[row * 128 + col];
+        }
+    }
+}
+#[inline(never)]
+fn transpose_u16(a: &[u16], z: &mut [u16]) {
+    for row in 0usize..128 {
+        for col in 0usize..128 {
+            z[col * 128 + row] = a[row * 128 + col];
+        }
+    }
+}
+#[inline(never)]
+fn transpose_u32(a: &[u32], z: &mut [u32]) {
+    for row in 0usize..128 {
+        for col in 0usize..128 {
+            z[col * 128 + row] = a[row * 128 + col];
+        }
+    }
+}
+#[inline(never)]
+fn transpose_u64(a: &[u64], z: &mut [u64]) {
+    for row in 0usize..128 {
+        for col in 0usize..128 {
+            z[col * 128 + row] = a[row * 128 + col];
+        }
+    }
+}
+#[inline(never)]
+fn transpose_triples(a: &[u8], z: &mut [u8]) {
+    for row in 0usize..128 {
+        for col in 0usize..128 {
+            for j in 0usize..3 {
+                z[(col * 128 + row) * 3 + j] = a[(row * 128 + col) * 3 + j];
+            }
+        }
+    }
+}
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args[1] == "list" {
-        print!("abs_f32\t258\nabs_f64\t243\nabs_q15\t178\nabs_q31\t176\nabs_q7\t181\nabsmax_f32\t260\nabsmax_f64\t253\nabsmax_no_idx_f32\t392\nabsmax_no_idx_f64\t426\nabsmax_no_idx_q15\t130\nabsmax_no_idx_q31\t144\nabsmax_no_idx_q7\t133\nabsmax_q15\t111\nabsmax_q31\t121\nabsmax_q7\t125\nabsmin_f32\t230\nabsmin_f64\t253\nabsmin_no_idx_f32\t428\nabsmin_no_idx_f64\t423\nabsmin_no_idx_q15\t134\nabsmin_no_idx_q31\t140\nabsmin_no_idx_q7\t137\nabsmin_q15\t121\nabsmin_q31\t121\nabsmin_q7\t125\naccumulate_f32\t218\naccumulate_f64\t234\nadd_f32\t476\nadd_f64\t273\nadd_q15\t107\nadd_q31\t101\nadd_q7\t111\nadd_scaled_conjugate\t226\nand_u16\t1769\nand_u32\t615\nand_u8\t3007\nargmax_u16\t260\nargmax_u32\t260\nargmin_u16\t273\nargmin_u32\t260\naverage_nine_f32\t292\naverage_nine_i8\t79\naverage_nine_u8\t84\navg_pool_f32\t83\navg_pool_i16\t41\navg_pool_i8\t55\nbias_round_u8\t63\nbiquad_cascade_df2t_f32\t71\nbiquad_cascade_df2t_f64\t56\nbiquad_cascade_stereo_df2t_f32\t115\nbit_reverse\t112\nbyte_conjugate_sat\t62\nbyte_conjugate_scaled\t73\ncenter_variance\t204\nclamped_add\t53\nclamped_mul\t133\nclip_f32\t77\nclip_q15\t78\nclip_q31\t75\nclip_q7\t82\ncolumn_max_f32\t309\ncolumn_max_i8\t235\ncolumn_max_u8\t249\ncolumn_min_f32\t299\ncolumn_min_i8\t215\ncolumn_min_u8\t297\ncomplex_argmax_u16\t450\ncomplex_argmax_u32\t452\ncomplex_argmin_u16\t453\ncomplex_argmin_u32\t401\ncomplex_cast_i16\t291\ncomplex_dot_f32\t234\ncomplex_dot_q15\t6416\ncomplex_dot_q31\t145\ncomplex_gain_f32\t241\ncomplex_gain_q15\t180\ncomplex_gain_q31\t178\ncomplex_matrix_f32\t57\ncomplex_matrix_q15\t33\ncomplex_matrix_q31\t42\ncomplex_power_f32\t575\ncomplex_power_f64\t356\ncomplex_power_q15\t284\ncomplex_power_q31\t317\ncomplex_product_f32\t201\ncomplex_product_f64\t155\ncomplex_product_q15\t180\ncomplex_product_q31\t131\ncomplex_real_dot\t450\ncomplex_round\t123\ncomplex_scale\t247\ncomplex_short_dot\t63\ncomplex_short_product\t239\ncomplex_sum\t450\nconjugate_dot\t343\nconjugate_f32\t422\nconjugate_q15\t323\nconjugate_q31\t244\nconv_f32\t62\nconv_fast_opt_q15\t54\nconv_fast_q15\t55\nconv_fast_q31\t53\nconv_opt_q15\t30\nconv_opt_q7\t28\nconv_partial_f32\t157\nconv_partial_fast_opt_q15\t139\nconv_partial_fast_q15\t150\nconv_partial_fast_q31\t130\nconv_partial_opt_q15\t115\nconv_partial_opt_q7\t107\nconv_partial_q15\t135\nconv_partial_q31\t147\nconv_partial_q7\t130\nconv_q15\t54\nconv_q31\t53\nconv_q7\t48\nconvolve_1_x_n_f32\t42\nconvolve_1_x_n_s4\t19\nconvolve_1_x_n_s8\t32\nconvolve_1x1_f32\t234\nconvolve_1x1_s4\t95\nconvolve_1x1_s8\t159\nconvolve_f32\t13\nconvolve_s16\t10\nconvolve_s4\t7\nconvolve_s8\t9\ncopy_f32\t1492\ncopy_f64\t277\ncopy_half_bits\t3963\ncopy_q15\t2384\ncopy_q31\t1511\ncopy_q7\t3655\ncopysign_f32\t222\ncopysignc_f32\t226\ncorrelate_f32\t57\ncorrelate_f64\t57\ncorrelate_fast_opt_q15\t45\ncorrelate_fast_q15\t52\ncorrelate_fast_q31\t46\ncorrelate_opt_q15\t30\ncorrelate_opt_q7\t28\ncorrelate_q15\t45\ncorrelate_q31\t52\ncorrelate_q7\t42\ndepthwise_conv_f32\t79\ndepthwise_conv_s16\t42\ndepthwise_conv_s4\t30\ndepthwise_conv_s8\t44\ndistance_squared\t253\ndiv_f32\t329\ndivc_f32\t585\ndot_prod_f32\t234\ndot_prod_f64\t244\ndot_prod_q31\t242\nf32_to_f64\t246\nf32_to_q15\t144\nf32_to_q31\t166\nf32_to_q7\t149\nf64_to_f32\t241\nf64_to_q15\t144\nf64_to_q31\t125\nf64_to_q7\t139\nfill_f32\t2762\nfill_f64\t1375\nfill_half_bits\t1982\nfill_q15\t3508\nfill_q31\t1744\nfill_q7\t392\nfir_decimate_f32\t42\nfir_decimate_f64\t39\nfir_decimate_fast_q15\t27\nfir_decimate_fast_q31\t46\nfir_decimate_q15\t41\nfir_decimate_q31\t50\nfir_f32\t94\nfir_f64\t91\nfir_fast_q15\t49\nfir_fast_q31\t51\nfir_interpolate_f32\t56\nfir_interpolate_q15\t40\nfir_interpolate_q31\t53\nfir_q15\t51\nfir_q31\t59\nfir_q7\t47\nfully_connected_f32\t94\nfully_connected_s16\t79\nfully_connected_s4\t45\nfully_connected_s8\t69\ngated_relu\t45\nhardsigmoid_f32\t153\nhardswish_f32\t152\nimag_f32\t885\ninplace_acc\t966\ninplace_acc1\t2586\ninplace_mad\t969\ninplace_scale\t1779\ninterleave_f32\t490\ninverse_f32\t585\nknown_mean_std\t220\nlast_argmax\t260\nleaky_relu\t263\nmad1_f32\t1443\nmagnitude_f32\t279\nmagnitude_f64\t156\nmat_cmplx_trans_f32\t87\nmat_cmplx_trans_q15\t78\nmat_cmplx_trans_q31\t79\nmat_mult_f32\t140\nmat_mult_f64\t143\nmat_mult_fast_q15\t115\nmat_mult_fast_q31\t88\nmat_mult_q15\t80\nmat_mult_q31\t116\nmat_mult_q7\t74\nmat_trans_f32\t219\nmat_trans_f64\t92\nmat_trans_q15\t249\nmat_trans_q31\t216\nmat_trans_q7\t265\nmat_vec_mult_f32\t235\nmat_vec_mult_q15\t168\nmat_vec_mult_q31\t184\nmat_vec_mult_q7\t17\nmax_f32\t253\nmax_f64\t260\nmax_no_idx_f32\t649\nmax_no_idx_f64\t645\nmax_no_idx_q15\t201\nmax_no_idx_q31\t222\nmax_no_idx_q7\t234\nmax_pool_2\t306\nmax_pool_2_clipped\t265\nmax_pool_3\t235\nmax_pool_f32\t170\nmax_pool_i16\t67\nmax_pool_i8\t73\nmax_q15\t223\nmax_q31\t213\nmax_q7\t223\nmaxc_f32\t383\nmaximum_nine_f32\t147\nmaximum_nine_i8\t81\nmaximum_nine_u8\t69\nmean_f32\t234\nmean_f64\t234\nmean_q15\t300\nmean_q31\t340\nmean_q7\t317\nmin_f32\t252\nmin_f64\t242\nmin_no_idx_f32\t643\nmin_no_idx_f64\t649\nmin_no_idx_q15\t234\nmin_no_idx_q31\t234\nmin_no_idx_q7\t234\nmin_q15\t213\nmin_q31\t210\nmin_q7\t223\nminc_f32\t385\nmixed_add\t284\nmixed_mult\t277\nmodular_max\t74\nmse_f32\t234\nmse_f64\t243\nmse_q15\t200\nmse_q31\t169\nmse_q7\t173\nmult_f32\t649\nmult_f64\t242\nmult_q31\t155\nmult_q7\t196\nmultiply_conjugate\t203\nnegate_f32\t1453\nnegate_f64\t285\nnegate_q15\t232\nnegate_q31\t220\nnegate_q7\t232\nnormalize_i16\t146\nnormalize_i32\t256\nnormalize_i8\t272\nnormalized_length\t238\nnot_u16\t2906\nnot_u32\t1471\nnot_u8\t6936\noffset_f32\t1047\noffset_f64\t286\noffset_q15\t253\noffset_q31\t230\noffset_q7\t256\noffset_sums_i32\t213\noffset_sums_i64\t221\nones_u32\t513\nones_u64\t234\nor_u16\t3448\nor_u32\t563\nor_u8\t5172\npack_filters\t268\npack_ghw_f32\t859\npack_ghw_u16\t848\npack_gio_f32\t614\npack_gio_u16\t707\npack_goi_f32\t745\npack_goi_u16\t581\npack_goki_f32\t619\npack_goki_u16\t753\npack_hwg_f32\t962\npack_hwg_u16\t618\npack_rounded_channels\t72\npair_max_f32\t567\npair_max_f64\t276\npair_max_i8\t253\npair_min_f32\t653\npair_min_f64\t245\npair_min_i8\t203\npair_modular_max\t364\npaired_complex_dot\t350\nphase_difference\t42\npower_f32\t231\npower_f64\t221\npower_q15\t307\npower_q31\t254\npower_q7\t266\nprefix_f32\t48\nprelu_f32\t42\npreluc_f32\t44\nq15_to_f32\t257\nq15_to_f64\t282\nq15_to_q31\t371\nq15_to_q7\t369\nq31_to_f32\t232\nq31_to_f64\t229\nq31_to_q15\t369\nq31_to_q7\t369\nq7_to_f32\t257\nq7_to_f64\t287\nq7_to_q15\t348\nq7_to_q31\t370\nquantized_mul_i16\t33\nquantized_mul_i8\t63\nrange_i8\t110\nrange_reduce_f32\t550\nrange_reduce_i8\t233\nrange_reduce_u8\t243\nrange_u8\t115\nrcopysignc_f32\t337\nrdivc_f32\t552\nreal_bias\t320\nreal_f32\t892\nreal_f64\t463\nreal_high_i16\t513\nreal_i16\t657\nreal_i8\t665\nreal_normalize_i16\t495\nreal_normalize_i8\t495\nreal_scaled_i8\t573\nreduce_max_u8\t230\nreduce_min_u8\t365\nrelu6_i8\t51\nrelu_f32\t354\nrelu_q15\t271\nrelu_q7\t260\nrequant_fp32_i8\t48\nrequant_fp32_u8\t47\nrequant_rndnu_i8\t78\nrequant_rndnu_u8\t80\nrms_f32\t234\nrndd_f32\t331\nrndne_f32\t303\nrndu_f32\t331\nrndz_f32\t330\nround_dot\t244\nround_sat_i16\t38\nround_sat_i32\t35\nround_sat_i8\t38\nrpreluc_f32\t303\nrsubc_f32\t1467\nrsum2_scaled\t234\nrsum_scaled\t226\nsat_add_u16\t263\nsat_add_u8\t275\nscale_f32\t1450\nscale_f64\t261\nscale_q15\t84\nscale_q31\t79\nscale_q7\t90\nscaled_deinterleave_real\t257\nscaled_distance_squared\t408\nscaled_magnitude\t171\nsgn_f32\t45\nshift_q15\t51\nshift_q31\t51\nshift_q7\t52\nshort_complex_dot\t436\nslice_i32\t288\nslice_i8\t289\nsplit_f32\t361\nsplit_f64\t239\nsplit_i16\t318\nsplit_normalize_i16\t157\nsplit_normalize_i8\t287\nsplit_scaled_i8\t302\nsqr_f32\t833\nsqrdiff_f32\t560\nsqrdiffc_f32\t1102\nsqrt_f32\t137\nstd_f32\t116\nstd_f64\t115\nstep_f32\t278\nsub_f32\t556\nsub_f64\t280\nsub_q15\t96\nsub_q31\t91\nsub_q7\t108\nsubc_f32\t1436\nswap_u16\t522\nswap_u32\t523\nswap_u64\t254\nvar_f32\t117\nvar_f64\t119\nvar_q15\t235\nvar_q31\t4086\nwide_dot_f32\t214\nwide_norm_f32\t223\nwide_norm_inv_f32\t212\nwide_sum_f32\t216\nwide_sum_f32_ggf\t236\nxor_u16\t3488\nxor_u32\t660\nxor_u8\t5172\n");
+        print!("abs_f32\t258\nabs_f64\t243\nabs_q15\t178\nabs_q31\t176\nabs_q7\t181\nabsmax_f32\t260\nabsmax_f64\t253\nabsmax_no_idx_f32\t392\nabsmax_no_idx_f64\t426\nabsmax_no_idx_q15\t130\nabsmax_no_idx_q31\t144\nabsmax_no_idx_q7\t133\nabsmax_q15\t111\nabsmax_q31\t121\nabsmax_q7\t125\nabsmin_f32\t230\nabsmin_f64\t253\nabsmin_no_idx_f32\t428\nabsmin_no_idx_f64\t423\nabsmin_no_idx_q15\t134\nabsmin_no_idx_q31\t140\nabsmin_no_idx_q7\t137\nabsmin_q15\t121\nabsmin_q31\t121\nabsmin_q7\t125\naccumulate_f32\t218\naccumulate_f64\t234\nadd_f32\t476\nadd_f64\t273\nadd_product\t31\nadd_q15\t107\nadd_q31\t101\nadd_q7\t111\nadd_scaled_conjugate\t226\naffine_hard_swish\t161\nand_u16\t1769\nand_u32\t615\nand_u8\t3007\nargmax_u16\t260\nargmax_u32\t260\nargmin_u16\t273\nargmin_u32\t260\natan_f32\t12\naverage_nine_f32\t292\naverage_nine_i8\t79\naverage_nine_u8\t84\navg_pool_f32\t83\navg_pool_i16\t41\navg_pool_i8\t55\nbarycenter\t849\nbias_round_u8\t63\nbiquad_cascade_df2t_f32\t71\nbiquad_cascade_df2t_f64\t56\nbiquad_cascade_stereo_df2t_f32\t115\nbiquad_df1_f32\t77\nbiquad_df1_fast_q15\t129\nbiquad_df1_fast_q31\t84\nbiquad_df1_q15\t141\nbiquad_df1_q31\t141\nbit_reverse\t112\nbyte_conjugate_sat\t62\nbyte_conjugate_scaled\t73\ncenter_variance\t204\nchannel_affine\t64\nchannel_dot\t278\nchannel_filter_three\t117\ncholesky_f32\t359\ncholesky_f64\t564\ncircular_read_i16\t131\ncircular_read_i32\t127\ncircular_read_i8\t123\ncircular_write_i16\t139\ncircular_write_i32\t134\ncircular_write_i8\t130\nclamped_add\t53\nclamped_mul\t133\nclip_f32\t77\nclip_q15\t78\nclip_q31\t75\nclip_q7\t82\ncolumn_max_f32\t309\ncolumn_max_i8\t235\ncolumn_max_u8\t249\ncolumn_min_f32\t299\ncolumn_min_i8\t215\ncolumn_min_u8\t297\ncomplex_argmax_u16\t450\ncomplex_argmax_u32\t452\ncomplex_argmin_u16\t453\ncomplex_argmin_u32\t401\ncomplex_cast_i16\t291\ncomplex_dot_f32\t234\ncomplex_dot_q15\t6416\ncomplex_dot_q31\t145\ncomplex_gain_f32\t241\ncomplex_gain_q15\t180\ncomplex_gain_q31\t178\ncomplex_matrix_f32\t57\ncomplex_matrix_q15\t33\ncomplex_matrix_q31\t42\ncomplex_power_f32\t575\ncomplex_power_f64\t356\ncomplex_power_q15\t284\ncomplex_power_q31\t317\ncomplex_product_f32\t201\ncomplex_product_f64\t155\ncomplex_product_q15\t180\ncomplex_product_q31\t131\ncomplex_real_dot\t450\ncomplex_round\t123\ncomplex_scale\t247\ncomplex_short_dot\t63\ncomplex_short_product\t239\ncomplex_sum\t450\nconjugate_dot\t343\nconjugate_f32\t422\nconjugate_q15\t323\nconjugate_q31\t244\nconv_f32\t62\nconv_fast_opt_q15\t54\nconv_fast_q15\t55\nconv_fast_q31\t53\nconv_opt_q15\t30\nconv_opt_q7\t28\nconv_partial_f32\t157\nconv_partial_fast_opt_q15\t139\nconv_partial_fast_q15\t150\nconv_partial_fast_q31\t130\nconv_partial_opt_q15\t115\nconv_partial_opt_q7\t107\nconv_partial_q15\t135\nconv_partial_q31\t147\nconv_partial_q7\t130\nconv_q15\t54\nconv_q31\t53\nconv_q7\t48\nconvolve_1_x_n_f32\t42\nconvolve_1_x_n_s4\t19\nconvolve_1_x_n_s8\t32\nconvolve_1x1_f32\t234\nconvolve_1x1_s4\t95\nconvolve_1x1_s8\t159\nconvolve_f32\t13\nconvolve_s16\t10\nconvolve_s4\t7\nconvolve_s8\t9\ncopy_f32\t1492\ncopy_f64\t277\ncopy_half_bits\t3963\ncopy_q15\t2384\ncopy_q31\t1511\ncopy_q7\t3655\ncopysign_f32\t222\ncopysignc_f32\t226\ncorrelate_f32\t57\ncorrelate_f64\t57\ncorrelate_fast_opt_q15\t45\ncorrelate_fast_q15\t52\ncorrelate_fast_q31\t46\ncorrelate_opt_q15\t30\ncorrelate_opt_q7\t28\ncorrelate_q15\t45\ncorrelate_q31\t52\ncorrelate_q7\t42\ndense_blocked\t101\ndense_transposed\t104\ndepthwise_conv_f32\t79\ndepthwise_conv_s16\t42\ndepthwise_conv_s4\t30\ndepthwise_conv_s8\t44\ndequantize_i8\t288\ndequantize_u8\t335\ndistance_squared\t253\ndiv_f32\t329\ndivc_f32\t585\ndot_prod_f32\t234\ndot_prod_f64\t244\ndot_prod_q31\t242\nelu_f32\t16\nf32_to_f64\t246\nf32_to_q15\t144\nf32_to_q31\t166\nf32_to_q7\t149\nf64_to_f32\t241\nf64_to_q15\t144\nf64_to_q31\t125\nf64_to_q7\t139\nfill_f32\t2762\nfill_f64\t1375\nfill_half_bits\t1982\nfill_q15\t3508\nfill_q31\t1744\nfill_q7\t392\nfilter_3_nhwc\t69\nfilter_3_packed\t77\nfilter_5_nhwc\t36\nfilter_5_packed\t45\nfir_decimate_f32\t42\nfir_decimate_f64\t39\nfir_decimate_fast_q15\t27\nfir_decimate_fast_q31\t46\nfir_decimate_q15\t41\nfir_decimate_q31\t50\nfir_f32\t94\nfir_f64\t91\nfir_fast_q15\t49\nfir_fast_q31\t51\nfir_interpolate_f32\t56\nfir_interpolate_q15\t40\nfir_interpolate_q31\t53\nfir_q15\t51\nfir_q31\t59\nfir_q7\t47\nfully_connected_f32\t94\nfully_connected_s16\t79\nfully_connected_s4\t45\nfully_connected_s8\t69\ngated_relu\t45\nhardsigmoid_f32\t153\nhardswish_f32\t152\nimag_f32\t885\ninplace_acc\t966\ninplace_acc1\t2586\ninplace_mad\t969\ninplace_scale\t1779\ninterleave_f32\t490\ninverse_f32\t585\ninverse_root\t74\nknown_mean_std\t220\nlast_argmax\t260\nleaky_i8\t145\nleaky_relu\t263\nleaky_u8\t134\nmad1_f32\t1443\nmagnitude_f32\t279\nmagnitude_f64\t156\nmat_cmplx_trans_f32\t87\nmat_cmplx_trans_q15\t78\nmat_cmplx_trans_q31\t79\nmat_mult_f32\t140\nmat_mult_f64\t143\nmat_mult_fast_q15\t115\nmat_mult_fast_q31\t88\nmat_mult_q15\t80\nmat_mult_q31\t116\nmat_mult_q7\t74\nmat_trans_f32\t219\nmat_trans_f64\t92\nmat_trans_q15\t249\nmat_trans_q31\t216\nmat_trans_q7\t265\nmat_vec_mult_f32\t235\nmat_vec_mult_q15\t168\nmat_vec_mult_q31\t184\nmat_vec_mult_q7\t17\nmax_f32\t253\nmax_f64\t260\nmax_no_idx_f32\t649\nmax_no_idx_f64\t645\nmax_no_idx_q15\t201\nmax_no_idx_q31\t222\nmax_no_idx_q7\t234\nmax_pool_2\t306\nmax_pool_2_clipped\t265\nmax_pool_3\t235\nmax_pool_f32\t170\nmax_pool_i16\t67\nmax_pool_i8\t73\nmax_q15\t223\nmax_q31\t213\nmax_q7\t223\nmaxc_f32\t383\nmaximum_nine_f32\t147\nmaximum_nine_i8\t81\nmaximum_nine_u8\t69\nmean_f32\t234\nmean_f64\t234\nmean_q15\t300\nmean_q31\t340\nmean_q7\t317\nmin_f32\t252\nmin_f64\t242\nmin_no_idx_f32\t643\nmin_no_idx_f64\t649\nmin_no_idx_q15\t234\nmin_no_idx_q31\t234\nmin_no_idx_q7\t234\nmin_q15\t213\nmin_q31\t210\nmin_q7\t223\nminc_f32\t385\nmixed_add\t284\nmixed_mult\t277\nmodular_max\t74\nmse_f32\t234\nmse_f64\t243\nmse_q15\t200\nmse_q31\t169\nmse_q7\t173\nmult_f32\t649\nmult_f64\t242\nmult_q31\t155\nmult_q7\t196\nmultiply_conjugate\t203\nnarrow_product\t32\nnegate_f32\t1453\nnegate_f64\t285\nnegate_q15\t232\nnegate_q31\t220\nnegate_q7\t232\nnormalize_i16\t146\nnormalize_i32\t256\nnormalize_i8\t272\nnormalized_length\t238\nnot_u16\t2906\nnot_u32\t1471\nnot_u8\t6936\noffset_f32\t1047\noffset_f64\t286\noffset_q15\t253\noffset_q31\t230\noffset_q7\t256\noffset_sums_i32\t213\noffset_sums_i64\t221\nones_u32\t513\nones_u64\t234\nor_u16\t3448\nor_u32\t563\nor_u8\t5172\npack_affine_f32\t416\npack_affine_u16\t316\npack_chw_ghw_f32\t791\npack_chw_ghw_u16\t591\npack_chw_hwg_f32\t389\npack_chw_hwg_u16\t484\npack_filters\t268\npack_ghw_f32\t859\npack_ghw_u16\t848\npack_gio_f32\t614\npack_gio_u16\t707\npack_goi_f32\t745\npack_goi_u16\t581\npack_goki_f32\t619\npack_goki_u16\t753\npack_hwg_f32\t962\npack_hwg_u16\t618\npack_patch_f32\t343\npack_patch_u16\t350\npack_rounded_channels\t72\npair_max_f32\t567\npair_max_f64\t276\npair_max_i8\t253\npair_min_f32\t653\npair_min_f64\t245\npair_min_i8\t203\npair_modular_max\t364\npaired_complex_dot\t350\nphase_difference\t42\npower_f32\t231\npower_f64\t221\npower_q15\t307\npower_q31\t254\npower_q7\t266\nprefix_f32\t48\nprelu_f32\t42\nprelu_i8\t35\nprelu_u8\t34\npreluc_f32\t44\npreluc_i8\t60\npreluc_u8\t52\nq15_to_f32\t257\nq15_to_f64\t282\nq15_to_q31\t371\nq15_to_q7\t369\nq31_to_f32\t232\nq31_to_f64\t229\nq31_to_q15\t369\nq31_to_q7\t369\nq7_to_f32\t257\nq7_to_f64\t287\nq7_to_q15\t348\nq7_to_q31\t370\nquantize_i8\t70\nquantize_u8\t62\nquantized_add_i16\t29\nquantized_add_i8\t26\nquantized_mul_i16\t33\nquantized_mul_i8\t63\nradix2_f32\t41\nradix2_q15\t26\nradix2_q31\t24\nradix4_f32\t60\nrange_i8\t110\nrange_reduce_f32\t550\nrange_reduce_i8\t233\nrange_reduce_u8\t243\nrange_u8\t115\nrcopysignc_f32\t337\nrdivc_f32\t552\nreal_bias\t320\nreal_f32\t892\nreal_f64\t463\nreal_high_i16\t513\nreal_i16\t657\nreal_i8\t665\nreal_normalize_i16\t495\nreal_normalize_i8\t495\nreal_scaled_i8\t573\nreciprocal_root\t75\nreduce_max_u8\t230\nreduce_min_u8\t365\nrelu6_i8\t51\nrelu_f32\t354\nrelu_q15\t271\nrelu_q7\t260\nrequant_fp32_i8\t48\nrequant_fp32_u8\t47\nrequant_rndnu_i8\t78\nrequant_rndnu_u8\t80\nrescale_i8\t206\nrescale_u8\t301\nrms_f32\t234\nrndd_f32\t331\nrndne_f32\t303\nrndu_f32\t331\nrndz_f32\t330\nround_dot\t244\nround_sat_i16\t38\nround_sat_i32\t35\nround_sat_i8\t38\nrpreluc_f32\t303\nrpreluc_i8\t74\nrpreluc_u8\t59\nrsubc_f32\t1467\nrsum2_scaled\t234\nrsum_scaled\t226\nsat_add_u16\t263\nsat_add_u8\t275\nscale_f32\t1450\nscale_f64\t261\nscale_q15\t84\nscale_q31\t79\nscale_q7\t90\nscaled_deinterleave_real\t257\nscaled_distance_squared\t408\nscaled_magnitude\t171\nsgn_f32\t45\nshift_q15\t51\nshift_q31\t51\nshift_q7\t52\nshort_complex_dot\t436\nslice_i32\t288\nslice_i8\t289\nsolve_lower_f32\t387\nsolve_lower_f64\t422\nsolve_upper_f32\t346\nsolve_upper_f64\t361\nsplit_f32\t361\nsplit_f64\t239\nsplit_i16\t318\nsplit_normalize_i16\t157\nsplit_normalize_i8\t287\nsplit_scaled_i8\t302\nsqr_f32\t833\nsqrdiff_f32\t560\nsqrdiffc_f32\t1102\nsqrt_f32\t137\nstd_f32\t116\nstd_f64\t115\nstep_f32\t278\nsub_f32\t556\nsub_f64\t280\nsub_q15\t96\nsub_q31\t91\nsub_q7\t108\nsubc_f32\t1436\nsum_i8\t336\nsum_u8\t360\nswap_u16\t522\nswap_u32\t523\nswap_u64\t254\ntan_f32\t7\ntanh_f32\t8\ntranspose_conv_f32\t72\ntranspose_conv_s8\t64\ntranspose_triples\t112\ntranspose_u16\t270\ntranspose_u32\t217\ntranspose_u64\t87\ntranspose_u8\t285\nvar_f32\t117\nvar_f64\t119\nvar_q15\t235\nvar_q31\t4086\nweighted_add_i8\t119\nweighted_add_u8\t134\nweighted_addc_i8\t166\nweighted_addc_u8\t166\nweighted_average\t182\nweighted_mul_fp32_i8\t51\nweighted_mul_fp32_u8\t45\nweighted_mul_rndnu_i8\t108\nweighted_mul_rndnu_u8\t109\nweighted_mulc_fp32_i8\t72\nweighted_mulc_fp32_u8\t56\nweighted_mulc_rndnu_i8\t202\nweighted_mulc_rndnu_u8\t154\nwide_dot_f32\t214\nwide_norm_f32\t223\nwide_norm_inv_f32\t212\nwide_sum_f32\t216\nwide_sum_f32_ggf\t236\nxor_u16\t3488\nxor_u32\t660\nxor_u8\t5172\n");
         return;
     }
     let rounds: u64 = args[1].parse().unwrap();
@@ -8281,12 +9974,14 @@ fn main() {
         "accumulate_f64" => run_f64_to_f64_16384_1_16384(name, rounds, accumulate_f64),
         "add_f32" => run_f32_f32_to_f32(name, rounds, add_f32),
         "add_f64" => run_f64_f64_to_f64(name, rounds, add_f64),
+        "add_product" => run_i16_i16_to_i16(name, rounds, add_product),
         "add_q15" => run_i16_i16_to_i16(name, rounds, add_q15),
         "add_q31" => run_i32_i32_to_i32(name, rounds, add_q31),
         "add_q7" => run_i8_i8_to_i8(name, rounds, add_q7),
         "add_scaled_conjugate" => {
             run_f32_f32_to_f32_16384_16384_16384_8192(name, rounds, add_scaled_conjugate)
         }
+        "affine_hard_swish" => run_f32_to_f32(name, rounds, affine_hard_swish),
         "and_u16" => run_u16_u16_to_u16(name, rounds, and_u16),
         "and_u32" => run_u32_u32_to_u32(name, rounds, and_u32),
         "and_u8" => run_u8_u8_to_u8(name, rounds, and_u8),
@@ -8294,18 +9989,25 @@ fn main() {
         "argmax_u32" => run_f32_to_u32_16384_1_16384(name, rounds, argmax_u32),
         "argmin_u16" => run_f32_to_u16_16384_1_16384(name, rounds, argmin_u16),
         "argmin_u32" => run_f32_to_u32_16384_1_16384(name, rounds, argmin_u32),
+        "atan_f32" => run_f32_to_f32(name, rounds, atan_f32),
         "average_nine_f32" => run_f32_to_f32_36864_4096_4096(name, rounds, average_nine_f32),
         "average_nine_i8" => run_i8_to_i8_36864_4096_4096(name, rounds, average_nine_i8),
         "average_nine_u8" => run_u8_to_u8_36864_4096_4096(name, rounds, average_nine_u8),
         "avg_pool_f32" => run_f32_to_f32_32768_8192_8192(name, rounds, avg_pool_f32),
         "avg_pool_i16" => run_i16_to_i16_32768_8192_8192(name, rounds, avg_pool_i16),
         "avg_pool_i8" => run_i8_to_i8_32768_8192_8192(name, rounds, avg_pool_i8),
+        "barycenter" => run_f32_f32_to_f32_16384_256_64_16384(name, rounds, barycenter),
         "bias_round_u8" => run_f32_to_u8(name, rounds, bias_round_u8),
         "biquad_cascade_df2t_f32" => run_f32_to_f32(name, rounds, biquad_cascade_df2t_f32),
         "biquad_cascade_df2t_f64" => run_f64_to_f64(name, rounds, biquad_cascade_df2t_f64),
         "biquad_cascade_stereo_df2t_f32" => {
             run_f32_to_f32(name, rounds, biquad_cascade_stereo_df2t_f32)
         }
+        "biquad_df1_f32" => run_f32_to_f32(name, rounds, biquad_df1_f32),
+        "biquad_df1_fast_q15" => run_i16_to_i16(name, rounds, biquad_df1_fast_q15),
+        "biquad_df1_fast_q31" => run_i32_to_i32(name, rounds, biquad_df1_fast_q31),
+        "biquad_df1_q15" => run_i16_to_i16(name, rounds, biquad_df1_q15),
+        "biquad_df1_q31" => run_i32_to_i32(name, rounds, biquad_df1_q31),
         "bit_reverse" => run_u32_to_u32(name, rounds, bit_reverse),
         "byte_conjugate_sat" => {
             run_i8_i8_to_i16_16384_16384_16384_8192(name, rounds, byte_conjugate_sat)
@@ -8314,6 +10016,29 @@ fn main() {
             run_i8_i8_to_f32_16384_16384_16384_8192(name, rounds, byte_conjugate_scaled)
         }
         "center_variance" => run_f32_to_f32_f64_16384_16384_1_16384(name, rounds, center_variance),
+        "channel_affine" => run_f32_f32_to_f32_16384_128_16384_16384(name, rounds, channel_affine),
+        "channel_dot" => run_f32_f32_to_f32_9216_144_1024_1024(name, rounds, channel_dot),
+        "channel_filter_three" => {
+            run_f32_f32_to_f32_16400_24_16384_16384(name, rounds, channel_filter_three)
+        }
+        "cholesky_f32" => run_f32_to_f32_1024_1024_1024(name, rounds, cholesky_f32),
+        "cholesky_f64" => run_f64_to_f64_1024_1024_1024(name, rounds, cholesky_f64),
+        "circular_read_i16" => {
+            run_i16_to_i16_u32_16384_16384_1_16384(name, rounds, circular_read_i16)
+        }
+        "circular_read_i32" => {
+            run_i32_to_i32_u32_16384_16384_1_16384(name, rounds, circular_read_i32)
+        }
+        "circular_read_i8" => run_i8_to_i8_u32_16384_16384_1_16384(name, rounds, circular_read_i8),
+        "circular_write_i16" => {
+            run_i16_to_i16_u32_16384_16384_1_16384(name, rounds, circular_write_i16)
+        }
+        "circular_write_i32" => {
+            run_i32_to_i32_u32_16384_16384_1_16384(name, rounds, circular_write_i32)
+        }
+        "circular_write_i8" => {
+            run_i8_to_i8_u32_16384_16384_1_16384(name, rounds, circular_write_i8)
+        }
         "clamped_add" => run_f32_f32_to_f32(name, rounds, clamped_add),
         "clamped_mul" => run_f32_f32_to_f32(name, rounds, clamped_mul),
         "clip_f32" => run_f32_to_f32(name, rounds, clip_f32),
@@ -8444,6 +10169,8 @@ fn main() {
         "correlate_q15" => run_i16_i16_to_i16_256_256_511_511(name, rounds, correlate_q15),
         "correlate_q31" => run_i32_i32_to_i32_256_256_511_511(name, rounds, correlate_q31),
         "correlate_q7" => run_i8_i8_to_i8_256_256_511_511(name, rounds, correlate_q7),
+        "dense_blocked" => run_f32_f32_to_f32_2048_512_1024_1024(name, rounds, dense_blocked),
+        "dense_transposed" => run_f32_f32_to_f32_2048_512_1024_1024(name, rounds, dense_transposed),
         "depthwise_conv_f32" => {
             run_f32_f32_to_f32_2592_72_2048_2048(name, rounds, depthwise_conv_f32)
         }
@@ -8452,6 +10179,8 @@ fn main() {
         }
         "depthwise_conv_s4" => run_i8_i8_to_i8_2592_36_2048_2048(name, rounds, depthwise_conv_s4),
         "depthwise_conv_s8" => run_i8_i8_to_i8_2592_72_2048_2048(name, rounds, depthwise_conv_s8),
+        "dequantize_i8" => run_i8_to_f32(name, rounds, dequantize_i8),
+        "dequantize_u8" => run_u8_to_f32(name, rounds, dequantize_u8),
         "distance_squared" => {
             run_f32_f32_to_f32_16384_16384_8192_8192(name, rounds, distance_squared)
         }
@@ -8460,6 +10189,7 @@ fn main() {
         "dot_prod_f32" => run_f32_f32_to_f32_16384_16384_1_16384(name, rounds, dot_prod_f32),
         "dot_prod_f64" => run_f64_f64_to_f64_16384_16384_1_16384(name, rounds, dot_prod_f64),
         "dot_prod_q31" => run_i32_i32_to_i64_16384_16384_1_16384(name, rounds, dot_prod_q31),
+        "elu_f32" => run_f32_to_f32(name, rounds, elu_f32),
         "f32_to_f64" => run_f32_to_f64(name, rounds, f32_to_f64),
         "f32_to_q15" => run_f32_to_i16(name, rounds, f32_to_q15),
         "f32_to_q31" => run_f32_to_i32(name, rounds, f32_to_q31),
@@ -8474,6 +10204,10 @@ fn main() {
         "fill_q15" => run__to_i16(name, rounds, fill_q15),
         "fill_q31" => run__to_i32(name, rounds, fill_q31),
         "fill_q7" => run__to_i8(name, rounds, fill_q7),
+        "filter_3_nhwc" => run_f32_f32_to_f32_2064_192_2048_2048(name, rounds, filter_3_nhwc),
+        "filter_3_packed" => run_f32_f32_to_f32_2064_192_2048_2048(name, rounds, filter_3_packed),
+        "filter_5_nhwc" => run_f32_f32_to_f32_2080_320_2048_2048(name, rounds, filter_5_nhwc),
+        "filter_5_packed" => run_f32_f32_to_f32_2080_320_2048_2048(name, rounds, filter_5_packed),
         "fir_decimate_f32" => run_f32_f32_to_f32_8207_16_4096_4096(name, rounds, fir_decimate_f32),
         "fir_decimate_f64" => run_f64_f64_to_f64_8207_16_4096_4096(name, rounds, fir_decimate_f64),
         "fir_decimate_fast_q15" => {
@@ -8522,9 +10256,12 @@ fn main() {
         "inplace_scale" => run__to_f32(name, rounds, inplace_scale),
         "interleave_f32" => run_f32_f32_to_f32_8192_8192_16384_8192(name, rounds, interleave_f32),
         "inverse_f32" => run_f32_to_f32(name, rounds, inverse_f32),
+        "inverse_root" => run_f32_to_f32(name, rounds, inverse_root),
         "known_mean_std" => run_f32_to_f32_16384_1_16384(name, rounds, known_mean_std),
         "last_argmax" => run_f32_to_i32_16384_1_16384(name, rounds, last_argmax),
+        "leaky_i8" => run_i8_to_i8(name, rounds, leaky_i8),
         "leaky_relu" => run_f32_to_f32(name, rounds, leaky_relu),
+        "leaky_u8" => run_u8_to_u8(name, rounds, leaky_u8),
         "mad1_f32" => run_f32_to_f32(name, rounds, mad1_f32),
         "magnitude_f32" => run_f32_to_f32_16384_8192_8192(name, rounds, magnitude_f32),
         "magnitude_f64" => run_f64_to_f64_16384_8192_8192(name, rounds, magnitude_f64),
@@ -8608,6 +10345,7 @@ fn main() {
         "multiply_conjugate" => {
             run_f32_f32_to_f32_16384_16384_16384_8192(name, rounds, multiply_conjugate)
         }
+        "narrow_product" => run_i16_i16_to_i8(name, rounds, narrow_product),
         "negate_f32" => run_f32_to_f32(name, rounds, negate_f32),
         "negate_f64" => run_f64_to_f64(name, rounds, negate_f64),
         "negate_q15" => run_i16_to_i16(name, rounds, negate_q15),
@@ -8632,6 +10370,20 @@ fn main() {
         "or_u16" => run_u16_u16_to_u16(name, rounds, or_u16),
         "or_u32" => run_u32_u32_to_u32(name, rounds, or_u32),
         "or_u8" => run_u8_u8_to_u8(name, rounds, or_u8),
+        "pack_affine_f32" => run_f32_f32_to_f32_8192_8192_16384_8192(name, rounds, pack_affine_f32),
+        "pack_affine_u16" => run_u16_u16_to_u16_8192_8192_16384_8192(name, rounds, pack_affine_u16),
+        "pack_chw_ghw_f32" => {
+            run_f32_f32_to_f32_9216_1024_10240_10240(name, rounds, pack_chw_ghw_f32)
+        }
+        "pack_chw_ghw_u16" => {
+            run_u16_u16_to_u16_9216_1024_10240_10240(name, rounds, pack_chw_ghw_u16)
+        }
+        "pack_chw_hwg_f32" => {
+            run_f32_f32_to_f32_9216_1024_10240_10240(name, rounds, pack_chw_hwg_f32)
+        }
+        "pack_chw_hwg_u16" => {
+            run_u16_u16_to_u16_9216_1024_10240_10240(name, rounds, pack_chw_hwg_u16)
+        }
         "pack_filters" => run_i8_to_i8_7749_8192_8192(name, rounds, pack_filters),
         "pack_ghw_f32" => run_f32_f32_to_f32_4608_512_5120_5120(name, rounds, pack_ghw_f32),
         "pack_ghw_u16" => run_u16_u16_to_u16_4608_512_5120_5120(name, rounds, pack_ghw_u16),
@@ -8643,6 +10395,8 @@ fn main() {
         "pack_goki_u16" => run_u16_u16_to_u16_9216_128_9344_9344(name, rounds, pack_goki_u16),
         "pack_hwg_f32" => run_f32_f32_to_f32_4608_512_5120_5120(name, rounds, pack_hwg_f32),
         "pack_hwg_u16" => run_u16_u16_to_u16_4608_512_5120_5120(name, rounds, pack_hwg_u16),
+        "pack_patch_f32" => run_f32_to_f32_2592_18432_18432(name, rounds, pack_patch_f32),
+        "pack_patch_u16" => run_u16_to_u16_2592_18432_18432(name, rounds, pack_patch_u16),
         "pack_rounded_channels" => {
             run_f32_f32_to_i16_8192_8192_16384_8192(name, rounds, pack_rounded_channels)
         }
@@ -8666,7 +10420,11 @@ fn main() {
         "power_q7" => run_i8_to_i32_16384_1_16384(name, rounds, power_q7),
         "prefix_f32" => run_f32_to_f32(name, rounds, prefix_f32),
         "prelu_f32" => run_f32_f32_to_f32(name, rounds, prelu_f32),
+        "prelu_i8" => run_i8_i8_to_i8(name, rounds, prelu_i8),
+        "prelu_u8" => run_u8_u8_to_u8(name, rounds, prelu_u8),
         "preluc_f32" => run_f32_to_f32(name, rounds, preluc_f32),
+        "preluc_i8" => run_i8_to_i8(name, rounds, preluc_i8),
+        "preluc_u8" => run_u8_to_u8(name, rounds, preluc_u8),
         "q15_to_f32" => run_i16_to_f32(name, rounds, q15_to_f32),
         "q15_to_f64" => run_i16_to_f64(name, rounds, q15_to_f64),
         "q15_to_q31" => run_i16_to_i32(name, rounds, q15_to_q31),
@@ -8679,8 +10437,16 @@ fn main() {
         "q7_to_f64" => run_i8_to_f64(name, rounds, q7_to_f64),
         "q7_to_q15" => run_i8_to_i16(name, rounds, q7_to_q15),
         "q7_to_q31" => run_i8_to_i32(name, rounds, q7_to_q31),
+        "quantize_i8" => run_f32_to_i8(name, rounds, quantize_i8),
+        "quantize_u8" => run_f32_to_u8(name, rounds, quantize_u8),
+        "quantized_add_i16" => run_i16_i16_to_i16(name, rounds, quantized_add_i16),
+        "quantized_add_i8" => run_i8_i8_to_i8(name, rounds, quantized_add_i8),
         "quantized_mul_i16" => run_i16_i16_to_i16(name, rounds, quantized_mul_i16),
         "quantized_mul_i8" => run_i8_i8_to_i8(name, rounds, quantized_mul_i8),
+        "radix2_f32" => run_f32_f32_to_f32_16384_24_16384_8192(name, rounds, radix2_f32),
+        "radix2_q15" => run_i16_i16_to_i16_16384_24_16384_8192(name, rounds, radix2_q15),
+        "radix2_q31" => run_i32_i32_to_i32_16384_24_16384_8192(name, rounds, radix2_q31),
+        "radix4_f32" => run_f32_f32_to_f32_16384_24_16384_8192(name, rounds, radix4_f32),
         "range_i8" => run_i8_to_i8(name, rounds, range_i8),
         "range_reduce_f32" => run_f32_to_f32_16384_2_16384(name, rounds, range_reduce_f32),
         "range_reduce_i8" => run_i8_to_i8_16384_2_16384(name, rounds, range_reduce_i8),
@@ -8697,6 +10463,7 @@ fn main() {
         "real_normalize_i16" => run_i16_to_f32_16384_8192_8192(name, rounds, real_normalize_i16),
         "real_normalize_i8" => run_i8_to_f32_16384_8192_8192(name, rounds, real_normalize_i8),
         "real_scaled_i8" => run_i8_to_i16_16384_8192_8192(name, rounds, real_scaled_i8),
+        "reciprocal_root" => run_f32_to_f32(name, rounds, reciprocal_root),
         "reduce_max_u8" => run_u8_to_u8_16384_1_16384(name, rounds, reduce_max_u8),
         "reduce_min_u8" => run_u8_to_u8_16384_1_16384(name, rounds, reduce_min_u8),
         "relu6_i8" => run_i8_to_i8(name, rounds, relu6_i8),
@@ -8707,6 +10474,8 @@ fn main() {
         "requant_fp32_u8" => run_i32_to_u8(name, rounds, requant_fp32_u8),
         "requant_rndnu_i8" => run_i32_to_i8(name, rounds, requant_rndnu_i8),
         "requant_rndnu_u8" => run_i32_to_u8(name, rounds, requant_rndnu_u8),
+        "rescale_i8" => run_i8_to_i8(name, rounds, rescale_i8),
+        "rescale_u8" => run_u8_to_u8(name, rounds, rescale_u8),
         "rms_f32" => run_f32_to_f32_16384_1_16384(name, rounds, rms_f32),
         "rndd_f32" => run_f32_to_f32(name, rounds, rndd_f32),
         "rndne_f32" => run_f32_to_f32(name, rounds, rndne_f32),
@@ -8717,6 +10486,8 @@ fn main() {
         "round_sat_i32" => run_f32_to_i32(name, rounds, round_sat_i32),
         "round_sat_i8" => run_f32_to_i8(name, rounds, round_sat_i8),
         "rpreluc_f32" => run_f32_to_f32(name, rounds, rpreluc_f32),
+        "rpreluc_i8" => run_i8_to_i8(name, rounds, rpreluc_i8),
+        "rpreluc_u8" => run_u8_to_u8(name, rounds, rpreluc_u8),
         "rsubc_f32" => run_f32_to_f32(name, rounds, rsubc_f32),
         "rsum2_scaled" => run_f32_to_f32_16384_1_16384(name, rounds, rsum2_scaled),
         "rsum_scaled" => run_f32_to_f32_16384_1_16384(name, rounds, rsum_scaled),
@@ -8743,6 +10514,10 @@ fn main() {
         }
         "slice_i32" => run_f32_to_i32(name, rounds, slice_i32),
         "slice_i8" => run_f32_to_i8(name, rounds, slice_i8),
+        "solve_lower_f32" => run_f32_f32_to_f32_1024_512_512_512(name, rounds, solve_lower_f32),
+        "solve_lower_f64" => run_f64_f64_to_f64_1024_512_512_512(name, rounds, solve_lower_f64),
+        "solve_upper_f32" => run_f32_f32_to_f32_1024_512_512_512(name, rounds, solve_upper_f32),
+        "solve_upper_f64" => run_f64_f64_to_f64_1024_512_512_512(name, rounds, solve_upper_f64),
         "split_f32" => run_f32_to_f32_f32_16384_8192_8192_8192(name, rounds, split_f32),
         "split_f64" => run_f32_to_f64_f64_16384_8192_8192_8192(name, rounds, split_f64),
         "split_i16" => run_i16_to_i16_i16_16384_8192_8192_8192(name, rounds, split_i16),
@@ -8766,13 +10541,43 @@ fn main() {
         "sub_q31" => run_i32_i32_to_i32(name, rounds, sub_q31),
         "sub_q7" => run_i8_i8_to_i8(name, rounds, sub_q7),
         "subc_f32" => run_f32_to_f32(name, rounds, subc_f32),
+        "sum_i8" => run_i8_to_i32_16384_1_16384(name, rounds, sum_i8),
+        "sum_u8" => run_u8_to_i32_16384_1_16384(name, rounds, sum_u8),
         "swap_u16" => run_u16_to_u16(name, rounds, swap_u16),
         "swap_u32" => run_u32_to_u32(name, rounds, swap_u32),
         "swap_u64" => run_u64_to_u64(name, rounds, swap_u64),
+        "tan_f32" => run_f32_to_f32(name, rounds, tan_f32),
+        "tanh_f32" => run_f32_to_f32(name, rounds, tanh_f32),
+        "transpose_conv_f32" => {
+            run_f32_f32_to_f32_1024_144_1296_1296(name, rounds, transpose_conv_f32)
+        }
+        "transpose_conv_s8" => {
+            run_i8_i8_to_i8_i32_1024_144_1296_1296_1296(name, rounds, transpose_conv_s8)
+        }
+        "transpose_triples" => run_u8_to_u8_49152_49152_16384(name, rounds, transpose_triples),
+        "transpose_u16" => run_u16_to_u16(name, rounds, transpose_u16),
+        "transpose_u32" => run_u32_to_u32(name, rounds, transpose_u32),
+        "transpose_u64" => run_u64_to_u64(name, rounds, transpose_u64),
+        "transpose_u8" => run_u8_to_u8(name, rounds, transpose_u8),
         "var_f32" => run_f32_to_f32_16384_1_16384(name, rounds, var_f32),
         "var_f64" => run_f64_to_f64_16384_1_16384(name, rounds, var_f64),
         "var_q15" => run_i16_to_i16_16384_1_16384(name, rounds, var_q15),
         "var_q31" => run_i32_to_i32_256_1_256(name, rounds, var_q31),
+        "weighted_add_i8" => run_i8_i8_to_i8(name, rounds, weighted_add_i8),
+        "weighted_add_u8" => run_u8_u8_to_u8(name, rounds, weighted_add_u8),
+        "weighted_addc_i8" => run_i8_to_i8(name, rounds, weighted_addc_i8),
+        "weighted_addc_u8" => run_u8_to_u8(name, rounds, weighted_addc_u8),
+        "weighted_average" => {
+            run_f32_f32_to_f32_16384_16384_1_16384(name, rounds, weighted_average)
+        }
+        "weighted_mul_fp32_i8" => run_i8_i8_to_i8(name, rounds, weighted_mul_fp32_i8),
+        "weighted_mul_fp32_u8" => run_u8_u8_to_u8(name, rounds, weighted_mul_fp32_u8),
+        "weighted_mul_rndnu_i8" => run_i8_i8_to_i8(name, rounds, weighted_mul_rndnu_i8),
+        "weighted_mul_rndnu_u8" => run_u8_u8_to_u8(name, rounds, weighted_mul_rndnu_u8),
+        "weighted_mulc_fp32_i8" => run_i8_to_i8(name, rounds, weighted_mulc_fp32_i8),
+        "weighted_mulc_fp32_u8" => run_u8_to_u8(name, rounds, weighted_mulc_fp32_u8),
+        "weighted_mulc_rndnu_i8" => run_i8_to_i8(name, rounds, weighted_mulc_rndnu_i8),
+        "weighted_mulc_rndnu_u8" => run_u8_to_u8(name, rounds, weighted_mulc_rndnu_u8),
         "wide_dot_f32" => run_f32_f32_to_f32_16384_16384_1_16384(name, rounds, wide_dot_f32),
         "wide_norm_f32" => run_f32_to_f32_16384_1_16384(name, rounds, wide_norm_f32),
         "wide_norm_inv_f32" => run_f32_to_f32_16384_1_16384(name, rounds, wide_norm_inv_f32),
