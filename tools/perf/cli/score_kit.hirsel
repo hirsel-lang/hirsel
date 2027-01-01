@@ -1,7 +1,7 @@
 // `hirsel-perf score-kit`: pure-Hirsel 6-suite, 3-arm interleaved compiler-kit scorer.
 //
-// Scores every promoted compiler-kit across AWFY, LangArena, JSON, HTTP (W0), Store, and
-// lang-bench comparing `prev` (previous promoted kit), `curr` (current promoted kit), and `peer`
+// Scores the pinned live universe across AWFY, LangArena, JSON, HTTP (W0), Store, and
+// lang-bench comparing `prev` (published parent), `curr` (live universe), and `peer`
 // (Rust / serde_json / Tokio+Axum / redb) on quiet unreserved boxes using strictly
 // affinity-mask-derived physical P-cores.
 
@@ -20,6 +20,7 @@ pub type HostProbe {
     prev_kit_path: String,
     prev_kit_sha: String,
     prev_kit_label: String,
+    prev_driver_digest: String,
 }
 
 fn split_dir_and_file(path: String) -> (String, String) {
@@ -44,46 +45,101 @@ fn split_dir_and_file(path: String) -> (String, String) {
     }
 }
 
-fn is_lower_hex_byte(b: u8) -> bool {
-    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')
+pub type ScoreUniverse: key {
+    pin: PinnedKit,
+    driver_digest: String,
+    parent_id: String,
 }
 
-fn is_ascii_digit_byte(b: u8) -> bool {
-    b >= b'0' && b <= b'9'
+pub type ScoreTarget: key = PublishedScore(ScoreUniverse) | ExplicitScore(String)
+
+/// The publisher identifies the driver with the compiler line of hirsel --version.
+pub fn score_universe(pin: PinnedKit, raw: String) -> Result[ScoreUniverse, Fail] {
+    let Some(path) = parse_versioned_kit_path(pin.remote_path) else {
+        return Error(Unavailable("score-kit requires an immutable universe"))
+    }
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| Invalid("invalid score-kit manifest")
+        if !model.live.valid_object(doc) {
+            return Error(Invalid("expected a score-kit manifest with unique fields"))
+        }
+        let id = model.live.field(doc, "universe_id")
+        let digest = model.live.field(doc, "compiler_driver_digest")
+        if !model.measurement.digest(Some(clone(id))) || id != path.dir_name
+            || !string.ends_with(path.parent_dir, "/universes")
+            || !revision(pin.revision) || model.live.field(doc, "source_commit") != pin.revision
+            || !model.measurement.digest(Some(clone(digest))) {
+            return Error(Invalid("mismatched score-kit manifest for \(pin.remote_path)"))
+        }
+        Ok(ScoreUniverse(
+            pin: clone(pin),
+            driver_digest: take digest,
+            parent_id: model.live.field(doc, "parent_universe_id"),
+        ))
+    }
 }
 
-/// Validates that a `compiler-kits/` directory basename matches a promoted compiler kit:
-/// `[0-9a-f]{12}-[0-9a-f]{8}-[0-9]+` (12-hex rev, 8-hex digest, numeric timestamp).
-/// Rejects scratch/named directories such as `fast-map-adaptive-20261229` or `*.new.*`.
-pub fn is_promoted_kit_dir_name(name: String) -> bool {
-    let bs = string.as_bytes(name)
-    let n = list.len(bs)
-    // Minimum length: 12 + 1 ('-') + 8 + 1 ('-') + 1 digit = 23
-    if n < 23u64 {
+pub fn score_parent_path(live: ScoreUniverse) -> Result[String, Fail] {
+    let Some(path) = parse_versioned_kit_path(live.pin.remote_path) else {
+        return Error(Unavailable("score-kit requires an immutable universe"))
+    }
+    if !model.measurement.digest(Some(clone(live.parent_id))) || live.parent_id == path.dir_name {
+        return Error(Unavailable("no published parent universe for \(path.dir_name), supply --prev"))
+    }
+    Ok("\(path.parent_dir)/\(live.parent_id)/hirsel")
+}
+
+fn read_score_universe(env: RuntimeEnv, pin: PinnedKit) -> Result[ScoreUniverse, Fail] {
+    let (dir, _) = split_dir_and_file(pin.local_path)
+    let raw = exec(env, MCA_HIRSEL_KIT, ["HIRSEL_MAX_JOBS=1", "/usr/bin/cat", "\(dir)/manifest.json"], "", 10)?
+    score_universe(pin, raw)
+}
+
+/// Resolve defaults before probing any host. Explicit remote paths need no local installation.
+fn score_targets(env: RuntimeEnv, op: args.ScoreKitArgs) -> Result[(ScoreTarget, ScoreTarget), Fail] {
+    if let (Some(curr), Some(prev)) = (op.curr, op.prev) {
+        return Ok((ExplicitScore(clone(curr)), ExplicitScore(clone(prev))))
+    }
+    let live = read_score_universe(env, pin_live_kit(env)?)?
+    let curr = match op.curr {
+        Some(path) => ExplicitScore(clone(path)),
+        None => PublishedScore(clone(live)),
+    }
+    let prev = match op.prev {
+        Some(path) => ExplicitScore(clone(path)),
+        None => {
+            let path = score_parent_path(live)?
+            let pin = pin_local_kit(env, path)
+            if pin.remote_path != path || pin.revision == "" {
+                return Error(Unavailable("missing or redirected published parent \(path)"))
+            }
+            PublishedScore(read_score_universe(env, pin)?)
+        },
+    }
+    Ok((take curr, take prev))
+}
+
+fn score_path(target: ScoreTarget) -> String {
+    match target {
+        PublishedScore(universe) => clone(universe.pin.remote_path),
+        ExplicitScore(path) => remote_home_path(path),
+    }
+}
+
+fn verify_score_target(
+    target: ScoreTarget,
+    path: String,
+    sha: String,
+    digest: String,
+) -> bool {
+    if path == "" || !revision(sha) || !model.measurement.digest(Some(clone(digest))) {
         return false
     }
-    for i in 0u64 .. 12u64 {
-        if !is_lower_hex_byte(bs[i]) {
-            return false
-        }
+    match target {
+        PublishedScore(u) => remote_home_path(path) == u.pin.remote_path
+            && sha == u.pin.revision && digest == u.driver_digest,
+        ExplicitScore(_) => true,
     }
-    if bs[12u64] != b'-' {
-        return false
-    }
-    for i in 13u64 .. 21u64 {
-        if !is_lower_hex_byte(bs[i]) {
-            return false
-        }
-    }
-    if bs[21u64] != b'-' {
-        return false
-    }
-    for i in 22u64 .. n {
-        if !is_ascii_digit_byte(bs[i]) {
-            return false
-        }
-    }
-    true
 }
 
 /// Per-suite SSH timeout budget in seconds (`langarena` runs 43 ported benchmarks x 3 arms x reps).
@@ -95,15 +151,9 @@ pub fn suite_timeout_seconds(suite: String) -> u64 {
     }
 }
 
-pub fn score_probe_script(curr_arg: Option[String], prev_arg: Option[String]) -> String {
-    let curr_q = match curr_arg {
-        Some(v) => shell_quote(remote_home_path(v)),
-        None => string.from("''"),
-    }
-    let prev_q = match prev_arg {
-        Some(v) => shell_quote(remote_home_path(v)),
-        None => string.from("''"),
-    }
+pub fn score_probe_script(curr: ScoreTarget, prev: ScoreTarget) -> String {
+    let curr_q = shell_quote(score_path(curr))
+    let prev_q = shell_quote(score_path(prev))
     let mut s = string.new()
     string.push(mut s, "set -u\n")
     string.push(mut s, "CURR_ARG=\(curr_q)\n")
@@ -155,66 +205,44 @@ pub fn score_probe_script(curr_arg: Option[String], prev_arg: Option[String]) ->
         "[ -d \"$P/lang-bench\" ] && [ -r \"$P/lang-bench/hirsel.hdata\" ] && [ -s \"$P/lang-bench/hirsel.hdata\" ] && [ -r \"$P/lang-bench/hirsel.lock\" ] && [ -s \"$P/lang-bench/hirsel.lock\" ] && [ -f \"$P/lang-bench/reference/rust/target/release/bench\" ] && [ -x \"$P/lang-bench/reference/rust/target/release/bench\" ] && STAGED=$((STAGED+1))\n",
     )
     string.push(mut s, "echo \"STAGED=$STAGED\"\necho \"HTTP_W0=$HTTP_W0\"\n")
-    // 6. Resolve curr and prev compiler kits
-    string.push(mut s, "resolve_kit() {\n")
-    string.push(mut s, "  local arg=\"$1\"\n")
-    string.push(mut s, "  arg=\"${arg/\\$HOME/$HOME}\"\n")
-    string.push(
-        mut s,
-        "  if [ -x \"$arg\" ] && [ ! -d \"$arg\" ]; then echo \"$(readlink -f \"$arg\")\"; return; fi\n",
-    )
-    string.push(
-        mut s,
-        "  if [ -x \"$arg/hirsel\" ]; then echo \"$(readlink -f \"$arg/hirsel\")\"; return; fi\n",
-    )
-    string.push(
-        mut s,
-        "  if [ -x \"$HOME/.cache/hirsel/compiler-kits/$arg/hirsel\" ]; then echo \"$(readlink -f \"$HOME/.cache/hirsel/compiler-kits/$arg/hirsel\")\"; return; fi\n",
-    )
-    string.push(
-        mut s,
-        "  local hit=$(ls -1dt \"$HOME/.cache/hirsel/compiler-kits/$arg\"* 2>/dev/null | head -1)\n",
-    )
-    string.push(
-        mut s,
-        "  if [ -n \"$hit\" ] && [ -x \"$hit/hirsel\" ]; then echo \"$(readlink -f \"$hit/hirsel\")\"; return; fi\n",
-    )
-    string.push(mut s, "  echo \"\"\n")
-    string.push(mut s, "}\n")
-    string.push(mut s, "kit_sha() {\n")
-    string.push(mut s, "  local dir=\"$(dirname \"$1\")\"\n")
-    string.push(
-        mut s,
-        "  if [ -r \"$dir/revision\" ]; then tr -d ' \\t\\r\\n' < \"$dir/revision\"; return; fi\n",
-    )
-    string.push(mut s, "  basename \"$dir\" | cut -d- -f1\n")
-    string.push(mut s, "}\n")
-    string.push(
-        mut s,
-        "if [ -n \"$CURR_ARG\" ]; then CURR_BIN=$(resolve_kit \"$CURR_ARG\"); else CURR_BIN=$(readlink -f \"$HOME/.cache/hirsel/compiler-kit/hirsel\" 2>/dev/null || echo \"\"); fi\n",
-    )
-    string.push(mut s, "CURR_DIR=$(dirname \"$CURR_BIN\" 2>/dev/null || echo \"\")\n")
-    string.push(mut s, "CURR_SHA=$(kit_sha \"$CURR_BIN\" 2>/dev/null || echo \"\")\n")
-    string.push(mut s, "CURR_LABEL=$(basename \"$CURR_DIR\" 2>/dev/null || echo \"\")\n")
-    string.push(mut s, "DRIVER_DIGEST=$(sha256sum \"$CURR_BIN\" 2>/dev/null | awk '{print $1}')\n")
-    string.push(
-        mut s,
-        "if [ -n \"$PREV_ARG\" ]; then\n  PREV_BIN=$(resolve_kit \"$PREV_ARG\")\nelse\n  PREV_BIN=\"\"\n  for d in $(ls -1dt \"$HOME/.cache/hirsel/compiler-kits\"/* 2>/dev/null); do\n    base=$(basename \"$d\")\n    [[ \"$base\" =~ ^[0-9a-f]{12}-[0-9a-f]{8}-[0-9]+$ ]] || continue\n    [ -x \"$d/hirsel\" ] && [ -r \"$d/revision\" ] || continue\n    cand_bin=$(readlink -f \"$d/hirsel\")\n    cand_sha=$(kit_sha \"$cand_bin\")\n    if [ \"$cand_bin\" != \"$CURR_BIN\" ] && [ \"$cand_sha\" != \"$CURR_SHA\" ]; then\n      PREV_BIN=\"$cand_bin\"\n      break\n    fi\n  done\n  if [ -z \"$PREV_BIN\" ]; then\n    for d in $(ls -1dt \"$HOME/.cache/hirsel/compiler-kits\"/* 2>/dev/null); do\n      base=$(basename \"$d\")\n      [[ \"$base\" =~ ^[0-9a-f]{12}-[0-9a-f]{8}-[0-9]+$ ]] || continue\n      [ -x \"$d/hirsel\" ] || continue\n      cand_bin=$(readlink -f \"$d/hirsel\")\n      if [ \"$cand_bin\" != \"$CURR_BIN\" ]; then PREV_BIN=\"$cand_bin\"; break; fi\n    done\n  fi\nfi\n",
-    )
-    string.push(mut s, "PREV_DIR=$(dirname \"$PREV_BIN\" 2>/dev/null || echo \"\")\n")
-    string.push(mut s, "PREV_SHA=$(kit_sha \"$PREV_BIN\" 2>/dev/null || echo \"\")\n")
-    string.push(mut s, "PREV_LABEL=$(basename \"$PREV_DIR\" 2>/dev/null || echo \"\")\n")
-    string.push(mut s, "echo \"CURR_BIN=$CURR_BIN\"\n")
-    string.push(mut s, "echo \"CURR_SHA=$CURR_SHA\"\n")
-    string.push(mut s, "echo \"CURR_LABEL=$CURR_LABEL\"\n")
-    string.push(mut s, "echo \"DRIVER_DIGEST=$DRIVER_DIGEST\"\n")
-    string.push(mut s, "echo \"PREV_BIN=$PREV_BIN\"\n")
-    string.push(mut s, "echo \"PREV_SHA=$PREV_SHA\"\n")
-    string.push(mut s, "echo \"PREV_LABEL=$PREV_LABEL\"\n")
+    // 6. Only explicit short names may search old kit directories. Never guess among matches.
+    let probe =
+        #|resolve_kit() {
+        #|  local arg="$1" dir bin=""
+        #|  arg="${arg/\$HOME/$HOME}"
+        #|  [ -n "$arg" ] || return 1
+        #|  if [ -d "$arg" ]; then arg="$arg/hirsel"; fi
+        #|  if [ -f "$arg" ] && [ -x "$arg" ]; then readlink -e "$arg"; return; fi
+        #|  [[ "$arg" != */* ]] || return 1
+        #|  for dir in "$HOME/.cache/hirsel/universes/$arg"* "$HOME/.cache/hirsel/compiler-kits/$arg"*; do
+        #|    [[ "$dir" != *.new* ]] && [ -x "$dir/hirsel" ] || continue
+        #|    [ -z "$bin" ] || { echo "ambiguous kit $arg" >&2; return 1; }
+        #|    bin="$dir/hirsel"
+        #|  done
+        #|  [ -n "$bin" ] && readlink -e "$bin"
+        #|}
+        #|probe_kit() {
+        #|  local role=$1 bin dir rev digest
+        #|  bin=$(resolve_kit "$2") || { echo "cannot resolve $role kit $2" >&2; exit 1; }
+        #|  dir=$(dirname "$bin")
+        #|  rev=$(cat "$dir/revision") || exit 1
+        #|  digest=$("$bin" --version | awk '/^compiler / {print $2}')
+        #|  echo "${role}_BIN=$bin"
+        #|  echo "${role}_SHA=$rev"
+        #|  echo "${role}_DIGEST=$digest"
+        #|}
+        #|probe_kit CURR "$CURR_ARG"
+        #|probe_kit PREV "$PREV_ARG"
+    string.push(mut s, probe)
     s
 }
 
-fn parse_host_probe(host: String, text: String) -> Result[HostProbe, String] {
+pub fn parse_host_probe(
+    host: String,
+    text: String,
+    curr: ScoreTarget,
+    prev: ScoreTarget,
+) -> Result[HostProbe, String] {
     let mut load_milli = 0u64
     let mut allowed = string.new()
     let mut cpu_core: Option[String] = None
@@ -223,11 +251,10 @@ fn parse_host_probe(host: String, text: String) -> Result[HostProbe, String] {
     let mut http_w0 = false
     let mut curr_bin = string.new()
     let mut curr_sha = string.new()
-    let mut curr_label = string.new()
     let mut driver = string.new()
     let mut prev_bin = string.new()
     let mut prev_sha = string.new()
-    let mut prev_label = string.new()
+    let mut prev_driver = string.new()
 
     let mut at = 0u64
     while let Some((raw, next)) = string.next_line(text, at) {
@@ -253,27 +280,27 @@ fn parse_host_probe(host: String, text: String) -> Result[HostProbe, String] {
             curr_bin = string.from(string.trim(v))
         } else if let Some(v) = string.strip_prefix(line, "CURR_SHA=") {
             curr_sha = string.from(string.trim(v))
-        } else if let Some(v) = string.strip_prefix(line, "CURR_LABEL=") {
-            curr_label = string.from(string.trim(v))
-        } else if let Some(v) = string.strip_prefix(line, "DRIVER_DIGEST=") {
+        } else if let Some(v) = string.strip_prefix(line, "CURR_DIGEST=") {
             driver = string.from(string.trim(v))
         } else if let Some(v) = string.strip_prefix(line, "PREV_BIN=") {
             prev_bin = string.from(string.trim(v))
         } else if let Some(v) = string.strip_prefix(line, "PREV_SHA=") {
             prev_sha = string.from(string.trim(v))
-        } else if let Some(v) = string.strip_prefix(line, "PREV_LABEL=") {
-            prev_label = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "PREV_DIGEST=") {
+            prev_driver = string.from(string.trim(v))
         }
     }
     if string.byte_len(allowed) == 0u64 {
         return Error("host \(host): missing Cpus_allowed_list from /proc/self/status")
     }
-    if string.byte_len(curr_bin) == 0u64 {
-        return Error("host \(host): could not resolve current compiler-kit binary")
+    if !verify_score_target(curr, curr_bin, curr_sha, driver) {
+        return Error("host \(host): missing or mismatched current kit path, revision or compiler digest")
     }
-    if string.byte_len(prev_bin) == 0u64 {
-        return Error("host \(host): could not resolve previous compiler-kit binary")
+    if !verify_score_target(prev, prev_bin, prev_sha, prev_driver) {
+        return Error("host \(host): missing or mismatched previous kit path, revision or compiler digest")
     }
+    let (_, curr_label) = split_dir_and_file(split_dir_and_file(curr_bin).0)
+    let (_, prev_label) = split_dir_and_file(split_dir_and_file(prev_bin).0)
     Ok(HostProbe(
         host: clone(host),
         load_milli: load_milli,
@@ -289,6 +316,7 @@ fn parse_host_probe(host: String, text: String) -> Result[HostProbe, String] {
         prev_kit_path: prev_bin,
         prev_kit_sha: prev_sha,
         prev_kit_label: prev_label,
+        prev_driver_digest: prev_driver,
     ))
 }
 
@@ -1276,13 +1304,14 @@ fn probe_score_hosts(
         return Error(Unavailable("all candidate hosts are currently reserved in pick-box.reserved"))
     }
 
-    let probe_cmd = score_probe_script(op.curr, op.prev)
+    let (curr, prev) = score_targets(env, op)?
+    let probe_cmd = score_probe_script(curr, prev)
     let mut best: Option[HostProbe] = None
     let mut all_probes: List[HostProbe] = list.new()
     let mut last_err = string.from("no candidate host answered SSH probe")
     for h in candidates {
         match ssh_run_script(env, h, probe_cmd, 25u64) {
-            Ok(out) => match parse_host_probe(h, out) {
+            Ok(out) => match parse_host_probe(h, out, curr, prev) {
                 Ok(take p) => {
                     let take_this = match best {
                         None => true,
@@ -1309,7 +1338,22 @@ fn probe_score_hosts(
         }
     }
     match take best {
-        Some(take p) => Ok((take p, take all_probes)),
+        Some(take p) => {
+            if let Some(head) = env.head {
+                if head != p.curr_kit_sha {
+                    return Error(Invalid("--head differs from the scored current kit revision"))
+                }
+            }
+            // The HTTP suite may use a second host. Its explicit overrides must match too.
+            let mut matching: List[HostProbe] = []
+            for other in all_probes {
+                if other.curr_kit_sha == p.curr_kit_sha && other.driver_digest == p.driver_digest
+                    && other.prev_kit_sha == p.prev_kit_sha && other.prev_driver_digest == p.prev_driver_digest {
+                    list.push(mut matching, clone(other))
+                }
+            }
+            Ok((take p, take matching))
+        },
         None => Error(Unavailable("score-kit host selection failed: \(last_err)")),
     }
 }
@@ -1448,10 +1492,6 @@ pub fn run_score_kit(env: RuntimeEnv, op: args.ScoreKitArgs) -> Result[Report, F
         }
     }
 
-    let curr_sha = match env.head {
-        Some(h) => clone(h),
-        None => clone(probe.curr_kit_sha),
-    }
     let mut board = mine.kit_score.build_board(
         env.now,
         probe.host,
@@ -1460,7 +1500,7 @@ pub fn run_score_kit(env: RuntimeEnv, op: args.ScoreKitArgs) -> Result[Report, F
         pmu,
         probe.prev_kit_sha,
         probe.prev_kit_label,
-        curr_sha,
+        probe.curr_kit_sha,
         probe.curr_kit_label,
         probe.driver_digest,
         op.reps,

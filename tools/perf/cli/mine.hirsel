@@ -9,7 +9,7 @@ pub fn mine_plan(
     now: u64,
 ) -> Result[mine.driver.MineSweepPlan, String] {
     let mut portfolio = mine.manifest.load_portfolio(root)?
-    let mut req = mine.driver.default_sweep_request(
+    let mut req = mine.sweep.default_spec(
         option.unwrap_or(clone(kit), args.SHARED_KIT),
         base,
     )
@@ -396,14 +396,61 @@ pub fn evaluate_interleaved_ab(
     )
 }
 
-pub type MineReceipt: codec {
-    id: String,
+pub type ReceiptState: codec + key =
+    Unavailable
+    | Failed
+    | Measured
+    | Paired
+    | DigestMismatch
+    | Arm64AnswerMismatch
+    | Wasm32AnswerMismatch
+    | Unmatched
+    | NonNativeScreen
+
+pub const RECEIPT_SCHEMA: String = "hirsel.perf.receipt"
+pub const RECEIPT_VERSION: u64 = 1u64
+pub const PORTABLE_EVIDENCE_SCHEMA: String = "hirsel.perf.evidence/1"
+
+pub type PortableEvidence: codec {
+    schema: String,
+    screen: Option[String],
+    instructions_sha256: Option[String],
+}
+
+pub type ReceiptProvenance: codec {
+    sweep_kit: String,
+    base_kit: String,
     host: String,
-    case_name: String,
-    recorded: u64,
-    inputs: Option[SweepInputs],
     builder: String,
-    status: String,
+    recorded: u64,
+    assignment: Option[mine.fanout.ResolvedAssignment],
+    screen: Option[String],
+    instructions_sha256: Option[String],
+}
+
+pub fn receipt_state_name(state: ReceiptState) -> String {
+    match state {
+        Unavailable => "unavailable",
+        Failed => "failed",
+        Measured => "measured",
+        Paired => "paired",
+        DigestMismatch => "digest mismatch",
+        Arm64AnswerMismatch => "ARM64 answer mismatch",
+        Wasm32AnswerMismatch => "Wasm32 answer mismatch",
+        Unmatched => "unmatched",
+        NonNativeScreen => "non-native screen",
+    }
+}
+
+pub type MineReceipt: codec {
+    schema: String,
+    version: u64,
+    id: String,
+    case_name: String,
+    inputs: Option[SweepInputs],
+    state: ReceiptState,
+    provenance: ReceiptProvenance,
+    oracle: Option[OracleProof],
     diagnostics: List[String],
     candidate: Option[model.mine.WorkloadReceipt],
     reference: Option[model.mine.WorkloadReceipt],
@@ -419,15 +466,87 @@ pub type MineReceipt: codec {
     observations: List[model.coverage.Observation]
 }
 
+pub type OracleProof: codec + key = PerturbationRejected()
+
+pub fn decode_receipt(raw: String) -> Result[MineReceipt, String] {
+    let row: MineReceipt = model.measurement.decode(raw) ?=> |_| "invalid receipt"
+    validate_identity(row)?
+    Ok(take row)
+}
+
+fn validate_identity(row: MineReceipt) -> Result[(), String] {
+    if row.schema != RECEIPT_SCHEMA || row.version != RECEIPT_VERSION {
+        return Error("unsupported receipt schema")
+    }
+    if string.trim(row.id) == "" {
+        return Error("missing receipt workload")
+    }
+    if let Some(assignment) = row.provenance.assignment {
+        if assignment.workload_id != row.id {
+            return Error("wrong workload in receipt assignment")
+        }
+        if assignment.host == "" || assignment.host != row.provenance.host {
+            return Error("wrong host in receipt assignment")
+        }
+    }
+    if let Some(arm) = row.candidate {
+        if arm.workload_id != row.id {
+            return Error("wrong workload in candidate receipt")
+        }
+        if let Some(inputs) = row.inputs {
+            if inputs.kit_sha != arm.kit_sha {
+                return Error("wrong kit in candidate receipt")
+            }
+        }
+    }
+    if let Some(peer) = row.reference {
+        if peer.workload_id != row.id {
+            return Error("wrong workload in peer receipt")
+        }
+        if let Some(arm) = row.candidate {
+            if (row.case_name == PORTABLE_CASE || string.starts_with(row.case_name, "portable/"))
+                && arm.kit_sha != peer.kit_sha {
+                return Error("portable pair disagrees on KIT_SHA")
+            }
+        }
+        if let Some(inputs) = row.inputs {
+            if peer.kit_sha != EXTERNAL_KIT && peer.kit_sha != inputs.kit_sha
+                && peer.kit_sha != inputs.peer_sha {
+                return Error("wrong kit in peer receipt")
+            }
+        }
+    }
+    if let Some(timing) = row.timing {
+        if timing.workload_id != row.id {
+            return Error("wrong workload in receipt timing")
+        }
+    }
+    if row.state == Measured && model.places.product(model.places.suite_of(row.id))
+        || row.state == Paired && !model.places.product(model.places.suite_of(row.id)) {
+        return Error("receipt verdict does not match the workload family")
+    }
+    Ok(())
+}
+
 pkg fn empty_receipt(id: String, box: String, now: u64) -> MineReceipt {
     MineReceipt(
+        schema: RECEIPT_SCHEMA,
+        version: RECEIPT_VERSION,
         id: clone(id),
-        host: clone(box),
         case_name: "",
-        recorded: now,
         inputs: None,
-        builder: "",
-        status: "unavailable",
+        oracle: None,
+        state: Unavailable,
+        provenance: ReceiptProvenance(
+            sweep_kit: "",
+            base_kit: "",
+            host: clone(box),
+            builder: "",
+            recorded: now,
+            assignment: None,
+            screen: None,
+            instructions_sha256: None,
+        ),
         diagnostics: [],
         candidate: None,
         reference: None,
@@ -548,7 +667,7 @@ fn compiler_pair(row: MineReceipt, kit: String, now: u64) -> Option[model.bench.
         ratio,
         None,
         run.kit_sha,
-        row.recorded,
+        row.provenance.recorded,
         kit,
         now,
     )
@@ -567,7 +686,7 @@ fn mined_pair(row: MineReceipt, sweep_kit: String, now: u64) -> Option[model.ben
     // Boxes take new kits at different times. A row of this sweep ran on the kit its box has, so
     // running it again would tell nothing new.
     let kit = match row.candidate {
-        Some(run) if row.recorded == now => clone(run.kit_sha),
+        Some(run) if row.provenance.recorded == now => clone(run.kit_sha),
         Some(_) | None => clone(sweep_kit),
     }
     if row.id == "compiler" {
@@ -607,7 +726,7 @@ fn mined_pair(row: MineReceipt, sweep_kit: String, now: u64) -> Option[model.ben
         ratio,
         Some(low),
         run.kit_sha,
-        row.recorded,
+        row.provenance.recorded,
         kit,
         now,
     )
@@ -645,14 +764,14 @@ pub fn peer_benches(
                 if row.id != id {
                     continue
                 }
-                reason = "\(row.status) · see Durable Places for delivery and controls"
-                if row.status != "paired" {
+                reason = "\(receipt_state_name(row.state)) · see Durable Places for delivery and controls"
+                if row.state != Paired {
                     continue
                 }
                 for receipt in live {
                     if receipt.suite == suite
                         && receipt.qualified
-                        && receipt.measured_at == row.recorded {
+                        && receipt.measured_at == row.provenance.recorded {
                         let c = model.bench.Case(
                             workload_id: clone(id),
                             suite: clone(suite),
@@ -709,12 +828,19 @@ fn product_receipt(
     let mut body = ""
     let raw = result.unwrap_or(clone(output), "")
     let candidate = match output {
-        Ok(text) => model.places.current(text, id, "hirsel"),
+        Ok(text) => {
+            region g {
+                let doc = model.portable_result.decode(g, text) ?=> |why| Invalid(clone(why))
+                let evidence = decode_portable_evidence(doc) ?=> |why| Invalid(clone(why))
+                record_portable_evidence(mut r, evidence)
+                model.places.arm(doc, model.places.selection(id), "hirsel")
+            }
+        },
         Error(why) => Error(clone(why)),
     }
     match candidate {
         Error(why) => {
-            r.status = "failed"
+            r.state = Failed
             list.push(mut r.diagnostics, clone(why))
             if suite == "actor-churn" && result.is_ok(output) {
                 match model.places.current(raw, id, "workerd") {
@@ -726,8 +852,8 @@ fn product_receipt(
             }
         },
         Ok(a) => {
-            r.host = clone(a.host)
-            r.recorded = a.at
+            r.provenance.host = clone(a.host)
+            r.provenance.recorded = a.at
             let key = product_prefix(id, a)
             let file = "\(key).prior.json"
             let peer = if suite == "actor-churn" {
@@ -758,14 +884,18 @@ fn product_receipt(
                 take prior
             }
             let board = model.places.board(id, a, peer)
-            r.status = clone(board.status)
+            r.state = match board.status {
+                model.places.Paired => Paired,
+                model.places.Unmatched => Unmatched,
+                model.places.BoardFailed => Failed,
+            }
             r.diagnostics = clone(board.notes)
             body = clone(board.live_json)
         },
     }
     if body == "" {
         let why = model.measurement.json(join_mine(r.diagnostics, " "))
-        body = "{\"suite\":\"\(suite)\",\"status\":\"\(r.status)\",\"qualified\":false,\"reason\":\(why),\"rows\":[]}"
+        body = "{\"suite\":\"\(suite)\",\"status\":\"\(receipt_state_name(r.state))\",\"qualified\":false,\"reason\":\(why),\"rows\":[]}"
     }
     put(live_dir, "\(id).json", body)?
     Ok(take r)
@@ -796,8 +926,8 @@ fn load_mine(d: Dir) -> Result[List[MineReceipt], Fail] {
             }
         }
         let raw = need_text(d, "\(id).json", 67108864)?
-        let row: MineReceipt = model.measurement.decode(raw)
-            ?=> |_| Invalid("invalid receipt \(id)")
+        let row: MineReceipt = decode_receipt(raw)
+            ?=> |why| Invalid("invalid receipt \(id): \(why)")
         if row.id != id {
             return Error(Invalid("wrong workload in \(id).json"))
         }
@@ -838,7 +968,7 @@ fn receipt_digest(r: model.mine.WorkloadReceipt) -> Option[String] {
 pub fn verify_negative_oracle(
     candidate: model.mine.WorkloadReceipt,
     reference: model.mine.WorkloadReceipt,
-) -> Option[String] {
+) -> Option[OracleProof] {
     if model.mine.pair_gate(candidate, reference) != model.mine.DigestMatched {
         return None
     }
@@ -858,64 +988,66 @@ pub fn verify_negative_oracle(
     if model.mine.pair_gate(cleared, reference) != model.mine.MissingDigest {
         return None
     }
-    Some("negative-oracle: perturbation rejection verified")
+    Some(PerturbationRejected)
+}
+
+fn rank_receipt(row: MineReceipt) -> model.mine.RankRow {
+    let mut checked_output = false
+    let mut pinned_peer = false
+    let mut negative_oracle = false
+    if let (Some(candidate), Some(reference)) = (clone(row.candidate), clone(row.reference)) {
+        checked_output = model.mine.pair_gate(candidate, reference) == model.mine.DigestMatched
+        pinned_peer = string.trim(reference.peer_name) != ""
+            && reference.peer_name != model.mine.BASE_KIT
+        negative_oracle = row.oracle == Some(PerturbationRejected)
+            && verify_negative_oracle(candidate, reference) == row.oracle
+    }
+    let consumer_impact = option.is_some(row.candidate)
+        && row.profile_samples > 0u64
+        && !list.is_empty(row.observations)
+    let mut score: f64 = 0.0
+    let mut hirsel_wins = false
+    let mut crossover = false
+    let mut uncertainty = false
+    let mut load_contaminated = false
+    if let Some(timing) = row.timing {
+        score = timing.median_cycle_ratio
+        hirsel_wins = score > 0.0 && score <= 1.0 && timing.cycles_qualification == Qualified
+        crossover = timing.cycles_qualification == SignVarying
+        uncertainty = timing.cycles_qualification != Qualified || timing.relative_mad > 0.0
+        load_contaminated = timing.cycles_qualification == LoadContaminated
+    }
+    let mut ranked = model.mine.rank_row(
+        clone(row.id),
+        score,
+        model.mine.RankProofs(
+            checked_output: checked_output,
+            negative_oracle: negative_oracle,
+            pinned_peer: pinned_peer,
+            consumer_impact: consumer_impact,
+            load_contaminated: load_contaminated,
+        ),
+        hirsel_wins,
+        crossover,
+        uncertainty,
+    )
+    let gap = measurement_evidence_gap(row)
+    for reason in split_mine(gap, ",") {
+        if reason != "" && !list.contains(ranked.reasons, reason) {
+            list.push(mut ranked.reasons, clone(reason))
+        }
+    }
+    ranked.ranked = list.is_empty(ranked.reasons)
+    if !ranked.ranked {
+        ranked.hirsel_wins = false
+    }
+    take ranked
 }
 
 pub fn strict_rank_rows(rows: List[MineReceipt]) -> List[model.mine.RankRow] {
-    let mut out: List[model.mine.RankRow] = list.new()
+    let mut out: List[model.mine.RankRow] = []
     for row in rows {
-        let mut checked_output = false
-        let mut pinned_peer = false
-        let mut negative_oracle = false
-        if let (Some(candidate), Some(reference)) = (clone(row.candidate), clone(row.reference)) {
-            checked_output = model.mine.pair_gate(candidate, reference) == model.mine.DigestMatched
-            pinned_peer = string.trim(reference.peer_name) != ""
-                && reference.peer_name != model.mine.BASE_KIT
-            if checked_output {
-                for diagnostic in row.diagnostics {
-                    let text = string.from(string.trim(diagnostic))
-                    if string.contains(text, "negative-oracle")
-                        || string.contains(text, "negative oracle")
-                        || string.contains(text, "perturbation rejection") {
-                        negative_oracle = option
-                            .is_some(verify_negative_oracle(candidate, reference))
-                    }
-                }
-            }
-        }
-        let consumer_impact = option.is_some(row.candidate)
-            && row.profile_samples > 0u64
-            && !list.is_empty(row.observations)
-        let mut score: f64 = 0.0
-        let mut hirsel_wins = false
-        let mut crossover = false
-        let mut uncertainty = false
-        let mut load_contaminated = false
-        if let Some(timing) = row.timing {
-            score = timing.median_cycle_ratio
-            hirsel_wins = score > 0.0 && score <= 1.0 && timing.cycles_qualification == Qualified
-            crossover = string.contains(timing.reason, "sign-varying")
-                || string.contains(timing.reason, "crossover")
-            uncertainty = timing.cycles_qualification != Qualified || timing.relative_mad > 0.0
-            load_contaminated = timing.cycles_qualification == LoadContaminated
-        }
-        list.push(
-            mut out,
-            model.mine.rank_row(
-                clone(row.id),
-                score,
-                model.mine.RankProofs(
-                    checked_output: checked_output,
-                    negative_oracle: negative_oracle,
-                    pinned_peer: pinned_peer,
-                    consumer_impact: consumer_impact,
-                    load_contaminated: load_contaminated,
-                ),
-                hirsel_wins,
-                crossover,
-                uncertainty,
-            ),
-        )
+        list.push(mut out, rank_receipt(row))
     }
     model.mine.rank_rows(out)
 }
@@ -966,7 +1098,7 @@ pub fn mine_markdown(
                     "\n## Durable Places\n\nSingle product runs. Compare cost only within the stated controls. No PMU leverage.\n",
                 )
             }
-            string.push(mut products, "\n### \(r.id) [\(r.status)] · \(r.host)\n\n")
+            string.push(mut products, "\n### \(r.id) [\(receipt_state_name(r.state))] · \(r.provenance.host)\n\n")
             for msg in r.diagnostics {
                 if string.byte_len(msg) > 1024 {
                     string.push(
@@ -989,7 +1121,7 @@ pub fn mine_markdown(
         if model.places.product(model.places.suite_of(r.id)) {
             continue
         }
-        string.push(mut details, "\n### \(r.id) · \(r.status)\n\n")
+        string.push(mut details, "\n### \(r.id) · \(receipt_state_name(r.state))\n\n")
         if let (Some(b), Some(a), Some(t)) = (r.candidate, r.reference, r.timing) {
             let digest = option.unwrap_or(receipt_digest(b), "—")
             let verdict = model.mine.digest_status_name(model.mine.pair_gate(b, a))
@@ -1016,10 +1148,10 @@ pub fn mine_markdown(
                 "\(r.profile_samples)"
             }
             string.push(
-                mut table, "| \(r.id) | \(r.host)/\(b.pinned_core) | \(mine_cell(a.peer_name)) | \(count_text(b.instructions_median)) ± \(count_text(b.instructions_mad)) | \(count_text(b.cycles_median)) ± \(count_text(b.cycles_mad)) | \(ratio) | \(verdict) | \(samples) |\n",
+                mut table, "| \(r.id) | \(r.provenance.host)/\(b.pinned_core) | \(mine_cell(a.peer_name)) | \(count_text(b.instructions_median)) ± \(count_text(b.instructions_mad)) | \(count_text(b.cycles_median)) ± \(count_text(b.cycles_mad)) | \(ratio) | \(verdict) | \(samples) |\n",
             )
             string.push(
-                mut details, "\(mine_cell(r.case_name)) · \(b.cpu_model) · \(t.rounds) pairs · epoch \(r.recorded)\n\nKit \u{60}\(b.kit_sha)\u{60} · source \u{60}\(b.source_sha)\u{60} · digest \u{60}\(digest)\u{60} (\(verdict))\n\n",
+                mut details, "\(mine_cell(r.case_name)) · \(b.cpu_model) · \(t.rounds) pairs · epoch \(r.provenance.recorded)\n\nKit \u{60}\(b.kit_sha)\u{60} · source \u{60}\(b.source_sha)\u{60} · digest \u{60}\(digest)\u{60} (\(verdict))\n\n",
             )
             string.push(
                 mut details, "Reference instructions \(count_text(a.instructions_median)), cycles \(count_text(a.cycles_median)). Candidate branch misses \(count_text(b.pmu.counters.branch_misses)).\n\n",
@@ -1052,7 +1184,16 @@ pub fn mine_markdown(
                 string.push(mut details, "Wasm32 module · sha256 \u{60}\(wasm)\u{60}\n\n")
             }
         } else {
-            string.push(mut table, "| \(r.id) | \(r.host) | \(r.status) | — | — | — | — | — |\n")
+            string.push(mut table, "| \(r.id) | \(r.provenance.host) | \(receipt_state_name(r.state)) | — | — | — | — | — |\n")
+        }
+        if r.oracle == Some(PerturbationRejected) {
+            string.push(mut details, "Negative oracle verified by rejecting a perturbed answer.\n\n")
+        }
+        if let Some(screen) = r.provenance.screen {
+            string.push(mut details, "Prepared image SHA-256 \u{60}\(screen)\u{60}\n\n")
+        }
+        if let Some(instructions) = r.provenance.instructions_sha256 {
+            string.push(mut details, "Instruction screen SHA-256 \u{60}\(instructions)\u{60}\n\n")
         }
         if let Some(s) = r.census {
             string.push(
@@ -1232,10 +1373,13 @@ fn snapshot_kit(rows: List[MineReceipt]) -> String {
 /// The attempt index matches shard-attempts.json, including retries. Keep
 /// rejected replies separate from verified receipts so failures can be replayed.
 pub fn save_portable_reply(replies: Dir, attempt: u64, id: String, raw: String) -> Result[(), Fail] {
-    if let Some(result_text) = mine_portable_result_json(raw) {
+    let Ok(reply) = portable_reply(raw) else {
+        return put(replies, "\(attempt).\(id).rejected.txt", raw)
+    }
+    if let Some(result_text) = reply.body {
         put(replies, "\(attempt).\(id).result.json", result_text)?
     }
-    if let Some(profile) = mine_portable_profile_json(raw) {
+    if let Some(profile) = reply.profile {
         put(replies, "\(attempt).\(id).profile.json", profile)?
     }
     Ok(())
@@ -1259,7 +1403,7 @@ pub fn merge_reusable_cache(
 ) -> Result[(), Fail] {
     let mut has_measured = false
     for meta in snapshot.rows {
-        if (meta.status == "Measured" || meta.status == "Cached") && option.is_some(meta.cpu) {
+        if (meta.status == mine.shard.Measured || meta.status == mine.shard.Cached) && option.is_some(meta.cpu) {
             has_measured = true
             break
         }
@@ -1269,12 +1413,17 @@ pub fn merge_reusable_cache(
     }
     let cache_dir = subdir(prior, "reusable-cache")?
     for meta in snapshot.rows {
-        if (meta.status != "Measured" && meta.status != "Cached") || option.is_none(meta.cpu) {
+        if (meta.status != mine.shard.Measured && meta.status != mine.shard.Cached) || option.is_none(meta.cpu) {
             continue
         }
         if let Ok(raw) = need_text(staged, "\(meta.id).json", 67108864) {
+            let receipt = decode_receipt(raw) ?=> |why| Invalid("cannot cache \(meta.id): \(why)")
+            if receipt.id != meta.id || receipt.provenance.host != meta.host {
+                return Error(Invalid("wrong workload or host for cached receipt \(meta.id)"))
+            }
+            let canonical = model.measurement.json(receipt)
             copy_profiles(staged, cache_dir, meta.id)?
-            put(cache_dir, "\(meta.id).json", raw)?
+            put(cache_dir, "\(meta.id).json", canonical)?
         }
         if model.places.product(model.places.suite_of(meta.id)) {
             if let Ok(res_raw) = need_text(staged, "\(meta.id).result.json", PORTABLE_OUTPUT_MAX) {
@@ -1477,13 +1626,13 @@ fn publish_mine(
         )
     }
     for row in rows {
-        let placement = if row.builder != "" && row.builder != row.host {
-            "\(row.builder) → \(row.host)"
+        let placement = if row.provenance.builder != "" && row.provenance.builder != row.provenance.host {
+            "\(row.provenance.builder) → \(row.provenance.host)"
         } else {
-            clone(row.host)
+            clone(row.provenance.host)
         }
         string.push(
-            mut s, "\(row.id) \(placement) \(row.status) · \(row.profile_samples) peak samples\n",
+            mut s, "\(row.id) \(placement) \(receipt_state_name(row.state)) · \(row.profile_samples) peak samples\n",
         )
         for msg in row.diagnostics {
             string.push(mut s, "  \(mine_cell(msg))\n")
@@ -2088,8 +2237,7 @@ fn portable_archive(
     made
 }
 
-/// In-repo Durable Places product workload directories that run against `FULL_KIT`
-/// (`self-host/hirsel`). When `FULL_KIT` lags behind `compiler-kit`, staging these
+/// Product workloads use the pinned live universe. When an explicit candidate differs, staging these
 /// directories from `product_rev` keeps their workspace manifests compatible with
 /// the kit that actually compiles and runs them.
 pub fn product_workload_dirs(workloads: List[mine.manifest.Workload]) -> List[String] {
@@ -2630,9 +2778,14 @@ pub fn portable_job_scripts(
         #|same_kit "$kit_rev" "$(head -1 prepared-kit)"
         #|printf 'KIT_SHA %s\n' "$kit_rev"
         #|read -r left < budget
+        #|screen=
         #|if test -f screen-portable; then
-        #|  printf 'MINE_SCREEN %s\n' "$(cat screen-portable)"
-        #|  find work/runs -name .instructions -exec sed 's/^/MINE_INSTRUCTIONS /' {} +
+        #|  screen=$(cat screen-portable)
+        #|  [[ "$screen" =~ ^[0-9a-f]{64}$ ]] || exit 1
+        #|  set -o pipefail
+        #|  find work/runs -type f -name .instructions -print0 | LC_ALL=C sort -z | xargs -0r sha256sum > instruction-files
+        #|  test -s instruction-files || exit 1
+        #|  instructions=$(sha256sum instruction-files | cut -d' ' -f1)
         #|fi
         #|w=$(find "$d/work/runs" -type f -name whole_stack.json | sort | head -1 || true)
         #|if test -n "$w"; then
@@ -2653,7 +2806,14 @@ pub fn portable_job_scripts(
         #|f=$(find "$d/results" -type f -name result.json | sort | tail -1 || true)
         #|if test -n "$f"; then
         #|  printf 'PORTABLE_RESULT_JSON_BEGIN\n'
-        #|  cat "$f"
+        #|  if test -n "$screen"; then
+        #|    # The runner writes a JSON object. Preserve every metric's original spelling.
+        #|    test "$(head -c 1 "$f")" = '{' || exit 1
+        #|    printf '{"hirsel_evidence":{"schema":"hirsel.perf.evidence/1","screen":"%s","instructions_sha256":"%s"},' "$screen" "$instructions"
+        #|    tail -c +2 "$f"
+        #|  else
+        #|    cat "$f"
+        #|  fi
         #|  printf '\nPORTABLE_RESULT_JSON_END\n'
         #|fi
         #|if test -f "$p"; then
@@ -2718,9 +2878,30 @@ pub fn portable_failure_summary(text: String) -> String {
 }
 
 /// Reads what a portable attempt printed. A dropped `ssh` exits with 255.
-pub fn portable_end(text: String, termination: Termination, budget: RowBudget) -> PortableEnd {
-    if string.contains(text, "PORTABLE_RESULT_JSON_BEGIN") {
-        return Finished(clone(text))
+pub fn portable_end(
+    text: String,
+    termination: Termination,
+    budget: RowBudget,
+    expected: Option[SweepInputs],
+) -> PortableEnd {
+    if string.contains(text, "PORTABLE_RESULT_JSON_") {
+        return match portable_reply(text) {
+            Error(why) => Refused(clone(why)),
+            Ok(reply) => {
+                let Some(kit) = reply.kit else {
+                    return Refused("portable result omitted KIT_SHA")
+                }
+                if let Some(inputs) = expected {
+                    if inputs.kit_sha != kit {
+                        return Refused("portable KIT_SHA changed after planning")
+                    }
+                }
+                if option.is_none(reply.body) {
+                    return Refused("portable result JSON is missing")
+                }
+                Finished(clone(text))
+            },
+        }
     }
     if let Some(at) = string.find(text, 0u64, ROW_TIMED_OUT) {
         let from = at + string.byte_len(ROW_TIMED_OUT)
@@ -2793,7 +2974,7 @@ fn portable_attempt(
             let Ok(text) = string.from_utf8(take stdout) else {
                 return Refused("portable runner output is not UTF-8")
             }
-            portable_end(text, term, j.budget)
+            portable_end(text, term, j.budget, j.key)
         },
         Error(_) if core.host.mono_ns(env.c) >= deadline => {
             Refused("no answer from its box after \(portable_reply_s(j.budget))s")
@@ -2999,9 +3180,6 @@ pub fn parse_load(raw: String) -> Option[(u64, u64)] {
     }
 }
 
-// The compiler kit holds no profiler and no product programs. This one does, and may be older.
-const FULL_KIT: String = "$HOME/.cache/hirsel/self-host/hirsel"
-
 pub type PinnedKit: key + send {
     local_path: String,
     remote_path: String,
@@ -3035,9 +3213,8 @@ fn is_hex_len(s: String, expected_len: u64) -> bool {
     true
 }
 
-/// Parses an immutable versioned kit path under `compiler-kits/` or `self-host-kits/`
-/// so remote shard hosts can match exact `<sha>-<digest>-<ts>` paths first, then
-/// `<sha>-<digest>` (used by remote `self-host-kits/`), and finally `<sha>-*`.
+/// Universes are addressed by content hash. Only explicit older kit layouts
+/// allow differing timestamp suffixes across hosts.
 pub fn parse_versioned_kit_path(raw: String) -> Option[VersionedKitPath] {
     let normalized = remote_home_path(raw)
     let dir_path = if let Some(stripped) = string.strip_suffix(normalized, "/hirsel") {
@@ -3052,6 +3229,18 @@ pub fn parse_versioned_kit_path(raw: String) -> Option[VersionedKitPath] {
     }
     let parent = string.from(parent_s)
     let name = string.from(name_s)
+    if parent == "universes" || string.ends_with(parent, "/universes") {
+        if !is_hex_len(name, 64) {
+            return None
+        }
+        return Some(VersionedKitPath(
+            exact_remote: "\(parent)/\(name)/hirsel",
+            parent_dir: take parent,
+            dir_name: take name,
+            sha_prefix: "",
+            sha_digest: "",
+        ))
+    }
     let versioned_parent = parent == "compiler-kits"
         || parent == "self-host-kits"
         || string.ends_with(parent, "/compiler-kits")
@@ -3124,10 +3313,7 @@ pub fn parse_pinned_local_output(
     pinned_kit_from_resolved(resolved, rev)
 }
 
-/// Resolves a local kit path (e.g. `~/.cache/hirsel/compiler-kit/hirsel` or
-/// `$HOME/.cache/hirsel/self-host/hirsel`) through symlinks to its immutable versioned
-/// path and sibling `revision` at sweep start. Falls back to the normalized input path
-/// if the path does not exist locally (e.g. a remote-only kit path).
+/// Resolve an explicit local kit or retain a remote-only path for the host probe.
 pub fn pin_local_kit(env: RuntimeEnv, raw_path: String) -> PinnedKit {
     let expanded = expand_home(env.environment, raw_path)
     let fallback_remote = remote_home_path(expanded)
@@ -3157,17 +3343,39 @@ pub fn pin_local_kit(env: RuntimeEnv, raw_path: String) -> PinnedKit {
     }
 }
 
-/// Pins `kit`, `base`, and `FULL_KIT` atomically at sweep start so mutable symlinks are
-/// resolved at most once per distinct path and never dereferenced again mid-sweep.
-pub fn pin_sweep_kits(env: RuntimeEnv, kit_arg: String, base_arg: String) -> SweepKits {
-    let pinned_kit = pin_local_kit(env, kit_arg)
-    let pinned_base = if remote_home_path(kit_arg) == remote_home_path(base_arg) {
-        clone(pinned_kit)
+pub fn checked_live_kit(kit: PinnedKit) -> Result[PinnedKit, Fail] {
+    let Some(path) = parse_versioned_kit_path(kit.remote_path) else {
+        return Error(Unavailable("live must resolve to an immutable universe"))
+    }
+    if !string.ends_with(path.parent_dir, "/universes")
+        || !model.wire.is_commit(kit.revision)
+        || !revision(kit.revision) {
+        return Error(Unavailable("live universe has no verified revision"))
+    }
+    Ok(clone(kit))
+}
+
+fn pin_live_kit(env: RuntimeEnv) -> Result[PinnedKit, Fail] {
+    checked_live_kit(pin_local_kit(env, args.SHARED_KIT))
+}
+
+/// Resolve the mutable live link once for the shared compiler, base and profiler.
+/// Explicit candidate and base paths may refer to other kits, including remote-only ones.
+pub fn pin_sweep_kits(env: RuntimeEnv, kit_arg: String, base_arg: String) -> Result[SweepKits, Fail] {
+    let live = pin_live_kit(env)?
+    let kit = if remote_home_path(kit_arg) == args.SHARED_KIT {
+        clone(live)
+    } else {
+        pin_local_kit(env, kit_arg)
+    }
+    let base = if remote_home_path(base_arg) == args.SHARED_KIT {
+        clone(live)
+    } else if remote_home_path(kit_arg) == remote_home_path(base_arg) {
+        clone(kit)
     } else {
         pin_local_kit(env, base_arg)
     }
-    let pinned_full = pin_local_kit(env, FULL_KIT)
-    SweepKits(kit: take pinned_kit, base: take pinned_base, full: take pinned_full)
+    Ok(SweepKits(kit: take kit, base: take base, full: take live))
 }
 
 fn upgrade_pinned_kit(initial: PinnedKit, resolved_path: String, rev: String) -> PinnedKit {
@@ -3270,6 +3478,10 @@ pub fn remote_kit_probe_script(kits: SweepKits) -> String {
         #|  fi
         #|  if test -n "$h" && test -x "$h"; then
         #|    rev=$(head -1 "$(dirname "$h")/revision" 2>/dev/null || sha256sum "$h" | cut -d' ' -f1)
+        #|    if test -n "$want_rev" && test "$want_rev" != "$rev"; then
+        #|      echo "$label revision $rev differs from pinned $want_rev" >&2
+        #|      exit 1
+        #|    fi
         #|    echo "$label $rev $(readlink -f "$h")"
         #|  fi
         #|}
@@ -3279,11 +3491,10 @@ pub fn remote_kit_probe_script(kits: SweepKits) -> String {
 /// Selects the profiler binary for a remote run using the pinned per-host `full` kit when
 /// the compiler kit does not bundle `toolchain/libexec/hirsel/prof`.
 pub fn profiler_script(full_kit: String) -> String {
-    let fallback = if string.is_empty(full_kit) {
-        FULL_KIT
-    } else {
-        remote_home_path(full_kit)
+    if string.is_empty(full_kit) {
+        return "prof=$h"
     }
+    let fallback = remote_home_path(full_kit)
     "prof=$h\ntest -x \"$(dirname \"$h\")/toolchain/libexec/hirsel/prof\" || prof=\(kit_word(fallback))"
 }
 
@@ -3335,7 +3546,27 @@ fn cabinet(
     let revisions = remote_kit_probe_script(kits)
     let probe = "\(topology)\n\(INSTANT_LOAD_PROBE) | sed 's/^/usage /'\n\(revisions)cd \"\(PEERS)\" || exit 0\nfor n in \(input_words(wanted)); do if ls -d -- $n >/dev/null 2>&1; then echo \"input $n\"; fi; done"
     let raw = on_box(env, box, probe, 15)?
-    parse_cabinet_probe(box, raw)
+    let machine = parse_cabinet_probe(box, raw)?
+    verify_host_kits(box, kits, machine)?
+    Ok(take machine)
+}
+
+pub fn verify_host_kits(box: String, kits: SweepKits, machine: Machine) -> Result[(), Fail] {
+    for (role, pin, path, sha) in [
+        ("kit", clone(kits.kit), clone(machine.kit), clone(machine.kit_sha)),
+        ("base", clone(kits.base), clone(machine.base), clone(machine.base_sha)),
+        ("profiler", clone(kits.full), clone(machine.full), clone(machine.full_sha)),
+    ] {
+        if path == "" || !revision(sha) || (pin.revision != "" && pin.revision != sha) {
+            return Error(Unavailable("\(box) missing or mismatched pinned \(role) revision"))
+        }
+        if let Some(immutable) = parse_versioned_kit_path(pin.remote_path) {
+            if immutable.sha_prefix == "" && remote_home_path(path) != immutable.exact_remote {
+                return Error(Unavailable("\(box) resolved a different \(role) universe"))
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_cabinet_probe(box: String, raw: String) -> Result[Machine, Fail] {
@@ -4338,15 +4569,13 @@ fn timed_receipt(
     )
     let run = arm_receipt(j, w, ids[0], ids[2], label, mode, b)
     let checked = model.mine.compare_peer(run, reference)
-    r.status = if checked.receipt.digest_status == model.mine.DigestMatched && t.digests_matched {
-        "measured"
+    r.state = if checked.receipt.digest_status == model.mine.DigestMatched && t.digests_matched {
+        Measured
     } else {
-        "digest mismatch"
+        DigestMismatch
     }
     if t.digests_matched {
-        if let Some(note) = verify_negative_oracle(checked.receipt, reference) {
-            list.push(mut r.diagnostics, take note)
-        }
+        r.oracle = verify_negative_oracle(checked.receipt, reference)
     }
     if !j.compare && f.peer == "" {
         list.push(
@@ -4706,12 +4935,13 @@ type RemoteRun: send {
     peers: Option[String],
     wasm: Option[String],
     portable_raw: String,
+    screen: Option[String],
     // Its box cannot run it now, and another may.
     elsewhere: bool,
     issues: List[String]
 }
 
-type PortableMetric {
+pub type PortableMetric: codec {
     row: String,
     engine: String,
     digest: String,
@@ -4725,6 +4955,15 @@ type PortableMetric {
     elapsed_ns: Option[u64],
     others: Option[u64],
     observations: List[model.coverage.Observation]
+}
+
+// Typed portable runner output. The marker envelope is consumed once and all mine paths use
+// these rows, so no consumer reconstructs counters or source identity from printed fragments.
+pub type PortableResult: codec {
+    schema: String,
+    kit_sha: String,
+    evidence: Option[PortableEvidence],
+    rows: List[PortableMetric]
 }
 
 pub type PortableProfileRow {
@@ -4997,61 +5236,127 @@ fn is_hex_revision(s: String) -> bool {
     true
 }
 
-pub fn portable_kit_revision(raw: String) -> Option[String] {
-    for line in split_mine(raw, "\n") {
-        if let Some(value) = string.strip_prefix(line, "KIT_SHA ") {
-            let revision = string.from(string.trim(value))
-            if is_hex_revision(revision) {
-                return Some(take revision)
-            }
-        }
-    }
-    None
+type PortableReply {
+    kit: Option[String],
+    body: Option[String],
+    profile: Option[String],
+    whole_stack: Option[String],
+    pair_peak: bool,
 }
 
-fn mine_portable_kit(raw: String) -> Option[String] {
-    portable_kit_revision(raw)
+/// Inspect the entire transcript before returning any payload. A broken or duplicate
+/// frame cannot be repaired by finding an otherwise valid JSON line inside it.
+fn portable_reply(raw: String) -> Result[PortableReply, String] {
+    let mut reply = PortableReply(kit: None, body: None, profile: None, whole_stack: None, pair_peak: false)
+    let mut frame = ""
+    let mut start = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        let offset = at
+        at = next
+        let text = string.trim(line)
+        if string.starts_with(text, "KIT_SHA") {
+            let Some(value) = string.strip_prefix(text, "KIT_SHA ") else {
+                return Error("invalid KIT_SHA marker")
+            }
+            let kit = string.from(string.trim(value))
+            if frame != "" || option.is_some(reply.kit) || !revision(kit) {
+                return Error("invalid or duplicate KIT_SHA marker")
+            }
+            reply.kit = Some(take kit)
+            continue
+        }
+        if string.starts_with(text, "PORTABLE_RESULT_JSON")
+            || string.starts_with(text, "PORTABLE_PROFILE_JSON")
+            || string.starts_with(text, "PORTABLE_WHOLE_STACK_JSON") {
+            let Some((name, mark)) = string.split_once(text, "_JSON_") else {
+                return Error("invalid portable frame marker")
+            }
+            if mark == "BEGIN" && frame == "" {
+                frame = string.from(name)
+                start = at
+                continue
+            }
+            if mark != "END" || frame != name {
+                return Error("nested, unmatched or malformed portable frame")
+            }
+            let payload = string.from(string.trim(string.slice(raw, start, offset)))
+            if !string.starts_with(payload, "{") || !string.ends_with(payload, "}") {
+                return Error("incomplete \(frame) object")
+            }
+            match frame {
+                "PORTABLE_RESULT" if option.is_none(reply.body) => {
+                    reply.body = Some(take payload)
+                },
+                "PORTABLE_PROFILE" if option.is_none(reply.profile) => {
+                    reply.profile = Some(take payload)
+                },
+                "PORTABLE_WHOLE_STACK" if option.is_none(reply.whole_stack) => {
+                    reply.whole_stack = Some(take payload)
+                },
+                _ => return Error("duplicate or unknown \(frame) frame"),
+            }
+            frame = ""
+            continue
+        }
+        if frame != "" {
+            continue
+        }
+        if text == string.trim(PORTABLE_PAIR_PEAK) {
+            reply.pair_peak = true
+        }
+        // Unframed single-line replies are valid only as the sole result.
+        if string.starts_with(text, "{") && string.contains(text, "hirsel.perf.result/") {
+            if option.is_some(reply.body) {
+                return Error("ambiguous portable result")
+            }
+            reply.body = Some(string.from(text))
+        }
+    }
+    if frame != "" {
+        return Error("unterminated \(frame) frame")
+    }
+    Ok(take reply)
+}
+
+pub fn portable_kit_revision(raw: String) -> Option[String] {
+    let reply = result.ok(portable_reply(raw))?
+    clone(reply.kit)
+}
+
+fn portable_result_identity(doc: std.json.Json, kit: String) -> Result[(), String] {
+    if model.live.present(doc, "kit_sha") && model.live.field(doc, "kit_sha") != kit {
+        return Error("portable kit_sha disagrees with KIT_SHA")
+    }
+    Ok(())
 }
 
 pub fn product_output(raw: String, issues: List[String]) -> Result[String, String] {
-    if let Some(json) = mine_portable_result_json(raw) {
-        return Ok(take json)
+    let reply = portable_reply(raw)?
+    let Some(json) = reply.body else {
+        if !list.is_empty(issues) {
+            return Error(join_mine(issues, " "))
+        }
+        return Error("portable result JSON is missing")
     }
-    if !list.is_empty(issues) {
-        return Error(join_mine(issues, " "))
+    let Some(kit) = reply.kit else {
+        return Error("portable result omitted KIT_SHA")
     }
-    Error("portable result JSON is missing")
-}
-
-fn mine_portable_result_json(raw: String) -> Option[String] {
-    if let Some((_, body)) = string.split_once(raw, "PORTABLE_RESULT_JSON_BEGIN\n") {
-        if let Some((json, _)) = string.split_once(body, "\nPORTABLE_RESULT_JSON_END") {
-            let trimmed = string.trim(json)
-            if string.starts_with(trimmed, "{")
-                && string.contains(trimmed, "hirsel.perf.result/3") {
-                return Some(string.from(trimmed))
-            }
+    region r {
+        let doc = model.portable_result.decode(r, json)?
+        portable_result_identity(doc, kit)?
+        // Product preparation writes the kit revision as bundle_commit. The ordinary
+        // portable runner instead records the checkout used to stage the workloads.
+        if model.live.field(doc, "bundle_commit") != kit {
+            return Error("product bundle_commit disagrees with KIT_SHA")
         }
     }
-    for line in split_mine(raw, "\n") {
-        let trimmed = string.trim(line)
-        if string.starts_with(trimmed, "{\"schema\":\"hirsel.perf.result/3\"") {
-            return Some(string.from(trimmed))
-        }
-    }
-    None
+    Ok(clone(json))
 }
 
 fn mine_portable_profile_json(raw: String) -> Option[String] {
-    if let Some((_, body)) = string.split_once(raw, "PORTABLE_PROFILE_JSON_BEGIN\n") {
-        if let Some((json, _)) = string.split_once(body, "\nPORTABLE_PROFILE_JSON_END") {
-            let trimmed = string.trim(json)
-            if string.starts_with(trimmed, "{") {
-                return Some(string.from(trimmed))
-            }
-        }
-    }
-    None
+    let reply = result.ok(portable_reply(raw))?
+    clone(reply.profile)
 }
 
 /// Why the profile phase left no profile: what the runner said of a row, or its last line.
@@ -5075,22 +5380,11 @@ pub fn portable_profile_gap(raw: String) -> String {
     "the profile phase did not run"
 }
 
-fn mine_portable_whole_stack_json(raw: String) -> Option[String] {
-    if let Some((_, body)) = string.split_once(raw, "PORTABLE_WHOLE_STACK_JSON_BEGIN\n") {
-        if let Some((json, _)) = string.split_once(body, "\nPORTABLE_WHOLE_STACK_JSON_END") {
-            let trimmed = string.trim(json)
-            if string.starts_with(trimmed, "{") {
-                return Some(string.from(trimmed))
-            }
-        }
-    }
-    None
-}
-
 /// Extracts and validates the portable runner's `whole_stack_v1` sidecar so Board B can join
 /// portable PMU findings against compiler evidence without keeping raw build envelopes.
 pub fn portable_whole_stack_sidecar(id: String, raw: String) -> Result[(String, String), String] {
-    let Some(json) = mine_portable_whole_stack_json(raw) else {
+    let reply = portable_reply(raw)?
+    let Some(json) = reply.whole_stack else {
         return Error("missing portable whole-stack sidecar")
     }
     let rows = model.whole_stack.parse(json) ?=> |e| model.whole_stack.error_text(e)
@@ -5497,20 +5791,59 @@ fn shared_table_scaling(
     }
 }
 
-fn mine_portable_metrics(
+fn decode_portable_evidence[in r](doc: std.json.Json in r) -> Result[Option[PortableEvidence], String] {
+    let Some(value) = std.json.field(doc, "hirsel_evidence") else {
+        return Ok(None)
+    }
+    if !model.live.valid_object(value) {
+        return Error("portable evidence requires unique fields")
+    }
+    let schema = std.json.text_field(value, "schema") ?=> |_| "portable evidence has no schema"
+    if schema != PORTABLE_EVIDENCE_SCHEMA {
+        return Error("unknown portable evidence schema")
+    }
+    let screen = std.json.opt_text_field(value, "screen") ?=> |_| "invalid screen"
+    let instructions = std.json.opt_text_field(value, "instructions_sha256")
+        ?=> |_| "invalid instruction identity"
+    for hash in [clone(screen), clone(instructions)] {
+        if option.is_some(hash) && !model.measurement.digest(hash) {
+            return Error("invalid portable evidence digest")
+        }
+    }
+    Ok(Some(PortableEvidence(
+        schema: take schema,
+        screen: take screen,
+        instructions_sha256: take instructions,
+    )))
+}
+
+fn record_portable_evidence(mut row: MineReceipt, evidence: Option[PortableEvidence]) {
+    if let Some(value) = evidence {
+        row.provenance.screen = clone(value.screen)
+        row.provenance.instructions_sha256 = clone(value.instructions_sha256)
+    }
+}
+
+pub fn decode_portable_result(
     raw: String,
     id: String,
     row_id: String,
-) -> Result[(String, List[PortableMetric]), String] {
-    let Some(kit) = mine_portable_kit(raw) else {
+) -> Result[PortableResult, String] {
+    portable_metrics(portable_reply(raw)?, id, row_id)
+}
+
+fn portable_metrics(reply: PortableReply, id: String, row_id: String) -> Result[PortableResult, String] {
+    let Some(kit) = reply.kit else {
         return Error("portable result omitted KIT_SHA")
     }
-    let Some(json) = mine_portable_result_json(raw) else {
+    let Some(json) = reply.body else {
         return Error("portable result JSON is missing")
     }
     region r {
-        let doc = std.json.parse(r, json) ?=> |_| "portable result JSON is invalid"
-        let rows = std.json.array_field(doc, "rows") ?=> |_| "portable result has no rows"
+        let doc = model.portable_result.decode(r, json)?
+        let rows = model.portable_result.rows(doc)?
+        portable_result_identity(doc, kit)?
+        let evidence = decode_portable_evidence(doc)?
         let mut out: List[PortableMetric] = []
         for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
             let Some(row) = std.json.array_get(rows, i) else {
@@ -5576,7 +5909,12 @@ fn mine_portable_metrics(
         if list.is_empty(out) {
             return Error("portable result has no measured PMU rows")
         }
-        Ok((clone(kit), take out))
+        Ok(PortableResult(
+            schema: model.portable_result.SCHEMA,
+            kit_sha: clone(kit),
+            evidence: take evidence,
+            rows: take out,
+        ))
     }
 }
 
@@ -5590,10 +5928,13 @@ pub fn portable_receipt(
     load: u64,
     now: u64,
 ) -> Result[MineReceipt, String] {
-    let (kit, mut rows) = mine_portable_metrics(raw, w.id, selector)?
+    let reply = portable_reply(raw)?
+    let decoded = portable_metrics(reply, w.id, selector)?
+    let PortableResult(kit_sha: take kit, evidence: take evidence, rows: take measured, ..) = take decoded
+    let mut rows = take measured
     // An older runner archived from a pinned kit only measured the whole row.
     // Its instruction and oracle observations still count, never its pooled timing.
-    if !mine.pcore.native_host(box) || !string.contains(raw, PORTABLE_PAIR_PEAK) {
+    if !mine.pcore.native_host(box) || !reply.pair_peak {
         for i in 0u64 .. list.len(rows) {
             rows[i].others = None
         }
@@ -5735,11 +6076,10 @@ pub fn portable_receipt(
     )
     let mut r = empty_receipt(w.id, box, now)
     r.case_name = PORTABLE_CASE
-    r.status = "measured"
+    r.state = Measured
+    record_portable_evidence(mut r, evidence)
     if digests_matched {
-        if let Some(note) = verify_negative_oracle(candidate_receipt, reference_receipt) {
-            list.push(mut r.diagnostics, take note)
-        }
+        r.oracle = verify_negative_oracle(candidate_receipt, reference_receipt)
     }
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
@@ -5842,7 +6182,7 @@ pub fn portable_receipt(
             ),
         )
     }
-    if let Some(profile_raw) = mine_portable_profile_json(raw) {
+    if let Some(profile_raw) = reply.profile {
         match portable_profiles(profile_raw) {
             Ok((take index, Some(profile))) => {
                 let mut matched = false
@@ -6032,6 +6372,7 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun {
         peers: None,
         wasm: None,
         portable_raw: "",
+        screen: None,
         elsewhere: false,
         issues: [],
     )
@@ -6094,7 +6435,7 @@ fn run_held(env: RuntimeEnv, held: RuntimeEnv, j: MineJob, mut r: RemoteRun) {
     }
     match on_box(held, j.builder, classic_build(j, f), j.budget.limit_s) {
         Ok(digest) => if string.trim(digest) != "" {
-            list.push(mut r.issues, "MINE_SCREEN \(string.trim(digest))")
+            r.screen = Some(string.from(string.trim(digest)))
         },
         Error(e) => {
             list.push(mut r.issues, "build: \(fail_text(e))")
@@ -6341,7 +6682,7 @@ pub fn arm64_answer(output: String, mut b: model.mine.WorkloadReceipt, mut r: Mi
     }
     if b.output_digest != Some(clone(digest)) && b.state_digest != Some(clone(digest)) {
         b.digest_status = DigestMismatch
-        r.status = "ARM64 answer mismatch"
+        r.state = Arm64AnswerMismatch
         list.push(mut r.diagnostics, "ARM64: its answer on \(run.runner) differs from x86-64.")
         return
     }
@@ -6410,7 +6751,7 @@ fn analyze_mine(
                     Agreed => list.push(mut r.diagnostics, "\(size). Its answer matches x86-64."),
                     Diverged(why) => {
                         b.digest_status = DigestMismatch
-                        r.status = "Wasm32 answer mismatch"
+                        r.state = Wasm32AnswerMismatch
                         list.push(
                             mut r.diagnostics, "\(size). Its answer differs from x86-64: \(why)",
                         )
@@ -6531,7 +6872,6 @@ fn finish_mine(
         match product_receipt(d, j.id, output, env.now) {
             Ok(take product) => {
                 r = take product
-                r.host = clone(j.box)
             },
             Error(e) => list.push(mut r.diagnostics, fail_text(e)),
         }
@@ -6554,14 +6894,14 @@ fn finish_mine(
             Error(e) => list.push(mut r.diagnostics, "whole-stack rows: \(e)"),
         }
     }
-    for line in split_mine(remote.portable_raw, "\n") {
-        if string.starts_with(line, "MINE_SCREEN ")
-            || string.starts_with(line, "MINE_INSTRUCTIONS ") {
-            list.push(mut r.diagnostics, clone(line))
-        }
-    }
     r.inputs = sweep_inputs(d, j.id, j.key)
-    r.builder = clone(j.builder)
+    r.provenance.sweep_kit = clone(j.kit)
+    r.provenance.base_kit = clone(j.base)
+    r.provenance.host = clone(j.box)
+    r.provenance.builder = clone(j.builder)
+    if !j.portable {
+        r.provenance.screen = clone(remote.screen)
+    }
     for msg in remote.issues {
         if !list.contains(r.diagnostics, msg) {
             list.push(mut r.diagnostics, clone(msg))

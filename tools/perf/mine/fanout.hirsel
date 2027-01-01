@@ -1,8 +1,6 @@
 pub const ALL_RESERVED: String =
     "no unreserved pool hosts available (all candidates reserved in pick-box.reserved; route to a reusable large Boat VM)"
 
-pub const DEFAULT_WALL_BUDGET_S: u64 = 90u64
-
 pub fn default_pool_hosts() -> List[String] {
     ["box-1", "box-2", "box-3", "box-4"]
 }
@@ -13,16 +11,7 @@ pub type Reservation: codec + key {
     reason: String,
 }
 
-pub type FanoutRequest: codec + key {
-    kit_path: String,
-    base_kit: String,
-    workloads: List[manifest.Workload],
-    hosts_override: Option[List[String]],
-    max_concurrency: u64,
-    target_wall_budget_s: u64,
-}
-
-pub type HostAssignment: codec + key + send {
+pub type ResolvedAssignment: codec + key + send {
     workload_id: String,
     host: String,
     needs_idle_box: bool,
@@ -31,15 +20,13 @@ pub type HostAssignment: codec + key + send {
 }
 
 pub type FanoutPlan: codec + key {
-    kit_path: String,
-    base_kit: String,
+    spec: sweep.SweepSpec,
     candidate_hosts: List[String],
     excluded_reserved_hosts: List[String],
     available_hosts: List[String],
     bounded_concurrency: u64,
-    assignments: List[HostAssignment],
+    assignments: List[ResolvedAssignment],
     estimated_wall_s: u64,
-    target_wall_budget_s: u64,
     within_budget: bool,
 }
 
@@ -164,20 +151,21 @@ fn sort_workloads_lpt(workloads: List[manifest.Workload]) -> List[manifest.Workl
 }
 
 pub fn plan_fanout(
-    req: FanoutRequest,
+    spec: sweep.SweepSpec,
+    workloads: List[manifest.Workload],
     reserved_text: String,
     now_epoch: u64,
 ) -> Result[FanoutPlan, String] {
-    if string.byte_len(trim_str(req.kit_path)) == 0 {
+    if string.byte_len(trim_str(spec.kit_path)) == 0 {
         return Error("fanout requires a non-empty --kit path")
     }
-    if string.byte_len(trim_str(req.base_kit)) == 0 {
+    if string.byte_len(trim_str(spec.base_kit)) == 0 {
         return Error("fanout requires a non-empty --base kit")
     }
-    if list.is_empty(req.workloads) {
+    if list.is_empty(workloads) {
         return Error("fanout requires at least one workload")
     }
-    let candidates: List[String] = match req.hosts_override {
+    let candidates: List[String] = match spec.hosts_override {
         Some(hs) => {
             if list.is_empty(hs) {
                 return Error("--hosts override must not be empty")
@@ -210,10 +198,10 @@ pub fn plan_fanout(
     if list.is_empty(available) {
         return Error(ALL_RESERVED)
     }
-    let eff_concurrency = if req.max_concurrency == 0u64 {
+    let eff_concurrency = if spec.max_concurrency == 0u64 {
         list.len(available)
     } else {
-        order.min(req.max_concurrency, list.len(available))
+        order.min(spec.max_concurrency, list.len(available))
     }
     let mut active_hosts: List[String] = list.new()
     for i in 0u64 .. eff_concurrency {
@@ -223,8 +211,8 @@ pub fn plan_fanout(
     for _ in 0u64 .. list.len(active_hosts) {
         list.push(mut host_load, 0u64)
     }
-    let ordered = sort_workloads_lpt(req.workloads)
-    let mut assignments: List[HostAssignment] = list.new()
+    let ordered = sort_workloads_lpt(workloads)
+    let mut assignments: List[ResolvedAssignment] = list.new()
     for w in ordered {
         let mut best_idx = 0u64
         for i in 0u64 .. list.len(active_hosts) {
@@ -237,10 +225,10 @@ pub fn plan_fanout(
             return Error("fanout duration overflow")
         }
         host_load[best_idx] = host_load[best_idx] + w.estimated_wall_s
-        let rcmd = remote_mine_command(req.kit_path, req.base_kit, w)
+        let rcmd = remote_mine_command(spec.kit_path, spec.base_kit, w)
         list.push(
             mut assignments,
-            HostAssignment(
+            ResolvedAssignment(
                 workload_id: clone(w.id),
                 host: chosen_host,
                 needs_idle_box: w.needs_idle_box,
@@ -255,21 +243,21 @@ pub fn plan_fanout(
             makespan = load
         }
     }
-    let budget = if req.target_wall_budget_s == 0u64 {
-        DEFAULT_WALL_BUDGET_S
+    let budget = if spec.target_wall_budget_s == 0u64 {
+        sweep.DEFAULT_WALL_BUDGET_S
     } else {
-        req.target_wall_budget_s
+        spec.target_wall_budget_s
     }
+    let mut resolved_spec = clone(spec)
+    resolved_spec.target_wall_budget_s = budget
     Ok(FanoutPlan(
-        kit_path: clone(req.kit_path),
-        base_kit: clone(req.base_kit),
+        spec: take resolved_spec,
         candidate_hosts: candidates,
         excluded_reserved_hosts: excluded,
         available_hosts: active_hosts,
         bounded_concurrency: eff_concurrency,
         assignments: assignments,
         estimated_wall_s: makespan,
-        target_wall_budget_s: budget,
         within_budget: makespan <= budget,
     ))
 }
@@ -468,7 +456,7 @@ fn dispatch_host(
     tasks: Tasks,
     programs: Exec,
     clock: Clock,
-    take queue: List[HostAssignment],
+    take queue: List[ResolvedAssignment],
 ) -> HostRun {
     let start = host.mono_ns(clock)
     let mut results: List[DispatchResult] = []
@@ -503,9 +491,9 @@ pub fn dispatch_fanout(
     clock: Clock,
     plan: FanoutPlan,
 ) -> Dispatch {
-    let mut queues: List[List[HostAssignment]] = []
+    let mut queues: List[List[ResolvedAssignment]] = []
     for name in plan.available_hosts {
-        let mut queue: List[HostAssignment] = []
+        let mut queue: List[ResolvedAssignment] = []
         for a in plan.assignments {
             if a.host == name {
                 list.push(mut queue, clone(a))
@@ -529,14 +517,14 @@ pub fn dispatch_fanout(
     }
     let elapsed_ns = host.mono_ns(clock) - start
     let within_budget = critical_path_ns == 0
-        || 1 + (critical_path_ns - 1) / 1000000000 <= plan.target_wall_budget_s
+        || 1 + (critical_path_ns - 1) / 1000000000 <= plan.spec.target_wall_budget_s
     Dispatch(hosts, critical_path_ns, elapsed_ns, within_budget)
 }
 
 pub fn render_plan_summary(plan: FanoutPlan) -> String {
     let mut out = string.new()
     string.push(
-        mut out, "fanout kit=\(plan.kit_path) base=\(plan.base_kit) hosts=\(list.len(plan.available_hosts)) concurrency=\(plan.bounded_concurrency) est_wall_s=\(plan.estimated_wall_s)/\(plan.target_wall_budget_s)\n",
+        mut out, "fanout kit=\(plan.spec.kit_path) base=\(plan.spec.base_kit) hosts=\(list.len(plan.available_hosts)) concurrency=\(plan.bounded_concurrency) est_wall_s=\(plan.estimated_wall_s)/\(plan.spec.target_wall_budget_s)\n",
     )
     for a in plan.assignments {
         let mode = if a.needs_idle_box {

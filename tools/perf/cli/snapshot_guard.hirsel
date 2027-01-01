@@ -241,14 +241,17 @@ pub fn evaluate_snapshot_commit(prev: SnapshotHealth, next: SnapshotHealth) -> C
 }
 
 fn receipt_gap(row: MineReceipt) -> String {
-    if string.trim(row.host) == "" {
+    if let Error(why) = validate_identity(row) {
+        return clone(why)
+    }
+    if string.trim(row.provenance.host) == "" {
         return "missing_host"
     }
-    if string.trim(row.id) == "" || row.recorded == 0 {
+    if string.trim(row.id) == "" || row.provenance.recorded == 0 {
         return "missing_workload_or_time"
     }
     if model.places.product(model.places.suite_of(row.id)) {
-        if row.status != "paired" || row.case_name != model.places.selection(row.id) {
+        if row.state != Paired || row.case_name != model.places.selection(row.id) {
             return "missing_product_pair"
         }
         let Some(inputs) = row.inputs else {
@@ -270,7 +273,7 @@ fn receipt_gap(row: MineReceipt) -> String {
     let Some(p) = row.reference else {
         return "missing_peer_receipt"
     }
-    if row.status != "measured" || model.mine.pair_gate(c, p) != model.mine.DigestMatched {
+    if row.state != Measured || model.mine.pair_gate(c, p) != model.mine.DigestMatched {
         return "unverified_consumer_peer_pair"
     }
     if result.is_err(model.mine.check_receipt(c)) || result.is_err(model.mine.check_receipt(p)) {
@@ -308,7 +311,7 @@ pub fn row_is_healthy(row: MineReceipt) -> bool {
     measurement_gap(row) == ""
 }
 
-fn measurement_gap(row: MineReceipt) -> String {
+fn measurement_evidence_gap(row: MineReceipt) -> String {
     let gap = receipt_gap(row)
     if gap != "" {
         return gap
@@ -368,11 +371,15 @@ fn measurement_gap(row: MineReceipt) -> String {
     if p.peer_name == model.mine.BASE_KIT || model.live.unavailable(p.peer_name, "") {
         return "missing_peer"
     }
-    let ranked = strict_rank_rows([clone(row)])
-    if !ranked[0].ranked {
-        return join_mine(ranked[0].reasons, ",")
+    if option.is_none(screen_signature(row)) {
+        return "missing_build_or_instruction_screen"
     }
     ""
+}
+
+fn measurement_gap(row: MineReceipt) -> String {
+    let ranked = rank_receipt(row)
+    join_mine(ranked.reasons, ",")
 }
 
 fn product_improved(d: Dir, row: MineReceipt) -> Result[bool, String] {
@@ -390,7 +397,7 @@ fn product_improved(d: Dir, row: MineReceipt) -> Result[bool, String] {
     let Some(inputs) = row.inputs else {
         return Error("missing_product_provenance")
     }
-    if a.commit != inputs.kit_sha || a.at != row.recorded || string.trim(a.host) == "" {
+    if a.commit != inputs.kit_sha || a.at != row.provenance.recorded || string.trim(a.host) == "" {
         return Error("mismatched_product_provenance")
     }
     let peer = if row.id == "actor-churn" {
@@ -406,7 +413,7 @@ fn product_improved(d: Dir, row: MineReceipt) -> Result[bool, String] {
         model.places.current(previous, row.id, "hirsel")
     }
     let board = model.places.board(row.id, a, peer)
-    if board.status != "paired" {
+    if board.status != model.places.Paired {
         return Error("missing_or_unmatched_product_peer")
     }
     let live = read_optional_file(d, "live/\(row.id).json", PORTABLE_OUTPUT_MAX)
@@ -519,10 +526,7 @@ fn workload_document(raw: String) -> bool {
         let Ok(doc) = std.json.parse(g, raw) else {
             return false
         }
-        model.live.present(doc, "id")
-            && model.live.present(doc, "recorded")
-            && model.live.present(doc, "status")
-            && model.live.present(doc, "diagnostics")
+        std.json.text_field(doc, "schema") == Ok(RECEIPT_SCHEMA)
     }
 }
 
@@ -588,7 +592,7 @@ pub fn merge_prior_unrun_rows(d: Dir, current_rows: List[MineReceipt]) -> List[M
         if string.byte_len(string.trim(raw)) == 0u64 {
             continue
         }
-        let decoded: Option[MineReceipt] = result.ok(model.measurement.decode(raw))
+        let decoded: Option[MineReceipt] = result.ok(decode_receipt(raw))
         if let Some(receipt) = decoded {
             if receipt.id == id && row_is_healthy(receipt) && !is_load_contaminated(receipt) {
                 list.push(mut prior_rows, clone(receipt))
@@ -604,7 +608,7 @@ pub fn has_healthy_receipt(d: Dir, id: String) -> bool {
     if string.byte_len(string.trim(raw)) == 0u64 {
         return false
     }
-    let decoded: Option[MineReceipt] = result.ok(model.measurement.decode(raw))
+    let decoded: Option[MineReceipt] = result.ok(decode_receipt(raw))
     match decoded {
         Some(
             receipt,
@@ -622,10 +626,10 @@ fn staged_misses(d: Dir) -> Result[List[mine.digest_guard.Miss], Fail] {
 
 fn evidence_reasons(row: MineReceipt, gap: String) -> String {
     let mut why = split_mine(gap, ",")
-    if row.status != "paired" && row.status != "measured" {
-        list.push(mut why, "status_\(row.status)")
+    if row.state != Paired && row.state != Measured {
+        list.push(mut why, "status_\(receipt_state_name(row.state))")
     }
-    if string.trim(row.host) == "" && !list.contains(why, "missing_host") {
+    if string.trim(row.provenance.host) == "" && !list.contains(why, "missing_host") {
         list.push(mut why, "missing_host")
     }
     if option.is_none(row.inputs) && option.is_none(row.candidate) {
@@ -662,9 +666,10 @@ fn evidence_reasons(row: MineReceipt, gap: String) -> String {
 
 fn row_miss(row: MineReceipt, gap: String) -> Option[mine.digest_guard.Miss] {
     if gap != "" {
-        let kind = match row.status {
-            "unavailable" | "unmatched" | "skipped" => "skipped",
-            _ => "failed",
+        let kind = match row.state {
+            Unavailable | Unmatched => "skipped",
+            Failed | Measured | Paired | DigestMismatch | Arm64AnswerMismatch
+                | Wasm32AnswerMismatch | NonNativeScreen => "failed",
         }
         return Some(mine.digest_guard.miss(row.id, kind, evidence_reasons(row, gap)))
     }
@@ -883,7 +888,7 @@ fn disk_gap(d: Dir, id: String) -> String {
     if string.trim(raw) == "" {
         return "missing_or_empty_receipt"
     }
-    let decoded: Result[MineReceipt, String] = model.measurement.decode(raw)
+    let decoded: Result[MineReceipt, String] = decode_receipt(raw)
     let Ok(row) = decoded else {
         return "invalid_receipt_json"
     }
@@ -1156,8 +1161,10 @@ fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
     let kit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let source = std.sha256.hex(string.as_bytes("source"))
     let mut row = empty_receipt("sat", mine.pcore.NATIVE_HOSTS[0], 100)
+    row.provenance.screen = Some(clone(source))
+    row.provenance.instructions_sha256 = Some(std.sha256.hex(string.as_bytes("instructions")))
     row.case_name = "planning"
-    row.status = "measured"
+    row.state = Measured
     row.profile_case = Some("planning")
     row.peer_case = Some("planning")
     row
@@ -1188,7 +1195,7 @@ fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
     )
     row.candidate = Some(clone(arm))
     row.reference = Some(clone(arm))
-    row.diagnostics = [option.unwrap(verify_negative_oracle(arm, arm))]
+    row.oracle = verify_negative_oracle(arm, arm)
     row.profile_samples = 2000
     row.observations = [model.coverage.ExecutedSamples(axis: arm.axis, samples: 100, total: 2000)]
     for i in 0u64 .. 10 {
@@ -1223,6 +1230,9 @@ fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
         "timing",
         "profile",
         "observations",
+        "screen",
+        "instructions",
+        "verdict",
         "oracle",
     ] {
         let mut bad = clone(row)
@@ -1251,7 +1261,7 @@ fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
                 bad.candidate = Some(take other)
             },
             "host" => {
-                bad.host = " "
+                bad.provenance.host = " "
             },
             "inputs" => {
                 bad.inputs = None
@@ -1271,11 +1281,22 @@ fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
             "observations" => {
                 bad.observations = []
             },
+            "screen" => {
+                bad.provenance.screen = None
+            },
+            "instructions" => {
+                bad.provenance.instructions_sha256 = None
+            },
+            "verdict" => {
+                bad.state = Failed
+            },
             _ => {
-                bad.diagnostics = []
+                bad.oracle = None
             },
         }
         assert(!row_is_healthy(bad))
+        let rank = rank_receipt(bad)
+        assert(!rank.ranked && !rank.hirsel_wins && !list.is_empty(rank.reasons), field)
         let event = option.unwrap(row_miss(bad, measurement_gap(bad)))
         assert(event.miss_kind == "failed" && event.missing_evidence_reason != "")
     }
@@ -1310,13 +1331,27 @@ fn snapshot_guard_keeps_all_missing_proofs_in_one_miss_for_tiny_or_failed_receip
 ] {
     let tiny =
         "{\"id\":\"collab-writing\",\"host\":\"worker-04\",\"case_name\":\"\",\"recorded\":1798511134,\"builder\":\"\",\"status\":\"unavailable\",\"diagnostics\":[\"revision de506201b406d9cdf4c83efb5ad59bc731839387 of the kit does not have this workload\"],\"rounds\":[],\"profile_samples\":0,\"findings\":[],\"observations\":[]}"
-    assert(workload_document(tiny))
+    assert(!workload_document(tiny))
+    assert(result.is_err(decode_receipt(tiny)))
     assert(!workload_document("{\"project\":\"compiler\",\"status\":\"measured\"}"))
-    let mut row: MineReceipt = model.measurement.decode(tiny)?
-    for status in ["unavailable", "failed", "unmatched"] {
-        row.status = clone(status)
+    let mut row = empty_receipt("collab-writing", "worker-04", 1798511134)
+    let encoded = model.measurement.json(row)
+    assert(workload_document(encoded))
+    row = decode_receipt(encoded)?
+    assert(
+        row.schema == RECEIPT_SCHEMA
+            && row.version == RECEIPT_VERSION
+            && row.state == Unavailable
+            && row.provenance.host == "worker-04",
+    )
+    let mut unsupported = empty_receipt("collab-writing", "worker-04", 1u64)
+    unsupported.schema = "hirsel.perf.receipt/99"
+    assert(result.is_err(decode_receipt(model.measurement.json(unsupported))))
+    for state in [Unavailable, Failed, Unmatched] {
+        row.state = state
+        let status = receipt_state_name(state)
         let event = option.unwrap(row_miss(row, measurement_gap(row)))
-        assert((event.miss_kind == "failed") == (status == "failed"))
+        assert((event.miss_kind == "failed") == (state == Failed))
         let why = split_mine(event.missing_evidence_reason, ",")
         for code in [
             "status_\(status)",
@@ -1350,7 +1385,7 @@ fn snapshot_guard_reports_missing_product_and_live_evidence_together(
         "place-objects-full",
     ] {
         let mut row = empty_receipt(id, "worker-02", 1)
-        row.status = "failed"
+        row.state = Failed
         let Some(miss) = attempt_miss(dir, row) else {
             return Error("missing product evidence went unreported")
         }

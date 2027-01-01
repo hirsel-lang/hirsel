@@ -9,7 +9,7 @@ The performance system is a pure-Hirsel portfolio miner. Build the operator from
 this checkout with the shared kit and the frozen package store.
 
 ```sh
-HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
+HIRSEL="$HOME/.cache/hirsel/live/hirsel"
 WORKSPACE=/workspace
 PERF_SITE=/path/to/hirsel-perf-site
 INSTALL=/path/to/hirsel-perf-native
@@ -53,6 +53,15 @@ bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-c
 The `pick-box` profile runs `tools/pick-box --drain-reserve BOX MINUTES OWNER`
 or `tools/pick-box --release BOX`. Its image is `/usr/bin/bash`, and its `data` directory is the
 `/path/to/briefs` of the build.
+
+### Score published kits
+
+`bin/hirsel-perf "$POLICY" score-kit` pins the live universe once and compares
+it with the `parent_universe_id` in its `manifest.json`. Each host must match
+both pinned paths, source revisions and compiler digests from `hirsel --version`.
+Use `--curr KIT` or `--prev KIT` to replace either arm with a binary, directory
+or unique kit prefix. Explicit kits need a sibling `revision`. If supplied,
+`--head` must match the current kit revision.
 
 ### Open veins and recurring opportunities
 
@@ -173,9 +182,10 @@ Copy `tools/perf/mine` to `$WORKSPACE/tools/perf/mine` when the portfolio change
 
 The portable runner and its workloads are staged at the revision of the kit on the measuring box, so
 the `git` profile has to admit any revision for those paths. A workload that landed after that
-revision is unavailable until the box gets a later kit. The compiler kit has no profiler and no
-product programs: profiles and the product rows (`place-*`, `fleet-deploy`, `actor-churn`,
-`cold-deploy`) use the box's `~/.cache/hirsel/self-host`.
+revision is unavailable until the box gets a later kit. The [sweep planner](PLANNER.md) resolves the live universe
+once for the default compiler, base and profiler. Product rows use that same pin
+when an explicit comparison kit is selected. Hosts must match the pinned revision
+and immutable universe path.
 
 An `entry` of `hirsel-public-benchmarks/<suite>/workload.json` names a portable workload kept in
 the `hirsel-public-benchmarks` repository beside this one. The miner stages those suites from
