@@ -8,10 +8,10 @@ fn measure<A, T>(
     bits: impl Fn(&T) -> u64,
     kernel: impl Fn(&[A], &mut [T]),
 ) {
-    let mut h = 0u64;
+    let mut h = 14695981039346656037u64;
     let start = Instant::now();
     for r in 0..reps {
-        a.swap((r * 73 + 11) & 16383, (r * 17 + 32) & 16383);
+        a.swap((r * 73 + 11) & 16383, 0);
         kernel(&a, &mut d);
         std::hint::black_box(&d);
         h = h.wrapping_add(bits(&d[(r * 13 + 3) % d.len()]));
@@ -24,10 +24,10 @@ fn measure<A, T>(
     println!("{label}\t{ps}\t{h:016x}");
 }
 fn fold<A>(label: &str, reps: usize, mut a: Vec<A>, kernel: impl Fn(&[A]) -> u64) {
-    let mut h = 0u64;
+    let mut h = 14695981039346656037u64;
     let start = Instant::now();
     for r in 0..reps {
-        a.swap((r * 73 + 11) & 16383, (r * 17 + 32) & 16383);
+        a.swap((r * 73 + 11) & 16383, 0);
         h = h.wrapping_add(std::hint::black_box(kernel(&a)));
     }
     let ps = start.elapsed().as_nanos() * 1000 / (reps * 16384) as u128;
@@ -68,6 +68,9 @@ fn clip_wide(v: i32) -> u16 {
 }
 fn halves_of(n: usize, seed: u64) -> Vec<u16> {
     gen(n, seed, |s| (s >> 32) as u16)
+}
+fn samples_of(n: usize, seed: u64) -> Vec<f32> {
+    gen(n, seed, |s| (s >> 32) as i32 as f32 * (1.0 / 2147483648.0))
 }
 fn bytes_of(n: usize, seed: u64) -> Vec<u8> {
     gen(n, seed, |s| (s >> 32) as u8)
@@ -1127,115 +1130,960 @@ fn sat_sub_wide(a: &[u16], b: &[u16], d: &mut [u16]) {
     }
 }
 
+#[inline(never)]
+fn clear_coefficients(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..a.len() {
+        d[i] = 0i16;
+    }
+}
+
+#[inline(never)]
+fn fill_plane(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        d[i] = a[0];
+    }
+}
+
+#[inline(never)]
+fn swap_words(a: &[u32], d: &mut [u32]) {
+    for i in 0usize..d.len() {
+        d[i] = ((a[i] & 255) << 24) | ((a[i] & 65280) << 8) | ((a[i] >> 8) & 65280) | (a[i] >> 24);
+    }
+}
+
+#[inline(never)]
+fn swap_halves(a: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        d[i] = (a[i] >> 8) | ((a[i] & 255) << 8);
+    }
+}
+
+#[inline(never)]
+fn round_dequant(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = ((x + 8) >> 4) as i16;
+    }
+}
+
+#[inline(never)]
+fn clip_signed(a: &[i16], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = clip(x);
+    }
+}
+
+#[inline(never)]
+fn bias_signed(a: &[i16], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = clip(x + 128);
+    }
+}
+
+#[inline(never)]
+fn unpack_pixels(a: &[u8], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = (x) as i16;
+    }
+}
+
+#[inline(never)]
+fn pixel_delta(a: &[u8], b: &[u8], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = (x - y) as i16;
+    }
+}
+
+#[inline(never)]
+fn add_bytes(a: &[u8], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = (x + y) as u8;
+    }
+}
+
+#[inline(never)]
+fn subtract_bytes(a: &[u8], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = (x - y) as u8;
+    }
+}
+
+#[inline(never)]
+fn add_ten_bit(a: &[u16], b: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = ((x + y) & 1023) as u16;
+    }
+}
+
+#[inline(never)]
+fn basis_add(a: &[i16], b: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = (x + ((y * 29 + 64) >> 7)) as i16;
+    }
+}
+
+#[inline(never)]
+fn overlap_weight(a: &[u8], b: &[u8], c: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let z: i32 = c[i] as i32;
+        d[i] = (z + (x - 128) * y) as i16;
+    }
+}
+
+#[inline(never)]
+fn shrink_coefficients(a: &[i16], b: &[i16], d: &mut [u32]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let amp = mag(x);
+        let left = high(0, amp - (y & 255));
+        d[i] = (if x < 0 { -left } else { left }) as u32;
+        d[i + 16384] = d[i + 16384].wrapping_add(amp as u32);
+    }
+}
+
+#[inline(never)]
+fn pixel_sum(a: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let term: i32 = x;
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn pixel_norm(a: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let term: i32 = x * x;
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn sad_unsigned16(a: &[u16], b: &[u16]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let term: i32 = mag(x - y);
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn field_curvature(a: &[u8], b: &[u8], c: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let z: i32 = c[i] as i32;
+        let term: i32 = mag(x + z - 2 * y);
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn comb_metric(a: &[u8], b: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..16384 {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let next_a: i32 = a[i + 128] as i32;
+        let next_b: i32 = b[i + 128] as i32;
+        let term: i32 = mag(2 * x - y - next_b) + mag(2 * next_b - x - next_a);
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn field_variation(a: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..16384 {
+        let x: i32 = a[i] as i32;
+        let other: i32 = a[i + 128] as i32;
+        let term: i32 = 4 * mag(x - other);
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn mixed_ssd(a: &[u8], b: &[i16]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let signed = x - 128;
+        let term: i32 = (signed - y) * (signed - y);
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn band_offset(a: &[u8], b: &[i16], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let k: usize = (a[i] >> 3) as usize;
+        let off: i32 = b[k] as i32;
+        d[i] = clip(x + ((off & 15) - 8));
+    }
+}
+
+#[inline(never)]
+fn edge_offset(a: &[u8], b: &[i16], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let mid: i32 = a[i + 1] as i32;
+        let right: i32 = a[i + 2] as i32;
+        let l = if mid > x {
+            2usize
+        } else if mid == x {
+            1usize
+        } else {
+            0usize
+        };
+        let h = if mid > right {
+            2usize
+        } else if mid == right {
+            1usize
+        } else {
+            0usize
+        };
+        let bias: i32 = b[l + h] as i32;
+        d[i] = clip(mid + ((bias & 15) - 8));
+    }
+}
+
+#[inline(never)]
+fn reverse_bytes(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        d[i] = a[16383 - i];
+    }
+}
+
+#[inline(never)]
+fn contrast(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = clip(((x * 305) >> 8) - 27);
+    }
+}
+
+#[inline(never)]
+fn out_of_range(a: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let v = if i < 16320 { 16 + (x % 220) } else { x };
+        if v < 16 || v > 235 {
+            acc = 1;
+            break;
+        }
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn alpha_kind(a: &[u8], b: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let alpha = if i < 16320 { 255i32 } else { y };
+        if x > alpha {
+            acc = 2;
+            break;
+        }
+        if alpha != 255 {
+            acc = 1;
+        }
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn pad_edges(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let col = i & 127;
+        let pos = if col < 8 {
+            8usize
+        } else if col > 119 {
+            119usize
+        } else {
+            col
+        };
+        d[i] = a[(i & 16256) + pos];
+    }
+}
+
+#[inline(never)]
+fn emulate_edge(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let col = i & 127;
+        let r = i >> 7;
+        let cx = if col < 5 { 0usize } else { col - 5 };
+        let cy = if r < 3 { 0usize } else { r - 3 };
+        d[i] = a[cy * 128 + cx];
+    }
+}
+
+#[inline(never)]
+fn encode_median_256(a: &[u8], b: &[u8], d: &mut [u8]) {
+    let mut prev = 0i32;
+    let mut older = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let slope = (prev + x - older) & 255;
+        let prediction = high(low(prev, x), low(high(prev, x), slope));
+        older = x;
+        prev = y;
+        d[i] = ((y - prediction) & 255) as u8;
+    }
+}
+
+#[inline(never)]
+fn decode_median_256(a: &[u8], b: &[u8], d: &mut [u8]) {
+    let mut prev = 0i32;
+    let mut older = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let slope = (prev + x - older) & 255;
+        let prediction = high(low(prev, x), low(high(prev, x), slope));
+        older = x;
+        prev = (prediction + y) & 255;
+        d[i] = (prev) as u8;
+    }
+}
+
+#[inline(never)]
+fn encode_median_1024(a: &[u16], b: &[u16], d: &mut [u16]) {
+    let mut prev = 0i32;
+    let mut older = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let slope = (prev + x - older) & 1023;
+        let prediction = high(low(prev, x), low(high(prev, x), slope));
+        older = x;
+        prev = y;
+        d[i] = ((y - prediction) & 1023) as u16;
+    }
+}
+
+#[inline(never)]
+fn decode_median_1024(a: &[u16], b: &[u16], d: &mut [u16]) {
+    let mut prev = 0i32;
+    let mut older = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let slope = (prev + x - older) & 1023;
+        let prediction = high(low(prev, x), low(high(prev, x), slope));
+        older = x;
+        prev = (prediction + y) & 1023;
+        d[i] = (prev) as u16;
+    }
+}
+
+#[inline(never)]
+fn left_ten_bit(a: &[u16], d: &mut [u16]) {
+    let mut state = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        state = (state + x) & 1023;
+        d[i] = (state) as u16;
+    }
+}
+
+#[inline(never)]
+fn restore_gradient(a: &[u8], b: &[u8], d: &mut [u8]) {
+    let mut state = 0i32;
+    let mut prev = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        state = (state + x + y - prev) & 255;
+        prev = x;
+        d[i] = (state) as u8;
+    }
+}
+
+#[inline(never)]
+fn left_delta(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let next_byte: i32 = a[i + 1] as i32;
+        d[i] = (next_byte - x) as u8;
+    }
+}
+
+#[inline(never)]
+fn zip_halves(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[i * 2] = a[i];
+        d[i * 2 + 1] = a[16384 + i];
+    }
+}
+
+#[inline(never)]
+fn biased_prefix(a: &[u8], d: &mut [u8]) {
+    let mut state = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        state = (state + x - 128) & 255;
+        d[i] = (state) as u8;
+    }
+}
+
+#[inline(never)]
+fn paeth(a: &[u8], b: &[u8], d: &mut [u8]) {
+    let mut state = 0i32;
+    let mut prev = 0i32;
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let dl = mag(x - prev);
+        let dt = mag(state - prev);
+        let dc = mag(state + x - 2 * prev);
+        let pred = if dl <= dt && dl <= dc {
+            state
+        } else if dt <= dc {
+            x
+        } else {
+            prev
+        };
+        state = (pred + y) & 255;
+        prev = x;
+        d[i] = (state) as u8;
+    }
+}
+
+#[inline(never)]
+fn four_prefixes(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let back = if i < 4 { 0u8 } else { d[i - 4] };
+        let p0: i32 = (back) as i32;
+        d[i] = (p0 + x) as u8;
+    }
+}
+
+#[inline(never)]
+fn restore_green_8(a: &[u8], b: &[u8], c: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let z: i32 = c[i] as i32;
+        let delta = y - 128;
+        d[i] = ((x + delta) & 255) as u8;
+        d[i + 16384] = ((z + delta) & 255) as u8;
+    }
+}
+
+#[inline(never)]
+fn restore_green_10(a: &[u16], b: &[u16], c: &[u16], d: &mut [u16]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let z: i32 = c[i] as i32;
+        let delta = y - 512;
+        d[i] = ((x + delta) & 1023) as u16;
+        d[i + 16384] = ((z + delta) & 1023) as u16;
+    }
+}
+
+#[inline(never)]
+fn copy_plane(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i];
+    }
+}
+
+#[inline(never)]
+fn load_quads(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[i] = a[4 * i];
+        d[i + 16384] = a[4 * i + 1];
+        d[i + 32768] = a[4 * i + 2];
+        d[i + 49152] = a[4 * i + 3];
+    }
+}
+
+#[inline(never)]
+fn store_quads(a: &[u8], b: &[u8], c: &[u8], e: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        d[4 * i] = a[i];
+        d[4 * i + 1] = b[i];
+        d[4 * i + 2] = c[i];
+        d[4 * i + 3] = e[i];
+    }
+}
+
+#[inline(never)]
+fn unpack_flags(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        d[i * 8 + 0] = (a[i] >> 7) & 1;
+        d[i * 8 + 1] = (a[i] >> 6) & 1;
+        d[i * 8 + 2] = (a[i] >> 5) & 1;
+        d[i * 8 + 3] = (a[i] >> 4) & 1;
+        d[i * 8 + 4] = (a[i] >> 3) & 1;
+        d[i * 8 + 5] = (a[i] >> 2) & 1;
+        d[i * 8 + 6] = (a[i] >> 1) & 1;
+        d[i * 8 + 7] = (a[i] >> 0) & 1;
+    }
+}
+
+#[inline(never)]
+fn pack_flags(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        d[i] = ((a[i * 8 + 0] & 1) << 7)
+            | ((a[i * 8 + 1] & 1) << 6)
+            | ((a[i * 8 + 2] & 1) << 5)
+            | ((a[i * 8 + 3] & 1) << 4)
+            | ((a[i * 8 + 4] & 1) << 3)
+            | ((a[i * 8 + 5] & 1) << 2)
+            | ((a[i * 8 + 6] & 1) << 1)
+            | ((a[i * 8 + 7] & 1) << 0);
+    }
+}
+
+#[inline(never)]
+fn replicate_bit(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        d[i] = if a[i] & 1 == 0 { 0u8 } else { 255u8 };
+    }
+}
+
+#[inline(never)]
+fn replicate_pair(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = ((x & 3) * 85) as u8;
+    }
+}
+
+#[inline(never)]
+fn replicate_quad(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = ((x & 15) * 17) as u8;
+    }
+}
+
+#[inline(never)]
+fn narrow_byte(a: &[u16], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] as u8;
+    }
+}
+
+#[inline(never)]
+fn widen_half(a: &[u8], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i].into();
+    }
+}
+
+#[inline(never)]
+fn widen_word(a: &[u16], d: &mut [u32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i].into();
+    }
+}
+
+#[inline(never)]
+fn byte_to_float(a: &[u8], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = f32::from(a[i]);
+    }
+}
+
+#[inline(never)]
+fn float_scale(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * 0.75f32;
+    }
+}
+
+#[inline(never)]
+fn float_offset(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] + 0.375f32;
+    }
+}
+
+#[inline(never)]
+fn left_align(a: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        d[i] = (a[i] & 1023) << 6;
+    }
+}
+
+#[inline(never)]
+fn right_align(a: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] >> 6;
+    }
+}
+
+#[inline(never)]
+fn tile_dither(a: &[u16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let idx = ((i >> 7) & 7) * 8 + (i & 7);
+        let noise: i32 = b[idx] as i32;
+        d[i] = clip((x + (noise & 63)) >> 6);
+    }
+}
+
+#[inline(never)]
+fn colour_cube(a: &[u8], b: &[u8], c: &[u8], e: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let idx: usize = (a[i] >> 4) as usize;
+        let green: usize = (b[i] >> 4) as usize;
+        let blue: usize = (c[i] >> 4) as usize;
+        d[i] = e[(idx << 8) | (green << 4) | blue];
+    }
+}
+
+#[inline(never)]
+fn horizontal_fir(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let u: i32 = a[i + 1] as i32;
+        let v: i32 = a[i + 2] as i32;
+        d[i] = ((x + 2 * u + v + 2) >> 2) as u8;
+    }
+}
+
+#[inline(never)]
+fn vertical_fir(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let u: i32 = a[i + 128] as i32;
+        let v: i32 = a[i + 256] as i32;
+        d[i] = ((x + 2 * u + v + 2) >> 2) as u8;
+    }
+}
+
+#[inline(never)]
+fn permute_2103(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 2];
+        d[4 * i + 1] = a[4 * i + 1];
+        d[4 * i + 2] = a[4 * i];
+        d[4 * i + 3] = a[4 * i + 3];
+    }
+}
+
+#[inline(never)]
+fn permute_0321(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i];
+        d[4 * i + 1] = a[4 * i + 3];
+        d[4 * i + 2] = a[4 * i + 2];
+        d[4 * i + 3] = a[4 * i + 1];
+    }
+}
+
+#[inline(never)]
+fn permute_1230(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 1];
+        d[4 * i + 1] = a[4 * i + 2];
+        d[4 * i + 2] = a[4 * i + 3];
+        d[4 * i + 3] = a[4 * i];
+    }
+}
+
+#[inline(never)]
+fn permute_3012(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 3];
+        d[4 * i + 1] = a[4 * i];
+        d[4 * i + 2] = a[4 * i + 1];
+        d[4 * i + 3] = a[4 * i + 2];
+    }
+}
+
+#[inline(never)]
+fn permute_3210(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 3];
+        d[4 * i + 1] = a[4 * i + 2];
+        d[4 * i + 2] = a[4 * i + 1];
+        d[4 * i + 3] = a[4 * i];
+    }
+}
+
+#[inline(never)]
+fn permute_3102(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 3];
+        d[4 * i + 1] = a[4 * i + 1];
+        d[4 * i + 2] = a[4 * i];
+        d[4 * i + 3] = a[4 * i + 2];
+    }
+}
+
+#[inline(never)]
+fn permute_2013(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 2];
+        d[4 * i + 1] = a[4 * i];
+        d[4 * i + 2] = a[4 * i + 1];
+        d[4 * i + 3] = a[4 * i + 3];
+    }
+}
+
+#[inline(never)]
+fn permute_1203(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 1];
+        d[4 * i + 1] = a[4 * i + 2];
+        d[4 * i + 2] = a[4 * i];
+        d[4 * i + 3] = a[4 * i + 3];
+    }
+}
+
+#[inline(never)]
+fn permute_2130(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[4 * i] = a[4 * i + 2];
+        d[4 * i + 1] = a[4 * i + 1];
+        d[4 * i + 2] = a[4 * i + 3];
+        d[4 * i + 3] = a[4 * i];
+    }
+}
+
+#[inline(never)]
+fn drop_and_swap(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[i * 3] = a[i * 4 + 2];
+        d[i * 3 + 1] = a[i * 4 + 1];
+        d[i * 3 + 2] = a[i * 4];
+    }
+}
+
+#[inline(never)]
+fn expand_and_swap(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        d[i * 4] = a[i * 3 + 2];
+        d[i * 4 + 1] = a[i * 3 + 1];
+        d[i * 4 + 2] = a[i * 3];
+        d[i * 4 + 3] = 255;
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("list") {
         for (name, count) in [
-            ("avg_up", 1896),
-            ("blend_q6", 1416),
-            ("alpha_over", 952),
-            ("screen", 1104),
-            ("rgb_luma", 952),
-            ("high_depth", 1890),
-            ("sat_add", 2097),
-            ("sat_sub", 1774),
-            ("clamp_band", 1174),
-            ("abs_diff", 1569),
-            ("threshold_planes", 193),
-            ("median3", 1108),
-            ("residual_add", 188),
-            ("q15_abs", 1393),
-            ("q15_add", 1114),
-            ("q15_halfdiff", 2277),
-            ("q15_round_mac", 722),
-            ("q15_leaky", 1400),
-            ("dequant_band", 223),
-            ("level_shift", 3098),
-            ("uv_split", 1165),
-            ("uv_zip", 1744),
-            ("rgb_flip", 1228),
-            ("rgba_drop", 1478),
-            ("alpha_channel", 3179),
-            ("mirror_uv", 1124),
-            ("transpose128", 1137),
-            ("transpose4", 634),
-            ("q15_iq_power", 1423),
-            ("haar_pair", 1026),
-            ("hadamard4", 560),
-            ("complex_mul", 280),
-            ("mid_side", 921),
-            ("rotate_q14", 711),
-            ("fir4", 665),
-            ("fir6", 443),
-            ("q15_decimate", 903),
-            ("box_2x2", 475),
-            ("maxpool_2x2", 374),
-            ("sobel_x", 426),
-            ("laplace", 364),
-            ("gaussian3", 291),
-            ("unsharp", 373),
-            ("edge_vote", 288),
-            ("vertical_interp", 569),
-            ("sad", 1545),
-            ("ssd", 1950),
-            ("sad_i16", 1478),
-            ("motion_sad", 946),
-            ("masked_sad", 220),
-            ("q15_energy", 2261),
-            ("q15_lag", 1817),
-            ("black_count", 1890),
-            ("band_count", 1907),
-            ("q4_dot", 852),
-            ("bit_intersection", 1594),
-            ("q4_unpack", 1423),
-            ("pack_nibbles", 1318),
-            ("unpack_10x3", 1218),
-            ("pack_10x3", 1139),
-            ("rgb565", 1116),
-            ("rgb565_red", 1429),
-            ("byte_lut", 1884),
-            ("nibble_class", 1139),
-            ("q4_codebook", 910),
-            ("mask_merge", 4555),
-            ("compare_mask", 1573),
-            ("movemask8", 399),
-            ("compress_bytes", 248),
-            ("mask_indices", 935),
-            ("prefix_i16", 1433),
-            ("iir_q15", 404),
-            ("biquad", 353),
-            ("lpc_residual", 1429),
-            ("delta_reconstruct", 2852),
-            ("sliding_sum", 1416),
-            ("weighted_prefix", 1228),
-            ("mask_parity", 2339),
-            ("histogram", 2188),
-            ("blend_grainmerge", 613),
-            ("blend_and", 30000),
-            ("blend_average", 2422),
-            ("blend_darken", 2090),
-            ("blend_grainextract", 652),
-            ("blend_hardmix", 1511),
-            ("blend_lighten", 2142),
-            ("blend_multiply", 1450),
-            ("blend_or", 29064),
-            ("blend_phoenix", 1296),
-            ("blend_xor", 30000),
-            ("blend_extremity", 1453),
-            ("blend_negation", 1065),
-            ("sat_add_wide", 1995),
-            ("blend_grainmerge_wide", 1251),
-            ("blend_and_wide", 6358),
-            ("blend_average_wide", 2252),
-            ("blend_darken_wide", 2119),
-            ("blend_grainextract_wide", 1216),
-            ("abs_diff_wide", 1619),
-            ("blend_extremity_wide", 1426),
-            ("blend_negation_wide", 1152),
-            ("blend_lighten_wide", 2069),
-            ("blend_or_wide", 12207),
-            ("blend_phoenix_wide", 1293),
-            ("sat_sub_wide", 1393),
+            ("avg_up", 1381),
+            ("blend_q6", 1090),
+            ("alpha_over", 745),
+            ("screen", 851),
+            ("rgb_luma", 746),
+            ("high_depth", 1500),
+            ("sat_add", 1668),
+            ("sat_sub", 1397),
+            ("clamp_band", 935),
+            ("abs_diff", 1183),
+            ("threshold_planes", 144),
+            ("median3", 915),
+            ("residual_add", 157),
+            ("q15_abs", 1145),
+            ("q15_add", 929),
+            ("q15_halfdiff", 1838),
+            ("q15_round_mac", 645),
+            ("q15_leaky", 1149),
+            ("dequant_band", 195),
+            ("level_shift", 2533),
+            ("uv_split", 994),
+            ("uv_zip", 1474),
+            ("rgb_flip", 1042),
+            ("rgba_drop", 1213),
+            ("alpha_channel", 3083),
+            ("mirror_uv", 938),
+            ("transpose128", 943),
+            ("transpose4", 526),
+            ("q15_iq_power", 1185),
+            ("haar_pair", 850),
+            ("hadamard4", 393),
+            ("complex_mul", 233),
+            ("mid_side", 830),
+            ("rotate_q14", 589),
+            ("fir4", 539),
+            ("fir6", 363),
+            ("q15_decimate", 750),
+            ("box_2x2", 394),
+            ("maxpool_2x2", 306),
+            ("sobel_x", 344),
+            ("laplace", 305),
+            ("gaussian3", 246),
+            ("unsharp", 319),
+            ("edge_vote", 242),
+            ("vertical_interp", 485),
+            ("sad", 1296),
+            ("ssd", 1659),
+            ("sad_i16", 1266),
+            ("motion_sad", 804),
+            ("masked_sad", 180),
+            ("q15_energy", 1890),
+            ("q15_lag", 1549),
+            ("black_count", 1623),
+            ("band_count", 1619),
+            ("q4_dot", 761),
+            ("bit_intersection", 1356),
+            ("q4_unpack", 1226),
+            ("pack_nibbles", 1204),
+            ("unpack_10x3", 1036),
+            ("pack_10x3", 747),
+            ("rgb565", 955),
+            ("rgb565_red", 1216),
+            ("byte_lut", 1606),
+            ("nibble_class", 992),
+            ("q4_codebook", 828),
+            ("mask_merge", 3052),
+            ("compare_mask", 1282),
+            ("movemask8", 347),
+            ("compress_bytes", 221),
+            ("mask_indices", 911),
+            ("prefix_i16", 1238),
+            ("iir_q15", 356),
+            ("biquad", 312),
+            ("lpc_residual", 1246),
+            ("delta_reconstruct", 2461),
+            ("sliding_sum", 1246),
+            ("weighted_prefix", 1045),
+            ("mask_parity", 1925),
+            ("histogram", 1681),
+            ("blend_grainmerge", 512),
+            ("blend_and", 23475),
+            ("blend_average", 1913),
+            ("blend_darken", 1739),
+            ("blend_grainextract", 509),
+            ("blend_hardmix", 1313),
+            ("blend_lighten", 1691),
+            ("blend_multiply", 1154),
+            ("blend_or", 23475),
+            ("blend_phoenix", 1024),
+            ("blend_xor", 23475),
+            ("blend_extremity", 1141),
+            ("blend_negation", 894),
+            ("sat_add_wide", 1585),
+            ("blend_grainmerge_wide", 1011),
+            ("blend_and_wide", 10006),
+            ("blend_average_wide", 1749),
+            ("blend_darken_wide", 1672),
+            ("blend_grainextract_wide", 900),
+            ("abs_diff_wide", 1251),
+            ("blend_extremity_wide", 1130),
+            ("blend_negation_wide", 922),
+            ("blend_lighten_wide", 1700),
+            ("blend_or_wide", 3677),
+            ("blend_phoenix_wide", 1061),
+            ("sat_sub_wide", 1515),
+            ("clear_coefficients", 30000),
+            ("fill_plane", 3229),
+            ("swap_words", 874),
+            ("swap_halves", 2432),
+            ("round_dequant", 1310),
+            ("clip_signed", 195),
+            ("bias_signed", 200),
+            ("unpack_pixels", 2737),
+            ("pixel_delta", 2269),
+            ("add_bytes", 25431),
+            ("subtract_bytes", 25431),
+            ("add_ten_bit", 9390),
+            ("basis_add", 1485),
+            ("overlap_weight", 1384),
+            ("shrink_coefficients", 604),
+            ("pixel_sum", 2422),
+            ("pixel_norm", 1811),
+            ("sad_unsigned16", 1290),
+            ("field_curvature", 942),
+            ("comb_metric", 532),
+            ("field_variation", 1118),
+            ("mixed_ssd", 1511),
+            ("band_offset", 806),
+            ("edge_offset", 185),
+            ("reverse_bytes", 1464),
+            ("contrast", 562),
+            ("out_of_range", 827),
+            ("alpha_kind", 948),
+            ("pad_edges", 754),
+            ("emulate_edge", 538),
+            ("encode_median_256", 680),
+            ("decode_median_256", 263),
+            ("encode_median_1024", 610),
+            ("decode_median_1024", 249),
+            ("left_ten_bit", 1209),
+            ("restore_gradient", 789),
+            ("left_delta", 30000),
+            ("zip_halves", 1744),
+            ("biased_prefix", 1190),
+            ("paeth", 130),
+            ("four_prefixes", 1264),
+            ("restore_green_8", 645),
+            ("restore_green_10", 658),
+            ("copy_plane", 30000),
+            ("load_quads", 521),
+            ("store_quads", 918),
+            ("unpack_flags", 431),
+            ("pack_flags", 408),
+            ("replicate_bit", 1577),
+            ("replicate_pair", 21047),
+            ("replicate_quad", 21047),
+            ("narrow_byte", 3179),
+            ("widen_half", 3528),
+            ("widen_word", 3098),
+            ("byte_to_float", 1156),
+            ("float_scale", 7443),
+            ("float_offset", 7629),
+            ("left_align", 2295),
+            ("right_align", 12986),
+            ("tile_dither", 737),
+            ("colour_cube", 577),
+            ("horizontal_fir", 1042),
+            ("vertical_fir", 1154),
+            ("permute_2103", 775),
+            ("permute_0321", 761),
+            ("permute_1230", 773),
+            ("permute_3012", 764),
+            ("permute_3210", 765),
+            ("permute_3102", 763),
+            ("permute_2013", 720),
+            ("permute_1203", 755),
+            ("permute_2130", 775),
+            ("drop_and_swap", 1178),
+            ("expand_and_swap", 958),
         ] {
             println!("{name}\t{count}");
         }
@@ -2280,6 +3128,716 @@ fn main() {
                 vec![0u16; n],
                 |x| *x as u64,
                 |a, d| sat_sub_wide(a, &b, d),
+            );
+        }
+        "clear_coefficients" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                shorts_of(n, 93),
+                |x| *x as u16 as u64,
+                |a, d| clear_coefficients(a, d),
+            );
+        }
+        "fill_plane" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| fill_plane(a, d),
+            );
+        }
+        "swap_words" => {
+            measure(
+                only,
+                reps,
+                words_of(n, 71),
+                vec![0u32; n],
+                |x| *x as u64,
+                |a, d| swap_words(a, d),
+            );
+        }
+        "swap_halves" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| swap_halves(a, d),
+            );
+        }
+        "round_dequant" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| round_dequant(a, d),
+            );
+        }
+        "clip_signed" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| clip_signed(a, d),
+            );
+        }
+        "bias_signed" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| bias_signed(a, d),
+            );
+        }
+        "unpack_pixels" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| unpack_pixels(a, d),
+            );
+        }
+        "pixel_delta" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| pixel_delta(a, &b, d),
+            );
+        }
+        "add_bytes" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| add_bytes(a, &b, d),
+            );
+        }
+        "subtract_bytes" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| subtract_bytes(a, &b, d),
+            );
+        }
+        "add_ten_bit" => {
+            let b = halves_of(n, 168);
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| add_ten_bit(a, &b, d),
+            );
+        }
+        "basis_add" => {
+            let b = shorts_of(n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| basis_add(a, &b, d),
+            );
+        }
+        "overlap_weight" => {
+            let b = bytes_of(n, 168);
+            let c = shorts_of(n, 265);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| overlap_weight(a, &b, &c, d),
+            );
+        }
+        "shrink_coefficients" => {
+            let b = shorts_of(n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u32; n * 2],
+                |x| *x as u64,
+                |a, d| shrink_coefficients(a, &b, d),
+            );
+        }
+        "pixel_sum" => {
+            fold(only, reps, bytes_of(n, 71), |a| pixel_sum(a));
+        }
+        "pixel_norm" => {
+            fold(only, reps, bytes_of(n, 71), |a| pixel_norm(a));
+        }
+        "sad_unsigned16" => {
+            let b = halves_of(n, 168);
+            fold(only, reps, halves_of(n, 71), |a| sad_unsigned16(a, &b));
+        }
+        "field_curvature" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n, 265);
+            fold(only, reps, bytes_of(n, 71), |a| field_curvature(a, &b, &c));
+        }
+        "comb_metric" => {
+            let b = bytes_of(n + 128, 168);
+            fold(only, reps, bytes_of(n + 128, 71), |a| comb_metric(a, &b));
+        }
+        "field_variation" => {
+            fold(only, reps, bytes_of(n + 128, 71), |a| field_variation(a));
+        }
+        "mixed_ssd" => {
+            let b = shorts_of(n, 168);
+            fold(only, reps, bytes_of(n, 71), |a| mixed_ssd(a, &b));
+        }
+        "band_offset" => {
+            let b = shorts_of(32, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| band_offset(a, &b, d),
+            );
+        }
+        "edge_offset" => {
+            let b = shorts_of(5, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n + 2, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| edge_offset(a, &b, d),
+            );
+        }
+        "reverse_bytes" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| reverse_bytes(a, d),
+            );
+        }
+        "contrast" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| contrast(a, d),
+            );
+        }
+        "out_of_range" => {
+            fold(only, reps, bytes_of(n, 71), |a| out_of_range(a));
+        }
+        "alpha_kind" => {
+            let b = bytes_of(n, 168);
+            fold(only, reps, bytes_of(n, 71), |a| alpha_kind(a, &b));
+        }
+        "pad_edges" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| pad_edges(a, d),
+            );
+        }
+        "emulate_edge" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| emulate_edge(a, d),
+            );
+        }
+        "encode_median_256" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| encode_median_256(a, &b, d),
+            );
+        }
+        "decode_median_256" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| decode_median_256(a, &b, d),
+            );
+        }
+        "encode_median_1024" => {
+            let b = halves_of(n, 168);
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| encode_median_1024(a, &b, d),
+            );
+        }
+        "decode_median_1024" => {
+            let b = halves_of(n, 168);
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| decode_median_1024(a, &b, d),
+            );
+        }
+        "left_ten_bit" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| left_ten_bit(a, d),
+            );
+        }
+        "restore_gradient" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| restore_gradient(a, &b, d),
+            );
+        }
+        "left_delta" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n + 1, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| left_delta(a, d),
+            );
+        }
+        "zip_halves" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n * 2, 71),
+                vec![0u8; n * 2],
+                |x| *x as u64,
+                |a, d| zip_halves(a, d),
+            );
+        }
+        "biased_prefix" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| biased_prefix(a, d),
+            );
+        }
+        "paeth" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| paeth(a, &b, d),
+            );
+        }
+        "four_prefixes" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| four_prefixes(a, d),
+            );
+        }
+        "restore_green_8" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n, 265);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n * 2],
+                |x| *x as u64,
+                |a, d| restore_green_8(a, &b, &c, d),
+            );
+        }
+        "restore_green_10" => {
+            let b = halves_of(n, 168);
+            let c = halves_of(n, 265);
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n * 2],
+                |x| *x as u64,
+                |a, d| restore_green_10(a, &b, &c, d),
+            );
+        }
+        "copy_plane" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| copy_plane(a, d),
+            );
+        }
+        "load_quads" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| load_quads(a, d),
+            );
+        }
+        "store_quads" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n, 265);
+            let e = bytes_of(n, 362);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| store_quads(a, &b, &c, &e, d),
+            );
+        }
+        "unpack_flags" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n * 8],
+                |x| *x as u64,
+                |a, d| unpack_flags(a, d),
+            );
+        }
+        "pack_flags" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n * 8, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| pack_flags(a, d),
+            );
+        }
+        "replicate_bit" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| replicate_bit(a, d),
+            );
+        }
+        "replicate_pair" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| replicate_pair(a, d),
+            );
+        }
+        "replicate_quad" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| replicate_quad(a, d),
+            );
+        }
+        "narrow_byte" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| narrow_byte(a, d),
+            );
+        }
+        "widen_half" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| widen_half(a, d),
+            );
+        }
+        "widen_word" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u32; n],
+                |x| *x as u64,
+                |a, d| widen_word(a, d),
+            );
+        }
+        "byte_to_float" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| byte_to_float(a, d),
+            );
+        }
+        "float_scale" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| float_scale(a, d),
+            );
+        }
+        "float_offset" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| float_offset(a, d),
+            );
+        }
+        "left_align" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| left_align(a, d),
+            );
+        }
+        "right_align" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| right_align(a, d),
+            );
+        }
+        "tile_dither" => {
+            let b = bytes_of(64, 168);
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| tile_dither(a, &b, d),
+            );
+        }
+        "colour_cube" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n, 265);
+            let e = bytes_of(4096, 362);
+            measure(
+                only,
+                reps,
+                bytes_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| colour_cube(a, &b, &c, &e, d),
+            );
+        }
+        "horizontal_fir" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n + 2, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| horizontal_fir(a, d),
+            );
+        }
+        "vertical_fir" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n + 256, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| vertical_fir(a, d),
+            );
+        }
+        "permute_2103" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_2103(a, d),
+            );
+        }
+        "permute_0321" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_0321(a, d),
+            );
+        }
+        "permute_1230" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_1230(a, d),
+            );
+        }
+        "permute_3012" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_3012(a, d),
+            );
+        }
+        "permute_3210" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_3210(a, d),
+            );
+        }
+        "permute_3102" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_3102(a, d),
+            );
+        }
+        "permute_2013" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_2013(a, d),
+            );
+        }
+        "permute_1203" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_1203(a, d),
+            );
+        }
+        "permute_2130" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| permute_2130(a, d),
+            );
+        }
+        "drop_and_swap" => {
+            measure(
+                only,
+                reps,
+                bytes_of(4 * n, 71),
+                vec![0u8; n * 3],
+                |x| *x as u64,
+                |a, d| drop_and_swap(a, d),
+            );
+        }
+        "expand_and_swap" => {
+            measure(
+                only,
+                reps,
+                bytes_of(3 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| expand_and_swap(a, d),
             );
         }
         _ => std::process::exit(2),
