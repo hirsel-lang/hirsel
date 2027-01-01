@@ -155,7 +155,7 @@ fn fold_wide(
     ty: ir.Int,
     mut tree: FoldTree,
 ) -> Option[u64] {
-    let output = width_result(b, s, u, v, rw_width(ty) / 8)?
+    let output = width_result(b, s, u, v, rw_width(ty) / 8, ir.I32)?
     let mut nodes: List[WidthNode] = []
     let mut source = output.root
     if let Some(
@@ -164,7 +164,7 @@ fn fold_wide(
         source = ir.value_name(l)
     }
     let root = width_tree(b, s, u, c, g, tree.aliases, source, TREE_DEPTH, mut nodes)?
-    let ranges = width_ranges(b, s, u, nodes, 0)?
+    let ranges = width_ranges(b, s, u, nodes, 0, ir.I32)?
     let mut ids: List[u64] = []
     for node in nodes {
         let id = match node.op {
@@ -172,8 +172,7 @@ fn fold_wide(
                 if src.step != 1 || src.offset != 0 {
                     return None
                 }
-                let stream = LaneStream(base: src.base, width: src.width, shift: PR_NONE)
-                fold_node(mut tree, fold_kind(src.width, signed), FoldLoad(stream))
+                fold_node(mut tree, fold_kind(src.width, signed), FoldLoad(src))
             }
             WidthInput => fold_node(mut tree, ir.I32, FoldWord(node.value)),
             WidthBinary(op, l, r) => {
@@ -202,10 +201,11 @@ fn fold_wide(
         .op && (ty == ir.I8 || ty == ir.I16)
         && within(ranges[l], ty)
         && within(ranges[r], ty)
-        && order.max(output.low, ranges[root].0) >= rw_si(fuse_min(ty))
-        && order.min(output.high, ranges[root].1) <= rw_si(greatest(ty))
-        && output.low <= rw_si(fuse_min(ty))
-        && output.high >= rw_si(greatest(ty)) {
+        && width_saturates(
+            WidthResult(root: root, low: output.low, high: output.high),
+            ranges,
+            ty,
+        ) {
         let x = fold_resize(mut tree, ids[l], ty)
         let y = fold_resize(mut tree, ids[r], ty)
         return Some(fold_node(mut tree, ty, FoldSaturate(x, y)))
@@ -222,6 +222,15 @@ fn fold_wide(
         value = fold_node(mut tree, ir.I32, FoldOp(ir.Min, x, upper))
     }
     Some(fold_resize(mut tree, value, ty))
+}
+
+fn fold_lanes(nodes: List[LaneNode], width: u64) -> bool {
+    for node in nodes {
+        if let LoadedLane(src) = node.made && !map_simple(src, width) {
+            return false
+        }
+    }
+    true
 }
 
 fn fold_expr(
@@ -258,7 +267,9 @@ fn fold_expr(
         return fold_expr(b, s, u, c, g, inner, ty, depth - 1, mut tree)
     }
     let mut nodes: List[LaneNode] = []
-    if let Some(root) = lane_tree(b, s, u, c, g, width, false, v, depth, mut nodes) {
+    if let Some(
+        root,
+    ) = lane_tree(b, s, u, c, g, width, false, v, depth, mut nodes) && fold_lanes(nodes, width) {
         let mut ids: List[u64] = []
         for node in nodes {
             let at = match node.made {
@@ -266,12 +277,19 @@ fn fold_expr(
                 HeldLane => fold_node(mut tree, ty, FoldWord(node.value)),
                 SwappedLane(x) => fold_node(mut tree, ty, FoldSwap(ids[x])),
                 LaneMath(
-                    math: IntegerMap(op: op, ..),
+                    math: IntegerMap(op: op, ty: kind),
                     left: l,
                     right: r,
                     ..,
-                ) => fold_node(mut tree, ty, FoldOp(op, ids[l], ids[r])),
-                CheckedI32(_) | LaneMath(..) => return None,
+                ) if op != ir.Min && op != ir.Max
+                    || ty == kind => fold_node(mut tree, ty, FoldOp(op, ids[l], ids[r])),
+                CheckedI32(_)
+                    | LaneMath(..)
+                    | IndexLane
+                    | SaturatedLane(..)
+                    | UnaryLane(..)
+                    | ComparedLane(..)
+                    | ChosenLane(..) => return None,
             }
             ir.push(mut ids, at)
         }
@@ -319,36 +337,7 @@ fn fold_condition(
     depth: u64,
     mut tree: FoldTree,
 ) -> Option[u64] {
-    let inst = lane_def(b, u, v)?
-    let (test, ty, l, r, float) = if let ir.Compare(op: op, ty: ty, left: x, right: y, ..) = inst {
-        (op, ty, ir.value_name(x), ir.value_name(y), false)
-    } else {
-        let ir.Call(call: id) = inst else {
-            return None
-        }
-        let (cmp, wide) = machine.inline_float(b, def_in(u, v))?
-        let test = if cmp == machine.FLt {
-            ir.Lt
-        } else if cmp == machine.FLe {
-            ir.Le
-        } else if cmp == machine.FEq {
-            ir.Eq
-        } else {
-            return None
-        }
-        let row = b.calls[int.widen(id.id)]
-        (
-            test,
-            if wide {
-                ir.I64
-            } else {
-                ir.I32
-            },
-            pk_arg(b, row, 0),
-            pk_arg(b, row, 1),
-            true,
-        )
-    }
+    let (test, ty, l, r, float) = lane_comparison(b, u, v)?
     let x = fold_expr(b, s, u, c, g, l, ty, depth, mut tree)?
     let y = fold_expr(b, s, u, c, g, r, ty, depth, mut tree)?
     let mask = fold_node(mut tree, ty, FoldCompare(test, float, x, y))
@@ -899,7 +888,7 @@ fn fold_test(
         4 => "_i32",
         _ => "_i64"
     }
-    let mask = lane_comparison(
+    let mask = lane_mask(
         mut w,
         mut g,
         op,
@@ -1036,14 +1025,7 @@ fn fold_values(
                     lane_binary(mut w, mut g, "pick_i8", data[l][i], table)
                 }
                 FoldOp(op, l, r) => fold_binary(mut w, mut g, op, node.ty, data[l][i], data[r][i]),
-                FoldSaturate(l, r) => {
-                    let name = if width == 1 {
-                        "sadds_i8"
-                    } else {
-                        "sadds_i16"
-                    }
-                    lane_binary(mut w, mut g, name, data[l][i], data[r][i])
-                }
+                FoldSaturate(l, r) => lane_saturate(mut w, mut g, ir.Add, width, data[l][i], data[r][i]),
                 FoldCompare(
                     test,
                     float,

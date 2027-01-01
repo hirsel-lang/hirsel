@@ -622,7 +622,18 @@ fn unsupported_lane_widths_and_checked_maps_retain_scalar_faults() {
             }
             continue
         }
-        assert(b.packed.len == 0)
+        if i == 7 {
+            let slow = lane_image(raw[i])
+            let fast = lane_image(b)
+            for n in [0u64, 1u64, 15u64, 16u64, 17u64, 33u64] {
+                for room in [n, n / 2] {
+                    let want = run_lane_map(slow, 16, 592, room, n)
+                    assert(run_lane_map(fast, 16, 592, room, n) == want)
+                }
+            }
+        } else {
+            assert(b.packed.len == 0)
+        }
         if i < 3 {
             let scalar = lane_image(raw[i])
             let optimized = lane_image(b)
@@ -760,7 +771,6 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
                 single
             }
             let exact = expr == "x * x" || expr == "x + x"
-            let same = exact || expr == "x - x" || expr == "x / x"
             let halves = if !scalar && !select {
                 10u64
             } else {
@@ -771,8 +781,8 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
             } else {
                 halves
             }
-            if width == 8 && scalar && !same {
-                assert(body.packed.len == 0, graph.print(body))
+            if width == 8 && (single == machine.PackMinF32 || single == machine.PackMaxF32) {
+                assert(packs(body, op) > 0 || packs(body, machine.PackLtF64) > 0, graph.print(body))
             } else if packs(body, op) != halves || packs(body, canon) != canonical {
                 fail("missing canonical packed \(ty) \(expr)\n\(graph.print(body))")
             }
@@ -790,6 +800,38 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
                     let want = float_lane_run(slow, width, 35, room, gap, false)
                     assert((want.0 != 0) == (room < 35))
                     assert(float_lane_run(fast, width, 35, room, gap, false) == want)
+                }
+            }
+        }
+        for expr in [
+            "if float.lt(x, 0.0) { 0.0 } else if float.gt(x, 5.0) { 5.0 } else { x }",
+            "(if float.lt(x, 0.0) { 0.0 } else if float.gt(x, 1.0) { 1.0 } else { x }) * x",
+            "{ let y = x * 0.25 + 0.5\nlet gain = if float.lt(y, 0.0) { 0.0 } else if float.gt(y, 1.0) { 1.0 } else { y }\ngain * x }",
+            "float.sqrt(x)",
+            "float.sqrt(x) * a[i]",
+            "float.abs(x)",
+            "if float.lt(x, a[i]) { 1.0 } else { x }",
+        ] {
+            let text = "fn f(mut a: List[\(ty)], b: List[\(ty)]) {\nfor i in 0u64 .. list.len(b) {\nlet x = b[i]\na[i] = \(expr)\n}\n}\n"
+            let raw = placed_loops(text)
+            let slow = lane_image(raw[0])
+            let fast = lane_image(auto_body(raw[0]))
+            for n in 0u64 .. 36 {
+                for (room, gap) in [(n, 0u64), (n, width), (n, 448u64), (n / 2, 448u64)] {
+                    let want = float_lane_run(slow, width, n, room, gap, false)
+                    let got = float_lane_run(fast, width, n, room, gap, false)
+                    assert(
+                        got.1 == want.1
+                            && got.0 & 255
+                                == want.0
+                                    & 255, "\(ty) \(expr) differs at \(n) room \(room) gap \(gap)",
+                    )
+                    if want.0 != 0 {
+                        assert(
+                            place_text(fast.image, got.0 >> 8)
+                                == place_text(slow.image, want.0 >> 8),
+                        )
+                    }
                 }
             }
         }
@@ -1179,8 +1221,9 @@ fn disjoint_float_division_vectorizes_with_tail_and_alias_guards() {
             (512u64, 1024u64, true),
             (0u64, 1024u64, true),
             (8u64, 1024u64, true),
-            (512u64, 0u64, false),
-            (512u64, 512u64, false),
+            (512u64, 0u64, true),
+            (512u64, 512u64, true),
+            (512u64, 504u64, true),
             (512u64, 8u64, false),
             (512u64, 520u64, false),
         ] {
@@ -2183,6 +2226,148 @@ fn inline_lane_accumulators_preserve_order_faults_and_overlap() {
 
 @test
 fn computed_maps_match_scalar_across_overlaps_and_an_index_that_runs_out() {
+    let mut cases: List[
+        (String, String, String),
+    ] = [
+        ("u32", "u32", "dst[i] = src[3 * i]"),
+        ("u32", "u32", "dst[i] = int.wrapping_add(src[4 * i], src[i])"),
+        ("u16", "u16", "dst[i * 2] = src[i]"),
+        ("u32", "u32", "dst[32 - i] = src[i]"),
+        ("u32", "u32", "dst[i] = src[32 - i]"),
+        ("u32", "u32", "dst[i] = int.wrapping_add(src[i], dst[i + 1])"),
+        ("u32", "u32", "dst[i + 1] = int.wrapping_add(src[i], dst[i])"),
+        ("u32", "u32", "dst[i] = int.wrapping_add(src[i], int.truncate(i))"),
+        ("u32", "u32", "if src[i] < 0x80000000 { dst[i] = int.wrapping_add(dst[i], src[i]) }"),
+        ("u32", "u32", "if src[i] < 0x80000000 { dst[i] = src[i] + 0x90000000 }"),
+        ("u32", "u32", "if src[i] != 0 { dst[i] = 100 / src[i] }"),
+        ("u32", "u32", "if dst[i] < 65536 { dst[i] = 0 }"),
+        ("i8", "i8", "if src[i] < -7 { dst[i] = -7 } else { dst[i] = src[i] }"),
+        ("u32", "u32", "if src[i] == 0 { dst[i] = 0 } else { dst[i] = 100 / src[i] }"),
+        ("u32", "u32", "if src[i] > 4 { dst[i] = src[i] } else { dst[i + 1] = 99 }"),
+        ("u32", "u32", "let x = src[i]\nlet y = dst[i]\ndst[i] = if x < y { x } else { y }"),
+        ("u8", "u8", "dst[i] = int.truncate(i)"),
+        ("i32", "i8", "dst[i] = int.widen(src[2 * i])"),
+        ("u8", "u32", "dst[i] = int.truncate(src[i])"),
+        ("u8", "u8", "dst[2*i] = src[i]\ndst[2*i+1] = src[n+i]"),
+        ("u8", "u8", "dst[i] = src[2*i]\ndst[n+i] = src[2*i+1]"),
+        ("u16", "u16", "dst[3*i] = src[i]\ndst[3*i+1] = src[n+i]\ndst[3*i+2] = src[2*n+i]"),
+        ("u16", "u16", "dst[i] = src[3*i]\ndst[n+i] = src[3*i+1]\ndst[2*n+i] = src[3*i+2]"),
+        (
+            "u8",
+            "u8",
+            "dst[4*i] = src[2*i]\ndst[4*i+1] = src[2*n+i]\ndst[4*i+2] = src[2*i+1]\ndst[4*i+3] = src[3*n+i]",
+        ),
+        ("u8", "u8", "dst[2*i] = src[i]\ndst[2*i+1] = dst[2*i] ^ 3"),
+        ("u8", "u64", "dst[i] = int.truncate(src[32 - i])"),
+        (
+            "u32",
+            "u32",
+            "let j = i * 4\ndst[j] = src[j] ^ 7\ndst[j+1] = src[j+1] ^ 7\ndst[j+2] = src[j+2] ^ 7\ndst[j+3] = src[j+3] ^ 7",
+        ),
+        (
+            "u32",
+            "u32",
+            "let j = i * 4\ndst[j] = src[j] ^ 7\ndst[j+1] = src[j+1] ^ 9\ndst[j+2] = src[j+2] ^ 7\ndst[j+3] = src[j+3] ^ 7",
+        ),
+        ("f64", "i32", "dst[i] = float.from_int(src[i])"),
+        ("f32", "u32", "dst[i] = float.from_int(src[i])"),
+    ]
+    for (
+        ty,
+        wide,
+        low,
+        high,
+    ) in [
+        ("i8", "i32", "-128", "127"),
+        ("i16", "i32", "-32768", "32767"),
+        ("i32", "i64", "-2147483648", "2147483647"),
+    ] {
+        for (
+            expr,
+            binary,
+        ) in [
+            ("x + y", true),
+            ("x - y", true),
+            ("x * y", true),
+            ("-x", false),
+            ("if x < 0 { -x } else { x }", false),
+        ] {
+            let input = "let x: \(wide) = int.widen(src[i])\n"
+            let rhs = if !binary {
+                ""
+            } else {
+                "let y: \(wide) = int.widen(dst[i])\n"
+            }
+            let body = "\(input)\(rhs)let v = \(expr)\ndst[i] = if v < \(low) { \(low) } else if v > \(high) { \(high) } else { int.truncate(v) }"
+            list.push(mut cases, (clone(ty), clone(ty), take body))
+        }
+        for body in [
+            "let v = src[i]\ndst[i] = if v < -24 { -24 } else if v > 27 { 27 } else { v }",
+            "let v = src[i]\ndst[i] = if v > -24 { -24 } else if v < 27 { 27 } else { v }",
+        ] {
+            list.push(mut cases, (clone(ty), clone(ty), clone(body)))
+        }
+    }
+    for (ty, input, body) in cases {
+        let source = "fn f(mut dst: List[\(ty)], src: List[\(input)], n: u64) {\nfor i in 0u64 .. n {\n\(body)\n}\n}\n"
+        let raw = placed_loops(source)
+        let slow = lane_image(raw[0])
+        let fast = lane_image(auto_body(raw[0]))
+        for n in [
+            0u64,
+            1u64,
+            3u64,
+            4u64,
+            5u64,
+            7u64,
+            8u64,
+            9u64,
+            15u64,
+            16u64,
+            17u64,
+            31u64,
+            32u64,
+            33u64,
+        ] {
+            for gap in [0u64, 4u64, 16u64, 32u64, 288u64] {
+                for (
+                    room,
+                    len,
+                ) in [(70u64, 70u64), (n / 2, 70u64), (70u64, n / 2), (n, n), (4 * n, 4 * n)] {
+                    if room > 70 && (ty != "u8" && ty != "u16" || ty != input) {
+                        continue
+                    }
+                    let want = width_run(slow, len, room, gap, [n])
+                    let got = width_run(fast, len, room, gap, [n])
+                    if got != want {
+                        for i in 0u64 .. list.len(got.words) {
+                            if got.words[i] != want.words[i] {
+                                fail(
+                                    "\(body) n \(n) gap \(gap) index \(i): \(got.words[i]) vs \(want.words[i])",
+                                )
+                            }
+                        }
+                        fail("\(body) n \(n) gap \(gap) status \(got.status) vs \(want.status)")
+                    }
+                }
+            }
+        }
+    }
+    for body in ["dst[i] = src[i * by + 1]", "dst[i * by] = src[i]", "dst[i] = src[31 - i]"] {
+        let raw = placed_loops(
+            "fn f(mut dst: List[u32], src: List[u32], n: u64, by: u64) {\nfor i in 0u64 .. n { \(body) }\n}\n",
+        )
+        let slow = lane_image(raw[0])
+        let fast = lane_image(auto_body(raw[0]))
+        for by in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 31u64, ~0u64] {
+            for n in [0u64, 1u64, 7u64, 8u64, 9u64, 16u64, 31u64, 33u64] {
+                for gap in [0u64, 4u64, 288u64] {
+                    let want = width_run(slow, 70, 70, gap, [n, by])
+                    assert(width_run(fast, 70, 70, gap, [n, by]) == want, "\(body) by \(by) n \(n)")
+                }
+            }
+        }
+    }
     let text =
         #|fn f(mut t: List[TY], p: List[TY], q: List[TY], from: u64, n: u64, k: TY) {
         #|    for j in 0u64 .. n {
@@ -2421,6 +2606,39 @@ fn lanes_digest(n: u64) -> u64 {
         for x in half {
             sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(x))
         }
+        let mut floored = clone(p)
+        let mut rounded = clone(q)
+        let mut ceilings = clone(p)
+        let mut truncated = clone(q)
+        let mut even = clone(p)
+        for i in 0u64 .. n {
+            floored[i] = float.floor(p[i])
+        }
+        for i in 0u64 .. n {
+            rounded[i] = float.round(q[i])
+        }
+        for i in 0u64 .. n {
+            ceilings[i] = float.ceil(p[i])
+        }
+        for i in 0u64 .. n {
+            truncated[i] = float.trunc(q[i])
+        }
+        for i in 0u64 .. n {
+            even[i] = float.round_even(p[i])
+        }
+        for i in 0u64 .. n {
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), float.to_bits64(ceilings[i]))
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), float.to_bits64(even[i]))
+            sum = int.wrapping_add(
+                int.wrapping_mul(sum, 31),
+                int.widen(float.to_bits32(truncated[i])),
+            )
+            sum = int.wrapping_add(int.wrapping_mul(sum, 31), float.to_bits64(floored[i]))
+            sum = int.wrapping_add(
+                int.wrapping_mul(sum, 31),
+                int.widen(float.to_bits32(rounded[i])),
+            )
+        }
         lanes_filled(mut half, from, n, 0x89ABCDEF)
         list.reserve(mut wide, n + 1)
         lanes_pushed(mut wide, n, -0.0)
@@ -2557,6 +2775,8 @@ fn two_stream_maps_match_scalar_memory_and_faults() {
         let b = auto_body(raw[k])
         if k < list.len(ops) {
             assert(packs(b, ops[k]) == 2)
+        } else if k == 7 {
+            assert(packs(b, machine.PackOr) > 0)
         } else {
             assert(b.packed.len == 0)
         }
@@ -3963,7 +4183,7 @@ fn lane_refusals_name_what_stopped_them() {
             "wrapping_reduction",
         ),
         (
-            "xs: List[u32], k: u32) -> u32", "\(narrow)\nlet mut m = 0u32\nlet mut i = 0u64\nwhile i < 64 {\nif xs[i] < k { n = int.wrapping_add(n, 1u32) } else { m = m ^ 1 }\ni += 1\n}\nn ^ m",
+            "xs: List[u32], k: u32) -> u32", "\(narrow)\nlet mut m = 0u32\nfor i in 0u64 .. list.len(xs) {\nif xs[i] < k { n = int.wrapping_add(n, 1u32) } else { m = m ^ 1 }\n}\nn ^ m",
             "unsupported_carried_values",
         ),
         (
@@ -3986,20 +4206,6 @@ fn lane_refusals_name_what_stopped_them() {
             "xs: List[u32]) -> u64", "\(wide)\nfor x in xs { n = int.wrapping_add(n, int.widen(x)) }\nn",
             "wrapping_reduction",
         ),
-        ("mut xs: List[f64], k: f64)", "\(up) xs[i] = xs[i] * k }", "single_stream_f64_map"),
-        (
-            "mut xs: List[f32], k: f32)", "\(up) xs[i] = float.sqrt(xs[i]) * k }",
-            "map_operand_not_loaded",
-        ),
-        ("mut xs: List[f32])", "\(up) xs[i] = float.sqrt(xs[i]) }", "unsupported_float_operation"),
-        (
-            "mut xs: List[f32], k: f32)", "\(up)\nlet x = xs[i]\nxs[i] = if float.lt(x, k) { 1.0 } else { x }\n}",
-            "unsupported_select_map",
-        ),
-        (
-            "mut xs: List[u32])", "\(up) xs[i] = int.wrapping_add(xs[i], int.truncate(i)) }",
-            "map_input_changes_in_loop",
-        ),
         (
             "mut xs: List[u32], k: u32)", "\(up) xs[i] = int.wrapping_sub(k, xs[i] << 3) }",
             "map_operand_not_loaded",
@@ -4015,8 +4221,8 @@ fn lane_refusals_name_what_stopped_them() {
         ("mut xs: List[u32], k: u32)", "\(up) xs[i] = xs[i] / 3 }", "unsupported_body_operation"),
         ("mut xs: List[u32], k: u32)", "\(up) xs[i] = xs[i] + k }", "unproven_failure_check"),
         (
-            "mut xs: List[u32], k: u32)", "\(up) if xs[i] < k { xs[i] = 0 } }",
-            "conditional_memory_access",
+            "mut xs: List[u32], k: u32)", "\(up) if xs[i] < k { xs[i] = k / xs[i] } }",
+            "unsupported_body_operation",
         ),
         (
             "xs: List[u32], k: u64) -> u32", "\(narrow)\n\(up) if i ^ k < 9 { n = n ^ xs[i] } }\nn",

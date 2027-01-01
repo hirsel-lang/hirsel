@@ -1,0 +1,779 @@
+fn map_simple(src: LaneStream, width: u64) -> bool {
+    src.step == 1 && src.by == PR_NONE && !src.reverse && src.width == width
+}
+
+fn map_stride(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    src: LaneStream,
+    mut g: Front,
+    mut w: ir.Body,
+) -> LaneStream {
+    if src.by == PR_NONE {
+        return src
+    }
+    let factor = carry(b, s, u, mut g, mut w, src.by)
+    let one = front_constant(mut w, mut g, 1)
+    let cap = front_constant(mut w, mut g, STRIDE_WORD / src.width)
+    let last = g.last
+    let mut safe = PR_NONE
+    front_less(mut w, mut g, one, factor, mut safe)
+    front_less(mut w, mut g, factor, cap, mut safe)
+    front_less(mut w, mut g, last, cap, mut safe)
+    front_test(mut w, mut g, safe)
+    let width = front_constant(mut w, mut g, src.width)
+    let mut out = src
+    out.by = front_word(mut w, mut g, ir.Mul, factor, width)
+    out
+}
+
+fn map_element(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    src: LaneStream,
+    lane: u64,
+    width: u64,
+) -> ir.AddressId {
+    if src.by == PR_NONE {
+        return lane_place(mut w, base, ir.narrow(lane * src.step * src.width), ir.narrow(width))
+    }
+    let at = front_constant(mut w, mut g, lane)
+    let address = map_pointer(mut w, mut g, base, at, src)
+    lane_place(mut w, address, 0, ir.narrow(width))
+}
+
+fn map_pointer(mut w: ir.Body, mut g: Front, base: u64, index: u64, src: LaneStream) -> u64 {
+    let by = if src.by == PR_NONE {
+        front_constant(mut w, mut g, src.width * src.step)
+    } else {
+        src.by
+    }
+    let offset = front_word(mut w, mut g, ir.Mul, index, by)
+    let op = if src.reverse {
+        ir.Sub
+    } else {
+        ir.Add
+    }
+    front_word(mut w, mut g, op, base, offset)
+}
+
+fn map_span(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    count: u64,
+    src: LaneStream,
+    columns: u64,
+) -> (u64, u64) {
+    let mut last = g.last
+    let mut start = count
+    if columns > 1 {
+        let scale = front_constant(mut w, mut g, columns)
+        let end = front_constant(mut w, mut g, columns - 1)
+        let top = front_constant(mut w, mut g, PK_ONES / columns - 1)
+        front_require(mut w, mut g, last, top)
+        start = front_word(mut w, mut g, ir.Mul, count, scale)
+        last = front_word(mut w, mut g, ir.Mul, last, scale)
+        last = front_word(mut w, mut g, ir.Add, last, end)
+    }
+    let top = front_constant(mut w, mut g, PK_ONES / (src.step * src.width) - 1)
+    front_require(mut w, mut g, last, top)
+    let a = map_pointer(mut w, mut g, base, start, src)
+    let d = map_pointer(mut w, mut g, base, last, src)
+    let (low, high) = if src.reverse {
+        (d, a)
+    } else {
+        (a, d)
+    }
+    let size = front_constant(mut w, mut g, src.width)
+    (low, front_word(mut w, mut g, ir.Add, high, size))
+}
+
+fn map_independent(mut w: ir.Body, mut g: Front, output: (u64, u64), input: (u64, u64)) {
+    let (a, end) = output
+    let (x, stop) = input
+    let mut before = PR_NONE
+    let mut after = PR_NONE
+    front_less(mut w, mut g, end, x, mut before)
+    front_less(mut w, mut g, stop, a, mut after)
+    let safe = front_word(mut w, mut g, ir.BitOr, before, after)
+    front_test(mut w, mut g, safe)
+}
+
+fn map_forward(mut w: ir.Body, mut g: Front, dst: u64, sources: List[u64], span: u64) {
+    let one = front_constant(mut w, mut g, 1)
+    let gap = front_constant(mut w, mut g, span - 1)
+    let mut safe = PR_NONE
+    for src in sources {
+        if src != PR_NONE && src != dst {
+            let distance = front_word(mut w, mut g, ir.Sub, dst, src)
+            let less_one = front_word(mut w, mut g, ir.Sub, distance, one)
+            front_less(mut w, mut g, gap, less_one, mut safe)
+        }
+    }
+    front_test(mut w, mut g, safe)
+}
+
+fn map_lane(src: LaneStream, width: u64, part: u64, j: u64) -> u64 {
+    let count = 16 / width
+    let index = if src.reverse {
+        count - 1 - j
+    } else {
+        j
+    }
+    part * count + index
+}
+
+fn map_gather(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    src: LaneStream,
+    width: u64,
+    part: u64,
+) -> LanePair {
+    let mut pair = lane_pair(mut w)
+    for half in 0u64 .. 2 {
+        let mut word = PR_NONE
+        for i in 0u64 .. 8 / width {
+            let lane = map_lane(src, width, part, half * (8 / width) + i)
+            let place = map_element(mut w, mut g, base, src, lane, order.min(width, src.width))
+            let value = fresh_value(mut w)
+            ir.push(mut g.insts, ir.Place(address: place, fail: None))
+            ir.push(mut g.insts, ir.Read(result: value, address: place))
+            if i == 0 {
+                word = ir.value_name(value)
+            } else {
+                let by = front_constant(mut w, mut g, i * width * 8)
+                let high = front_word(mut w, mut g, ir.Shl, ir.value_name(value), by)
+                word = front_word(mut w, mut g, ir.BitOr, word, high)
+            }
+        }
+        if half == 0 {
+            pair.lo = value_of(word)
+        } else {
+            pair.hi = value_of(word)
+        }
+    }
+    pair
+}
+
+fn map_pick(
+    mut w: ir.Body,
+    mut g: Front,
+    src: LaneStream,
+    width: u64,
+    part: u64,
+    block: u64,
+    tap: u64,
+    skip: u64,
+    storing: bool,
+) -> LanePair {
+    let mut words = [0x8080808080808080u64, 0x8080808080808080u64]
+    for i in 0u64 .. 16 {
+        let lane = map_lane(src, width, part, i / width)
+        let byte = if i % width < skip {
+            width
+        } else {
+            i % width - skip
+        }
+        let at = (lane * src.step + tap) * src.width + byte
+        if at / 16 == block && byte < src.width {
+            let (dst, pick) = if storing {
+                (at % 16, i)
+            } else {
+                (i, at % 16)
+            }
+            words[dst / 8] ^= (128 ^ pick) << (8 * (dst % 8))
+        }
+    }
+    lane_table(mut w, mut g, words[0], words[1])
+}
+
+fn map_interleave(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    dst: LaneStream,
+    results: List[LanePair],
+    pairs: u64,
+) {
+    for i in 0u64 .. pairs {
+        for block in 0u64 .. dst.step {
+            let mut merged = results[i * dst.step]
+            for tap in 0u64 .. dst.step {
+                let x = results[i * dst.step + tap]
+                let table = map_pick(mut w, mut g, dst, dst.width, 0, block, tap, 0, true)
+                let picked = lane_binary(mut w, mut g, "pick_i8", x, table)
+                merged = if tap == 0 {
+                    picked
+                } else {
+                    lane_binary(mut w, mut g, "or", merged, picked)
+                }
+            }
+            lane_memory(mut w, mut g, base, ir.narrow((i * dst.step + block) * 16), merged, true)
+        }
+    }
+}
+
+fn map_load(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    off: u32,
+    src: LaneStream,
+    width: u64,
+    part: u64,
+    pairs: u64,
+) -> LanePair {
+    if map_simple(src, width) {
+        let pair = lane_pair(mut w)
+        lane_memory(mut w, mut g, base, off + ir.narrow(part * 16), pair, false)
+        return pair
+    }
+    let stride = src.step * src.width
+    let i = if src.reverse {
+        pairs - 1 - part
+    } else {
+        part
+    }
+    let mut result = lane_pair(mut w)
+    let gather = src.by != PR_NONE
+        || src.step > 4
+        || stride > 4 * width
+        || src.step > 1 && src.width == 8
+    if gather {
+        result = map_gather(mut w, mut g, base, src, width, i)
+    } else {
+        let first = i * stride / width
+        let end = ((i + 1) * stride + width - 1) / width
+        for block in first .. end {
+            let pair = lane_pair(mut w)
+            lane_memory(mut w, mut g, base, ir.narrow(block * 16), pair, false)
+            let skip = if src.signed && width < 8 {
+                width - src.width
+            } else {
+                0u64
+            }
+            let table = map_pick(mut w, mut g, src, width, i, block, 0, skip, false)
+            let picked = lane_binary(mut w, mut g, "pick_i8", pair, table)
+            result = if block == first {
+                picked
+            } else {
+                lane_binary(mut w, mut g, "or", result, picked)
+            }
+        }
+    }
+    if src.signed {
+        let shift = (width - src.width) * 8
+        let kind = if width == 2 {
+            ir.I16
+        } else if width == 4 {
+            ir.I32
+        } else {
+            ir.I64
+        }
+        let high = if gather || width == 8 {
+            width_shifted(mut w, mut g, lane_name(ir.Shl, kind), result, shift)
+        } else {
+            result
+        }
+        if width == 8 {
+            let signs = lane_op2(mut w, mut g, "sign_i64", [high.lo, high.hi])
+            let extension = width_shifted(mut w, mut g, "shl_i64", signs, src.width * 8)
+            return lane_binary(mut w, mut g, "or", result, extension)
+        }
+        return width_shifted(mut w, mut g, lane_name(ir.Shr, kind), high, shift)
+    }
+    result
+}
+
+fn map_store(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    off: u32,
+    dst: LaneStream,
+    part: u64,
+    pairs: u64,
+    pair: LanePair,
+    mask: Option[LanePair],
+    positive: bool,
+) {
+    if dst.reverse {
+        let table = map_pick(mut w, mut g, dst, dst.width, 0, 0, 0, 0, true)
+        let reversed = lane_binary(mut w, mut g, "pick_i8", pair, table)
+        lane_memory(mut w, mut g, base, ir.narrow((pairs - 1 - part) * 16), reversed, true)
+    } else if dst.step == 1 && dst.by == PR_NONE && option.is_none(mask) {
+        lane_memory(mut w, mut g, base, off + ir.narrow(part * 16), pair, true)
+    } else {
+        for j in 0u64 .. 16 / dst.width {
+            let byte = j * dst.width
+            if let Some(test) = mask {
+                let half = if byte < 8 {
+                    test.lo
+                } else {
+                    test.hi
+                }
+                let bit = front_constant(mut w, mut g, 1u64 << (byte % 8 * 8))
+                let on = front_word(mut w, mut g, ir.BitAnd, ir.value_name(half), bit)
+                let write = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+                let skip = fresh_edge(mut w, list.len(w.blocks) + 2, [])
+                let (yes, no) = if positive {
+                    (write, skip)
+                } else {
+                    (skip, write)
+                }
+                close_block(mut w, mut g, ir.Branch(condition: value_of(on), yes: yes, no: no))
+            }
+            let word = if byte < 8 {
+                pair.lo
+            } else {
+                pair.hi
+            }
+            let value = if byte % 8 == 0 {
+                word
+            } else {
+                let by = front_constant(mut w, mut g, byte % 8 * 8)
+                value_of(front_word(mut w, mut g, ir.Shr, ir.value_name(word), by))
+            }
+            let a = map_element(mut w, mut g, base, dst, part * (16 / dst.width) + j, dst.width)
+            ir.push(mut g.insts, ir.Place(address: a, fail: None))
+            ir.push(mut g.insts, ir.Store(address: a, value: value))
+            if option.is_some(mask) {
+                let next = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+                close_block(mut w, mut g, ir.Jump(next))
+            }
+        }
+    }
+}
+
+fn map_chunk(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    index: u64,
+    src: LaneStream,
+    turns: u64,
+) -> u64 {
+    let start = if src.reverse {
+        let back = front_constant(mut w, mut g, turns - 1)
+        front_word(mut w, mut g, ir.Add, index, back)
+    } else {
+        index
+    }
+    map_pointer(mut w, mut g, base, start, src)
+}
+
+fn map_arm(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    walked: List[bool],
+    settled: List[Option[bool]],
+    edge: u64,
+) -> Option[List[u64]] {
+    let mut at: u64 = int.widen(b.edges[edge].target.id)
+    let mut blocks: List[u64] = []
+    while at != q.head {
+        if !q.inside[at] || walked[at] || list.len(blocks) >= list.len(q.blocks) {
+            return None
+        }
+        ir.push(mut blocks, at)
+        at = int.widen(b.edges[sure_edge(b, u, settled, at)?].target.id)
+    }
+    Some(take blocks)
+}
+
+fn map_passed(
+    b: ir.Body,
+    u: Turned,
+    settled: List[Option[bool]],
+    edge: ir.EdgeId,
+    path: List[u64],
+    join: u64,
+) -> Option[u64] {
+    let mut id: u64 = int.widen(edge.id)
+    for t in path {
+        let row = b.edges[id]
+        if t == join {
+            if row.args.len != 1 {
+                return None
+            }
+            return Some(ir.value_name(b.pool[int.widen(row.args.start)]))
+        }
+        id = sure_edge(b, u, settled, t)?
+    }
+    None
+}
+
+fn map_join(
+    b: ir.Body,
+    u: Turned,
+    settled: List[Option[bool]],
+    stopped: u64,
+    yes: List[u64],
+    no: List[u64],
+) -> Option[(u64, (u64, u64, u64))] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[stopped].term else {
+        return None
+    }
+    for t in yes {
+        if listed_in(no, t) {
+            if b.blocks[t].params.len != 1 {
+                return None
+            }
+            let l = map_passed(b, u, settled, y, yes, t)?
+            let r = map_passed(b, u, settled, n, no, t)?
+            return Some((ir.value_name(ir.param(b, t, 0)), (ir.value_name(v), l, r)))
+        }
+    }
+    None
+}
+
+fn map_choice(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    width: u64,
+    float: bool,
+    arms: (u64, u64, u64),
+    depth: u64,
+    mut nodes: List[LaneNode],
+) -> Option[LaneMade] {
+    let (test, x, y) = arms
+    let mask = map_predicate(b, s, u, c, g, width, test, depth, mut nodes)?
+    let left = lane_tree(b, s, u, c, g, width, float, x, depth - 1, mut nodes)?
+    let right = lane_tree(b, s, u, c, g, width, float, y, depth - 1, mut nodes)?
+    Some(ChosenLane(mask, left, right))
+}
+
+fn lane_comparison(
+    b: ir.Body,
+    u: Turned,
+    v: u64,
+) -> Option[(ir.CompareOp, ir.Int, u64, u64, bool)] {
+    let inst = lane_def(b, u, v)?
+    let (test, ty, l, r, float) = if let ir.Compare(op: op, ty: ty, left: x, right: y, ..) = inst {
+        (op, ty, ir.value_name(x), ir.value_name(y), false)
+    } else {
+        let ir.Call(call: id) = inst else {
+            return None
+        }
+        let (cmp, wide) = machine.inline_float(b, def_in(u, v))?
+        let test = if cmp == machine.FLt {
+            ir.Lt
+        } else if cmp == machine.FLe {
+            ir.Le
+        } else if cmp == machine.FEq {
+            ir.Eq
+        } else {
+            return None
+        }
+        let row = b.calls[int.widen(id.id)]
+        (
+            test,
+            if wide {
+                ir.I64
+            } else {
+                ir.I32
+            },
+            pk_arg(b, row, 0),
+            pk_arg(b, row, 1),
+            true,
+        )
+    }
+    Some((test, ty, l, r, float))
+}
+
+fn map_limit(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[(LaneMap, u64, u64)] {
+    let k = def_in(u, v)
+    if width == 8 || !machine.inline_select(b, k) {
+        return None
+    }
+    let (test, _, _, _) = select_picked(b, k)
+    let ir.Compare(ty: ty, ..) = lane_def(b, u, ir.value_name(test))? else {
+        return None
+    }
+    if rw_width(ty) != width * 8 {
+        return None
+    }
+    let (x, next, upper, limit, word) = width_limit(b, s, u, v, ty)?
+    if x != next {
+        let (y, inner, high, other, _) = width_limit(b, s, u, next, ty)?
+        if x != y
+            || inner != x
+            || high == upper
+            || upper && limit < other
+            || !upper && limit > other {
+            return None
+        }
+    }
+    let op = if upper {
+        ir.Min
+    } else {
+        ir.Max
+    }
+    Some((IntegerMap(op: op, ty: ty), next, word))
+}
+
+fn map_predicate(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    width: u64,
+    v: u64,
+    depth: u64,
+    mut nodes: List[LaneNode],
+) -> Option[u64] {
+    if depth == 0 {
+        return None
+    }
+    let (test, ty, x, y, float) = lane_comparison(b, u, v)?
+    if rw_width(ty) != width * 8 {
+        return None
+    }
+    let l = lane_tree(b, s, u, c, g, width, float, x, depth - 1, mut nodes)?
+    let r = lane_tree(b, s, u, c, g, width, float, y, depth - 1, mut nodes)?
+    if list.len(nodes) >= TREE_GROUP_NODES {
+        return None
+    }
+    let made = ComparedLane(test: test, ty: ty, float: float, left: l, right: r)
+    ir.push(mut nodes, LaneNode(value: v, made: made))
+    Some(list.len(nodes) - 1)
+}
+
+fn next_stream(first: LaneStream, next: LaneStream, index: u64) -> bool {
+    let mut expected = first
+    expected.offset += rw_si(index)
+    expected == next
+}
+
+fn next_map(s: Sums, first: List[LaneNode], next: List[LaneNode], step: u64, index: u64) -> bool {
+    if list.len(next) != list.len(first) {
+        return false
+    }
+    for i in 0u64 .. list.len(first) {
+        let a = first[i]
+        let d = next[i]
+        if let LoadedLane(src) = a.made {
+            let LoadedLane(other) = d.made else {
+                return false
+            }
+            if src.step != step || !next_stream(src, other, index) {
+                return false
+            }
+        } else if a.made == IndexLane || a.made != d.made {
+            return false
+        } else if let HeldLane = a.made && !equal_words(words_of(s), a.value, d.value) {
+            return false
+        }
+    }
+    true
+}
+
+fn map_unary(b: ir.Body, k: u64) -> Option[(machine.FloatOp, bool)] {
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    if row.args.len != 1 || row.results.len != 1 || row.fail != None {
+        return None
+    }
+    if let Some((op, wide)) = machine.inline_float(b, k) {
+        if op == machine.FSqrt
+            || op == machine.FCanonical
+            || op == machine.FWiden
+            || op == machine.FFromI64
+            || op == machine.FFromU64
+            || machine.arm_rounding(op) {
+            return Some((op, wide || op == machine.FWiden))
+        }
+        return None
+    }
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    let ir.ByValue(_) = b.args[int.widen(row.args.start)] else {
+        return None
+    }
+    for (
+        small,
+        big,
+        op,
+    ) in [
+        ("f32_floor", "f64_floor", machine.FFloor),
+        ("f32_ceil", "f64_ceil", machine.FCeil),
+        ("f32_trunc", "f64_trunc", machine.FTrunc),
+        ("f32_round", "f64_round", machine.FRound),
+        ("f32_round_even", "f64_round_even", machine.FRoundEven),
+    ] {
+        if ir.spelled(b, r, small) {
+            return Some((op, false))
+        }
+        if ir.spelled(b, r, big) {
+            return Some((op, true))
+        }
+    }
+    None
+}
+
+fn map_ramp(mut w: ir.Body, mut g: Front, width: u64, index: u64, part: u64) -> LanePair {
+    let mut lo = 0u64
+    let mut hi = 0u64
+    for i in 0u64 .. 8 / width {
+        lo |= (part * (16 / width) + i) << (8 * width * i)
+        hi |= (part * (16 / width) + i + 8 / width) << (8 * width * i)
+    }
+    let steps = lane_table(mut w, mut g, lo, hi)
+    let start = lane_broadcast(mut w, mut g, index, width)
+    let name = match width {
+        1 => "add_i8",
+        2 => "add_i16",
+        4 => "add_i32",
+        _ => "add_i64",
+    }
+    lane_binary(mut w, mut g, name, start, steps)
+}
+
+fn map_round(
+    mut w: ir.Body,
+    mut g: Front,
+    op: machine.FloatOp,
+    width: u64,
+    x: LanePair,
+) -> LanePair {
+    let (shift, one, half, suffix) = if width == 8 {
+        (0x4330000000000000u64, 0x3ff0000000000000u64, 0x3fe0000000000000u64, "_f64")
+    } else {
+        (0x4b000000, 0x3f800000, 0x3f000000, "_f32")
+    }
+    let sign = fold_splat(mut w, mut g, 1u64 << (width * 8 - 1), width)
+    let magnitude = lane_binary(mut w, mut g, "andnot", sign, x)
+    let bias = fold_splat(mut w, mut g, shift, width)
+    let small = lane_binary(mut w, mut g, ir.cat2("lt", suffix), magnitude, bias)
+    let sum = lane_binary(mut w, mut g, ir.cat2("add", suffix), magnitude, bias)
+    let rounded = lane_binary(mut w, mut g, ir.cat2("sub", suffix), sum, bias)
+    let direction = lane_binary(mut w, mut g, "and", sign, x)
+    let mut result = lane_binary(mut w, mut g, "or", rounded, direction)
+    if op != machine.FRoundEven {
+        let unit = fold_splat(mut w, mut g, one, width)
+        if op == machine.FFloor || op == machine.FCeil {
+            let (a, d, name) = if op == machine.FFloor {
+                (x, result, "sub")
+            } else {
+                (result, x, "add")
+            }
+            let adjust = lane_binary(mut w, mut g, ir.cat2("lt", suffix), a, d)
+            let delta = lane_binary(mut w, mut g, "and", adjust, unit)
+            result = lane_binary(mut w, mut g, ir.cat2(name, suffix), result, delta)
+        } else {
+            let up = lane_binary(mut w, mut g, ir.cat2("lt", suffix), magnitude, rounded)
+            let delta = lane_binary(mut w, mut g, "and", up, unit)
+            result = lane_binary(mut w, mut g, ir.cat2("sub", suffix), rounded, delta)
+            if op == machine.FRound {
+                let fraction = lane_binary(mut w, mut g, ir.cat2("sub", suffix), magnitude, result)
+                let tie = fold_splat(mut w, mut g, half, width)
+                let away = lane_binary(mut w, mut g, ir.cat2("le", suffix), tie, fraction)
+                let bump = lane_binary(mut w, mut g, "and", away, unit)
+                result = lane_binary(mut w, mut g, ir.cat2("add", suffix), result, bump)
+            }
+        }
+        result = lane_binary(mut w, mut g, "or", result, direction)
+    }
+    let bits = fold_blend(mut w, mut g, small, result, x)
+    lane_op2(mut w, mut g, ir.cat2("canonical", suffix), [bits.lo, bits.hi])
+}
+
+fn lane_saturate(
+    mut w: ir.Body,
+    mut g: Front,
+    op: ir.BinaryOp,
+    width: u64,
+    a: LanePair,
+    d: LanePair,
+) -> LanePair {
+    if width < 4 {
+        let prefix = if op == ir.Add {
+            "sadds"
+        } else {
+            "ssubs"
+        }
+        let suffix = if width == 1 {
+            "_i8"
+        } else {
+            "_i16"
+        }
+        return lane_binary(mut w, mut g, ir.cat2(prefix, suffix), a, d)
+    }
+    let total = lane_binary(mut w, mut g, lane_name(op, ir.I32), a, d)
+    let flip = lane_binary(mut w, mut g, "xor", total, a)
+    let other = if op == ir.Add {
+        total
+    } else {
+        a
+    }
+    let sign = lane_binary(mut w, mut g, "xor", other, d)
+    let both = lane_binary(mut w, mut g, "and", flip, sign)
+    let over = width_shifted(mut w, mut g, "sar_i32", both, 31)
+    let negative = width_shifted(mut w, mut g, "sar_i32", a, 31)
+    let high = width_splat(mut w, mut g, 2147483647)
+    let bound = lane_binary(mut w, mut g, "xor", negative, high)
+    fold_blend(mut w, mut g, over, bound, total)
+}
+
+fn map_transform(
+    mut w: ir.Body,
+    mut g: Front,
+    op: machine.FloatOp,
+    width: u64,
+    x: LanePair,
+) -> LanePair {
+    if machine.arm_rounding(op) {
+        return map_round(mut w, mut g, op, width, x)
+    }
+    let suffix = if width == 8 {
+        "_f64"
+    } else {
+        "_f32"
+    }
+    if op == machine.FCanonical || op == machine.FSqrt {
+        let name = if op == machine.FCanonical {
+            "canonical"
+        } else {
+            "sqrt"
+        }
+        return lane_op2(mut w, mut g, ir.cat2(name, suffix), [x.lo, x.hi])
+    }
+    if width == 8 {
+        let both = lane_binary(mut w, mut g, "even_i32", x, x)
+        if op == machine.FWiden {
+            return lane_op2(mut w, mut g, "widen_low_f32", [both.lo, both.hi])
+        }
+        if op == machine.FFromU64 {
+            let sign = fold_splat(mut w, mut g, 0x80000000, 4)
+            let biased = lane_binary(mut w, mut g, "xor", both, sign)
+            let value = lane_op2(mut w, mut g, "from_i32_f64", [biased.lo, biased.hi])
+            let add = fold_splat(mut w, mut g, 0x41e0000000000000, 8)
+            return lane_binary(mut w, mut g, "add_f64", value, add)
+        }
+        return lane_op2(mut w, mut g, "from_i32_f64", [both.lo, both.hi])
+    }
+    if op == machine.FFromI64 {
+        return lane_op2(mut w, mut g, "from_i32_f32", [x.lo, x.hi])
+    }
+    let mask = width_splat(mut w, mut g, 65535)
+    let low = lane_binary(mut w, mut g, "and", x, mask)
+    let high = width_shifted(mut w, mut g, "shr_i32", x, 16)
+    let a = lane_op2(mut w, mut g, "from_i32_f32", [high.lo, high.hi])
+    let d = lane_op2(mut w, mut g, "from_i32_f32", [low.lo, low.hi])
+    let scale = width_splat(mut w, mut g, 0x47800000)
+    let scaled = lane_binary(mut w, mut g, "mul_f32", a, scale)
+    lane_binary(mut w, mut g, "add_f32", scaled, d)
+}
