@@ -62,7 +62,8 @@ type FoldPlan {
     turns: u64,
     lengths: List[u64],
     headers: List[HeldWord],
-    position: Option[(u64, ir.Int)]
+    position: Option[(u64, ir.Int)],
+    store: Option[(LaneStream, u64)]
 }
 
 fn fold_reason(plan: FoldPlan) -> String {
@@ -1731,6 +1732,7 @@ fn fold_body(
     let mut checks: List[u64] = []
     let mut reads: List[LaneStream] = []
     let mut conditional: List[LaneStream] = []
+    let mut output: Option[(LaneStream, u64)] = None
     for t in q.blocks {
         if t != q.head {
             if let Some(edge) = sure_edge(b, u, settled, t) {
@@ -1804,6 +1806,20 @@ fn fold_body(
                     result: x,
                     ..,
                 ) => ir.push(mut checks, ir.value_name(x)),
+                ir.Store(
+                    address: a,
+                    value: v,
+                ) if !first
+                    && t != q.head
+                    && walked[t]
+                    && output == None
+                    && b.task_base == 0
+                    && g.bound == PR_NONE => {
+                    let Ok(dst) = lane_stream_at(b, s, u, c, g, held_at(b, s, a)?) else {
+                        return None
+                    }
+                    output = Some((dst, ir.value_name(v)))
+                }
                 ir.Call(..) if lane_call(b, k) => {}
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
                 ir.Call(..)
@@ -1960,6 +1976,37 @@ fn fold_body(
         }
         ir.push(mut totals, f)
     }
+    let mut store: Option[(LaneStream, u64)] = None
+    if let Some((dst, value)) = output {
+        if position != None
+            || list.is_empty(reads)
+            || !list.is_empty(checks)
+            || !list.is_empty(headers) {
+            return None
+        }
+        for f in totals {
+            if f.order != IntegerFold || f.check != FoldSafe || f.search == Some(ClearOnMatch) {
+                return None
+            }
+        }
+        for src in reads {
+            if src.step != 1 {
+                return None
+            }
+        }
+        let node = fold_expr(
+            b,
+            s,
+            u,
+            c,
+            g,
+            value,
+            fold_kind(dst.width, false),
+            TREE_DEPTH,
+            mut tree,
+        )?
+        store = Some((dst, node))
+    }
     let carried = if position == None {
         0u64
     } else {
@@ -2035,6 +2082,7 @@ fn fold_body(
             lengths: take lengths,
             headers: take headers,
             position: position,
+            store: None,
         )
         return Some((stream, FoldLanes(take plan)))
     }
@@ -2061,11 +2109,14 @@ fn fold_body(
     }
     let f = totals[0]
     let input = fold_input(tree.nodes, f)
-    if let MaskBits(x) = input && list.len(totals) == 1 {
+    if let MaskBits(x) = input && list.len(totals) == 1 && store == None {
         width = 8
         for i in 0u64 .. x + 1 {
             width = order.min(width, rw_width(tree.nodes[i].ty) / 8)
         }
+    }
+    if let Some((dst, _)) = store && dst.width > width * 2 {
+        return None
     }
     let pairs = if f.check == CheckHigh && width == 8 {
         8u64
@@ -2117,6 +2168,7 @@ fn fold_body(
         lengths: take lengths,
         headers: take headers,
         position: position,
+        store: store,
     )
     Some((reads[0], FoldLanes(take plan)))
 }
@@ -2765,6 +2817,22 @@ fn fold_bit_index(
     let stride = front_constant(mut w, mut g, width)
     let offset = front_word(mut w, mut g, ir.Div, bit, stride)
     front_word(mut w, mut g, ir.Add, k, offset)
+}
+
+fn fold_store(
+    mut w: ir.Body,
+    mut g: Front,
+    plan: FoldPlan,
+    data: List[List[LanePair]],
+    base: u64,
+    k: u64,
+) {
+    if let Some((dst, at)) = plan.store {
+        let start = map_pointer(mut w, mut g, base, k, dst)
+        for i in 0u64 .. list.len(data[at]) {
+            lane_memory(mut w, mut g, start, ir.narrow(i * 16), data[at][i], true)
+        }
+    }
 }
 
 fn fold_search(
@@ -3453,12 +3521,20 @@ fn fold_prefix(
             ir.push(mut params, fresh_value(mut w))
         }
     }
+    let mut stores: List[bool] = []
+    let mut output = PR_NONE
+    if let Some((dst, at)) = plan.store {
+        ir.fill(mut stores, list.len(plan.nodes), false)
+        fold_uses(plan.nodes, at, mut stores)
+        let stride = front_constant(mut w, mut g, dst.width)
+        output = lane_base(b, s, u, dst, stride, c.at, mut g, mut w)
+    }
     for j in 0u64 .. list.len(plan.nodes) {
         let node = plan.nodes[j]
         let width = rw_width(node.ty) / 8
         let mut base = PR_NONE
         let mut input = LanePair(lo: value_of(count), hi: value_of(count))
-        if used[j] {
+        if used[j] || output != PR_NONE {
             if let FoldLoad(src) = node.atom {
                 let stride = front_constant(mut w, mut g, width)
                 let load = if src.step == 2 {
@@ -3477,6 +3553,35 @@ fn fold_prefix(
         ir.push(mut inputs, input)
         ir.push(mut bases, base)
     }
+    if let Some((dst, _)) = plan.store {
+        let span = map_span(mut w, mut g, output, count, dst, 1)
+        for j in 0u64 .. list.len(plan.nodes) {
+            if let FoldLoad(src) = plan.nodes[j].atom {
+                let input = map_span(mut w, mut g, bases[j], count, src, 1)
+                map_independent(mut w, mut g, span, input)
+            }
+            if plan.totals[0].search == None && stores[j] {
+                used[j] = true
+            }
+        }
+        if plan.totals[0].search != None {
+            let block = list.len(w.blocks) + 1
+            let into = fresh_edge(mut w, block, [value_of(count)])
+            close_block(mut w, mut g, ir.Jump(into))
+            let cursor = fresh_value(mut w)
+            g.opening = pk_pool(mut w, [cursor])
+            let k = ir.value_name(cursor)
+            let data = fold_values(mut w, mut g, plan, bases, inputs, stores, k)
+            fold_store(mut w, mut g, plan, data, output, k)
+            let next = front_word(mut w, mut g, ir.Add, k, size)
+            let tail = fold_scalar(mut w, mut g, ir.Min, ir.U64, next, stop)
+            let mut more = PR_NONE
+            front_below(mut w, mut g, k, stop, mut more)
+            let back = fresh_edge(mut w, block, [value_of(tail)])
+            let done = fresh_edge(mut w, block + 1, [])
+            close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: back, no: done))
+        }
+    }
     if plan.totals[0].search != None {
         fold_search(mut w, mut g, c, plan, bases, inputs, used, count, size, last)
         return
@@ -3487,6 +3592,7 @@ fn fold_prefix(
     g.opening = pk_pool(mut w, params)
     let k = ir.value_name(params[0])
     let data = fold_values(mut w, mut g, plan, bases, inputs, used, k)
+    fold_store(mut w, mut g, plan, data, output, k)
     let mut bad: List[LanePair] = []
     for i in 0u64 .. guards {
         let at = list.len(params) - (guards - i) * 2
