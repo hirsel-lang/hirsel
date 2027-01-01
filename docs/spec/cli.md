@@ -2596,8 +2596,8 @@ its kind there:
 | Stage | Work | `count` |
 | --- | --- | --- |
 | `publication_wait` | Looking for a queued save of the same executable and waiting for it to finish. | Pauses while waiting |
-| `history_open(…)` | Opening the file of saved compiles, and reading where its objects are. The name in brackets is the part of the command that opened it, as `request` or `test check`. | Files opened, or 0 when the command or its resident checker still had the file open |
-| `history_read` | Reading and decoding the index of saved compiles. | Compiles in the index |
+| `history_open(…)` | Opening the file of saved compiles and choosing the newest whole index. The name in brackets is the part of the command that opened it, as `request` or `test check`. | Files opened, or 0 when the command or its resident checker still had the file open |
+| `history_read` | Reading the part of the index that names the saved compiles of these packages, and what they have in common. | Saved compiles and checks read |
 | `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
 | `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
 | `parse_read` | Reading the index of parsed files and the parses it needs. | Files read |
@@ -2616,20 +2616,6 @@ point. Each detail includes the pause and the following recheck. The parent
 counts all pauses, including those in the details. These observations cannot
 identify the lock owner or tell how long it held the lock.
 
-When an open loads a new index, its `history_open(…)` row includes the steps below.
-Use the parent's `elapsed_ns` for the whole open and `self_ns` for time outside those steps.
-The parent counts the accepted index. Its children include attempts that fell back to
-the other slot, so their byte counts can exceed the parent's. A resident that can reuse
-the verified index can report the open alone.
-
-| Within `history_open(…)` | Work | `count` |
-| --- | --- | --- |
-| `history_slot_read` | Opening or checking the file and choosing a slot from its header. | Slot pairs examined |
-| `history_table_read` | Reading the object table. | Read attempts |
-| `history_manifest_read` | Reading the sealed manifest. | Read attempts |
-| `history_slot_digest` | Checking the slot, table and manifest together. | Digests checked |
-| `history_manifest_auth` | Opening and authenticating the manifest for a revision lookup. | Attempts |
-
 Saving for the next compile has rows too. `parse_write` is within `source_read_parse`, and the
 others are within `save`. A test run saves its proofs during the check, so it also has them within
 `proof_write`. A command that leaves the save to a background process has the `generation_` rows,
@@ -2645,7 +2631,7 @@ and no `object_write` or `history_write`. `bytes` is the size before compression
 | `history_lock` | Waiting for another command that is writing the same saved history. | 0 |
 | `history_open(save)` | Opening that history to add to it. | Files opened, or 0 when the command still had the file open |
 | `object_write` | Writing the objects that the cache does not have. | Objects written |
-| `history_write` | Updating the index, and removing objects that no saved compile uses. | Compiles in the index |
+| `history_write` | Adding to the index, and removing objects that no saved compile uses. | Saved compiles and checks added |
 | `store_growth` | By how much the save made the file of saved compiles longer. | 1 |
 
 The background process has no report of its own. The next build of the same program reports the save

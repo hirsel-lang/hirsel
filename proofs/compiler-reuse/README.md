@@ -155,7 +155,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Shared `Apart` | `selected_check`: the narrow check of a program whose check is known to pass, or the last program |
 | Shared `GoOn`, `Finish` | `shared_finish` in `prepared_account.hirsel`, with `finish_shared` |
 | Shared `Leave` | `leave_module` |
-| History `Lock`, `Write` | `hbin_hold`, which looks at the file's name again under its lock, and `hbin_commit` with `hbin_flip`: pages, then the table, then the slot of the next generation |
+| History `Lock`, `Write` | `hbin_hold`, which looks at the file's name again under its lock, and `hbin_commit` with `hbin_flip`: pages, then the rows and the tree nodes that lead to them, then the slot of the next generation. The index of the model is the whole tree: a save writes only the nodes that it changes, each is named by its digest, and the slot has the digest of what the save wrote |
 | History `Empty` | `hbin_commit` with nothing to name, which publishes a new file |
 | History `Stage`, `Relock`, `Rename` | `hbin_stage` and `hbin_swap` |
 | History drop of a bad page | `hbin_reject` |

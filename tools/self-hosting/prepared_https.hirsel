@@ -147,11 +147,7 @@ fn send_record(
     send_wire(ch, tls_client.seal(mut state, kind, data) ?=> |why| RequestFailed(clone(why)))
 }
 
-fn send_data(
-    ch: Channel,
-    mut state: tls_client.Traffic,
-    data: Bytes,
-) -> Result[(), LineFailure] {
+fn send_data(ch: Channel, mut state: tls_client.Traffic, data: Bytes) -> Result[(), LineFailure] {
     let mut at = 0u64
     while at < list.len(data) {
         let end = order.min(at + 16384, list.len(data))
@@ -1241,11 +1237,7 @@ fn https_reply_with(
             request_fields(method, list.len(body), authorized, bearer),
             body,
             limit,
-            scoped fn(
-                head: std.http1.Head,
-                opening: bool,
-                data: Bytes,
-            ) -> Result[bool, String] {
+            scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] {
                 if opening {
                     status = head.status
                     refused = method == "POST" && status >= 400
@@ -1462,11 +1454,7 @@ pub type RecordChange = SaveRecord(Bytes) | ReadRecord | ForgetRecord(Bytes)
 
 /// The launcher holds the folder of the records: this gets the bytes of the named record
 /// and no other access to it.
-pub fn request_record(
-    launcher: Launcher,
-    name: String,
-    change: RecordChange,
-) -> RecordAnswer {
+pub fn request_record(launcher: Launcher, name: String, change: RecordChange) -> RecordAnswer {
     let key = string.as_bytes(name)
     let mut out: Bytes = list.with_capacity(65536)
     let done = match change {
@@ -1960,8 +1948,8 @@ type RevisionPages: codec =
     // The one saved longest ago first.
     | TestPrograms(List[TestProgram])
 
-// An accepted check is complete in the authenticated index. Its program and
-// test proofs are needed only to check a different input.
+// An accepted check is saved under its own key. Its program and test proofs are needed only to
+// check a different input.
 pub type CheckArtifact: key + codec {
     key: Bytes,
     files: u64,
@@ -1972,7 +1960,6 @@ pub type CheckArtifact: key + codec {
 }
 
 pub opaque type Revision: codec {
-    accepted: Option[CheckArtifact],
     writer: Bytes,
     identity: Bytes,
     root: String,
@@ -1982,9 +1969,6 @@ pub opaque type Revision: codec {
     members: List[Blob]
 }
 
-// The bytes that both indexes name, the shard the next save cleans, and the rows, newest first.
-type HistoryIndex = (u64, u64, List[Revision])
-
 type Objects = Map[Inline[u8, 32], Bytes]
 
 pub type Artifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Bytes)
@@ -1992,8 +1976,6 @@ pub type Artifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes
 pub type ArtifactInfo = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes])
 
 const HISTORY_OBJECT_BYTES: u64 = 67108864
-
-const HISTORY_LIMIT: u64 = 8388608
 
 /// The code pages a build goes on naming: new ones, and those of `old`, which it was given and
 /// still uses.
@@ -2387,9 +2369,7 @@ fn image_span(runs: List[(u64, u64)], total: u64, end: u64) -> Option[u64] {
 }
 
 fn read_runs(mut snapshot: Hbin, runs: List[(u64, u64)], total: u64) -> Option[Bytes] {
-    let end = snapshot.index.end -
-        list.len(snapshot.index.table) -
-        hbin_manifest_len(snapshot.index.manifest)
+    let end = snapshot.index.end
     if let Some(base) = image_span(runs, total, end) {
         let mut data = hbin_read(mut snapshot.file, base, total)?
         let mut pos = 0u64
@@ -2672,561 +2652,6 @@ fn object_exists(dir: Dir, name: String) -> bool {
     false
 }
 
-fn hbin_revisions(
-    store: self_host.BuildCache,
-    index: HbinIndex,
-    reading: bool,
-    mut timed: compile_stats.Sections,
-) -> (u64, List[Revision]) {
-    let Some(take body) = hbin_unseal(store, index) else {
-        return (0, [])
-    }
-    let raw = manifest_bytes(body)
-    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let Ok((total, shard, take rows)) = std.codec.decode(codec, raw) else {
-        return (0, [])
-    }
-    for row in view rows {
-        if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
-            return (0, [])
-        }
-    }
-    compile_stats.handled(mut timed, list.len(rows), list.len(raw))
-    if reading && total > store.capacity {
-        return (0, [])
-    }
-    (shard, take rows)
-}
-
-// An ordinary manifest has a row count at byte 16. A count of U32_MAX cannot fit.
-// In its place a compact manifest has that marker, a list of (digest, size)
-// pairs, then the original rows with u32 references in place of pairs in arrays.
-// The seal covers both. No offset or size from the object table is trusted here.
-const FIRST_HISTORY_PAIR: u64 = 24
-
-const HISTORY_PAIR: u64 = 40
-
-const HISTORY_ID: u64 = 4
-
-type HistoryArray = (u64, u64, u64)
-
-type HistoryArrays {
-    pairs: u64,
-    seen: u64,
-    expanded: u64,
-    // A saving writer needs every array in wire order, even the empty ones.
-    capture: bool,
-    spans: List[HistoryArray],
-}
-
-fn compact_manifest(raw: Bytes) -> bool {
-    list.len(raw) >= 20 && list.word_le::[u32](raw, 16) == int.U32_MAX
-}
-
-// Counts and all references, including those of unselected rows, must fit before
-// any match is exposed. A CodePage keeps its save number after the reference.
-fn skip_history_array(
-    raw: Bytes,
-    mut at: u64,
-    width: u64,
-    mut arrays: HistoryArrays,
-) -> Result[(), std.codec.DecodeError] {
-    if (!arrays.capture && arrays.pairs == 0) || width < HISTORY_PAIR {
-        let count = std.codec.take_count(raw, mut at, width)?
-        at += count * width
-        return Ok(())
-    }
-    let ids = arrays.pairs != 0
-    let step = if ids {
-        width - HISTORY_PAIR + HISTORY_ID
-    } else {
-        width
-    }
-    let count = std.codec.take_count(raw, mut at, step)?
-    if count > 0 || arrays.capture {
-        list.push(mut arrays.spans, (at, count, step))
-    }
-    if ids {
-        arrays.expanded += count * (HISTORY_PAIR - HISTORY_ID)
-        if arrays.expanded > HISTORY_LIMIT {
-            return Error(std.codec.Invalid(at))
-        }
-        for i in 0u64 .. count {
-            let from = at + i * step
-            let id: u64 = int.widen(list.word_le::[u32](raw, from))
-            if id >= arrays.pairs || id > arrays.seen {
-                return Error(std.codec.Invalid(from))
-            }
-            if id == arrays.seen {
-                arrays.seen += 1
-            }
-        }
-    }
-    at += count * step
-    Ok(())
-}
-
-// Validate the variable fields of a check in place. Only a selected row needs
-// to own the key and the names of all its checks.
-fn skip_history_check(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
-    if std.codec.take_tag(raw, mut at, 2)? == 0 {
-        return Ok(())
-    }
-    let _ = std.codec.take_bytes_view(raw, mut at)?
-    let _ = std.codec.take_with(raw, mut at, std.codec.of::[(u64, u64, u64, u64)]())?
-    let row = std.codec.of::[(String, u64, Option[Inline[u32, 8]])]()
-    let count = std.codec.take_count(raw, mut at, std.codec.least(row))?
-    for _ in 0u64 .. count {
-        let _ = std.codec.take_string_view(raw, mut at)?
-        let _ = std.codec.take_with(raw, mut at, std.codec.of::[(u64, Option[Inline[u32, 8]])]())?
-    }
-    Ok(())
-}
-
-fn skip_history_image(
-    raw: Bytes,
-    mut at: u64,
-    mut arrays: HistoryArrays,
-) -> Result[(), std.codec.DecodeError] {
-    let _ = std.codec.take_option(raw, mut at, std.codec.of::[Blob]())?
-    skip_history_array(raw, mut at, std.codec.least(std.codec.of::[Blob]()), mut arrays)?
-    let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u8, 32]]())?
-    skip_history_array(raw, mut at, std.codec.least(std.codec.of::[u32]()), mut arrays)
-}
-
-fn skip_history_programs(
-    raw: Bytes,
-    mut at: u64,
-    mut arrays: HistoryArrays,
-) -> Result[(), std.codec.DecodeError] {
-    let count = std.codec.take_count(raw, mut at, std.codec.least(std.codec.of::[TestProgram]()))?
-    let blobs = std.codec.least(std.codec.of::[Blob]())
-    let pages = std.codec.least(std.codec.of::[CodePage]())
-    for _ in 0u64 .. count {
-        let _ = std.codec.take_with(raw, mut at, std.codec.of::[(Inline[u8, 32], u64, u64)]())?
-        skip_history_array(raw, mut at, blobs, mut arrays)?
-        if std.codec.take_tag(raw, mut at, 2)? == 1 {
-            let _ = std.codec.take_with(raw, mut at, std.codec.of::[Blob]())?
-            skip_history_image(raw, mut at, mut arrays)?
-            let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u8, 32]]())?
-        }
-        skip_history_array(raw, mut at, pages, mut arrays)?
-    }
-    Ok(())
-}
-
-fn skip_revision_tail(
-    raw: Bytes,
-    mut at: u64,
-    mut arrays: HistoryArrays,
-) -> Result[(), std.codec.DecodeError] {
-    let _ = std.codec.take_string_view(raw, mut at)?
-    if std.codec.take_tag(raw, mut at, 2)? == 1 {
-        let _ = std.codec.take_bytes_view(raw, mut at)?
-        let _ = std.codec.take_string_view(raw, mut at)?
-        let _ = std.codec.take_with(
-            raw,
-            mut at,
-            std.codec.of::[(Option[(u64, u64)], (u64, u64))](),
-        )?
-        if std.codec.take_tag(raw, mut at, 2)? == 1 {
-            let _ = std.codec.take_bytes_view(raw, mut at)?
-        }
-        skip_history_image(raw, mut at, mut arrays)?
-    }
-    let width = std.codec.least(std.codec.of::[Blob]())
-    let pages = std.codec.take_tag(raw, mut at, 3)?
-    if pages == 1 {
-        let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u32, 8]]())?
-        let _ = std.codec.take_bool(raw, mut at)?
-        if int.widen(std.codec.take_u32(raw, mut at)?) != TABLE_COUNT {
-            return Error(std.codec.Invalid(at - 4))
-        }
-        for _ in 0u64 .. TABLE_COUNT {
-            skip_history_array(raw, mut at, width, mut arrays)?
-        }
-    } else if pages == 2 {
-        skip_history_programs(raw, mut at, mut arrays)?
-    }
-    skip_history_array(raw, mut at, width, mut arrays)?
-    skip_history_array(raw, mut at, width, mut arrays)
-}
-
-type HistoryPosition: plain {
-    start: u64,
-    identity: u64,
-    root: u64,
-    after: u64,
-    first_array: u64,
-    past_arrays: u64,
-}
-
-type HistoryLayout {
-    arrays: HistoryArrays,
-    rows: List[HistoryPosition],
-    count: u64,
-    compiler_changed: bool,
-}
-
-pub opaque type HistoryQuery {
-    body: ManifestBody,
-    layout: HistoryLayout,
-}
-
-fn history_layout(
-    raw: Bytes,
-    capacity: u64,
-    capture: bool,
-) -> Result[HistoryLayout, std.codec.DecodeError] {
-    let codec: std.codec.Codec[Revision] = std.codec.of()
-    let mut at = 0u64
-    let total = std.codec.take_u64(raw, mut at)?
-    let _ = std.codec.take_u64(raw, mut at)?
-    let mut pairs = 0u64
-    let mut expanded = list.len(raw)
-    if compact_manifest(raw) {
-        at += 4
-        pairs = std.codec.take_count(raw, mut at, HISTORY_PAIR)?
-        if pairs == 0 || expanded > HISTORY_LIMIT {
-            return Error(std.codec.Invalid(at))
-        }
-        at += pairs * HISTORY_PAIR
-        expanded -= at - 16
-    }
-    let mut arrays = HistoryArrays(pairs, seen: 0, expanded, capture, spans: [])
-    let count = std.codec.take_count(raw, mut at, std.codec.least(codec))?
-    let fits = total <= capacity
-    let writer = if fits {
-        writer_identity()
-    } else {
-        []
-    }
-    let mut rows: List[HistoryPosition] = []
-    let mut same_writer = false
-    let mut changed_writer = false
-    for _ in 0u64 .. count {
-        let start = at
-        skip_history_check(raw, mut at)?
-        let saved_writer = std.codec.take_bytes_view(raw, mut at)?
-        let saved_identity = std.codec.take_bytes_view(raw, mut at)?
-        let end = at
-        let first = end - list.len(saved_identity)
-        let before = list.len(arrays.spans)
-        skip_revision_tail(raw, mut at, mut arrays)?
-        let same = saved_writer == writer
-        same_writer = same_writer || same
-        changed_writer = changed_writer || !same
-        if capture || (same && fits) {
-            list.push(
-                mut rows,
-                HistoryPosition(
-                    start,
-                    identity: first,
-                    root: end,
-                    after: at,
-                    first_array: before,
-                    past_arrays: list.len(arrays.spans),
-                ),
-            )
-        }
-    }
-    if at != list.len(raw) {
-        return Error(std.codec.Trailing(at))
-    }
-    if arrays.seen != pairs
-        || pairs != 0
-            && (
-                arrays.expanded <= list.len(raw)
-                    || option.is_none(history_size(arrays.expanded, 0, HISTORY_LIMIT))
-            ) {
-        return Error(std.codec.Invalid(16))
-    }
-    Ok(HistoryLayout(
-        arrays: take arrays,
-        rows: take rows,
-        count,
-        compiler_changed: fits && changed_writer && !same_writer,
-    ))
-}
-
-fn index_revisions(
-    take body: ManifestBody,
-    capacity: u64,
-    mut timed: compile_stats.Sections,
-) -> Result[HistoryQuery, std.codec.DecodeError] {
-    let raw = manifest_bytes(body)
-    let layout = history_layout(raw, capacity, false)?
-    compile_stats.handled(mut timed, layout.count, list.len(raw))
-    Ok(HistoryQuery(body: take body, layout: take layout))
-}
-
-// Fixed-width arrays were bounded by history_layout, including every dictionary id.
-// Their order is the wire order, distinct from visit_pages' first-charge order.
-fn history_pair_at(raw: Bytes, offset: u64, step: u64) -> u64 {
-    if step >= HISTORY_PAIR {
-        return offset
-    }
-    let id: u64 = int.widen(list.word_le::[u32](raw, offset))
-    FIRST_HISTORY_PAIR + id * HISTORY_PAIR
-}
-
-// Fitting and trimming charge canonical lengths. Compact only when it pays.
-// A collision only loses a chance to share a pair. Always compare the full digest
-// and size before reusing one. Filling the slots costs at most half the raw bytes.
-fn pack_history(raw: Bytes, live: u64) -> Option[Bytes] {
-    pack_history_rows(raw, live, list.len(raw), None)
-}
-
-fn pack_selected(
-    take prefix: Bytes,
-    size: u64,
-    live: u64,
-    take prior: Option[HistoryQuery],
-) -> Bytes {
-    let mut prefix = take prefix
-    if let Some(take packed) = pack_history_rows(prefix, live, size, prior) {
-        return take packed
-    }
-    // A compact encoding did not pay. Append the retained canonical bytes
-    // directly to the prefix. This result is sealed without a second attempt.
-    if let Some(saved) = view prior {
-        let fresh: u64 = int.widen(list.word_le::[u32](prefix, 16))
-        let count = fresh + list.len(saved.layout.rows)
-        list.set_word_le::[u32](mut prefix, 16, int.narrow(count))
-        list.reserve(mut prefix, size - list.len(prefix))
-        let raw = manifest_bytes(saved.body)
-        for row in saved.layout.rows {
-            if saved.layout.arrays.pairs == 0 {
-                list.append(mut prefix, list.slice(raw, row.start, row.after))
-            } else {
-                let arrays = list.slice(saved.layout.arrays.spans, row.first_array, row.past_arrays)
-                expand_history_arrays(raw, row.start, row.after, arrays, mut prefix)
-            }
-        }
-    }
-    take prefix
-}
-
-// A fresh prefix and the selected prior rows always share one dictionary.
-// Even an unchanged suffix can have new ids or a different collision order.
-fn pack_history_rows(
-    prefix: Bytes,
-    live: u64,
-    size: u64,
-    prior: Option[HistoryQuery],
-) -> Option[Bytes] {
-    if size < LEAST_PAGE_BYTES
-        || size > HISTORY_LIMIT
-        || live > size / (HISTORY_PAIR + HISTORY_ID)
-        || option.is_none(history_size(size, 0, HISTORY_LIMIT))
-        || compact_manifest(prefix) {
-        return None
-    }
-    let layout = result.ok(history_layout(prefix, 0, true))?
-    let mut capacity = 1u64
-    while capacity * 16 < size {
-        capacity *= 2
-    }
-    // Zero marks an empty slot. Four probes bound the work even for colliding prefixes.
-    let mut ids: List[u32] = []
-    list.fill(mut ids, capacity, 0u32)
-    let mut packed: Bytes = list.with_capacity(size)
-    list.append(mut packed, list.slice(prefix, 0, 16))
-    std.codec.put_u32(mut packed, int.U32_MAX)
-    std.codec.put_u32(mut packed, 0)
-    let mut rows: Bytes = list.with_capacity(size / 4)
-    let mut next = 0u32
-    pack_arrays(
-        prefix,
-        16,
-        list.len(prefix),
-        layout.arrays.spans,
-        mut ids,
-        mut packed,
-        mut rows,
-        mut next,
-    )
-    if let Some(saved) = view prior {
-        let count = layout.count + list.len(saved.layout.rows)
-        list.set_word_le::[u32](mut rows, 0, int.narrow(count))
-        let raw = manifest_bytes(saved.body)
-        for row in saved.layout.rows {
-            let spans = list.slice(saved.layout.arrays.spans, row.first_array, row.past_arrays)
-            pack_arrays(raw, row.start, row.after, spans, mut ids, mut packed, mut rows, mut next)
-        }
-    }
-    if list.len(packed) + list.len(rows) >= size {
-        return None
-    }
-    list.set_word_le(mut packed, 20, next)
-    list.append(mut packed, rows)
-    Some(take packed)
-}
-
-fn pack_arrays(
-    raw: Bytes,
-    begin: u64,
-    end: u64,
-    spans: List[HistoryArray],
-    mut ids: List[u32],
-    mut packed: Bytes,
-    mut rows: Bytes,
-    mut next: u32,
-) {
-    let capacity = list.len(ids)
-    let mut offset = begin
-    for (start, count, step) in spans {
-        list.append(mut rows, list.slice(raw, offset, start))
-        offset = start
-        for _ in 0u64 .. count {
-            let at = history_pair_at(raw, offset, step)
-            let hash: u64 = list.word_le(raw, at)
-            let first = hash & (capacity - 1)
-            let pair = list.slice(raw, at, at + HISTORY_PAIR)
-            for i in 0u64 .. 4 {
-                let slot = (first + i) & (capacity - 1)
-                let used = ids[slot]
-                if used != 0 {
-                    let from = FIRST_HISTORY_PAIR + int.widen(used - 1) * HISTORY_PAIR
-                    if list.slice(packed, from, from + HISTORY_PAIR) == pair {
-                        std.codec.put_u32(mut rows, used - 1)
-                        break
-                    }
-                    if i < 3 {
-                        continue
-                    }
-                }
-                std.codec.put_u32(mut rows, next)
-                list.append(mut packed, pair)
-                next += 1
-                ids[slot] = next
-                break
-            }
-            offset += step
-            if step == HISTORY_PAIR + 8 || step == HISTORY_ID + 8 {
-                list.append(mut rows, list.slice(raw, offset - 8, offset))
-            }
-        }
-    }
-    list.append(mut rows, list.slice(raw, offset, end))
-}
-
-// The layout has checked the bounds of all spans and every id before this copy.
-fn expand_history_arrays(
-    raw: Bytes,
-    start: u64,
-    end: u64,
-    spans: List[HistoryArray],
-    mut out: Bytes,
-) {
-    let mut offset = start
-    for (from, count, step) in spans {
-        list.append(mut out, list.slice(raw, offset, from))
-        offset = from
-        let past = from + count * step
-        while offset < past {
-            let id: u64 = int.widen(list.word_le::[u32](raw, offset))
-            let here = FIRST_HISTORY_PAIR + id * HISTORY_PAIR
-            offset += HISTORY_ID
-            let mut size = HISTORY_PAIR
-            if step == HISTORY_ID {
-                // Consecutive first uses form one run, often an entire table.
-                let mut next = id + 1
-                while offset < past && int.widen(list.word_le::[u32](raw, offset)) == next {
-                    next += 1
-                    size += HISTORY_PAIR
-                    offset += HISTORY_ID
-                }
-            }
-            list.append(mut out, list.slice(raw, here, here + size))
-            if step > HISTORY_ID {
-                list.append(mut out, list.slice(raw, offset, offset + step - HISTORY_ID))
-                offset += step - HISTORY_ID
-            }
-        }
-    }
-    list.append(mut out, list.slice(raw, offset, end))
-}
-
-fn full_history(take body: ManifestBody) -> Option[ManifestBody] {
-    let raw = manifest_bytes(body)
-    if !compact_manifest(raw) {
-        return Some(take body)
-    }
-    let layout = result.ok(history_layout(raw, 0, false))?
-    let mut out: Bytes = list.with_capacity(layout.arrays.expanded)
-    list.append(mut out, list.slice(raw, 0, 16))
-    let first = FIRST_HISTORY_PAIR + layout.arrays.pairs * HISTORY_PAIR
-    expand_history_arrays(raw, first, list.len(raw), layout.arrays.spans, mut out)
-    Some(plain_manifest(take out))
-}
-
-fn matching_revisions(
-    query: HistoryQuery,
-    identity: Bytes,
-    others: u64,
-) -> Result[List[Revision], std.codec.DecodeError] {
-    let raw = manifest_bytes(query.body)
-    let checker = list.slice(identity, 0, CHECKER_BYTES)
-    let mut own = false
-    let mut selected: List[HistoryPosition] = []
-    for row in query.layout.rows {
-        let saved = list.slice(raw, row.identity, row.root)
-        if saved == identity {
-            if !own {
-                list.clear(mut selected)
-                own = true
-            }
-        } else if own || list.len(selected) >= others || !std.list.starts_with(saved, checker) {
-            continue
-        }
-        list.push(mut selected, row)
-    }
-    let codec: std.codec.Codec[Revision] = std.codec.of()
-    let mut rows: List[Revision] = list.with_capacity(list.len(selected))
-    for pos in selected {
-        let start = pos.start
-        let end = pos.after
-        let row = if pos.first_array == pos.past_arrays {
-            std.codec.decode(codec, list.slice(raw, start, end))?
-        } else {
-            let spans = list.slice(query.layout.arrays.spans, pos.first_array, pos.past_arrays)
-            let mut size = end - start
-            for (_, n, _) in spans {
-                size += n * (HISTORY_PAIR - HISTORY_ID)
-            }
-            let mut expanded: Bytes = list.with_capacity(size)
-            expand_history_arrays(raw, start, end, spans, mut expanded)
-            std.codec.decode(codec, expanded)?
-        }
-        list.push(mut rows, take row)
-    }
-    Ok(take rows)
-}
-
-fn indexed_check(
-    index: HistoryQuery,
-    root: String,
-    key: Bytes,
-) -> Result[Option[CheckArtifact], std.codec.DecodeError] {
-    let raw = manifest_bytes(index.body)
-    for row in index.layout.rows {
-        let mut at = row.start
-        if std.codec.take_tag(raw, mut at, 2)? == 0 {
-            continue
-        }
-        let mut name = row.root
-        if std.codec.take_string_view(raw, mut name)? != root {
-            continue
-        }
-        let mut first = at
-        if std.codec.take_bytes_view(raw, mut at)? == key {
-            return Ok(Some(std.codec.take_with(raw, mut first, std.codec.of::[CheckArtifact]())?))
-        }
-    }
-    Ok(None)
-}
-
 pub fn exact_check(
     store: self_host.BuildCache,
     mut kept: Option[Hbin],
@@ -3234,25 +2659,21 @@ pub fn exact_check(
     key: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Option[CheckArtifact] {
-    let reader = reopen_history(store, mut kept, "accepted", mut timed)
+    let mut reader = reopen_history(store, mut kept, "accepted", mut timed)
+    let mut found: Option[CheckArtifact] = None
+    if let Some(mut snapshot) = reader {
+        compile_stats.enter(mut timed)
+        found = hbin_accepted(mut snapshot, root, key)
+        compile_stats.leave(mut timed, "history_read")
+    }
     kept = take reader
-    let Some(snapshot) = view kept else {
-        return None
-    }
-    compile_stats.enter(mut timed)
-    let found = if let Some(index) = history_index(store, snapshot, mut timed) {
-        result.unwrap_or(indexed_check(index, root, key), None)
-    } else {
-        None
-    }
-    compile_stats.leave(mut timed, "history_read")
     take found
 }
 
 // Two checks may lend each other proofs when their identities start with the same digest.
 const CHECKER_BYTES: u64 = 32
 
-/// The saved revisions of `identity`, or else the newest `others` of other members. A body is
+/// The saved revisions of `identity`, or else the newest of up to `others` other members. A body is
 /// reused only when all it reads is the same, so any check may be the prior, and members of a
 /// workspace mostly check the same dependencies.
 pub fn revisions(
@@ -3261,60 +2682,38 @@ pub fn revisions(
     others: u64,
     mut timed: compile_stats.Sections,
 ) -> List[Revision] {
-    let reader = open_history(store, "revisions", mut timed)
-    history_revisions(store, reader, identity, others, mut timed)
+    let mut reader = open_history(store, "revisions", mut timed)
+    history_revisions(mut reader, identity, others, mut timed)
 }
 
 /// `revisions` of a history that is open already.
 pub fn history_revisions(
-    store: self_host.BuildCache,
-    reader: Option[Hbin],
+    mut reader: Option[Hbin],
     identity: Bytes,
     others: u64,
     mut timed: compile_stats.Sections,
 ) -> List[Revision] {
-    let query = history_query(store, reader, mut timed)
-    query_revisions(query, identity, others, mut timed)
-}
-
-fn history_index(
-    store: self_host.BuildCache,
-    snapshot: Hbin,
-    mut timed: compile_stats.Sections,
-) -> Option[HistoryQuery] {
-    let raw = hbin_manifest_body(store, snapshot.index)?
-    result.ok(index_revisions(take raw, store.capacity, mut timed))
-}
-
-pub fn history_query(
-    store: self_host.BuildCache,
-    reader: Option[Hbin],
-    mut timed: compile_stats.Sections,
-) -> Option[HistoryQuery] {
-    let Some(snapshot) = view reader else {
-        return None
+    let mut rows: List[Revision] = []
+    if let Some(mut snapshot) = reader {
+        compile_stats.enter(mut timed)
+        let own = hbin_group_key(identity)
+        for take (_, take row) in hbin_saved(mut snapshot, own, HBIN_READ, mut timed) {
+            list.push(mut rows, take row)
+        }
+        if list.is_empty(rows) {
+            for key in hbin_others(snapshot.index, identity, others) {
+                for take (_, take row) in hbin_saved(mut snapshot, key, 1, mut timed) {
+                    list.push(mut rows, take row)
+                    break
+                }
+            }
+        }
+        let writers = view snapshot.index.head.writers
+        timed
+            .compiler_changed = !list.is_empty(writers)
+            && !list.contains(writers, std.sha256.hash(writer_identity()))
+        compile_stats.leave(mut timed, "history_read")
     }
-    compile_stats.enter(mut timed)
-    timed.compiler_changed = false
-    let query = history_index(store, snapshot, mut timed)
-    compile_stats.leave(mut timed, "history_read")
-    take query
-}
-
-pub fn query_revisions(
-    query: Option[HistoryQuery],
-    identity: Bytes,
-    others: u64,
-    mut timed: compile_stats.Sections,
-) -> List[Revision] {
-    let Some(index) = view query else {
-        return []
-    }
-    compile_stats.enter(mut timed)
-    let found = matching_revisions(index, identity, others)
-    timed.compiler_changed = index.layout.compiler_changed && result.is_ok(view found)
-    let rows = result.unwrap_or(take found, [])
-    compile_stats.leave(mut timed, "history_read")
     take rows
 }
 
@@ -3364,38 +2763,50 @@ pub fn previous_image(
     take found
 }
 
+/// The executable that `rows` or an older build of `identity` has under `key`. A damaged one leaves
+/// `rows`.
 pub fn exact_artifact(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
     mut rows: List[Revision],
+    identity: Bytes,
     key: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Option[Artifact] {
     for i in 0u64 .. list.len(rows) {
-        if let Some(
-            (saved, runtime, reach, read, objects, image),
-        ) = view rows[i].output && saved == key {
-            compile_stats.enter(mut timed)
-            let found = read_image_with(store, mut reader, image)
-            if let Some(binary) = view found {
-                compile_stats.handled(mut timed, 1, list.len(binary))
+        if let Some(output) = view rows[i].output && output.0 == key {
+            let found = row_artifact(store, mut reader, rows[i], mut timed)
+            if option.is_none(view found) {
+                let _ = list.remove(mut rows, i)
             }
-            compile_stats.leave(mut timed, "image_read")
-            if let Some(take binary) = take found {
-                return Some((
-                    clone(saved),
-                    clone(runtime),
-                    reach,
-                    read,
-                    clone(objects),
-                    take binary,
-                ))
-            }
-            let _ = list.remove(mut rows, i)
-            return None
+            return take found
         }
     }
-    None
+    let mut older: Option[(HbinRow, Revision)] = None
+    if let Some(mut arena) = reader {
+        older = hbin_older(mut arena, hbin_group_key(identity), hbin_output_name(key))
+    }
+    let (_, row) = (take older)?
+    row_artifact(store, mut reader, row, mut timed)
+}
+
+fn row_artifact(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    row: Revision,
+    mut timed: compile_stats.Sections,
+) -> Option[Artifact] {
+    let Some((saved, runtime, reach, read, objects, image)) = view row.output else {
+        return None
+    }
+    compile_stats.enter(mut timed)
+    let found = read_image_with(store, mut reader, image)
+    if let Some(binary) = view found {
+        compile_stats.handled(mut timed, 1, list.len(binary))
+    }
+    compile_stats.leave(mut timed, "image_read")
+    let binary = (take found)?
+    Some((clone(saved), clone(runtime), reach, read, clone(objects), take binary))
 }
 
 // Of the revisions without the wanted root, how many are compared body by body.
@@ -4490,17 +3901,6 @@ fn publish_object(dir: Dir, name: String, data: Bytes) -> Result[(), String] {
         }
     }
     publish_unsynced(dir, name, data)
-}
-
-fn same_revision(a: Revision, b: Revision) -> bool {
-    if a.identity != b.identity {
-        return false
-    }
-    match (view a.output, view b.output) {
-        (Some(x), Some(y)) => x.0 == y.0,
-        (None, None) => a.root == b.root,
-        _ => false,
-    }
 }
 
 pub fn publish_unsynced(dir: Dir, name: String, data: Bytes) -> Result[(), String] {

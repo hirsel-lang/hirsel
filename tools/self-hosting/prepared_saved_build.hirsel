@@ -313,16 +313,6 @@ pub fn source_stamp(dir: Dir, leaf: String) -> Option[check.SourceStamp] {
     ))
 }
 
-fn hbin_stamp(dir: Dir, leaf: String) -> Option[HbinStamp] {
-    let stamp = source_stamp(dir, leaf)?
-    Some(HbinStamp(
-        device: stamp.device,
-        inode: stamp.inode,
-        size: stamp.size,
-        changed_ns: stamp.changed_ns,
-    ))
-}
-
 const PARSE_INDEX: String = "parse-index.hpack"
 
 // A ParseFile has only a 32-byte digest and an unsigned length. Once take_count
@@ -750,7 +740,7 @@ fn modified(dir: Dir, path: String) -> Option[i64] {
 
 /// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
 /// replaces an index it cannot open.
-pub const HISTORY: String = "history.v20"
+pub const HISTORY: String = "history.v21"
 
 // The history has its own lock. The parse index and its 256 shards use the store lock.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
@@ -844,12 +834,7 @@ fn shard_name(shard: u64) -> String {
 
 // Any later save can do this as well, so it gives way to whoever holds the store's lock. The index
 // of parses changes only under that lock, so `seen` cannot fall behind while this command has it.
-fn clean_history(
-    store: self_host.BuildCache,
-    dir: Dir,
-    shard: u64,
-    mut seen: Option[SeenParses],
-) {
+fn clean_history(store: self_host.BuildCache, dir: Dir, shard: u64, mut seen: Option[SeenParses]) {
     let Some(lock) = self_host.lock_if_free(store.workspace, clone(store.lock_rel)) else {
         return
     }
@@ -1034,54 +1019,32 @@ fn empty_folder(root: Dir, at: String, room: u64, skipped: List[String]) -> u64 
     left
 }
 
-// Only parses live in shards. The old, flat history also names individual code files.
-fn named_files(
-    store: self_host.BuildCache,
-    at: String,
-    direct: Bytes,
-    parses: Bytes,
-    sharded: bool,
-) -> Option[(Map[String, bool], i64)] {
+// The live parses by name, and when the history or the index of parses last changed.
+fn named_files(store: self_host.BuildCache) -> Option[(Map[String, bool], i64)] {
     let mut live: Map[String, bool] = map.new()
     let mut newest: Option[i64] = None
-    for (name, scope) in [(HBIN, clone(direct)), (PARSE_INDEX, clone(parses))] {
-        let path = "\(at)/\(name)"
+    for name in [HBIN, PARSE_INDEX] {
+        let path = "\(history_rel(store))/\(name)"
         let written = match host.stat(store.workspace, clone(path)) {
             Ok(stat) => stat.modified_ns,
             Error(NotFound) => continue,
             Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
         }
-        if sharded && name == HBIN {
-            newest = Some(order.max(option.unwrap_or(newest, written), written))
-            continue
-        }
-        let limit = cache_auth.MAX_PACK_BYTES
-        let Ok(take raw) = self_host.read_regular_bounded(store.workspace, path, limit) else {
-            return None
-        }
-        let Ok(
-            take data,
-        ) = cache_auth.open_sealed_record(store.master, scope, scope, raw, limit) else {
-            return None
-        }
         if name == PARSE_INDEX {
+            let limit = cache_auth.MAX_PACK_BYTES
+            let Ok(take raw) = self_host.read_regular_bounded(store.workspace, path, limit) else {
+                return None
+            }
+            let scope = parse_scope()
+            let Ok(
+                take data,
+            ) = cache_auth.open_sealed_record(store.master, scope, scope, raw, limit) else {
+                return None
+            }
             let Ok(take rows) = decode_parse_index(data, all_parse_rows) else {
                 return None
             }
             let _ = charge_parses(mut live, rows)
-        } else {
-            let codec: std.codec.Codec[(u64, List[Revision])] = std.codec.of()
-            let Ok((_, take rows)) = std.codec.decode(codec, data) else {
-                return None
-            }
-            let mut blobs: HbinLive = map.new()
-            for row in rows {
-                let _ = charge_revision(mut blobs, row)
-            }
-            for (hash, _) in blobs {
-                let hex = std.sha256.hex_of(hash)
-                map.insert(mut live, "\(string.slice(hex, 0, 2))/direct-\(hex)", true)
-            }
         }
         newest = Some(order.max(option.unwrap_or(newest, written), written))
     }
@@ -1090,22 +1053,6 @@ fn named_files(
 
 // How many files one hold of the lock may remove, so that saves can go between.
 const COLLECTED_FILES: u64 = 512
-
-/// Removes the old files that no index names, from this format's history and from the unsharded
-/// one before it, which kits of that format may still use. Returns the bytes and files removed.
-pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) {
-    let v7 = cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.direct.history.v7"))
-    let units = cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.parse.units.v1"))
-    let (
-        size,
-        count,
-    ) = collect_history(store, history_rel(store), history_scope(), parse_scope(), true)
-    let (
-        old_size,
-        old_count,
-    ) = collect_history(store, "\(store.cache_rel)/packs/history", v7, units, false)
-    (size + old_size, count + old_count)
-}
 
 /// Drops the oldest saved compiles until the rest fit the saved history's part of `limit`. A history
 /// that this process cannot read stays. Returns the bytes freed and the compiles dropped.
@@ -1116,11 +1063,18 @@ pub fn trim_history(store: self_host.BuildCache, limit: u64) -> Result[(u64, u64
         return Ok((0, 0))
     }
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
-    let mut arena = hbin_lock(dir)?
-    let dropped = keep_newest(store, dir, mut arena, part)
-    let _ = host.unlock(mut arena.file)
-    let dropped = dropped?
-    hbin_compact(dir, mut arena, part)?
+    let Some(take mut arena) = hbin_open(dir, store.master) else {
+        return Ok((0, 0))
+    }
+    if !arena.writes {
+        return Ok((0, 0))
+    }
+    let room = int.saturating_sub(part, HBIN_START)
+    let dropped = hbin_compact(
+        dir,
+        mut arena,
+        HbinRoom(limit: part, budget: room, alone: room, forced: true),
+    )?
     Ok((int.saturating_sub(before, history_bytes(store)?), dropped))
 }
 
@@ -1136,93 +1090,16 @@ fn history_bytes(store: self_host.BuildCache) -> Result[u64, String] {
     }
 }
 
-// The caller holds the lock of `arena`.
-fn keep_newest(
-    store: self_host.BuildCache,
-    dir: Dir,
-    mut arena: Hbin,
-    part: u64,
-) -> Result[u64, String] {
-    let mut timed = compile_stats.sections(false)
-    let (shard, take saved) = hbin_revisions(store, arena.index, false, mut timed)
-    let count = list.len(saved)
-    if count == 0 {
-        return Ok(0)
-    }
-    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let single: std.codec.Codec[Revision] = std.codec.of()
-    let mut index_len = std.codec.encoded_len(codec, (0, shard, []))
-        ?=> |_| "cannot measure native index"
-    let mut rows: List[Revision] = []
-    let mut live: HbinLive = map.new()
-    let mut used = 0u64
-    for take row in saved {
-        let mut added: List[Inline[u8, 32]] = []
-        let cost = charge_added(mut live, row, mut added, true)
-        index_len += std.codec.encoded_len(single, row) ?=> |_| "cannot measure native revision"
-        let table = map.len(live) * HBIN_STRIDE
-        let index = option.unwrap_or(
-            pack.record_pack_bytes((index_len + 7) / 8 * 8, 1, HISTORY_LIMIT),
-            int.U64_MAX,
-        )
-        let fixed = int.saturating_add(HBIN_START + table, index)
-        if int.saturating_add(int.saturating_add(used, cost), fixed) > part {
-            for hash in added {
-                let _ = map.remove(mut live, hash)
-            }
-            break
-        }
-        used += cost
-        list.push(mut rows, take row)
-    }
-    let kept = list.len(rows)
-    let mut encoded: Bytes = []
-    if kept != 0 {
-        let index = (used, shard, take rows)
-        std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
-    }
-    let _ = hbin_commit(
-        dir,
-        store.master,
-        mut arena,
-        mapped_pages(live),
-        map.new(),
-        [],
-        [],
-        encoded,
-        mut timed,
-    )?
-    Ok(count - kept)
-}
-
-fn collect_history(
-    store: self_host.BuildCache,
-    at: String,
-    direct: Bytes,
-    parses: Bytes,
-    sharded: bool,
-) -> (u64, u64) {
+/// Removes the parses that no index names. Returns the bytes and files removed.
+pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) {
     let mut freed = 0u64
     let mut removed = 0u64
     let mut names: List[String] = []
     let mut buf: Bytes = list.with_capacity(ENTRY_BUFFER)
-    let count = if sharded {
-        SHARDS
-    } else {
-        1u64
-    }
-    for i in 0u64 .. count {
-        let prefix = if sharded {
-            shard_name(i)
-        } else {
-            ""
-        }
-        let dir = if sharded {
-            "\(at)/\(prefix)"
-        } else {
-            clone(at)
-        }
-        let Ok(take mut handle) = host.entries(store.workspace, Some(take dir)) else {
+    for i in 0u64 .. SHARDS {
+        let shard = shard_name(i)
+        let path = "\(history_rel(store))/\(shard)"
+        let Ok(take mut handle) = host.entries(store.workspace, Some(take path)) else {
             continue
         }
         loop {
@@ -1234,21 +1111,9 @@ fn collect_history(
                 if !entry.file {
                     continue
                 }
-                if sharded {
-                    list.push(mut names, "\(prefix)/\(entry.name)")
-                } else {
-                    let Some((kind, hash)) = string.split_once(entry.name, "-") else {
-                        continue
-                    }
-                    if (kind != "direct" && kind != "parse") || string.byte_len(hash) != 70 {
-                        continue
-                    }
-                    list.push(mut names, "\(string.slice(hash, 0, 2))/\(entry.name)")
-                }
+                list.push(mut names, "\(shard)/\(entry.name)")
                 if list.len(names) == COLLECTED_FILES {
-                    let Some(
-                        (size, files),
-                    ) = collect_batch(store, at, direct, parses, sharded, names) else {
+                    let Some((size, files)) = collect_batch(store, names) else {
                         return (freed, removed)
                     }
                     freed += size
@@ -1259,7 +1124,7 @@ fn collect_history(
         }
     }
     if !list.is_empty(names) {
-        if let Some((size, files)) = collect_batch(store, at, direct, parses, sharded, names) {
+        if let Some((size, files)) = collect_batch(store, names) {
             freed += size
             removed += files
         }
@@ -1267,18 +1132,11 @@ fn collect_history(
     (freed, removed)
 }
 
-fn collect_batch(
-    store: self_host.BuildCache,
-    at: String,
-    direct: Bytes,
-    parses: Bytes,
-    sharded: bool,
-    names: List[String],
-) -> Option[(u64, u64)] {
+fn collect_batch(store: self_host.BuildCache, names: List[String]) -> Option[(u64, u64)] {
     let Ok(lock) = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true) else {
         return None
     }
-    let Some((live, newest)) = named_files(store, at, direct, parses, sharded) else {
+    let Some((live, newest)) = named_files(store) else {
         self_host.release_lock(take lock)
         return None
     }
@@ -1288,12 +1146,7 @@ fn collect_batch(
         if map.contains(live, name) {
             continue
         }
-        let leaf = if sharded {
-            clone(name)
-        } else {
-            string.from(string.slice(name, 3, string.byte_len(name)))
-        }
-        let path = "\(at)/\(leaf)"
+        let path = "\(history_rel(store))/\(name)"
         if let Ok(
             stat,
         ) = host.stat(
@@ -1309,12 +1162,11 @@ fn collect_batch(
     Some((freed, removed))
 }
 
-// How many checks of one member a save keeps. Dropping an older one costs time if its text
-// comes back, never a result.
+// How many checks and how many builds of one member a save keeps. Dropping an older one costs time
+// if its text comes back, never a result.
 const KEPT_CHECKS: u64 = 16
 
-// The most checks past that a save drops, so that no save pays for a long backlog.
-const DROPPED_CHECKS: u64 = 4
+const KEPT_BUILDS: u64 = 128
 
 fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
     if map.contains(live, name) {
@@ -1327,17 +1179,8 @@ fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
     )
 }
 
+// The bytes of the pages of `row` that `live` lacks, which are in it afterwards.
 fn charge_revision(mut live: HbinLive, row: Revision) -> u64 {
-    let mut unused: List[Inline[u8, 32]] = []
-    charge_added(mut live, row, mut unused, false)
-}
-
-fn charge_added(
-    mut live: HbinLive,
-    row: Revision,
-    mut added: List[Inline[u8, 32]],
-    track: bool,
-) -> u64 {
     let mut size = 0u64
     visit_pages(
         row,
@@ -1345,9 +1188,6 @@ fn charge_added(
             let before = map.len(live)
             map.update_or_insert(mut live, blob.0, blob.1, scoped fn(mut _: u64) {})
             if map.len(live) != before {
-                if track {
-                    list.push(mut added, blob.0)
-                }
                 size = int.saturating_add(size, blob.1)
             }
         },
@@ -1553,35 +1393,6 @@ fn is_check(row: Revision) -> bool {
         && row.root != SHARED_PROOFS
 }
 
-// Takes out the oldest checks of the member whose check was just put first.
-fn old_checks(mut rows: List[Revision], mut spans: List[RevisionSpan], limit: u64) {
-    if list.is_empty(rows) || !is_check(rows[0]) {
-        return
-    }
-    let mut own: List[u64] = []
-    let mut live: HbinLive = map.new()
-    let mut size = charge_revision(mut live, rows[0])
-    let mut keep = 0u64
-    for i in 1u64 .. list.len(rows) {
-        if rows[i].identity == rows[0].identity
-            && is_check(rows[i])
-            && !same_revision(rows[0], rows[i]) {
-            list.push(mut own, i)
-            if size <= limit && list.len(own) < KEPT_CHECKS {
-                size = int.saturating_add(size, charge_revision(mut live, rows[i]))
-                if size <= limit {
-                    keep += 1
-                }
-            }
-        }
-    }
-    for _ in 0u64 .. order.min(list.len(own) - keep, DROPPED_CHECKS) {
-        let at = option.unwrap(list.pop(mut own))
-        let _ = list.remove(mut rows, at)
-        let _ = list.remove(mut spans, at)
-    }
-}
-
 // The part of the history that older compiles may fill. The rest is room for new ones, so that
 // the file fills up, and is compacted, once in many saves and not at each one.
 fn kept_bytes(capacity: u64) -> u64 {
@@ -1608,36 +1419,40 @@ fn no_history_work() -> HistoryWork {
     HistoryWork(opens: 0, read: 0, grown: 0)
 }
 
-// An offset of zero marks a newly measured row. Stored rows follow the index header.
-type RevisionSpan: plain + key {
-    start: u64,
-    size: u64,
-}
-
-// The publisher's last committed rows and their first references in that slot.
-type PublishedRows {
-    slot: Bytes,
-    rows: List[Revision],
-    pages: List[HbinPosition],
-}
-
 // The history while this command holds its lock.
 type HeldHistory {
     dir: Dir,
     arena: Hbin,
-    // Whether `arena` differs from the file since a batch that did not commit.
-    stale: bool,
     parses: Option[SeenParses],
     // The shards to clean once the lock is free.
     shards: List[u64],
     work: HistoryWork,
-    published: Option[PublishedRows],
 }
 
 // The history between two batches of one command: open, but without its lock.
 type IdleHistory {
     arena: Hbin,
     parses: Option[SeenParses],
+}
+
+fn parse_bytes(parses: Option[SeenParses]) -> u64 {
+    if let Some(seen) = view parses {
+        seen.size
+    } else {
+        0
+    }
+}
+
+// The parses count against the history's capacity.
+fn history_room(store: self_host.BuildCache, parses: u64, forced: bool) -> HbinRoom {
+    let capacity = history_capacity(store)
+    let taken = int.saturating_add(parses, HBIN_START)
+    HbinRoom(
+        limit: capacity,
+        budget: int.saturating_sub(kept_bytes(capacity), taken),
+        alone: int.saturating_sub(capacity, taken),
+        forced,
+    )
 }
 
 // Holds the history's own lock and never the store's, which every lookup and build of a tool
@@ -1650,41 +1465,45 @@ fn hold_history(
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
     let mut parses: Option[SeenParses] = None
     let mut kept: Option[HostFile] = None
-    let mut prior: Option[(HbinStamp, HbinIndex)] = None
+    let mut known: Option[HbinIndex] = None
     if let Some(IdleHistory(arena: take arena, parses: take seen)) = take idle {
-        let Hbin(file: take file, index: take index, stamp: stamp, ..) = take arena
+        let Hbin(file: take file, index: take index, ..) = take arena
         kept = Some(take file)
-        if let Some(had) = stamp {
-            prior = Some((had, take index))
-        }
+        known = Some(take index)
         parses = take seen
     }
     compile_stats.enter(mut timed)
     let (take file, size, opened) = hbin_hold(dir, take kept)?
     compile_stats.leave(mut timed, "history_lock")
     compile_stats.enter(mut timed)
-    let (take mut arena, read) = hbin_resume(dir, take file, size, opened, take prior)
-    let mut work = HistoryWork(opens: opened, read: read, grown: 0)
+    if opened != 0 {
+        known = None
+    }
+    let mut arena = hbin_held(store.master, take file, take known)
+    let mut work = HistoryWork(opens: opened, read: HBIN_START, grown: 0)
     if size > history_capacity(store) {
         // A compaction that keeps failing may not let the file grow.
         let _ = host.unlock(mut arena.file)
-        hbin_compact(dir, mut arena, history_capacity(store))?
-        let Hbin(file: take file, ..) = take arena
+        let _ = hbin_compact(dir, mut arena, history_room(store, parse_bytes(parses), true))?
+        let Hbin(file: take file, index: take index, ..) = take arena
         let (take file, size, opened) = hbin_hold(dir, Some(take file))?
-        arena = hbin_held(take file, size)
+        known = if opened == 0 {
+            Some(take index)
+        } else {
+            None
+        }
+        arena = hbin_held(store.master, take file, take known)
         work.opens += opened
-        work.read += hbin_index_bytes(arena.index)
+        work.read += HBIN_START
     }
     compile_stats.handled(mut timed, work.opens, work.read)
     compile_stats.leave(mut timed, "history_open(save)")
     Ok(HeldHistory(
         dir: take dir,
         arena: take arena,
-        stale: false,
         parses: take parses,
         shards: [],
         work: take work,
-        published: None,
     ))
 }
 
@@ -1701,7 +1520,6 @@ fn release_history(
         shards: take shards,
         ..,
     ) = take held
-    arena.stamp = hbin_stamp(dir, HBIN)
     let _ = host.unlock(mut arena.file)
     compile_stats.enter(mut timed)
     for shard in shards {
@@ -1727,12 +1545,13 @@ fn tidy_history(
     mut idle: IdleHistory,
     mut timed: compile_stats.Sections,
 ) {
-    if !hbin_crowded(idle.arena.index, history_capacity(store)) {
+    let room = history_room(store, parse_bytes(idle.parses), false)
+    if !hbin_crowded(idle.arena.index, room.limit) {
         return
     }
     compile_stats.enter(mut timed)
     if let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) {
-        let _ = hbin_compact(dir, mut idle.arena, history_capacity(store))
+        let _ = hbin_compact(dir, mut idle.arena, room)
     }
     compile_stats.leave(mut timed, "history_write")
 }
@@ -1807,6 +1626,9 @@ fn commit_generation_batch(
     let mut ends: List[RowEnd] = []
     let before = held.arena.index.end
     if let Error(why) = write_batch(store, mut held, take batch, image, mut ends, mut timed) {
+        // Some of its pages were given places that hold nothing yet.
+        map.clear(mut held.arena.index.located)
+        map.clear(mut held.arena.index.loaded)
         for i in 0u64 .. list.len(ends) {
             if ends[i] == RowAdded {
                 ends[i] = RowFailed(clone(why))
@@ -1817,157 +1639,14 @@ fn commit_generation_batch(
         }
         return take ends
     }
-    if !held.stale {
-        let grown = held.arena.index.end - before
+    let grown = held.arena.index.end - before
+    if grown != 0 {
         held.work.grown += grown
         compile_stats.enter(mut timed)
         compile_stats.handled(mut timed, 1, grown)
         compile_stats.leave(mut timed, "store_growth")
     }
     take ends
-}
-
-fn history_blob_at(raw: Bytes, offset: u64, step: u64) -> Blob {
-    let at = history_pair_at(raw, offset, step)
-    let lanes: Simd[u8, 32] = list.lanes(raw, at)
-    let mut hash: Inline[u8, 32] = [0; 32]
-    inline.set_lanes(mut hash, 0, lanes)
-    (hash, list.word_le(raw, at + 32))
-}
-
-fn history_blobs(raw: Bytes, arrays: List[HistoryArray], mut next: u64) -> List[Blob] {
-    let (start, count, step) = arrays[next]
-    next += 1
-    let mut blobs: List[Blob] = list.with_capacity(count)
-    for i in 0u64 .. count {
-        list.push(mut blobs, history_blob_at(raw, start + i * step, step))
-    }
-    take blobs
-}
-
-// Let the derived codec own the variable fields. Give it zero counts in place of
-// the page arrays, then materialize those once from the original authenticated bytes.
-fn history_row(
-    raw: Bytes,
-    position: HistoryPosition,
-    arrays: List[HistoryArray],
-    mut fields: Bytes,
-) -> Result[Revision, std.codec.DecodeError] {
-    list.truncate(mut fields, 0)
-    let mut offset = position.start
-    for (start, count, step) in arrays {
-        list.append(mut fields, list.slice(raw, offset, start - 4))
-        std.codec.put_u32(mut fields, 0)
-        offset = start + count * step
-    }
-    list.append(mut fields, list.slice(raw, offset, position.after))
-    let mut row = std.codec.decode(std.codec.of::[Revision](), fields)?
-    let mut next = 0u64
-    if let Some(take mut output) = replace(mut row.output, None) {
-        output.5.1 = history_blobs(raw, arrays, mut next)
-        row.output = Some(take output)
-    }
-    match replace(mut row.pages, NoPages) {
-        NoPages => {},
-        RegionPages(take mut pages) => {
-            for i in 0u64 .. list.len(pages.tables) {
-                pages.tables[i] = history_blobs(raw, arrays, mut next)
-            }
-            row.pages = RegionPages(take pages)
-        },
-        TestPrograms(take mut programs) => {
-            for i in 0u64 .. list.len(programs) {
-                programs[i].base = history_blobs(raw, arrays, mut next)
-                if let Some(take mut image) = replace(mut programs[i].image, None) {
-                    image.1.1 = history_blobs(raw, arrays, mut next)
-                    programs[i].image = Some(take image)
-                }
-                let (start, count, step) = arrays[next]
-                next += 1
-                let mut pages: List[CodePage] = list.with_capacity(count)
-                for j in 0u64 .. count {
-                    let at = start + j * step
-                    let blob = history_blob_at(raw, at, step)
-                    list.push(mut pages, (blob, list.word_le(raw, at + step - 8)))
-                }
-                programs[i].pages = take pages
-            }
-            row.pages = TestPrograms(take programs)
-        },
-    }
-    row.component = history_blobs(raw, arrays, mut next)
-    row.members = history_blobs(raw, arrays, mut next)
-    if next != list.len(arrays) {
-        return Error(std.codec.Invalid(position.start))
-    }
-    Ok(take row)
-}
-
-// Stored starts are physical offsets in the current body. Fitting charges canonical
-// bytes, regardless of the stored widths. Even a reused row can move in a new slot.
-fn saved_spans(layout: HistoryLayout) -> List[RevisionSpan] {
-    let mut spans: List[RevisionSpan] = list.with_capacity(layout.count)
-    for row in layout.rows {
-        let mut size = row.after - row.start
-        if layout.arrays.pairs != 0 {
-            for i in row.first_array .. row.past_arrays {
-                size += layout.arrays.spans[i].1 * (HISTORY_PAIR - HISTORY_ID)
-            }
-        }
-        list.push(mut spans, RevisionSpan(start: row.start, size))
-    }
-    take spans
-}
-
-fn decode_manifest(
-    raw: Bytes,
-) -> Result[(HistoryLayout, List[Revision], List[RevisionSpan]), std.codec.DecodeError] {
-    let layout = history_layout(raw, 0, true)?
-    let mut rows: List[Revision] = list.with_capacity(layout.count)
-    let mut fields: Bytes = []
-    for row in layout.rows {
-        let arrays = list.slice(layout.arrays.spans, row.first_array, row.past_arrays)
-        list.push(mut rows, history_row(raw, row, arrays, mut fields)?)
-    }
-    let spans = saved_spans(layout)
-    Ok((take layout, take rows, take spans))
-}
-
-fn prior_manifest(
-    store: self_host.BuildCache,
-    mut held: HeldHistory,
-    mut timed: compile_stats.Sections,
-) -> (u64, List[Revision], List[RevisionSpan], Option[HistoryQuery], List[HbinPosition]) {
-    let previous = replace(mut held.published, None)
-    let Some(take body) = hbin_manifest_body(store, held.arena.index) else {
-        return (0, [], [], None, [])
-    }
-    let raw = manifest_bytes(body)
-    let mut pages: List[HbinPosition] = []
-    let (
-        take layout,
-        take rows,
-        take spans,
-    ) = if let Some(
-        take old,
-    ) = take previous && held.arena.stamp != None && held.arena.index.slot == old.slot {
-        let Ok(take layout) = history_layout(raw, 0, true) else {
-            return (0, [], [], None, [])
-        }
-        let PublishedRows(rows: take rows, pages: take saved, ..) = take old
-        pages = take saved
-        let spans = saved_spans(layout)
-        (take layout, take rows, take spans)
-    } else {
-        let Ok(take saved) = decode_manifest(raw) else {
-            return (0, [], [], None, [])
-        }
-        take saved
-    }
-    let shard: u64 = list.word_le(raw, 8)
-    compile_stats.handled(mut timed, list.len(rows), layout.arrays.expanded)
-    let prior = HistoryQuery(body: take body, layout: take layout)
-    (shard, take rows, take spans, Some(take prior), take pages)
 }
 
 fn write_batch(
@@ -1979,45 +1658,43 @@ fn write_batch(
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] {
     compile_stats.enter(mut timed)
-    if held.stale {
-        let here = host.stat_file(mut held.arena.file) ?=> |_| "cannot stat open history"
-        held
-            .arena
-            .index = option.unwrap_or(hbin_index(mut held.arena.file, here.size), hbin_empty(0))
-        held.work.read += hbin_index_bytes(held.arena.index)
-    }
-    held.stale = true
     let _ = see_parses(store, mut held.parses, mut timed)
-    let (
-        shard,
-        take mut rows,
-        take mut spans,
-        take raw,
-        take pages,
-    ) = prior_manifest(store, mut held, mut timed)
-    let old_count = list.len(rows)
+    let mut save = HbinSave(groups: [], accepted: [], objects: map.new(), chunks: [])
+    for ready in batch {
+        let key = hbin_group_key(ready.row.identity)
+        let at = if let Some(at) = planned(save, key) {
+            at
+        } else {
+            let rows = hbin_saved(mut held.arena, key, HBIN_READ, mut timed)
+            let older = clone(option.unwrap(map.get(held.arena.index.loaded, key)))
+            list.push(mut save.groups, HbinPlan(key, rows: take rows, older: take older))
+            list.len(save.groups) - 1
+        }
+        // The row that this one replaces may name tests to keep.
+        let name = hbin_row_name(ready.row)
+        for row in replace(mut save.groups[at].older, []) {
+            if row.name != name {
+                list.push(mut save.groups[at].older, row)
+            } else if let Some(take found) = hbin_reread(mut held.arena, row) {
+                list.push(mut save.groups[at].rows, take found)
+            }
+        }
+    }
     compile_stats.leave(mut timed, "history_read")
     let capacity = history_capacity(store)
-    let parses = if let Some(seen) = view held.parses {
-        seen.size
-    } else {
-        0u64
-    }
+    let parses = parse_bytes(held.parses)
     let count = list.len(batch)
-    let chunked: Bytes = []
-    let mut objects: Objects = map.new()
+    let split: Bytes = []
     let mut added = false
     for take ready in batch {
         let whole = if list.len(ends) + 1 == count {
             view image
         } else {
-            view chunked
+            view split
         }
         let end = stage_revision(
             mut held.arena,
-            mut rows,
-            mut spans,
-            mut objects,
+            mut save,
             take ready,
             whole,
             parses,
@@ -2030,92 +1707,30 @@ fn write_batch(
     if !added {
         return Ok(())
     }
-    let whole = if ends[count - 1] == RowAdded {
-        view image
+    let whole = if list.is_empty(save.chunks) {
+        view split
     } else {
-        view chunked
+        view image
     }
-    compile_stats.enter(mut timed)
-    let (
-        take live,
-        kept,
-        (size, take index),
-    ) = fit_revisions(
-        take rows,
-        spans,
-        parses,
-        capacity,
-        (shard + 1) % SHARDS,
-        !list.is_empty(whole),
-        held.arena.index.table,
-        map.len(objects),
-        old_count,
-        take pages,
-    )?
-    let (take prefix, take prior) = encode_history(index, spans, take raw)?
-    compile_stats.handled(mut timed, kept.0, size)
-    compile_stats.leave(mut timed, "history_write")
-    compile_stats.enter(mut timed)
-    let encoded = pack_selected(take prefix, size, list.len(live.order), take prior)
-    let (
-        sealed,
-        take ordered,
-    ) = hbin_commit_body(
-        held.dir,
-        store.master,
-        mut held.arena,
-        take live,
-        objects,
-        kept.1,
-        whole,
-        [],
-        Some(take encoded),
-        mut timed,
-    )?
-    // Only the writer of this successful flip knows which bytes it sealed.
-    if let Some(bounds) = sealed {
-        if let Ok(home) = dir_identity(store.workspace, history_rel(store)) {
-            let scope = hbin_manifest_scope(held.arena.index.generation)
-            hbin_remember(mut held.arena.index, home, store.master, take scope, bounds)
-        }
-    }
-    compile_stats.leave(mut timed, "object_write")
-    held.stale = false
-    let (_, _, take saved) = take index
-    held
-        .published = Some(PublishedRows(
-        slot: clone(held.arena.index.slot),
-        rows: take saved,
-        pages: take ordered,
-    ))
-    list.push(mut held.shards, shard % SHARDS)
+    hbin_commit(mut held.arena, take save, whole, mut timed)?
+    list.push(mut held.shards, held.arena.index.head.generation % SHARDS)
     Ok(())
 }
 
-// The size of a history whose index takes `n` bytes and whose files take `used`, if it is at most
-// `room`.
-fn history_size(n: u64, used: u64, room: u64) -> Option[u64] {
-    let size = int.saturating_add(used, pack.record_pack_bytes((n + 7) / 8 * 8, 1, HISTORY_LIMIT)?)
-    if size > room {
-        return None
+fn planned(save: HbinSave, key: Inline[u8, 32]) -> Option[u64] {
+    for i in 0u64 .. list.len(save.groups) {
+        if save.groups[i].key == key {
+            return Some(i)
+        }
     }
-    Some(size)
+    None
 }
 
-fn empty_index_len() -> Result[u64, String] {
-    let codec: std.codec.Codec[List[Revision]] = std.codec.of()
-    let none: List[Revision] = []
-    let n = std.codec.encoded_len(codec, none) ?=> |_| "cannot measure native index"
-    Ok(n + 16)
-}
-
-// Puts `ready` in front of `rows`, and its pages in `objects`. A page that a revision found damaged
-// and has with it is in `objects` even if the revision itself stays out, so no other loses it.
+// Puts `ready` in front of the rows of its identity, and its pages in `save`. A page that a revision
+// found damaged and has with it is there even if the revision itself stays out, so no other loses it.
 fn stage_revision(
     mut arena: Hbin,
-    mut rows: List[Revision],
-    mut spans: List[RevisionSpan],
-    mut objects: Objects,
+    mut save: HbinSave,
     take ready: PreparedRevision,
     image: Bytes,
     parses: u64,
@@ -2126,280 +1741,123 @@ fn stage_revision(
     for blob in ready.repairs {
         hbin_forget(mut arena.index, blob)
     }
-    if map.is_empty(objects) {
-        objects = replace(mut ready.objects, map.new())
+    if map.is_empty(save.objects) {
+        save.objects = replace(mut ready.objects, map.new())
     } else {
         for take (hash, take data) in replace(mut ready.objects, map.new()) {
-            map.insert(mut objects, hash, take data)
+            map.insert(mut save.objects, hash, take data)
         }
     }
+    let (born, take places) = replace(mut ready.places, (0, []))
+    if born == arena.index.head.born {
+        hbin_locate(mut arena.index, places)
+    }
+    let key = hbin_group_key(ready.row.identity)
+    let Some(at) = planned(save, key) else {
+        return RowFailed("a save without its history")
+    }
+    let name = hbin_row_name(ready.row)
     let mut others: List[TestProgram] = []
-    for other in view rows {
-        if same_revision(ready.row, other) {
+    let mut prior: PriorParts = ([], [])
+    for (saved, other) in save.groups[at].rows {
+        if saved.name == name {
             if ready.late {
                 return RowKept
             }
             if let TestPrograms(found) = view other.pages {
                 others = clone(found)
             }
-            break
         }
+        add_prior(mut prior, other, ready.row.writer)
     }
     compile_stats.enter(mut timed)
-    let prior = prior_parts(rows, ready.row.identity, ready.row.writer)
-    let paged = page_parts(mut arena, mut ready, mut objects, prior, mut timed)
+    let paged = page_parts(mut arena, mut ready, mut save.objects, prior, mut timed)
     compile_stats.leave(mut timed, "history_encode")
     if let Error(take why) = paged {
         return RowFailed(take why)
     }
-    let PreparedRevision(row: take mut row, ..) = take ready
-    let lost = evicted(arena.index, objects, row, image)
-    if !map.is_empty(lost) && !spare_revision(mut row, lost) {
+    let PreparedRevision(row: take mut row, accepted: take accepted, ..) = take ready
+    let mut lost = evicted(arena.index, save.objects, row, image)
+    if !map.is_empty(lost) {
+        // The history was compacted since this one read it, so what it took from other members
+        // has moved. Saves since then may also have made it too old to be read.
+        let _ = hbin_saved(mut arena, key, int.U64_MAX, mut timed)
+        for other in hbin_others(arena.index, row.identity, driver_call.OTHER_CHECKS) {
+            let _ = hbin_saved(mut arena, other, HBIN_READ, mut timed)
+        }
+        lost = evicted(arena.index, save.objects, row, image)
+    }
+    let whole = map.is_empty(lost) || spare_revision(mut row, lost)
+    if !whole && option.is_none(view accepted) {
         return RowFailed("a retained page was evicted")
     }
-    join_programs(arena.index, objects, mut row, take others)
-    // What does not fit alone cannot supersede the last root.
-    let single: std.codec.Codec[Revision] = std.codec.of()
-    let (Ok(base), Ok(n)) = (empty_index_len(), std.codec.encoded_len(single, row)) else {
-        return RowFailed("cannot measure native revision")
-    }
-    let mut live: HbinLive = map.new()
-    let used = int.saturating_add(parses, charge_revision(mut live, row))
-    if history_size(base + n, used, capacity) == None {
-        return RowUnsaved(build_report.unsaved("this build", used, capacity))
-    }
-    let mut kept: List[Revision] = list.with_capacity(list.len(rows) + 1)
-    let mut ranges: List[RevisionSpan] = list.with_capacity(list.len(rows) + 1)
-    list.push(mut kept, take row)
-    list.push(mut ranges, RevisionSpan(start: 0, size: n))
-    let mut at = 0u64
-    for take other in replace(mut rows, []) {
-        if !same_revision(kept[0], other) {
-            list.push(mut kept, take other)
-            list.push(mut ranges, spans[at])
+    if whole && serves(row) {
+        join_programs(arena.index, save.objects, mut row, take others)
+        // What does not fit alone cannot supersede the last root.
+        let single: std.codec.Codec[Revision] = std.codec.of()
+        let Ok(n) = std.codec.encoded_len(single, row) else {
+            return RowFailed("cannot measure native revision")
         }
-        at += 1
+        let mut live: HbinLive = map.new()
+        let size = charge_revision(mut live, row) + n + HBIN_ROW_BYTES + HBIN_START
+        let used = int.saturating_add(parses, size)
+        if used > capacity {
+            return RowUnsaved(build_report.unsaved("this build", used, capacity))
+        }
+        if !list.is_empty(image) {
+            save.chunks = saved_chunks(row, true)
+            if list.is_empty(save.chunks) {
+                return RowFailed("invalid image size")
+            }
+        }
+        let kind = if is_check(row) {
+            HbinCheck
+        } else {
+            HbinBuild
+        }
+        let most = if kind == HbinCheck {
+            KEPT_CHECKS
+        } else {
+            KEPT_BUILDS
+        }
+        let mut kept = 1u64
+        let mut rows: List[(HbinRow, Revision)] = []
+        list.push(mut rows, (HbinRow(seq: 0, kind, name, record: hbin_unsaved()), take row))
+        for take (saved, take other) in replace(mut save.groups[at].rows, []) {
+            if saved.name == name {
+                continue
+            }
+            if saved.kind == kind {
+                if kept == most {
+                    continue
+                }
+                kept += 1
+            }
+            list.push(mut rows, (saved, take other))
+        }
+        save.groups[at].rows = take rows
+        for row in replace(mut save.groups[at].older, []) {
+            if row.kind != kind {
+                list.push(mut save.groups[at].older, row)
+            } else if kept < most {
+                kept += 1
+                list.push(mut save.groups[at].older, row)
+            }
+        }
+        if let Some(take found) = take accepted {
+            list.push(
+                mut save.accepted,
+                (root_accepted(save.groups[at].rows[0].1, found), take found),
+            )
+        }
+    } else if let Some(take found) = take accepted {
+        list.push(mut save.accepted, (root_accepted(row, found), take found))
     }
-    rows = take kept
-    spans = take ranges
-    old_checks(mut rows, mut spans, capacity)
     RowAdded
 }
 
-const HISTORY_BUCKET_LIMIT: u64 = 8
-
-// Use a filled row of the previous table as an ordinal for its exact name.
-// Empty rows and misses go through the ordinary map. This decides membership
-// and keeps the probe result for this lock hold. Long buckets use the map
-// too, so repeated references never retrace an unbounded chain.
-fn first_history_page(
-    prior: Bytes,
-    mut seen: Bytes,
-    mut other: HbinLive,
-    hash: Inline[u8, 32],
-) -> Option[u64] {
-    if let Some(
-        at,
-    ) = hbin_search(prior, hash, HISTORY_BUCKET_LIMIT) && list.word_le(prior, at + 32) != 0u64 {
-        let i = at / HBIN_STRIDE
-        if seen[i] & 1 != 0 {
-            return None
-        }
-        seen[i] = 1
-        return Some(i + 1)
-    }
-    let before = map.len(other)
-    map.update_or_insert(mut other, hash, 0, scoped fn(mut _: u64) {})
-    if before != map.len(other) {
-        Some(0)
-    } else {
-        None
-    }
-}
-
-// Staging only prepends new rows and removes old ones. An intact old suffix
-// therefore has the same first references, in precisely the same order.
-// Ignore names already charged to the prefix. A long bucket may have sent a
-// prefix hit through the map instead, so let ordinary fitting handle it.
-fn append_published(
-    prior: Bytes,
-    mut seen: Bytes,
-    other: HbinLive,
-    pages: List[HbinPosition],
-    budget: u64,
-    mut live: List[HbinPosition],
-) -> Option[u64] {
-    let count = list.len(seen)
-    if count == 0 || count != list.len(pages) {
-        return None
-    }
-    for (hash, _) in other {
-        let (first, end) = hbin_bucket_rows(prior, hash, count)
-        if first > end || end > count || end - first > HISTORY_BUCKET_LIMIT {
-            return None
-        }
-    }
-    let mut cost = 0u64
-    for page in pages {
-        let position: u64 = int.widen(page.0)
-        if position == 0 || position > count {
-            return None
-        }
-        let row = position - 1
-        // The low bit records the prefix's exact full-name hits. The high
-        // bit checks the permutation without affecting a row-by-row retry.
-        if seen[row] >= 2 {
-            return None
-        }
-        let paid = seen[row] == 1
-        seen[row] += 2
-        if !paid {
-            let size: u64 = int.widen(page.1)
-            if size > budget - cost {
-                return None
-            }
-            list.push(mut live, page)
-            cost += size
-        }
-    }
-    Some(cost)
-}
-
-// Keep the newest revision and the prefix of older revisions that fits alongside it.
-fn fit_revisions(
-    take rows: List[Revision],
-    spans: List[RevisionSpan],
-    parses: u64,
-    capacity: u64,
-    shard: u64,
-    whole: bool,
-    prior: Bytes,
-    fresh: u64,
-    old_count: u64,
-    take pages: List[HbinPosition],
-) -> Result[(HbinPlan, (u64, List[Blob]), (u64, HistoryIndex)), String] {
-    let mut index_len = empty_index_len()?
-    let mut rows = take rows
-    let mut kept = 0u64
-    let count = list.len(prior) / HBIN_STRIDE
-    // The count is only a capacity hint. A whole image can add further chunks.
-    let estimate = int.saturating_add(count, fresh)
-    let mut live: List[
-        HbinPosition,
-    ] = list.with_capacity(order.min(estimate, HISTORY_LIMIT / HISTORY_PAIR))
-    let mut misses: List[Inline[u8, 32]] = []
-    let mut seen: Bytes = []
-    list.fill(mut seen, count, 0)
-    let mut other: HbinLive = map.new()
-    let mut used = parses
-    let mut total = 0u64
-    for i in 0u64 .. list.len(rows) {
-        let next = index_len + spans[i].size
-        let room = if i == 0 {
-            capacity
-        } else {
-            kept_bytes(capacity)
-        }
-        let Some(base) = history_size(next, used, room) else {
-            break
-        }
-        let before = list.len(live)
-        if i != 0 && spans[i].start != 0 && list.len(rows) - i == old_count {
-            let mut all = index_len
-            for j in i .. list.len(rows) {
-                all += spans[j].size
-            }
-            // Every old row has the same room and only increases total cost.
-            if let Some(fixed) = history_size(all, used, room) {
-                if let Some(
-                    cost,
-                ) = append_published(prior, mut seen, other, pages, room - fixed, mut live) {
-                    index_len = all
-                    total = fixed + cost
-                    kept = list.len(rows)
-                    break
-                }
-            }
-            // The prefix and its membership bits are unchanged. Retry row by row.
-            list.truncate(mut live, before)
-        }
-        let missing = list.len(misses)
-        let mut cost = 0u64
-        visit_pages(
-            rows[i],
-            scoped fn(blob: Blob) {
-                if let Some(place) = first_history_page(prior, mut seen, mut other, blob.0) {
-                    if place == 0 {
-                        list.push(mut misses, blob.0)
-                    }
-                    list.push(mut live, (int.narrow(place), hbin_charge(blob.1)))
-                    cost = int.saturating_add(cost, blob.1)
-                }
-            },
-        )
-        let size = int.saturating_add(base, cost)
-        if size > room {
-            // No later row can be admitted. Discard just this row's new names.
-            list.truncate(mut live, before)
-            list.truncate(mut misses, missing)
-            break
-        }
-        index_len = next
-        used += cost
-        total = size
-        kept += 1
-    }
-    if kept == 0 {
-        return Error("the newest compile does not fit")
-    }
-    list.truncate(mut rows, kept)
-    let chunks = saved_chunks(rows[0], whole)
-    let plan = HbinPlan(order: take live, misses: take misses)
-    Ok((take plan, (kept, take chunks), (index_len, (total, shard, take rows))))
-}
-
-// Staging prepends, replaces and trims. The remaining old rows still occur
-// in the original order, so one forward walk selects their checked ranges.
-fn encode_history(
-    index: HistoryIndex,
-    spans: List[RevisionSpan],
-    take prior: Option[HistoryQuery],
-) -> Result[(Bytes, Option[HistoryQuery]), String] {
-    let count = list.len(index.2)
-    let mut fresh = 0u64
-    let mut length = empty_index_len()?
-    while fresh < count && spans[fresh].start == 0 {
-        length += spans[fresh].size
-        fresh += 1
-    }
-    let mut prefix: Bytes = list.with_capacity(length)
-    std.codec.put_u64(mut prefix, index.0)
-    std.codec.put_u64(mut prefix, index.1)
-    std.codec_sink.put_count(mut prefix, fresh) ?=> |_| "cannot encode native index"
-    let single: std.codec.Codec[Revision] = std.codec.of()
-    for i in 0u64 .. fresh {
-        std.codec.encode(single, mut prefix, index.2[i]) ?=> |_| "cannot encode native index"
-    }
-    let mut prior = take prior
-    if let Some(take mut saved) = replace(mut prior, None) {
-        let mut next = fresh
-        for i in 0u64 .. list.len(saved.layout.rows) {
-            let row = saved.layout.rows[i]
-            if next == count {
-                break
-            }
-            if row.start == spans[next].start {
-                saved.layout.rows[next - fresh] = row
-                next += 1
-            }
-        }
-        if next != count {
-            return Error("cannot encode native index")
-        }
-        list.truncate(mut saved.layout.rows, next - fresh)
-        prior = Some(take saved)
-    }
-    Ok((take prefix, take prior))
+fn root_accepted(row: Revision, found: CheckArtifact) -> Inline[u8, 32] {
+    hbin_accepted_key(row.root, found.key)
 }
 
 fn empty_pages() -> PageDirectory {
@@ -2645,10 +2103,7 @@ fn receive_generation_record[T: codec](
     result.ok(std.codec.decode(codec, data))
 }
 
-fn send_payload(
-    payload: RevisionPayload,
-    send: scoped fn(Bytes) -> bool,
-) -> Result[(), String] {
+fn send_payload(payload: RevisionPayload, send: scoped fn(Bytes) -> bool) -> Result[(), String] {
     for (_, data) in payload.0 {
         send_chunks(data, send)?
     }
@@ -3043,10 +2498,7 @@ fn stream_generation(
 }
 
 // Reads what `stream_generation` sent, or None unless all of it came whole and nothing else.
-fn read_stream(
-    limit: u64,
-    receive: scoped fn(u64) -> Option[Bytes],
-) -> Option[GenerationWire] {
+fn read_stream(limit: u64, receive: scoped fn(u64) -> Option[Bytes]) -> Option[GenerationWire] {
     let mut piece: Bytes = []
     let mut at = 0u64
     let frame = read_generation(
@@ -3073,22 +2525,27 @@ fn read_stream(
 pub type PriorParts = (List[Blob], List[Blob])
 
 pub fn prior_parts(rows: List[Revision], identity: Bytes, writer: Bytes) -> PriorParts {
-    let mut component: List[Blob] = []
-    let mut slots: List[Blob] = []
+    let mut prior: PriorParts = ([], [])
     for other in rows {
-        if other.identity != identity || other.writer != writer {
-            continue
-        }
-        if list.is_empty(component) {
-            component = clone(other.component)
-        }
-        if list.is_empty(slots) {
-            if let RegionPages(index) = view other.pages {
-                slots = clone(index.tables[IMAGE_SLOTS])
-            }
+        if other.identity == identity {
+            add_prior(mut prior, other, writer)
         }
     }
-    (take component, take slots)
+    take prior
+}
+
+fn add_prior(mut prior: PriorParts, other: Revision, writer: Bytes) {
+    if other.writer != writer {
+        return
+    }
+    if list.is_empty(prior.0) {
+        prior.0 = clone(other.component)
+    }
+    if list.is_empty(prior.1) {
+        if let RegionPages(index) = view other.pages {
+            prior.1 = clone(index.tables[IMAGE_SLOTS])
+        }
+    }
 }
 
 // Divides the component and the image rows of `ready` into pages, and reuses those in `arena`. The
@@ -3137,6 +2594,7 @@ fn leave_saved(
         chunks = clone(linked.1)
     }
     if let Some(mut arena) = reader {
+        hbin_load(mut arena, ready.row.identity)
         let mut objects = replace(mut ready.objects, map.new())
         let paged = page_parts(mut arena, mut ready, mut objects, prior, mut timed)
         ready.objects = take objects
@@ -3171,11 +2629,30 @@ fn leave_saved(
             map.insert(mut ready.objects, blob.0, clone(part))
         }
     }
+    if let Some(arena) = view reader {
+        place_pages(arena.index, mut ready)
+    }
     compile_stats.leave(mut timed, "generation_dedup")
     Ok(())
 }
 
-// Gives `ready` the pages that it names in `reader` and that other builds have dropped from the
+// Tells the publisher where the pages lie that `ready` names and does not bring.
+fn place_pages(index: HbinIndex, mut ready: PreparedRevision) {
+    let mut places: List[(Blob, u64)] = []
+    let mut seen: HbinLive = map.new()
+    for page in row_pages(ready.row) {
+        if map.contains(ready.objects, page.0) || map.contains(seen, page.0) {
+            continue
+        }
+        map.insert(mut seen, page.0, page.1)
+        if let Some(off) = hbin_address(index, page) {
+            list.push(mut places, (page, off))
+        }
+    }
+    ready.places = (index.head.born, take places)
+}
+
+// Gives `ready` the pages that it names in `reader` and that a compaction has dropped from the
 // history since `reader` opened it. A long build would else be refused for what its base has lost.
 fn keep_dropped(
     store: self_host.BuildCache,
@@ -3183,42 +2660,35 @@ fn keep_dropped(
     mut ready: PreparedRevision,
     mut timed: compile_stats.Sections,
 ) {
-    let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) else {
-        return
-    }
     if let Some(mut arena) = reader {
-        let now = hbin_stamp(dir, HBIN)
-        if now != None && now == arena.stamp {
+        let Some(take mut current) = history_reader(store) else {
+            return
+        }
+        if current.index.head.born == arena.index.head.born {
             return
         }
         compile_stats.enter(mut timed)
-        let current = match hbin_open(dir, HBIN) {
-            Some(Hbin(index: take index, ..)) => take index,
-            None => hbin_empty(0),
+        hbin_load(mut current, ready.row.identity)
+        for key in hbin_others(current.index, ready.row.identity, driver_call.OTHER_CHECKS) {
+            let _ = hbin_saved(mut current, key, HBIN_READ, mut timed)
         }
-        let mut named: HbinLive = map.new()
-        let _ = charge_revision(mut named, ready.row)
-        for (hash, n) in named {
-            if is_kept(current, ready.objects, (hash, n)) {
+        for page in row_pages(ready.row) {
+            if is_kept(current.index, ready.objects, page) {
                 continue
             }
-            let Some(off) = hbin_address(arena.index, (hash, n)) else {
-                continue
-            }
-            if let Some(take data) = hbin_read(mut arena.file, off, n) {
-                if std.sha256.hash(data) == hash {
-                    compile_stats.handled(mut timed, 1, n)
-                    map.insert(mut ready.objects, hash, take data)
-                }
+            if let Some(take data) = hbin_get(mut arena, page) {
+                compile_stats.handled(mut timed, 1, page.1)
+                map.insert(mut ready.objects, page.0, take data)
             }
         }
+        place_pages(current.index, mut ready)
         compile_stats.leave(mut timed, "generation_dropped")
     }
 }
 
 /// One publisher serves a store's history format, wherever its builds start.
 pub fn publisher_key(store: self_host.BuildCache) -> String {
-    let mut scope = clone(b"hirsel.build.publisher.v5")
+    let mut scope = clone(b"hirsel.build.publisher.v6")
     list.append(mut scope, string.as_bytes(HISTORY))
     list.append(mut scope, writer_identity())
     list.append(mut scope, store.master)
@@ -3402,7 +2872,11 @@ pub fn begin_settlement(
     let mut at = native.clock_ns()
     let mut spent = 0u64
     let mut timed = compile_stats.sections(true)
-    let mut current = reopen_history_pages(store, mut reader, "settle", mut timed)
+    let mut current = reopen_history(store, mut reader, "settle", mut timed)
+    // The pages that are settled one at a time may be in the history already.
+    if let Some(mut arena) = current {
+        hbin_load(mut arena, identity)
+    }
     reader = replace(mut current, None)
     native.lap(mut at, mut spent)
     Settlement(
@@ -3840,10 +3314,7 @@ const CLAIMED_MS: u64 = 5000
 const CLAIM_PAUSE_MS: u64 = 5
 
 // The slot that `ticket` names, once the build that sent it lets go.
-fn take_ticket(
-    store: self_host.BuildCache,
-    ticket: PublicationTicket,
-) -> Option[PublicationSlot] {
+fn take_ticket(store: self_host.BuildCache, ticket: PublicationTicket) -> Option[PublicationSlot] {
     let mut claimed = claim_publication(store, ticket)
     let mut waited = 0u64
     while option.is_none(view claimed)
@@ -3909,7 +3380,6 @@ fn drain_generations(
     // When the build that last changed each target's rows started.
     let mut newest: Map[Bytes, u64] = map.new()
     let mut idle: Option[IdleHistory] = None
-    let mut published: Option[PublishedRows] = None
     while let Some(
         Generation(slot: take mut slot, check: take check, build: take build, flight: take flight),
     ) = next() {
@@ -3919,7 +3389,6 @@ fn drain_generations(
             Ok(take mut held) => {
                 // Asked under the history's lock, which can take long to get.
                 let late = is_overtaken(store, slot.record)
-                held.published = replace(mut published, None)
                 let saved = commit_generation(
                     store,
                     mut held,
@@ -3929,7 +3398,6 @@ fn drain_generations(
                     mut newest,
                 )
                 slot.record.4 = clone(held.work)
-                published = replace(mut held.published, None)
                 idle = Some(release_history(store, take held, mut timed))
                 saved
             }
@@ -4231,6 +3699,9 @@ pub opaque type PreparedRevision: codec {
     repairs: List[Blob],
     // Whether a later build may have saved the same rows.
     late: bool,
+    accepted: Option[CheckArtifact],
+    // Names a history file, and says where in it the pages lie that `objects` lacks.
+    places: (u64, List[(Blob, u64)]),
 }
 
 fn prepare_revision(
@@ -4254,7 +3725,6 @@ fn prepare_revision(
         []
     }
     let mut row = Revision(
-        accepted: take accepted,
         writer: writer_identity(),
         identity: clone(identity),
         root: clone(root),
@@ -4349,6 +3819,8 @@ fn prepare_revision(
         slots: replace(mut pending.rows, []),
         repairs: [],
         late: false,
+        accepted: take accepted,
+        places: (0, []),
     ))
 }
 
@@ -4406,10 +3878,9 @@ fn find_checks(mut saved: SavedCheck, mut stats: compile_stats.CheckStats) -> bo
     if option.is_none(view saved.found) {
         if let Some((store, identity)) = view saved.store {
             let mut kept = replace(mut saved.history, None)
-            let reader = reopen_history(store, mut kept, "test check", mut stats.sections)
+            let mut reader = reopen_history(store, mut kept, "test check", mut stats.sections)
             let rows = history_revisions(
-                store,
-                reader,
+                mut reader,
                 identity,
                 driver_call.OTHER_CHECKS,
                 mut stats.sections,
@@ -4427,11 +3898,7 @@ fn find_checks(mut saved: SavedCheck, mut stats: compile_stats.CheckStats) -> bo
 
 // Reads the check that shares the most bodies with this one, whether `hirsel check` or a test
 // run made it.
-fn load_check(
-    mut saved: SavedCheck,
-    next: check.Checkpoint,
-    mut stats: compile_stats.CheckStats,
-) {
+fn load_check(mut saved: SavedCheck, next: check.Checkpoint, mut stats: compile_stats.CheckStats) {
     if saved.loaded {
         return
     }
@@ -4543,6 +4010,8 @@ fn keep_addresses(
         slots: [],
         repairs: [],
         late: false,
+        accepted: None,
+        places: (0, []),
     )
     let mut timed = compile_stats.sections(false)
     let end = save_batch(store, mut history, [take ready], [], mut notes, mut timed)
@@ -4859,7 +4328,7 @@ pub fn read_build(
     mut stats: compile_stats.CheckStats,
 ) -> (native.Members, RevisionFacts) {
     let mut reader = open_history(from.store, "build", mut stats.sections)
-    let own = history_revisions(from.store, reader, identity, 0, mut stats.sections)
+    let own = history_revisions(mut reader, identity, 0, mut stats.sections)
     let (
         chosen,
         take facts,
@@ -4881,8 +4350,7 @@ pub fn last_build_check(
         held.reader = open_history(store, "check", mut stats.sections)
     }
     let rows = history_revisions(
-        store,
-        held.reader,
+        mut held.reader,
         checks,
         driver_call.OTHER_CHECKS,
         mut stats.sections,
@@ -4989,13 +4457,7 @@ fn prior_build_revision(
     }
     let rows = match take check_rows {
         Some(take selected) => take selected,
-        None => history_revisions(
-            store,
-            reader,
-            checks,
-            driver_call.OTHER_CHECKS,
-            mut stats.sections,
-        ),
+        None => history_revisions(mut reader, checks, driver_call.OTHER_CHECKS, mut stats.sections),
     }
     let (_, take facts) = prior_check_revision(store, mut reader, rows, "", next, false, mut stats)
     let mut proofs = check.no_checkpoint()
@@ -5482,7 +4944,7 @@ fn resumed_code(
 ) -> (native.Session, Bytes) {
     let mut timed = compile_stats.sections(observing(progress.observed))
     let mut reader = reopen_history(saving.store, mut progress.history, "program", mut timed)
-    let rows = history_revisions(saving.store, reader, saving.identity, 0, mut timed)
+    let rows = history_revisions(mut reader, saving.identity, 0, mut timed)
     let mut wanted: List[CodePage] = []
     let mut bases: List[native.ProgramProofs] = []
     let mut first = true

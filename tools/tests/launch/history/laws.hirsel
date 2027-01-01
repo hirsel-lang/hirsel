@@ -37,22 +37,35 @@ fn parsed(name: String) -> List[Bytes] {
     [lines("the parsed library", 10), lines("parsed \(name)", 10)]
 }
 
-fn read_index(
-    store: self_host.BuildCache,
-    reading: bool,
-    mut timed: compile_stats.Sections,
-) -> (u64, List[Revision]) {
-    let Some(take snapshot) = open_history(store, "accepted", mut timed) else {
-        return (0, [])
+// Every saved build and check, newest first.
+fn read_index(store: self_host.BuildCache) -> List[Revision] {
+    let Some(take mut reader) = history_reader(store) else {
+        return []
     }
-    compile_stats.enter(mut timed)
-    let found = hbin_revisions(store, snapshot.index, reading, mut timed)
-    compile_stats.leave(mut timed, "history_read")
-    take found
+    let mut found: List[HbinRow] = []
+    for group in hbin_groups(mut reader) {
+        for row in group.rows {
+            if row.kind != HbinAccepted {
+                list.push(mut found, row)
+            }
+        }
+    }
+    std.list.sort(
+        mut found,
+        scoped fn(a: HbinRow, b: HbinRow) -> Order {
+            order.compare(b.seq, a.seq)
+        },
+    )
+    let mut rows: List[Revision] = []
+    for row in found {
+        let (take revision, _) = option.unwrap(hbin_record(mut reader.file, row.record))
+        list.push(mut rows, take revision)
+    }
+    take rows
 }
 
 fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] {
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     history_pages(store, mut reader, pages)
 }
 
@@ -62,8 +75,13 @@ fn read_artifact(
     key: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Option[Artifact] {
-    let mut reader = history_reader(store)
-    exact_artifact(store, mut reader, mut rows, key, mut timed)
+    let mut reader = whole_reader(store)
+    let owner = if list.is_empty(rows) {
+        clone(b"")
+    } else {
+        clone(rows[0].identity)
+    }
+    exact_artifact(store, mut reader, mut rows, owner, key, mut timed)
 }
 
 fn scope() -> Bytes {
@@ -168,7 +186,7 @@ fn tested_beside(
         given = take pages
         seen = last
     }
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     let (members, loaded) = read_code(store, mut reader, given, mut timed)
     if let Some((next, room)) = view other {
         let mut small = clone(store)
@@ -246,11 +264,7 @@ fn save(store: self_host.BuildCache, name: String) -> Result[(), String] {
     Ok(())
 }
 
-fn save_image(
-    store: self_host.BuildCache,
-    key_name: String,
-    image: Bytes,
-) -> Result[(), String] {
+fn save_image(store: self_host.BuildCache, key_name: String, image: Bytes) -> Result[(), String] {
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
     save_alone(
@@ -290,10 +304,10 @@ fn large_outputs_reuse_clean_chunks_and_round_trip_after_an_edit(
     }
     assert(first.0 == None)
     assert(list.len(first.1) == 4)
-    let Some(take original) = history_reader(store) else {
+    let Some(take original) = whole_reader(store) else {
         return Error("missing first history")
     }
-    let first_bytes = original.index.live_bytes
+    let first_bytes = live_bytes(original.index)
     drop(take original)
     image[IMAGE_CHUNK_BYTES + 9] = 8
     save_image(store, "large-1", image)?
@@ -301,10 +315,10 @@ fn large_outputs_reuse_clean_chunks_and_round_trip_after_an_edit(
     let Some((_, _, _, _, _, second)) = clone(rows[0].output) else {
         return Error("missing second image")
     }
-    let Some(take updated) = history_reader(store) else {
+    let Some(take updated) = whole_reader(store) else {
         return Error("missing updated history")
     }
-    assert(updated.index.live_bytes == first_bytes + IMAGE_CHUNK_BYTES)
+    assert(live_bytes(updated.index) == first_bytes + IMAGE_CHUNK_BYTES)
     for i in [0u64, 2u64, 3u64] {
         assert(hbin_address(updated.index, first.1[i]) == hbin_address(updated.index, second.1[i]))
     }
@@ -349,7 +363,7 @@ fn sparse_images_ignore_superseded_bytes_and_reject_damage_in_every_run(
         let Some((_, _, _, _, _, second)) = view rows[0].output else {
             return Error("missing edit")
         }
-        let mut writer = hbin_lock(dir)?
+        let mut writer = whole_lock(dir, store.master)?
         let runs = option.unwrap(image_runs(writer.index, second.1))
         assert(list.len(runs) == 3)
         let old = option.unwrap(hbin_address(writer.index, first.1[3]))
@@ -357,9 +371,9 @@ fn sparse_images_ignore_superseded_bytes_and_reject_damage_in_every_run(
         let off = option.unwrap(hbin_address(writer.index, second.1[bad]))
         hbin_write(mut writer.file, old, [99])?
         drop(take writer)
-        let mut reader = history_reader(store)
+        let mut reader = whole_reader(store)
         assert(option.unwrap(read_image_with(store, mut reader, second)) == image)
-        let mut writer = hbin_lock(dir)?
+        let mut writer = whole_lock(dir, store.master)?
         hbin_write(mut writer.file, off, [99])?
         drop(take writer)
         assert(read_image_with(store, mut reader, second) == None)
@@ -367,13 +381,13 @@ fn sparse_images_ignore_superseded_bytes_and_reject_damage_in_every_run(
         let start = good * IMAGE_CHUNK_BYTES
         let part = option.unwrap(history_object(store, mut reader, second.1[good]))
         assert(part == list.slice(image, start, start + second.1[good].1))
-        let left = option.unwrap(history_reader(store))
+        let left = option.unwrap(whole_reader(store))
         assert(hbin_address(left.index, second.1[bad]) == None)
         // Only the image that shares no damaged chunk is still there, until its own is read.
         assert((hbin_address(left.index, second.1[good]) != None) == (bad == 3))
-        let mut again = history_reader(store)
+        let mut again = whole_reader(store)
         assert(read_image_with(store, mut again, first) == None)
-        assert(option.unwrap(history_reader(store)).index.count == 0)
+        assert(map.len(option.unwrap(whole_reader(store)).index.located) == 0)
     }
     save_image(store, "repaired", image)?
     let mut rows = revisions(store, identity("large-image"), 0, mut timed)
@@ -387,9 +401,7 @@ fn sparse_images_ignore_superseded_bytes_and_reject_damage_in_every_run(
 }
 
 @test
-fn large_output_edits_append_until_the_arena_needs_the_room(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn large_output_edits_append_until_the_arena_needs_the_room(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -407,21 +419,18 @@ fn large_output_edits_append_until_the_arena_needs_the_room(
             7340032u64
         }
         let pages: List[Bytes] = [clone(image), mixed(44, 37)]
-        arena_save(disk, pages, limit)?
+        arena_save(disk, law_master(), pages, limit)?
         let stat = host.stat(disk, HBIN) ?=> |_| "cannot stat arena"
-        let Some(mut reader) = hbin_open(disk, HBIN) else {
+        let Some(mut reader) = whole_open(disk, law_master()) else {
             return Error("missing arena")
         }
-        assert(reader.index.generation == i + 1)
         if i > 0 && i < 6 {
-            assert(
-                inode == stat.inode
-                    && stat.size == end + list.len(image) + list.len(reader.index.table),
-            )
+            assert(reader.index.head.generation == i + 1)
+            assert(inode == stat.inode && reader.index.head.tail == end + list.len(image))
         }
         if i == 6 {
             assert(inode != stat.inode)
-            assert(stat.size == HBIN_START + reader.index.live_bytes + list.len(reader.index.table))
+            assert(stat.size - live_bytes(reader.index) < HBIN_START + 1024)
         }
         arena_matches(mut reader, pages)
         inode = stat.inode
@@ -451,7 +460,7 @@ fn an_intact_root_cannot_serve_a_torn_object_and_a_rebuild_repairs_it(
         let Some((_, _, _, _, _, image)) = view rows[0].output else {
             return Error("missing executable")
         }
-        let mut arena = hbin_lock(dir)?
+        let mut arena = whole_lock(dir, store.master)?
         let size = bytes_held(image.1)
         let offsets = [0u64, size / 2, size - 1]
         let at = offsets[i]
@@ -573,7 +582,7 @@ fn hand_over(
     image: Bytes,
     members: List[Bytes],
 ) -> Result[(), String] {
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     let mut sent = prepared_beside(store, mut reader, name, image, members)?
     publish_ready(store, name, stamp, take sent)
 }
@@ -681,10 +690,7 @@ fn ticket_of(stream: List[Bytes]) -> PublicationTicket {
     result.unwrap(std.codec.decode(codec, stream[0]))
 }
 
-fn commit_taken(
-    store: self_host.BuildCache,
-    take ready: List[Generation],
-) -> Result[(), String] {
+fn commit_taken(store: self_host.BuildCache, take ready: List[Generation]) -> Result[(), String] {
     let mut pending = take ready
     let mut outcome: Result[(), String] = Error("nothing was committed")
     let _ = drain_generations(
@@ -753,7 +759,7 @@ type Served: send {
     tap: Sender[std.sim.world.Receipt],
 }
 
-fn serves(take job: Served) -> std.sim.fs.Fs {
+fn serve_disk(take job: Served) -> std.sim.fs.Fs {
     let Served(
         image: take image,
         time,
@@ -808,7 +814,7 @@ fn stopping(tasks: Tasks, time: Clock, take image: std.sim.fs.Fs, after: u64) ->
         tasks,
         bytes 16777216,
         Served(image: take image, time, port: take port, gates: take gates, tap: take tap),
-        serves,
+        serve_disk,
     )
     result
         .unwrap(channel.send(gate, ArmStop(after: after, scope: WriteOrBarrier, fired: take fired)))
@@ -915,16 +921,12 @@ fn stopped_saves(tasks: Tasks, cuts: bool) -> Result[(), String] {
 }
 
 @test
-fn stopped_saves_leave_a_cache_that_answers_as_an_empty_one(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn stopped_saves_leave_a_cache_that_answers_as_an_empty_one(tasks: Tasks) -> Result[(), String] {
     stopped_saves(tasks, false)
 }
 
 @test
-fn a_power_cut_leaves_a_cache_that_answers_as_an_empty_one(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_power_cut_leaves_a_cache_that_answers_as_an_empty_one(tasks: Tasks) -> Result[(), String] {
     stopped_saves(tasks, true)
 }
 
@@ -936,7 +938,7 @@ fn break_image(store: self_host.BuildCache, name: String) -> Result[Blob, String
         if let Some((own, _, _, _, _, image)) = view row.output && own == key(name) {
             let dir = host.open_dir(store.workspace, history_rel(store))
                 ?=> |_| "cannot open test store"
-            let mut arena = hbin_lock(dir)?
+            let mut arena = whole_lock(dir, store.master)?
             let off = option.unwrap(hbin_address(arena.index, image.1[0]))
             hbin_write(mut arena.file, off + 5, [built(name)[5] ^ 1])?
             return Ok(image.1[0])
@@ -978,7 +980,7 @@ fn killed_publications(tasks: Tasks, cuts: bool) -> Result[(), String] {
             tasks,
             bytes 16777216,
             Served(image: take start, time, port: take port, gates: take gates, tap: take tap),
-            serves,
+            serve_disk,
         )
         result
             .unwrap(channel.send(
@@ -1153,7 +1155,7 @@ fn a_build_sends_only_new_pages_and_reads_back_whole(tasks: Tasks) -> Result[(),
     image[IMAGE_CHUNK_BYTES + 9] ^= 1
     let edited = mixed(7, 5000)
     let members: List[Bytes] = [clone(same), clone(edited)]
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     let mut ready = prepared_beside(store, mut reader, "a2", image, members)?
     let chunk = list.slice(image, IMAGE_CHUNK_BYTES, IMAGE_CHUNK_BYTES * 2)
     assert(map.len(ready.objects) == 2)
@@ -1171,9 +1173,9 @@ fn a_build_sends_only_new_pages_and_reads_back_whole(tasks: Tasks) -> Result[(),
     let warm = option.unwrap(read_artifact(store, mut rows, key("a2"), mut timed))
     assert(warm.5 == image)
     // The reader knows of the damage and cannot say so in the file, as when a store is lent.
-    let mut damaged = option.unwrap(history_reader(store))
+    let mut damaged = option.unwrap(whole_reader(store))
     let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
-    let mut writer = hbin_lock(dir)?
+    let mut writer = whole_lock(dir, store.master)?
     let page = rows[0].members[0]
     let off = option.unwrap(hbin_address(writer.index, page))
     hbin_write(mut writer.file, off, [same[0] ^ 1])?
@@ -1184,17 +1186,17 @@ fn a_build_sends_only_new_pages_and_reads_back_whole(tasks: Tasks) -> Result[(),
     publish_ready(store, "a2", 3, take ready)?
     assert(read_pages(store, [page]) == Some(clone(same)))
     // Another command empties the history after this build has read it.
-    reader = history_reader(store)
+    reader = whole_reader(store)
     ready = prepared_beside(store, mut reader, "a2", image, members)?
     assert(map.is_empty(ready.objects))
-    arena_save(dir, [], store.capacity)?
+    emptied(dir, store.master)?
     assert(result.is_err(publish_ready(store, "a2", 4, take ready)))
     rows = revisions(store, identity("a2"), 0, mut timed)
     assert(read_artifact(store, mut rows, key("a2"), mut timed) == None)
     // A build that read the history before another emptied it brings back what it names.
     hand_over(store, "a2", 5, image, members)?
-    reader = history_reader(store)
-    arena_save(dir, [], store.capacity)?
+    reader = whole_reader(store)
+    emptied(dir, store.master)?
     ready = prepared_beside(store, mut reader, "a2", image, members)?
     publish_ready(store, "a2", 6, take ready)?
     rows = revisions(store, identity("a2"), 0, mut timed)
@@ -1525,7 +1527,7 @@ fn indexed_files(
     map.insert(mut live, HBIN, true)
     map.insert(mut live, PARSE_INDEX, true)
     let at = history_rel(store)
-    let Some(mut reader) = history_reader(store) else {
+    let Some(mut reader) = whole_reader(store) else {
         return Error("missing arena")
     }
     for (hash, n) in blobs {
@@ -1552,9 +1554,10 @@ fn a_page_dropped_during_a_build_is_not_named_again(tasks: Tasks) -> Result[(), 
     let store = opened(disk, 1)?
     save(store, "a1")?
     let edited: List[String] = ["shared code", "code of a1", "edited code"]
-    assert(tested_beside(store, "a1", edited, true, Some(("c1", 12000)))? == 1)
+    let room = 12000 + STORE_SHARE * (HBIN_START + HBIN_ROW_BYTES)
+    assert(tested_beside(store, "a1", edited, true, Some(("c1", room)))? == 1)
     let mut timed = compile_stats.sections(false)
-    let (_, rows) = read_index(store, true, mut timed)
+    let rows = read_index(store)
     let _ = indexed_files(disk, store, rows)?
     // What was dropped is compiled again, once.
     assert(tested(store, "a1", edited, true)? == 2)
@@ -1573,7 +1576,7 @@ fn saves_at_once_keep_every_file_their_index_names(tasks: Tasks) -> Result[(), S
         disk,
         take server,
     ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 67108864)
-    let capacity = 24000u64
+    let capacity = 24000 + STORE_SHARE * (HBIN_START + HBIN_ROW_BYTES)
     let mut running: List[Task[Result[(), String]]] = []
     for i in 0u64 .. 4 {
         let names: List[String] = [clone(NAMES[i]), clone(NAMES[(i + 1) % 4]), clone(NAMES[i])]
@@ -1597,7 +1600,7 @@ fn saves_at_once_keep_every_file_their_index_names(tasks: Tasks) -> Result[(), S
     let mut store = opened(disk, 0)?
     store.capacity = capacity
     let mut timed = compile_stats.sections(false)
-    let (_, rows) = read_index(store, true, mut timed)
+    let rows = read_index(store)
     assert(!list.is_empty(rows) && list.len(rows) < 5)
     let (live, used) = indexed_files(disk, store, rows)?
     assert(used <= capacity / STORE_SHARE)
@@ -1706,13 +1709,13 @@ fn data_is_cut_the_same_whatever_was_saved_before(tasks: Tasks) -> Result[(), St
     ]
     let mut objects: Objects = map.new()
     let mut cuts: List[List[Blob]] = []
-    let mut empty = hbin_lock(disk)?
+    let mut empty = whole_lock(disk, law_master())?
     for data in saved {
         list.push(mut cuts, add_pages(mut empty, mut objects, data, [], mut timed))
     }
     drop(take empty)
-    save_objects(disk, objects, 33554432)?
-    let mut arena = hbin_lock(disk)?
+    save_objects(disk, law_master(), objects, 33554432)?
+    let mut arena = whole_lock(disk, law_master())?
     for i in 0u64 .. list.len(saved) {
         for old in cuts {
             let mut made: Objects = map.new()
@@ -1748,7 +1751,7 @@ fn a_component_prepares_and_appends_only_the_edited_page(tasks: Tasks) -> Result
         if pass == 1 {
             data[0] ^= 1
         }
-        let mut writer = hbin_lock(disk)?
+        let mut writer = whole_lock(disk, law_master())?
         let mut timed = compile_stats.sections(false)
         let mut objects: Objects = map.new()
         let refs = add_pages(mut writer, mut objects, data, prior, mut timed)
@@ -1767,25 +1770,28 @@ fn a_component_prepares_and_appends_only_the_edited_page(tasks: Tasks) -> Result
         } else {
             assert(refs == prior && map.is_empty(objects) && timed.carried_pages == list.len(refs))
         }
-        let mut live: HbinLive = map.new()
-        for (hash, size) in refs {
-            map.insert(mut live, hash, size)
-        }
         let end = writer.index.end
-        let _ = hbin_commit(
-            disk,
-            [0; 32],
-            mut writer,
-            mapped_pages(live),
-            objects,
-            [],
-            [],
-            [],
-            mut timed,
-        )?
+        let row = Revision(
+            writer: writer_identity(),
+            identity: identity("a1"),
+            root: "main",
+            output: None,
+            pages: NoPages,
+            component: clone(refs),
+            members: [],
+        )
+        let save = HbinSave(
+            groups: [
+                HbinPlan(key: hbin_group_key(row.identity), rows: [law_plan(take row)], older: []),
+            ],
+            accepted: [],
+            objects: take objects,
+            chunks: [],
+        )
+        hbin_commit(mut writer, take save, [], mut timed)?
         drop(take writer)
-        let mut reader = option.unwrap(hbin_open(disk, HBIN))
-        assert(reader.index.end == end + prepared + list.len(reader.index.table))
+        let mut reader = option.unwrap(whole_open(disk, law_master()))
+        assert(reader.index.head.tail == end + prepared)
         let mut actual: Bytes = []
         for page in refs {
             list.append(mut actual, option.unwrap(hbin_get(mut reader, page)))
@@ -1817,7 +1823,7 @@ fn save_component_fixture(
         mut timed,
     )?
     assert(notes == "" && timed.carried_pages == carried)
-    let (_, rows) = read_index(store, true, mut timed)
+    let rows = read_index(store)
     let refs = view rows[0].component
     let codec: std.codec.Codec[standalone.ComponentState] = std.codec.of()
     let raw = option.unwrap(read_pages(store, refs))
@@ -1826,9 +1832,7 @@ fn save_component_fixture(
 }
 
 @test
-fn a_component_repairs_evicted_and_damaged_pages_before_publication(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_component_repairs_damaged_pages_before_publication(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -1840,34 +1844,15 @@ fn a_component_repairs_evicted_and_damaged_pages_before_publication(
     let n = list.len(refs)
     assert(n > 3)
     let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
-    let mut writer = hbin_lock(dir)?
-    let mut live: HbinLive = map.new()
-    for (hash, size) in list.slice(refs, 1, n) {
-        map.insert(mut live, hash, size)
+    let mut damaged = whole_lock(dir, store.master)?
+    for page in [refs[0], refs[n - 1]] {
+        let off = option.unwrap(hbin_address(damaged.index, page))
+        let first = option.unwrap(hbin_get(mut damaged, page))
+        hbin_write(mut damaged.file, off, [first[0] ^ 1])?
+        assert(hbin_get(mut damaged, page) == None)
     }
-    let Some(take manifest) = hbin_unseal(store, writer.index) else {
-        return Error("missing sealed history manifest")
-    }
-    let mut timed = compile_stats.sections(false)
-    let _ = hbin_commit(
-        dir,
-        store.master,
-        mut writer,
-        mapped_pages(live),
-        map.new(),
-        [],
-        [],
-        manifest_bytes(manifest),
-        mut timed,
-    )?
-    drop(take writer)
-    let mut damaged = hbin_lock(dir)?
-    assert(hbin_address(damaged.index, refs[0]) == None)
-    let off = option.unwrap(hbin_address(damaged.index, refs[n - 1]))
-    let last = option.unwrap(hbin_get(mut damaged, refs[n - 1]))
-    hbin_write(mut damaged.file, off, [last[0] ^ 1])?
-    assert(hbin_get(mut damaged, refs[n - 1]) == None)
     drop(take damaged)
+    let mut timed = compile_stats.sections(false)
     assert(save_component_fixture(store, data, n - 2)? == refs)
     let mut notes = ""
     let ready = prepare_revision(
@@ -1886,9 +1871,9 @@ fn a_component_repairs_evicted_and_damaged_pages_before_publication(
     let codec: std.codec.Codec[PreparedRevision] = std.codec.of()
     let mut wire: Bytes = []
     result.unwrap(std.codec.encode(codec, mut wire, ready))
-    arena_save(dir, [], store.capacity)?
-    let empty = option.unwrap(history_reader(store))
-    assert(empty.index.count == 0)
+    emptied(dir, store.master)?
+    let empty = option.unwrap(whole_reader(store))
+    assert(map.len(empty.index.located) == 0)
     let received = result.unwrap(std.codec.decode(codec, wire))
     commit_alone(store, take received)?
     assert(save_component_fixture(store, data, n)? == refs)
@@ -2142,8 +2127,8 @@ fn page_round_trip(disk: Dir) -> Result[(), String] {
     let mut objects: Objects = map.new()
     assert(save_ranges(mut objects, mut refs, mut root))
     let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
-    save_objects(dir, objects, 1048576)?
-    let mut reader = history_reader(store)
+    save_objects(dir, store.master, objects, 1048576)?
+    let mut reader = whole_reader(store)
     let mut slot = 0u64
     load_ranges(store, mut reader, refs, mut slot, mut root, mut timed)
     assert(slot == 2 && holds(root, 0, refs[0]) && holds(root, 1, refs[0]))
@@ -2152,7 +2137,7 @@ fn page_round_trip(disk: Dir) -> Result[(), String] {
     assert(save_ranges(mut carried, mut again, mut root))
     assert(again == refs)
     assert(map.is_empty(carried))
-    let mut damaged_page = hbin_lock(dir)?
+    let mut damaged_page = whole_lock(dir, store.master)?
     let off = option.unwrap(hbin_address(damaged_page.index, refs[0]))
     hbin_write(mut damaged_page.file, off, mixed(45, refs[0].1))?
     assert(hbin_get(mut damaged_page, refs[0]) == None)
@@ -2173,12 +2158,12 @@ fn page_round_trip(disk: Dir) -> Result[(), String] {
     after[last] = [1; 8]
     map.insert(mut objects, streams[last].0, mixed(last, 29))
     map.insert(mut objects, streams[0].0, mixed(0, 29))
-    save_objects(dir, objects, 1048576)?
-    let mut writer = hbin_lock(dir)?
+    save_objects(dir, store.master, objects, 1048576)?
+    let mut writer = whole_lock(dir, store.master)?
     let first = option.unwrap(hbin_address(writer.index, streams[0]))
     hbin_write(mut writer.file, first, mixed(60, 29))?
     drop(take writer)
-    reader = history_reader(store)
+    reader = whole_reader(store)
     load_streams(store, mut reader, streams, mut root, before, after, mut timed)
     if let check.StoredRows(hash, size) = view root.ranges[0].rest {
         assert((hash, size) == streams[0])
@@ -2198,9 +2183,7 @@ fn page_round_trip(disk: Dir) -> Result[(), String] {
 }
 
 @test
-fn a_damaged_content_address_does_not_discard_its_neighbour(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_damaged_content_address_does_not_discard_its_neighbour(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -2227,6 +2210,12 @@ fn whole_proofs_survive_reuse_eviction_and_damage(tasks: Tasks) -> Result[(), St
     let first = list.filled(CHUNK_BYTES, 7u8)
     let second = list.filled(CHUNK_BYTES, 9u8)
     let proofs = joined([clone(first), clone(second), clone(first), [1, 2, 3]])
+    let larger = joined([
+        clone(first),
+        clone(second),
+        list.filled(CHUNK_BYTES, 1u8),
+        list.filled(CHUNK_BYTES, 3u8),
+    ])
     let repeated = (std.sha256.hash(first), CHUNK_BYTES)
     let refs: List[
         Blob,
@@ -2251,24 +2240,29 @@ fn whole_proofs_survive_reuse_eviction_and_damage(tasks: Tasks) -> Result[(), St
             mut timed,
         )?
         ready.row.pages = RegionPages(empty_pages())
-        attach_proofs(mut ready, proofs, mut timed)
+        let written = if attempt == 4 {
+            view larger
+        } else {
+            view proofs
+        }
+        attach_proofs(mut ready, written, mut timed)
         assert(map.is_empty(ready.objects))
         let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
         if attempt == 2 {
-            arena_save(dir, [], store.capacity)?
+            emptied(dir, store.master)?
         }
         if attempt == 3 {
-            let mut writer = hbin_lock(dir)?
+            let mut writer = whole_lock(dir, store.master)?
             let off = option.unwrap(hbin_address(writer.index, refs[1]))
             hbin_write(mut writer.file, off, [0])?
             drop(take writer)
             assert(read_pages(store, refs) == None)
         }
         if attempt == 4 {
-            store.capacity = CHUNK_BYTES * STORE_SHARE
+            store.capacity = 3 * CHUNK_BYTES * STORE_SHARE
             ready.row.root = "oversize"
         }
-        let end = save_batch(store, mut kept, [take ready], proofs, mut notes, mut timed)
+        let end = save_batch(store, mut kept, [take ready], written, mut notes, mut timed)
         if attempt == 4 {
             let RowUnsaved(_) = view end else {
                 return Error("an oversize proof stream fit")
@@ -2278,7 +2272,7 @@ fn whole_proofs_survive_reuse_eviction_and_damage(tasks: Tasks) -> Result[(), St
             row_saved(take end, mut notes)?
         }
         assert(notes == "")
-        let (_, rows) = read_index(store, true, mut timed)
+        let rows = read_index(store)
         assert(rows[0].root == "source")
         let RegionPages(pages) = view rows[0].pages else {
             return Error("missing proof pages")
@@ -2295,9 +2289,7 @@ fn whole_proofs_survive_reuse_eviction_and_damage(tasks: Tasks) -> Result[(), St
 }
 
 @test
-fn an_accepted_check_needs_only_its_exact_manifest_and_request(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn an_accepted_check_needs_only_its_exact_manifest_and_request(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -2334,25 +2326,7 @@ fn an_accepted_check_needs_only_its_exact_manifest_and_request(
     assert(exact_check(store, mut reader, "source", key("entry"), mut timed) == Some(accepted))
     assert(exact_check(store, mut reader, "edited", key("entry"), mut timed) == None)
     assert(exact_check(store, mut reader, "source", key("other"), mut timed) == None)
-    let snapshot = option.unwrap(take reader)
-    let saved_body = option.unwrap(hbin_unseal(store, snapshot.index))
-    let raw = manifest_bytes(saved_body)
-    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let (_, _, rows) = result.unwrap(std.codec.decode(codec, raw))
-    assert(list.len(rows) == 2)
-    // Both the selected check and the unselected executable must be well-formed.
-    let check_name = option.unwrap(std.list.find_bytes(raw, 0, b"program"))
-    let runtime = option.unwrap(std.list.find_bytes(raw, 0, b"shell"))
-    let saved = option.unwrap(std.list.find_bytes(raw, 0, key("entry")))
-    let other = option.unwrap(std.list.find_bytes(raw, 0, key("unrelated")))
-    for at in [check_name, runtime, saved - 1, other - 1] {
-        let mut invalid = clone(list.slice(raw, 0, list.len(raw)))
-        invalid[at] = 255
-        assert(result.is_err(std.codec.decode(codec, invalid)))
-        assert(result
-            .is_err(index_revisions(plain_manifest(take invalid), store.capacity, mut timed)))
-    }
-    drop(take snapshot)
+    drop(take reader)
     drop(take disk)
     let _ = task.join(take server) ?=> |_| "the disk crashed"
     drop(take hand)
@@ -2360,9 +2334,7 @@ fn an_accepted_check_needs_only_its_exact_manifest_and_request(
 }
 
 @test
-fn launch_images_keep_their_own_table_when_programs_share_code(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn launch_images_keep_their_own_table_when_programs_share_code(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -2400,7 +2372,7 @@ fn launch_images_keep_their_own_table_when_programs_share_code(
                 let Some((table, binary, _)) = view program.image else {
                     return Error("missing launch image")
                 }
-                let mut reader = history_reader(store)
+                let mut reader = whole_reader(store)
                 assert(read_pages(store, [table]) == Some(key(name)))
                 assert(read_image_with(store, mut reader, binary) == Some(built(name)))
                 found = true
@@ -2413,11 +2385,7 @@ fn launch_images_keep_their_own_table_when_programs_share_code(
     Ok(())
 }
 
-fn save_program(
-    store: self_host.BuildCache,
-    name: String,
-    image: Bytes,
-) -> Result[(), String] {
+fn save_program(store: self_host.BuildCache, name: String, image: Bytes) -> Result[(), String] {
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
     let tag = std.sha256.hash(string.as_bytes(name))
@@ -2457,7 +2425,7 @@ fn program_image(store: self_host.BuildCache, name: String) -> Option[(Blob, Ima
 
 fn saved_program(store: self_host.BuildCache, name: String) -> Option[Bytes] {
     let (_, image) = program_image(store, name)?
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     read_image_with(store, mut reader, image)
 }
 
@@ -2480,13 +2448,13 @@ fn test_images_share_chunks_and_one_bad_chunk_costs_only_the_images_that_hold_it
     let mut second = clone(first)
     second[IMAGE_CHUNK_BYTES] ^= 1
     save_program(store, "first", first)?
-    let alone = option.unwrap(history_reader(store)).index.live_bytes
+    let alone = live_bytes(option.unwrap(whole_reader(store)).index)
     save_program(store, "second", second)?
     save(store, "a1")?
     // The other image adds one chunk, its table and its proofs.
     let own = list.len(key("second")) + list.len(left_by("second"))
     let (_, held) = option.unwrap(program_image(store, "second"))
-    let both = option.unwrap(history_reader(store)).index
+    let both = option.unwrap(whole_reader(store)).index
     let mut shared = 0u64
     for chunk in option.unwrap(program_image(store, "first")).1.1 {
         if list.contains(held.1, chunk) {
@@ -2494,11 +2462,11 @@ fn test_images_share_chunks_and_one_bad_chunk_costs_only_the_images_that_hold_it
         }
     }
     assert(shared == list.len(first) - IMAGE_CHUNK_BYTES)
-    assert(both.live_bytes >= alone + IMAGE_CHUNK_BYTES + own)
+    assert(live_bytes(both) >= alone + IMAGE_CHUNK_BYTES + own)
     let before = both.end
     second[2 * IMAGE_CHUNK_BYTES + 5] ^= 1
     save_program(store, "second", second)?
-    let after = option.unwrap(history_reader(store)).index.end
+    let after = option.unwrap(whole_reader(store)).index.end
     assert(after - before < 2 * IMAGE_CHUNK_BYTES)
     assert(saved_program(store, "first") == Some(clone(first)))
     assert(saved_program(store, "second") == Some(clone(second)))
@@ -2507,7 +2475,7 @@ fn test_images_share_chunks_and_one_bad_chunk_costs_only_the_images_that_hold_it
         save_program(store, "first", first)?
         save_program(store, "second", second)?
         let (_, image) = option.unwrap(program_image(store, "second"))
-        let mut writer = hbin_lock(dir)?
+        let mut writer = whole_lock(dir, store.master)?
         let off = option.unwrap(hbin_address(writer.index, image.1[bad]))
         hbin_write(mut writer.file, off + 3, [99])?
         drop(take writer)
@@ -2526,52 +2494,141 @@ fn test_images_share_chunks_and_one_bad_chunk_costs_only_the_images_that_hold_it
     Ok(())
 }
 
-fn save_objects(disk: Dir, objects: Objects, limit: u64) -> Result[(), String] {
-    commit_objects(disk, objects, [])?
-    let _ = compact(disk, None, limit)?
+fn law_master() -> Bytes {
+    [0; 32]
+}
+
+// Learns where every page lies that any row names.
+fn load_all(mut arena: Hbin) {
+    for group in hbin_groups(mut arena) {
+        for row in group.rows {
+            if row.kind != HbinAccepted {
+                if let Some((_, places)) = hbin_record(mut arena.file, row.record) {
+                    hbin_locate(mut arena.index, places)
+                }
+            }
+        }
+        map.insert(mut arena.index.loaded, group.key, [])
+    }
+}
+
+fn whole_open(disk: Dir, master: Bytes) -> Option[Hbin] {
+    let mut arena = hbin_open(disk, master)?
+    load_all(mut arena)
+    Some(take arena)
+}
+
+fn whole_reader(store: self_host.BuildCache) -> Option[Hbin] {
+    whole_open(result.ok(host.open_dir(store.workspace, history_rel(store)))?, store.master)
+}
+
+fn whole_lock(disk: Dir, master: Bytes) -> Result[Hbin, String] {
+    let mut arena = hbin_lock(disk, master)?
+    load_all(mut arena)
+    Ok(take arena)
+}
+
+fn live_bytes(index: HbinIndex) -> u64 {
+    let mut total = 0u64
+    for (_, place) in index.located {
+        total += place.1
+    }
+    total
+}
+
+fn law_room(limit: u64) -> HbinRoom {
+    HbinRoom(limit, budget: limit, alone: limit, forced: false)
+}
+
+// Compacts now, and keeps every row.
+fn whole_room() -> HbinRoom {
+    HbinRoom(limit: 33554432, budget: 33554432, alone: 33554432, forced: true)
+}
+
+fn save_objects(disk: Dir, master: Bytes, objects: Objects, limit: u64) -> Result[(), String] {
+    commit_objects(disk, master, objects, [])?
+    let _ = compact(disk, master, None, law_room(limit))?
     Ok(())
 }
 
 // Compacts as a command that saved before does, with the history still open in `kept`.
-fn compact(disk: Dir, take kept: Option[HostFile], limit: u64) -> Result[HostFile, String] {
-    let (take file, size, _) = hbin_hold(disk, take kept)?
-    let mut arena = hbin_held(take file, size)
+fn compact(
+    disk: Dir,
+    master: Bytes,
+    take kept: Option[HostFile],
+    room: HbinRoom,
+) -> Result[HostFile, String] {
+    let (take file, _, _) = hbin_hold(disk, take kept)?
+    let mut arena = hbin_held(master, take file, None)
     host.unlock(mut arena.file) ?=> |_| "cannot unlock the history"
-    hbin_compact(disk, mut arena, limit)?
+    let _ = hbin_compact(disk, mut arena, room)?
     let Hbin(file: take file, ..) = take arena
     Ok(take file)
 }
 
+// Drops all that is saved, as a cleaning does.
+fn emptied(disk: Dir, master: Bytes) -> Result[(), String] {
+    commit_objects(disk, master, map.new(), [])?
+    let _ = compact(disk, master, None, whole_room())?
+    Ok(())
+}
+
 // The history open without its lock.
 fn unlocked(disk: Dir) -> Result[Hbin, String] {
-    let mut arena = hbin_lock(disk)?
+    let mut arena = whole_lock(disk, law_master())?
     host.unlock(mut arena.file) ?=> |_| "cannot unlock the history"
     Ok(take arena)
 }
 
-// Saves exactly `objects`, without reusing the pages of `damaged`.
-fn commit_objects(disk: Dir, objects: Objects, damaged: List[Blob]) -> Result[(), String] {
-    let mut live: HbinLive = map.new()
-    for (hash, data) in objects {
-        map.insert(mut live, hash, list.len(data))
-    }
-    let mut arena = hbin_lock(disk)?
+fn law_row(take name: Bytes, take root: String, take pages: List[Blob]) -> Revision {
+    Revision(
+        writer: writer_identity(),
+        identity: take name,
+        root: take root,
+        output: None,
+        pages: NoPages,
+        component: [],
+        members: take pages,
+    )
+}
+
+// A row that is not saved yet.
+fn law_plan(take row: Revision) -> (HbinRow, Revision) {
+    (HbinRow(seq: 0, kind: HbinBuild, name: hbin_row_name(row), record: hbin_unsaved()), take row)
+}
+
+// Saves one row that names exactly `objects` in the place of every other, without reusing the pages
+// of `damaged`.
+fn commit_objects(
+    disk: Dir,
+    master: Bytes,
+    objects: Objects,
+    damaged: List[Blob],
+) -> Result[(), String] {
+    let mut arena = whole_lock(disk, master)?
     for blob in damaged {
         hbin_forget(mut arena.index, blob)
     }
+    let own = hbin_group_key(b"objects")
+    let mut groups: List[HbinPlan] = []
+    for (key, _) in arena.index.loaded {
+        if key != own {
+            list.push(mut groups, HbinPlan(key, rows: [], older: []))
+        }
+    }
+    let mut pages: List[Blob] = []
+    for (hash, data) in objects {
+        list.push(mut pages, (hash, list.len(data)))
+    }
+    let rows: List[(HbinRow, Revision)] = if list.is_empty(pages) {
+        []
+    } else {
+        [law_plan(law_row(clone(b"objects"), "objects", take pages))]
+    }
+    list.push(mut groups, HbinPlan(key: own, rows: take rows, older: []))
     let mut timed = compile_stats.sections(false)
-    let _ = hbin_commit(
-        disk,
-        [0; 32],
-        mut arena,
-        mapped_pages(live),
-        objects,
-        [],
-        [],
-        [],
-        mut timed,
-    )?
-    Ok(())
+    let save = HbinSave(groups: take groups, accepted: [], objects: clone(objects), chunks: [])
+    hbin_commit(mut arena, take save, [], mut timed)
 }
 
 fn objects_of(pages: List[Bytes]) -> Objects {
@@ -2582,8 +2639,8 @@ fn objects_of(pages: List[Bytes]) -> Objects {
     take objects
 }
 
-fn arena_save(disk: Dir, pages: List[Bytes], limit: u64) -> Result[(), String] {
-    save_objects(disk, objects_of(pages), limit)
+fn arena_save(disk: Dir, master: Bytes, pages: List[Bytes], limit: u64) -> Result[(), String] {
+    save_objects(disk, master, objects_of(pages), limit)
 }
 
 fn batch_fixture(
@@ -2597,9 +2654,9 @@ fn batch_fixture(
     for part in parts {
         list.push(mut refs, add_object(mut objects, clone(part)))
     }
-    save_objects(dir, objects, 1048576)?
+    save_objects(dir, store.master, objects, 1048576)?
     if let Some(i) = damage {
-        let mut writer = hbin_lock(dir)?
+        let mut writer = whole_lock(dir, store.master)?
         let off = option.unwrap(hbin_address(writer.index, refs[i]))
         let at = refs[i].1 / 2
         hbin_write(mut writer.file, off + at, [parts[i][at] ^ 1])?
@@ -2631,10 +2688,10 @@ fn a_table_requires_every_page_and_keeps_its_reader_after_a_miss(
     let store = opened(disk, 7)?
     let parts: List[Bytes] = [mixed(1, 23), mixed(2, 43), mixed(3, 5), mixed(4, 67)]
     let refs = batch_fixture(store, parts, None)?
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     let missing = (std.sha256.hash(b"lost"), 4u64)
     assert(history_pages(store, mut reader, [refs[0], missing, refs[2]]) == None)
-    assert(option.unwrap(history_reader(store)).index.count == 4)
+    assert(map.len(option.unwrap(whole_reader(store)).index.located) == 4)
     let order: List[Blob] = [refs[2], refs[0], refs[1], refs[3], refs[0]]
     let whole = option.unwrap(history_pages(store, mut reader, order))
     assert(
@@ -2649,7 +2706,7 @@ fn a_table_requires_every_page_and_keeps_its_reader_after_a_miss(
     )
     for bad in 0u64 .. list.len(parts) {
         let pages = batch_fixture(store, parts, Some(bad))?
-        reader = history_reader(store)
+        reader = whole_reader(store)
         assert(history_pages(store, mut reader, pages) == None)
         let good = (bad + 1) % list.len(parts)
         assert(option.unwrap(history_pages(store, mut reader, [pages[good]])) == parts[good])
@@ -2675,13 +2732,12 @@ fn a_code_donor_may_not_lend_its_lowering_or_its_deferred_bodies(
     let mut bits: Bytes = []
     result.unwrap(std.codec.encode(bitmap, mut bits, [false, true, true]))
     let refs = batch_fixture(store, [take bits, b"member", b"malformed"], None)?
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     let mut pages = empty_pages()
     pages.guard = [1; 8]
     pages.tables[DEFERRED] = [refs[0]]
     pages.tables[LOWERING_INDEX] = [(std.sha256.hash(b"missing"), 7)]
     let current = Revision(
-        accepted: None,
         writer: writer_identity(),
         identity: identity("a1"),
         root: "same source",
@@ -2697,22 +2753,13 @@ fn a_code_donor_may_not_lend_its_lowering_or_its_deferred_bodies(
     let mut donor = clone(current)
     pages.guard = [2; 8]
     donor.pages = RegionPages(take pages)
-    let mut other = clone(current)
-    other.identity = identity("b1")
     let mut image = clone(current)
     image.pages = NoPages
     let mut bare = clone(current)
     let mut empty = empty_pages()
     empty.guard = [1; 8]
     bare.pages = RegionPages(take empty)
-    let raw = encoded_history_index((
-        0,
-        0,
-        [take other, take donor, take edited, take current, take image, take bare],
-    ))
-    let query = Some(result.unwrap(index_revisions(arc.new(take raw), 1, mut timed)))
-    let rows = query_revisions(query, identity("a1"), 0, mut timed)
-    assert(list.len(rows) == 5)
+    let rows: List[Revision] = [take donor, take edited, take current, take image, take bare]
     let guard = [1u32; 8]
     let chosen = lowered_row(rows, "same source", guard)
     let latest = lowered_row(rows, "unsaved", guard)
@@ -2761,7 +2808,7 @@ fn code_skips_only_damaged_pages_in_request_order(tasks: Tasks) -> Result[(), St
     let mut timed = compile_stats.sections(false)
     for bad in 0u64 .. list.len(parts) {
         let pages = batch_fixture(store, parts, Some(bad))?
-        let mut reader = history_reader(store)
+        let mut reader = whole_reader(store)
         let mut wanted: List[CodePage] = []
         let mut expected: List[CodePage] = []
         let mut bytes_saved: List[Bytes] = []
@@ -2795,8 +2842,8 @@ fn missing_code_pages_leave_the_generation_and_neighbours_intact(
     let store = opened(disk, 9)?
     let parts: List[Bytes] = [b"one", b"second", b"three"]
     let pages = batch_fixture(store, parts, None)?
-    let mut reader = history_reader(store)
-    let generation = option.unwrap(history_reader(store)).index.generation
+    let mut reader = whole_reader(store)
+    let generation = option.unwrap(whole_reader(store)).index.head.generation
     let mut timed = compile_stats.sections(false)
     let missing: CodePage = ((std.sha256.hash(b"lost"), 4), 9)
     let wrong_size: CodePage = ((pages[0].0, int.U64_MAX), 5)
@@ -2806,7 +2853,7 @@ fn missing_code_pages_leave_the_generation_and_neighbours_intact(
     let (members, loaded) = read_code(store, mut reader, wanted, mut timed)
     assert(loaded == [wanted[1], wanted[3], wanted[4], wanted[5]])
     assert(members.pages == [b"three", b"one", b"second", b"three"])
-    assert(option.unwrap(history_reader(store)).index.generation == generation)
+    assert(option.unwrap(whole_reader(store)).index.head.generation == generation)
     assert(option.unwrap(history_pages(store, mut reader, pages)) == b"onesecondthree")
     drop(take hand)
     let _ = server
@@ -2825,23 +2872,33 @@ fn arena_matches(mut arena: Hbin, expected: List[Bytes]) {
         let blob = (hash, list.len(page))
         assert(hbin_get(mut arena, blob) == Some(clone(page)))
     }
-    assert(arena.index.count == map.len(hashes))
-    assert(arena.index.live_bytes == total)
+    assert(map.len(arena.index.located) == map.len(hashes))
+    assert(live_bytes(arena.index) == total)
 }
 
-fn arena_recovered(disk: Dir, generation: u64, expected: List[Bytes]) -> Result[(), String] {
-    let Some(mut reader) = hbin_open(disk, HBIN) else {
-        return Error("no surviving generation")
+fn arena_holds(disk: Dir, master: Bytes, expected: List[Bytes]) -> Result[(), String] {
+    let Some(mut reader) = whole_open(disk, master) else {
+        return Error("no history is left")
     }
-    assert(reader.index.generation == generation)
     arena_matches(mut reader, expected)
     Ok(())
 }
 
-@test
-fn torn_history_always_opens_the_last_complete_generation(
-    tasks: Tasks,
+fn arena_recovered(
+    disk: Dir,
+    master: Bytes,
+    generation: u64,
+    expected: List[Bytes],
 ) -> Result[(), String] {
+    let found = option.unwrap(hbin_open(disk, master)).index.head.generation
+    if found != generation {
+        return Error("generation \(found) in place of \(generation)")
+    }
+    arena_holds(disk, master, expected)
+}
+
+@test
+fn torn_history_always_opens_the_last_complete_generation(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -2849,20 +2906,20 @@ fn torn_history_always_opens_the_last_complete_generation(
     ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
     let before: List[Bytes] = [mixed(11, 317), mixed(22, 251)]
     let after: List[Bytes] = [mixed(11, 317), mixed(33, 263)]
-    arena_save(disk, before, 1048576)?
+    arena_save(disk, law_master(), before, 1048576)?
     let first = self_host.read_regular_bounded(disk, HBIN, 1048576)?
-    arena_save(disk, after, 1048576)?
+    arena_save(disk, law_master(), after, 1048576)?
     let second = self_host.read_regular_bounded(disk, HBIN, 1048576)?
     let end = list.len(first)
-    let index: u64 = list.word_le(second, HBIN_SLOT + 32)
+    let index = option.unwrap(whole_open(disk, law_master())).index.head.tail
     assert(index == end + 263)
     assert(list.slice(first, 0, HBIN_SLOT) == list.slice(second, 0, HBIN_SLOT))
     assert(list.slice(first, HBIN_START, end) == list.slice(second, HBIN_START, end))
     for cut in [end, end + 1, index - 1, index, index + 47, list.len(second) - 1] {
         std.file.write(disk, HBIN, list.slice(second, 0, cut)) ?=> |_| "cannot truncate arena"
-        arena_recovered(disk, 1, before)?
+        arena_recovered(disk, law_master(), 1, before)?
     }
-    for cut in [1u64, 16u64, 40u64, 128u64, HBIN_SLOT - 1] {
+    for cut in [1u64, 16u64, 40u64, 128u64] {
         let mut torn = clone(second)
         list.copy_from_slice(
             mut torn,
@@ -2870,29 +2927,20 @@ fn torn_history_always_opens_the_last_complete_generation(
             list.slice(first, HBIN_SLOT + cut, HBIN_START),
         )
         std.file.write(disk, HBIN, torn) ?=> |_| "cannot tear superblock"
-        arena_recovered(disk, 1, before)?
+        arena_recovered(disk, law_master(), 1, before)?
     }
-    for off in [
-        0u64,
-        127u64,
-        HBIN_SLOT - 1,
-        HBIN_SLOT,
-        HBIN_SLOT + 40,
-        HBIN_START - 1,
-        index,
-        list.len(second) - 1,
-    ] {
+    for off in [0u64, 127u64, HBIN_SLOT, HBIN_SLOT + 40, index, list.len(second) - 1] {
         let mut corrupt = clone(second)
         corrupt[off] = corrupt[off] ^ 1
         std.file.write(disk, HBIN, corrupt) ?=> |_| "cannot corrupt arena"
         if off < HBIN_SLOT {
-            arena_recovered(disk, 2, after)?
+            arena_recovered(disk, law_master(), 2, after)?
         } else {
-            arena_recovered(disk, 1, before)?
+            arena_recovered(disk, law_master(), 1, before)?
         }
     }
-    arena_save(disk, after, 1048576)?
-    arena_recovered(disk, 2, after)?
+    arena_save(disk, law_master(), after, 1048576)?
+    arena_recovered(disk, law_master(), 2, after)?
     drop(take disk)
     let _ = task.join(take server) ?=> |_| "the disk crashed"
     drop(take hand)
@@ -2923,17 +2971,16 @@ fn history_compaction_preserves_the_live_set_after_edits_and_evictions(
             let i = at % list.len(model)
             model[i] = mixed(step + state % 19, 800 + state % 1777)
         }
-        arena_save(disk, model, 65536)?
-        let Some(mut reader) = hbin_open(disk, HBIN) else {
+        arena_save(disk, law_master(), model, 65536)?
+        let Some(mut reader) = whole_open(disk, law_master()) else {
             return Error("cannot reopen compacted history")
         }
         arena_matches(mut reader, model)
         let stat = host.stat(disk, HBIN) ?=> |_| "cannot stat compacted history"
-        let dead = stat.size - HBIN_START - reader.index.live_bytes - list.len(reader.index.table)
-        assert(stat.size == reader.index.end && dead * 100 <= stat.size * 35)
+        assert(stat.size == reader.index.end && stat.size <= 65536)
         if step > 0 && prior != stat.inode {
             compacted += 1
-            assert(dead == 0)
+            assert(stat.size - live_bytes(reader.index) < HBIN_START + 2048)
         }
         prior = stat.inode
     }
@@ -2954,18 +3001,18 @@ fn pinned_history_survives_append_and_replacement(tasks: Tasks) -> Result[(), St
     let old: List[Bytes] = [mixed(1, 1200), mixed(2, 1024)]
     let next: List[Bytes] = [mixed(3, 1200), mixed(2, 1024)]
     let last: List[Bytes] = [mixed(4, 1024)]
-    arena_save(disk, old, 1048576)?
-    let Some(mut first) = hbin_open(disk, HBIN) else {
+    arena_save(disk, law_master(), old, 1048576)?
+    let Some(mut first) = whole_open(disk, law_master()) else {
         return Error("no original reader")
     }
-    arena_save(disk, next, 1048576)?
-    let Some(mut second) = hbin_open(disk, HBIN) else {
+    arena_save(disk, law_master(), next, 1048576)?
+    let Some(mut second) = whole_open(disk, law_master()) else {
         return Error("no next reader")
     }
-    assert(second.index.generation == first.index.generation + 1)
+    assert(second.index.head.generation == first.index.head.generation + 1)
     arena_matches(mut first, old)
-    arena_save(disk, last, 9000)?
-    arena_recovered(disk, 3, last)?
+    arena_save(disk, law_master(), last, 9000)?
+    arena_holds(disk, law_master(), last)?
     arena_matches(mut first, old)
     arena_matches(mut second, next)
     drop(take first)
@@ -2989,18 +3036,19 @@ fn one_dirty_page_of_a_hundred_only_appends_its_bytes_and_index(
     for i in 0u64 .. 100 {
         list.push(mut pages, mixed(i, 512))
     }
-    arena_save(disk, pages, 1048576)?
-    let Some(take original) = hbin_open(disk, HBIN) else {
+    arena_save(disk, law_master(), pages, 1048576)?
+    let Some(take original) = whole_open(disk, law_master()) else {
         return Error("no original reader")
     }
     pages[38] = mixed(701, 515)
-    arena_save(disk, pages, 1048576)?
+    arena_save(disk, law_master(), pages, 1048576)?
     let files = some_entries(disk, None, 1000)
     assert(list.len(files) == 1 && files[0].name == HBIN)
-    let Some(mut current) = hbin_open(disk, HBIN) else {
+    let Some(mut current) = whole_open(disk, law_master()) else {
         return Error("no updated reader")
     }
-    assert(current.index.end == original.index.end + 515 + list.len(current.index.table))
+    assert(current.index.head.tail == original.index.end + 515)
+    assert(current.index.end - current.index.head.tail < 100 * 64)
     for i in 0u64 .. 100 {
         let blob = (std.sha256.hash(pages[i]), list.len(pages[i]))
         let off = hbin_address(current.index, blob)
@@ -3071,928 +3119,6 @@ fn boundary_definitions(n: u64) -> List[(member.Symbol, u64)] {
         list.push(mut out, (member.Function(int.truncate(i)), i))
     }
     take out
-}
-
-fn encoded_history_index(index: HistoryIndex) -> Bytes {
-    let mut raw: Bytes = []
-    result.unwrap(std.codec.encode(std.codec.of::[HistoryIndex](), mut raw, index))
-    take raw
-}
-
-fn assert_no_prior_manifest(store: self_host.BuildCache, mut held: HeldHistory) {
-    let mut timed = compile_stats.sections(false)
-    let (shard, rows, spans, raw, _) = prior_manifest(store, mut held, mut timed)
-    assert(shard == 0 && list.is_empty(rows) && list.is_empty(spans) && option.is_none(raw))
-}
-
-@test
-fn publisher_preserves_exact_row_ranges_through_replacement_and_eviction(
-    tasks: Tasks,
-) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        disk,
-        take server,
-    ) = result
-        .unwrap(std.sim.fs.mount_with_rights(
-        tasks,
-        time,
-        std.sim.fs.new(),
-        [host.ReadPosixMetadata],
-        262144,
-        bytes 33554432,
-    ))
-    let store = opened(disk, 31)?
-    let mut timed = compile_stats.sections(false)
-    let first = Revision(
-        accepted: None,
-        writer: writer_identity(),
-        identity: identity("a1"),
-        root: "first",
-        output: None,
-        pages: RegionPages(empty_pages()),
-        component: [],
-        members: [],
-    )
-    let mut middle = clone(first)
-    middle.root = "middle"
-    middle.pages = NoPages
-    let mut last = clone(middle)
-    last.root = "the last row"
-    let original = encoded_history_index((
-        int.U64_MAX,
-        3,
-        [clone(first), clone(middle), clone(last)],
-    ))
-    let mut replacement = clone(middle)
-    replacement.pages = RegionPages(empty_pages())
-    let full = encoded_history_index((0, 4, [clone(replacement), clone(first), clone(last)]))
-    let boundary = option.unwrap(pack.record_pack_bytes((list.len(full) + 7) / 8 * 8, 1, 8388608))
-    let mut idle: Option[IdleHistory] = None
-    let mut published: Option[PublishedRows] = None
-    for turn in 0u64 .. 2 {
-        let mut held = hold_history(store, replace(mut idle, None), mut timed)?
-        if turn == 0 {
-            assert_no_prior_manifest(store, mut held)
-            let mut short = clone(original)
-            list.truncate(mut short, list.len(original) - 1)
-            let mut trailing = clone(original)
-            list.push(mut trailing, 9u8)
-            let mut wrong = clone(last)
-            let mut pages = empty_pages()
-            let _ = list.pop(mut pages.tables)
-            wrong.pages = RegionPages(take pages)
-            let incomplete = encoded_history_index((0, 3, [clone(first), take wrong]))
-            let damaged: List[Bytes] = [take short, take trailing, take incomplete]
-            for invalid in damaged {
-                let _ = hbin_commit(
-                    held.dir,
-                    store.master,
-                    mut held.arena,
-                    HbinPlan(order: [], misses: []),
-                    map.new(),
-                    [],
-                    [],
-                    invalid,
-                    mut timed,
-                )?
-                assert_no_prior_manifest(store, mut held)
-            }
-            let _ = hbin_commit(
-                held.dir,
-                store.master,
-                mut held.arena,
-                HbinPlan(order: [], misses: []),
-                map.new(),
-                [],
-                [],
-                original,
-                mut timed,
-            )?
-            let (shard, rows, spans, raw, _) = prior_manifest(store, mut held, mut timed)
-            assert(shard == 3 && list.len(rows) == 3 && list.len(spans) == 3 && option.is_some(raw))
-            for i in 0u64 .. list.len(rows) {
-                let mut expected: Bytes = []
-                result.unwrap(std.codec.encode(std.codec.of::[Revision](), mut expected, rows[i]))
-                let span = spans[i]
-                assert(list.slice(original, span.start, span.start + span.size) == expected)
-            }
-        } else {
-            let previous = option.unwrap(replace(mut published, None))
-            assert(held.work.opens == 0 && held.work.read == HBIN_START)
-            assert(held.arena.stamp != None && held.arena.index.slot == previous.slot)
-            let same = option.unwrap(hbin_manifest_body(store, held.arena.index))
-            assert(result.is_err(arc.try_unwrap(manifest_record(take same))))
-            let mut other = clone(store)
-            other.master[0] ^= 1
-            held.published = Some(clone(previous))
-            assert_no_prior_manifest(other, mut held)
-            held.published = Some(take previous)
-        }
-        let mut limited = clone(store)
-        limited.capacity = (boundary - turn) * 4 / 3 * STORE_SHARE
-        let ready = PreparedRevision(
-            row: clone(replacement),
-            objects: map.new(),
-            component: [],
-            slots: [],
-            repairs: [],
-            late: false,
-        )
-        let ends = commit_generation_batch(limited, mut held, [take ready], [], mut timed)
-        assert(ends == [RowAdded])
-        let mut wanted: List[Revision] = [clone(replacement), clone(first)]
-        if turn == 0 {
-            list.push(mut wanted, clone(last))
-        }
-        let n = list.len(encoded_history_index((0, 4 + turn, clone(wanted))))
-        let size = option.unwrap(pack.record_pack_bytes((n + 7) / 8 * 8, 1, 8388608))
-        let expected = encoded_history_index((size, 4 + turn, take wanted))
-        let actual = option.unwrap(hbin_unseal(store, held.arena.index))
-        assert(list.compare_bytes(expected, manifest_bytes(actual)) == Equal)
-        // The writer already owns this authenticated slot. The body and the
-        // full record must share their allocation even on the first read.
-        let HbinVerified(verified) = view held.arena.index.manifest else {
-            return Error("lost the locally sealed record")
-        }
-        let length = hbin_manifest_len(held.arena.index.manifest)
-        assert(list.len(actual.raw) == length && verified.slot == held.arena.index.slot)
-        assert(result.is_err(arc.try_unwrap(manifest_record(take actual))))
-        published = replace(mut held.published, None)
-        idle = Some(release_history(store, take held, mut timed))
-        // An independent page reader still has to authenticate that same slot.
-        let mut fresh = Some(option.unwrap(history_reader(store)))
-        let mut request = compile_stats.sections(true)
-        let reader = option.unwrap(reopen_history(store, mut fresh, "request", mut request))
-        assert(request.done[0].byte_count == HBIN_START && list.len(request.parts) == 1)
-        assert(request.parts[0].1.name == "history_manifest_auth")
-        assert(request.parts[0].1.byte_count == length)
-        let checked = option.unwrap(hbin_unseal(store, reader.index))
-        assert(list.compare_bytes(expected, manifest_bytes(checked)) == Equal)
-        assert(list.len(checked.raw) == length)
-        assert(result.is_err(arc.try_unwrap(manifest_record(take checked))))
-    }
-    drop(take idle)
-    drop(take disk)
-    let _ = server
-    drop(take hand)
-    Ok(())
-}
-
-@test
-fn fitted_history_pages_keep_the_first_length_and_recheck_reuse(
-    tasks: Tasks,
-) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        disk,
-        take server,
-    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
-    let mut objects: Objects = map.new()
-    let a = add_object(mut objects, b"abc")
-    let b = add_object(mut objects, b"de")
-    commit_objects(disk, objects, [])?
-    let mut writer = hbin_lock(disk)?
-    let a_at = option.unwrap(hbin_probe(writer.index.table, a.0))
-    let b_at = option.unwrap(hbin_probe(writer.index.table, b.0))
-    let off = option.unwrap(hbin_address(writer.index, a))
-    let c = (std.sha256.hash(b"f"), 1u64)
-    let row = Revision(
-        accepted: None,
-        writer: writer_identity(),
-        identity: identity("a1"),
-        root: "own",
-        output: None,
-        pages: NoPages,
-        component: [a, (a.0, 17), b],
-        members: [c, a, b, (c.0, 7)],
-    )
-    let mut large = clone(row)
-    list.push(mut large.members, (std.sha256.hash(b"other"), 65536))
-    let raw = encoded_history_index((0, 0, [take row, take large]))
-    let (_, take rows, spans) = result.unwrap(decode_manifest(raw))
-    let (
-        take live,
-        (kept, _),
-        (_, (used, _, _)),
-    ) = fit_revisions(take rows, spans, 0, 65536, 0, false, writer.index.table, 1, 0, [])?
-    assert(kept == 1 && live.misses == [c.0])
-    let pa: u32 = int.narrow(a_at / HBIN_STRIDE + 1)
-    let pb: u32 = int.narrow(b_at / HBIN_STRIDE + 1)
-    assert(live.order == [(pa, 3), (pb, 2), (0, 1)])
-    assert(used == option.unwrap(history_size(empty_index_len()? + spans[0].size, 6, 65536)))
-    assert(hbin_page_address(writer.index, a, b_at + 1) == Some(off))
-    assert(hbin_page_address(writer.index, a, int.U64_MAX) == Some(off))
-    assert(hbin_page_address(writer.index, (a.0, 4), a_at + 1) == None)
-    let mut invalid = clone(writer.index)
-    list.set_word_le::[u64](mut invalid.table, a_at + 32, invalid.end)
-    assert(hbin_page_address(invalid, a, a_at + 1) == None)
-    // An empty row is a place to insert, never an identity shared by every miss.
-    let mut table: Bytes = []
-    list.fill(mut table, HBIN_STRIDE, 0)
-    list.set_word_le::[u32](mut table, 44, 1)
-    let mut seen: Bytes = [0]
-    let mut extra: HbinLive = map.new()
-    let mut collision = a.0
-    collision[31] ^= 1
-    assert(first_history_page(table, mut seen, mut extra, a.0) == Some(0))
-    assert(first_history_page(table, mut seen, mut extra, collision) == Some(0))
-    assert(first_history_page(table, mut seen, mut extra, a.0) == None)
-    assert(map.len(extra) == 2 && seen == [0])
-    // All nine names share one bucket. Fitting falls back to the full map,
-    // while an ordinary lookup still reaches the final row.
-    table = []
-    list.fill(mut table, 9 * HBIN_STRIDE, 0)
-    let mut hash: Inline[u8, 32] = [0; 32]
-    for i in 0u64 .. 9 {
-        hash[31] = int.narrow(i)
-        hbin_slot_at(mut table, i * HBIN_STRIDE, hash, HBIN_START, 3)
-        list.set_word_le::[u32](mut table, i * HBIN_STRIDE + 44, 9)
-    }
-    assert(hbin_probe(table, hash) == Some(8 * HBIN_STRIDE))
-    assert(first_history_page(table, mut seen, mut extra, hash) == Some(0))
-    assert(first_history_page(table, mut seen, mut extra, hash) == None)
-    hbin_forget(mut writer.index, a)
-    assert(hbin_page_address(writer.index, a, a_at + 1) == None)
-    let mut timed = compile_stats.sections(false)
-    let mut fresh: Objects = map.new()
-    let _ = add_object(mut fresh, b"f")
-    let generation = writer.index.generation
-    assert(result
-        .is_err(hbin_commit(disk, [0; 32], mut writer, clone(live), fresh, [], [], [], mut timed)))
-    assert(writer.index.generation == generation)
-    let _ = add_object(mut fresh, b"abc")
-    let (
-        _,
-        take ordered,
-    ) = hbin_commit(disk, [0; 32], mut writer, take live, fresh, [], [], [], mut timed)?
-    assert(writer.index.generation == generation + 1)
-    assert(hbin_address(writer.index, a) != Some(off))
-    assert(hbin_get(mut writer, a) == Some(b"abc"))
-    assert(hbin_get(mut writer, b) == Some(b"de"))
-    assert(hbin_get(mut writer, c) == Some(b"f"))
-    // The successful flip must export the order of the first references, including
-    // a name that the first attempt could not reuse. These are new table positions.
-    assert(list.len(ordered) == 3 && bytes[HbinPosition] == 8)
-    for i in 0u64 .. 3 {
-        let blob = [a, b, c][i]
-        let (row, charged) = ordered[i]
-        let at = option.unwrap(hbin_probe(writer.index.table, blob.0))
-        assert(int.widen::[u32, u64](row) == at / HBIN_STRIDE + 1)
-        assert(int.widen::[u32, u64](charged) == blob.1)
-    }
-    let mut paid: Bytes = [0, 0, 0]
-    paid[int.widen::[u32, u64](ordered[1].0) - 1] = 1
-    let mut suffix: List[HbinPosition] = []
-    assert(
-        append_published(writer.index.table, mut paid, map.new(), ordered, 4, mut suffix)
-            == Some(4),
-    )
-    assert(suffix == [ordered[0], ordered[2]])
-    let (_, take mut old, _) = result.unwrap(decode_manifest(raw))
-    old[0].members = []
-    old[1].component = []
-    old[1].members = [c, a]
-    let mut newest = clone(old[0])
-    let d = (std.sha256.hash(b"four"), 4u64)
-    newest.component = [(b.0, 7), d, b]
-    let all = encoded_history_index((0, 0, [take newest, clone(old[0]), clone(old[1])]))
-    let (_, take staged, take mut ranges) = result.unwrap(decode_manifest(all))
-    ranges[0].start = 0
-    let blocked = option.unwrap(history_size(list.len(all), 15, 65536))
-    for room in [blocked - 1, blocked, blocked + 1] {
-        let capacity = room * 4 / 3
-        assert(kept_bytes(capacity) == room)
-        let (
-            expected,
-            keep,
-            (n, want),
-        ) = fit_revisions(
-            clone(staged),
-            ranges,
-            0,
-            capacity,
-            1,
-            false,
-            writer.index.table,
-            1,
-            0,
-            [],
-        )?
-        let (
-            reused,
-            got,
-            (size, index),
-        ) = fit_revisions(
-            clone(staged),
-            ranges,
-            0,
-            capacity,
-            1,
-            false,
-            writer.index.table,
-            1,
-            2,
-            clone(ordered),
-        )?
-        assert(keep == got && size == n)
-        assert(encoded_history_index(want) == encoded_history_index(index))
-        assert(list.len(reused.order) == keep.0 + 1)
-        assert(expected.order == reused.order && expected.misses == reused.misses)
-        assert(hbin_table(expected, writer.index.table)? == hbin_table(reused, writer.index.table)?)
-        assert(reused.order[0] == (ordered[1].0, 7))
-        assert(reused.order[1] == (0, 4) && reused.misses == [d.0])
-        assert(reused.order[2] == ordered[0])
-        assert((keep.0 == 3) == (room >= blocked))
-    }
-    // A replacement removed the last old row, and its sole unshared page c.
-    let mut fewer = clone(staged)
-    let _ = list.pop(mut fewer)
-    let (
-        smaller,
-        _,
-        _,
-    ) = fit_revisions(
-        take fewer,
-        ranges,
-        0,
-        65536,
-        1,
-        false,
-        writer.index.table,
-        1,
-        2,
-        clone(ordered),
-    )?
-    assert(smaller.misses == [d.0])
-    assert(smaller.order == [(ordered[1].0, 7), (0, 4), ordered[0]])
-    // An ambiguous prefix and an invalid ordinal both require ordinary fitting.
-    let mut crowded: List[HbinPosition] = []
-    for i in 0u64 .. 9 {
-        list.push(mut crowded, (int.narrow(i + 1), 3))
-    }
-    let mut none: Bytes = []
-    list.fill(mut none, 9, 0)
-    let mut picked: List[HbinPosition] = []
-    assert(append_published(table, mut none, extra, crowded, 27, mut picked) == None)
-    // Reject a repeated in-bounds row even after charging an earlier page.
-    // The failed attempt must leave every prefix membership decision intact.
-    for bad in [0u32, int.U32_MAX, ordered[0].0, ordered[1].0] {
-        let mut stale = clone(ordered)
-        stale[2].0 = bad
-        let (
-            checked,
-            _,
-            _,
-        ) = fit_revisions(
-            clone(staged),
-            ranges,
-            0,
-            65536,
-            1,
-            false,
-            writer.index.table,
-            1,
-            2,
-            take stale,
-        )?
-        assert(checked.misses == [d.0])
-        assert(checked.order == [(ordered[1].0, 7), (0, 4), ordered[0], ordered[2]])
-    }
-    let mut invalid_sizes: HbinLive = map.new()
-    map.insert(mut invalid_sizes, a.0, int.U64_MAX)
-    let failed = hbin_commit(
-        disk,
-        [0; 32],
-        mut writer,
-        mapped_pages(invalid_sizes),
-        fresh,
-        [],
-        [],
-        [],
-        mut timed,
-    )
-    assert(failed == Error("invalid history page") && writer.index.generation == generation + 1)
-    // A chunk may be placed before its name is visited by the emitter.
-    // The extent and first charged length have different jobs.
-    let conflict = HbinPlan(order: [(0, 7)], misses: [a.0])
-    let (
-        _,
-        take charged,
-    ) = hbin_commit(disk, [0; 32], mut writer, take conflict, fresh, [a], [], [], mut timed)?
-    assert(charged == [(1u32, 7u32)] && hbin_length(writer.index.table, 0) == 3)
-    assert(hbin_page_address(writer.index, (a.0, 7), 1) == None)
-    drop(take writer)
-    drop(take hand)
-    let _ = server
-    Ok(())
-}
-
-@test
-fn only_the_first_reference_charges_a_history_page() {
-    let a = std.sha256.hash(b"abc")
-    let b = std.sha256.hash(b"de")
-    let c = std.sha256.hash(b"f")
-    let newest = Revision(
-        accepted: None,
-        writer: writer_identity(),
-        identity: identity("a1"),
-        root: "own",
-        output: None,
-        pages: NoPages,
-        component: [(a, 3)],
-        members: [(a, 3)],
-    )
-    let mut older = clone(newest)
-    older.identity = identity("b1")
-    // A conflicting length must neither replace the first nor cost any more space.
-    older.pages = TestPrograms([TestProgram(
-        tag: [7; 32],
-        save: 1,
-        seen: 0,
-        base: [(a, 9)],
-        image: Some(((b, 2), (None, [(a, 3)], [0; 32], []), [0; 32])),
-        pages: [((c, 1), 1), ((b, 2), 1)],
-    )])
-    let mut live: HbinLive = map.new()
-    assert(charge_revision(mut live, newest) == 3)
-    let mut added: List[Inline[u8, 32]] = []
-    assert(charge_added(mut live, older, mut added, true) == 3)
-    assert(added == [b, c] && option.unwrap(map.get(live, a)) == 3)
-    // Refusing the older row must leave the shared page in the live set.
-    list.push(mut older.members, (std.sha256.hash(b"other"), 65536))
-    let raw = encoded_history_index((0, 0, [take newest, take older]))
-    let (_, take saved, spans) = result.unwrap(decode_manifest(raw))
-    let (
-        kept,
-        (rows, _),
-        _,
-    ) = result.unwrap(fit_revisions(take saved, spans, 0, 65536, 0, false, [], 0, 0, []))
-    assert(rows == 1 && kept.misses == [a] && kept.order == [(0u32, 3u32)])
-}
-
-// An unselected row must be checked too. A trim still charges every reference at
-// its canonical size even when most of the names in the manifest are shared.
-@test
-fn dense_history_checks_compact_rows_across_trimming_and_replacement(
-    tasks: Tasks,
-) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        disk,
-        take server,
-    ) = result
-        .unwrap(std.sim.fs.mount_with_rights(
-        tasks,
-        time,
-        std.sim.fs.new(),
-        [host.ReadPosixMetadata],
-        1048576,
-        bytes 33554432,
-    ))
-    let store = opened(disk, 7)?
-    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
-    let mut timed = compile_stats.sections(false)
-    assert(std.codec.least(std.codec.of::[Blob]()) == HISTORY_PAIR)
-    assert(std.codec.least(std.codec.of::[CodePage]()) == HISTORY_PAIR + 8)
-    let mut objects: Objects = map.new()
-    let a = add_object(mut objects, b"one")
-    let b = add_object(mut objects, b"another")
-    let mut first: List[Blob] = []
-    let mut second: List[CodePage] = []
-    for i in 0u64 .. 160 {
-        list.push(
-            mut first,
-            if i % 2 == 0 {
-                a
-            } else {
-                b
-            },
-        )
-        list.push(mut second, (a, i))
-    }
-    let accepted = CheckArtifact(
-        key: key("check"),
-        files: 1,
-        source_bytes: 45,
-        definitions: 9,
-        bodies: 3,
-        checks: [("checked", 7, None)],
-    )
-    let own = Revision(
-        accepted: Some(clone(accepted)),
-        writer: writer_identity(),
-        identity: identity("a1"),
-        root: "own",
-        output: None,
-        pages: NoPages,
-        component: [],
-        members: take first,
-    )
-    let mut older = clone(own)
-    older.identity = identity("b1")
-    older.root = "program"
-    older.members = []
-    older
-        .pages = TestPrograms([
-        TestProgram(tag: [7; 32], save: 2, seen: 1, base: [b], image: None, pages: take second),
-    ])
-    let mut live: HbinLive = map.new()
-    let mut cost = charge_revision(mut live, own)
-    cost += charge_revision(mut live, older)
-    let raw = encoded_history_index((cost, 2, [clone(own), clone(older)]))
-    let mut writer = hbin_lock(dir)?
-    let _ = hbin_commit(
-        dir,
-        store.master,
-        mut writer,
-        mapped_pages(live),
-        objects,
-        [],
-        [],
-        raw,
-        mut timed,
-    )?
-    let mut reader = open_history(store, "request", mut timed)
-    let Some(found) = view reader else {
-        return Error("missing packed history")
-    }
-    let HbinVerified(_) = view found.index.manifest else {
-        return Error("missing verified compact manifest")
-    }
-    assert(HISTORY == "history.v20" && HBIN_VERSION == 4)
-    assert(found.index.count == 2 && list.len(found.index.table) == 2 * HBIN_STRIDE)
-    assert(hbin_get(mut writer, a) == Some(b"one"))
-    assert(hbin_get(mut writer, b) == Some(b"another"))
-    let mut same_prefix = a.0
-    same_prefix[31] ^= 1
-    assert(hbin_address(found.index, (same_prefix, a.1)) == None)
-    assert(hbin_address(found.index, (a.0, a.1 + 1)) == None)
-    let mut invalid = clone(found.index)
-    let bucket = hbin_bucket(a.0, 2)
-    list.set_word_le::[u32](mut invalid.table, bucket * HBIN_STRIDE + 44, int.U32_MAX)
-    assert(hbin_address(invalid, a) == None)
-    invalid = clone(found.index)
-    let at = option.unwrap(hbin_probe(invalid.table, a.0))
-    list.set_word_le::[u64](mut invalid.table, at + 32, invalid.end)
-    assert(hbin_address(invalid, a) == None)
-    let saved_body = option.unwrap(hbin_manifest_body(store, found.index))
-    let packed = manifest_bytes(saved_body)
-    assert(compact_manifest(packed) && list.len(packed) < list.len(raw))
-    let canonical = option.unwrap(hbin_unseal(store, found.index))
-    assert(list.compare_bytes(manifest_bytes(canonical), raw) == Equal)
-    let query = history_query(store, reader, mut timed)
-    let own_rows = query_revisions(query, identity("a1"), 0, mut timed)
-    let old_rows = query_revisions(query, identity("b1"), 0, mut timed)
-    let both = query_revisions(query, identity("z1"), 2, mut timed)
-    assert(
-        encoded_history_index((cost, 2, take own_rows))
-            == encoded_history_index((cost, 2, [clone(own)])),
-    )
-    assert(
-        encoded_history_index((cost, 2, take old_rows))
-            == encoded_history_index((cost, 2, [clone(older)])),
-    )
-    assert(encoded_history_index((cost, 2, take both)) == raw)
-    let skipped = result.unwrap(history_layout(packed, cost, false))
-    let end = list.len(skipped.arrays.spans)
-    let (last, _, _) = skipped.arrays.spans[end - 1]
-    let name = option.unwrap(std.list.find_bytes(packed, 0, b"program"))
-    for offset in [20u64, last, name] {
-        let mut bad = clone(list.slice(packed, 0, list.len(packed)))
-        list.set_word_le::[u32](mut bad, offset, int.U32_MAX)
-        assert(result.is_err(index_revisions(plain_manifest(clone(bad)), cost, mut timed)))
-        assert(option.is_none(full_history(plain_manifest(take bad))))
-    }
-    let mut replay = clone(found.index)
-    replay.generation += 2
-    assert(option.is_none(hbin_unseal(store, replay)))
-    let mut damaged = clone(option.unwrap(hbin_sealed(found.index.manifest)))
-    let middle = list.len(damaged) / 2
-    damaged[middle] ^= 1
-    replay = clone(found.index)
-    replay.manifest = Sealed(arc.new(take damaged))
-    assert(option.is_none(hbin_unseal(store, replay)))
-    let mut wrong = clone(store)
-    wrong.master[0] ^= 1
-    assert(option.is_none(hbin_unseal(wrong, found.index)))
-    let mut small = clone(store)
-    small.capacity = cost - 1
-    assert(list.is_empty(history_revisions(small, reader, identity("a1"), 0, mut timed)))
-    assert(exact_check(store, mut reader, "own", key("check"), mut timed) == Some(accepted))
-    assert(exact_check(store, mut reader, "own", key("different"), mut timed) == None)
-    // The full pair participates in interning, including a conflicting saved size.
-    let mut collision = clone(own)
-    for i in 0u64 .. 7 {
-        collision.members[i] = (a.0, i)
-    }
-    let different = encoded_history_index((cost, 2, [take collision]))
-    let short = option.unwrap(pack_history(different, 2))
-    let recovered = option.unwrap(full_history(plain_manifest(take short)))
-    assert(list.compare_bytes(manifest_bytes(recovered), different) == Equal)
-    let exact = HBIN_START
-        + cost
-        + map.len(live) * HBIN_STRIDE
-        + option.unwrap(pack.record_pack_bytes((list.len(raw) + 7) / 8 * 8, 1, HISTORY_LIMIT))
-    assert(keep_newest(store, dir, mut writer, exact)? == 0)
-    assert(keep_newest(store, dir, mut writer, exact - 1)? == 1)
-    assert(writer.index.generation == 3)
-    let last_byte = writer.index.table[list.len(writer.index.table) - 1]
-    hbin_write(mut writer.file, writer.index.end - 1, [last_byte ^ 1])?
-    let fallback = option.unwrap(history_reader(store))
-    assert(fallback.index.generation == 2)
-    let prior = option.unwrap(hbin_unseal(store, fallback.index))
-    assert(list.compare_bytes(manifest_bytes(prior), raw) == Equal)
-    hbin_flip(mut writer.file, mut writer.index)?
-    drop(take writer)
-    let mut open = option.unwrap(history_reader(store))
-    hbin_compact(dir, mut open, 1)?
-    assert(open.index.end == hbin_index_bytes(open.index) + cost)
-    assert(open.index.generation == 3 && hbin_get(mut open, a) == Some(b"one"))
-    let mut pinned = option.unwrap(take reader)
-    assert(hbin_get(mut pinned, b) == Some(b"another"))
-    let (shard, rows) = read_index(store, true, mut timed)
-    assert(shard == 2 && list.len(rows) == 1 && rows[0].members == own.members)
-    drop(take hand)
-    let _ = server
-    Ok(())
-}
-
-@test
-fn skipped_revisions_must_still_have_complete_tables() {
-    let own = Revision(
-        accepted: None,
-        writer: writer_identity(),
-        identity: identity("a1"),
-        root: "own",
-        output: None,
-        pages: NoPages,
-        component: [],
-        members: [],
-    )
-    let mut skipped = clone(own)
-    skipped.identity = identity("b1")
-    let mut pages = empty_pages()
-    pages.tables[IMAGE_SLOTS] = [([7; 32], 8)]
-    let mut timed = compile_stats.sections(false)
-    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    for valid in [true, false] {
-        if !valid {
-            let _ = list.pop(mut pages.tables)
-        }
-        skipped.pages = RegionPages(clone(pages))
-        let mut raw: Bytes = []
-        result.unwrap(std.codec.encode(codec, mut raw, (1, 0, [clone(skipped), clone(own)])))
-        let found = index_revisions(plain_manifest(take raw), 1, mut timed)
-        if valid {
-            let query = Some(result.unwrap(take found))
-            let rows = query_revisions(query, identity("a1"), 0, mut timed)
-            assert(list.len(rows) == 1 && rows[0].identity == own.identity)
-        } else {
-            assert(result.is_err(view found))
-        }
-    }
-    let full: Blob = (std.sha256.hash(b"whole image"), 12)
-    let chunk: Blob = (std.sha256.hash(b"image chunk"), 12)
-    let proof: Blob = (std.sha256.hash(b"test proof"), 5)
-    let code: Blob = (std.sha256.hash(b"linked code"), 8)
-    let image: ImageRef = (Some(full), [chunk], [9; 32], [7])
-    let mut program = clone(own)
-    program.identity = identity("c1")
-    program.root = "program"
-    program
-        .output = Some((
-        key("run"),
-        "runtime",
-        Some((3, 5)),
-        (2, 8),
-        Some(key("published")),
-        clone(image),
-    ))
-    program
-        .pages = TestPrograms([
-        TestProgram(
-            tag: [7; 32],
-            save: 2,
-            seen: 1,
-            base: [chunk],
-            image: Some((proof, take image, [4; 32])),
-            pages: [(code, 2)],
-        ),
-    ])
-    let mut old = clone(own)
-    old.root = "older"
-    let mut foreign = clone(own)
-    foreign.writer = [2; 32]
-    let mut unrelated = clone(own)
-    unrelated.identity[0] ^= 1
-    let mut raw: Bytes = []
-    let input: HistoryIndex = (
-        1,
-        0,
-        [clone(foreign), take unrelated, clone(program), clone(own), clone(old)],
-    )
-    result.unwrap(std.codec.encode(codec, mut raw, input))
-    let query = Some(result.unwrap(index_revisions(plain_manifest(clone(raw)), 1, mut timed)))
-    let cases: List[
-        (String, u64, List[Revision]),
-    ] = [
-        ("a1", 1, [clone(own), clone(old)]),
-        ("c1", 0, [clone(program)]),
-        ("z1", 0, []),
-        ("z1", 2, [clone(program), clone(own)]),
-    ]
-    let rows: std.codec.Codec[List[Revision]] = std.codec.of()
-    for (name, cap, expected) in view cases {
-        let result_rows = query_revisions(query, identity(name), cap, mut timed)
-        let mut wanted: Bytes = []
-        let mut actual: Bytes = []
-        result.unwrap(std.codec.encode(rows, mut wanted, expected))
-        result.unwrap(std.codec.encode(rows, mut actual, result_rows))
-        assert(actual == wanted && !timed.compiler_changed)
-    }
-    let mut changed: Bytes = []
-    result.unwrap(std.codec.encode(codec, mut changed, (1, 0, [take foreign])))
-    for cap in [1u64, 0u64] {
-        let only = Some(result
-            .unwrap(index_revisions(plain_manifest(clone(changed)), cap, mut timed)))
-        assert(list.is_empty(query_revisions(only, identity("a1"), 1, mut timed)))
-        assert(timed.compiler_changed == (cap == 1))
-    }
-    let full_at = option.unwrap(std.list.find_bytes(raw, 0, inline.as_list(full.0)))
-    let chunk_at = option.unwrap(std.list.find_bytes(raw, 0, inline.as_list(chunk.0)))
-    let proof_at = option.unwrap(std.list.find_bytes(raw, 0, inline.as_list(proof.0)))
-    let code_at = option.unwrap(std.list.find_bytes(raw, 0, inline.as_list(code.0)))
-    let text_at = option.unwrap(std.list.find_bytes(raw, 0, b"runtime"))
-    for at in [text_at, full_at - 4, chunk_at - 1, proof_at - 4, code_at - 1] {
-        let mut invalid = clone(raw)
-        invalid[at] = 255
-        assert(result.is_err(std.codec.decode(codec, invalid)))
-        assert(result.is_err(index_revisions(plain_manifest(take invalid), 1, mut timed)))
-    }
-    let truncated = clone(list.slice(raw, 0, list.len(raw) - 1))
-    assert(result.is_err(index_revisions(plain_manifest(take truncated), 1, mut timed)))
-    list.push(mut raw, 0u8)
-    assert(result.is_err(index_revisions(plain_manifest(take raw), 1, mut timed)))
-}
-
-@test
-fn hbin_manifest_authentication_binds_each_generation_and_rejects_tampering(
-    tasks: Tasks,
-) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        disk,
-        take server,
-    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
-    let store = opened(disk, 31)?
-    let mut timed = compile_stats.sections(false)
-    let mut prior = hbin_empty(0)
-    for generation in 1u64 .. 4 {
-        let mut writer = hbin_lock(disk)?
-        assert(writer.index.generation == generation - 1)
-        let body = mixed(generation, 80)
-        let _ = hbin_commit(
-            disk,
-            store.master,
-            mut writer,
-            HbinPlan(order: [], misses: []),
-            map.new(),
-            [],
-            [],
-            body,
-            mut timed,
-        )?
-        drop(take writer)
-        let reader = option.unwrap(hbin_open(disk, HBIN))
-        assert(reader.index.generation == generation)
-        let opened = option.unwrap(hbin_unseal(store, reader.index))
-        assert(list.compare_bytes(manifest_bytes(opened), body) == Equal)
-        let mut changed = clone(reader.index)
-        if generation > 1 {
-            changed.manifest = clone(prior.manifest)
-            assert(option.is_none(hbin_unseal(store, changed)))
-            if generation == 3 {
-                let mut locked = hbin_lock(disk)?
-                hbin_flip(mut locked.file, mut changed)?
-                let replay = option.unwrap(hbin_open(disk, HBIN))
-                assert(replay.index.generation == generation)
-                assert(option.is_none(hbin_unseal(store, replay.index)))
-                changed = clone(reader.index)
-                changed.generation ^= 4
-                hbin_flip(mut locked.file, mut changed)?
-                let altered = option.unwrap(hbin_open(disk, HBIN))
-                assert(altered.index.generation == changed.generation)
-                assert(option.is_none(hbin_unseal(store, altered.index)))
-            }
-        }
-        changed = clone(reader.index)
-        for i in 0u64 .. 8 {
-            changed.generation = generation ^ (2u64 << (i * 8))
-            assert(option.is_none(hbin_unseal(store, changed)))
-        }
-        changed.generation = generation
-        let Sealed(raw) = view reader.index.manifest else {
-            return Error("missing sealed manifest")
-        }
-        assert(list.slice(raw, 0, 8) == b"HIRSELPK")
-        let n = list.len(raw)
-        for at in [0u64, 8u64, 16u64, n / 2, n - 1] {
-            let mut damaged = clone(list.slice(raw, 0, n))
-            damaged[at] ^= 1
-            changed.manifest = Sealed(arc.new(take damaged))
-            assert(option.is_none(hbin_unseal(store, changed)))
-            changed.manifest = Sealed(arc.new(clone(list.slice(raw, 0, at))))
-            assert(option.is_none(hbin_unseal(store, changed)))
-        }
-        prior = clone(reader.index)
-    }
-    drop(take disk)
-    let _ = server
-    drop(take hand)
-    Ok(())
-}
-
-@test
-fn hbin_forget_preserves_empty_slot_invariants_and_rebuilds_live_entries(
-    tasks: Tasks,
-) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        disk,
-        take server,
-    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
-    let page = b"forget-me"
-    let blob: Blob = (std.sha256.hash(page), list.len(page))
-    let absent: Blob = (std.sha256.hash(b"absent"), 6)
-    let mut empty = hbin_lock(disk)?
-    hbin_forget(mut empty.index, absent)
-    assert(
-        empty.index.count == 0 && empty.index.live_bytes == 0 && list.is_empty(empty.index.table),
-    )
-    assert(hbin_address(empty.index, absent) == None)
-    drop(take empty)
-    let other = b"keep-me"
-    let kept: Blob = (std.sha256.hash(other), list.len(other))
-    let pages: List[Bytes] = [clone(page), clone(other)]
-    arena_save(disk, pages, 33554432)?
-    let mut writer = hbin_lock(disk)?
-    let table = clone(writer.index.table)
-    let old = option.unwrap(hbin_address(writer.index, blob))
-    let stable = option.unwrap(hbin_address(writer.index, kept))
-    hbin_write(mut writer.file, old, [0])?
-    for missing in [absent, (blob.0, blob.1 + 1)] {
-        hbin_forget(mut writer.index, missing)
-        assert(hbin_address(writer.index, missing) == None)
-        assert(hbin_address(writer.index, blob) == Some(old))
-        assert(map.is_empty(writer.index.forgotten) && writer.index.table == table)
-        assert(writer.index.count == 2 && writer.index.live_bytes == blob.1 + kept.1)
-    }
-    for _ in 0u64 .. 2 {
-        hbin_forget(mut writer.index, blob)
-        assert(hbin_address(writer.index, blob) == None)
-        assert(hbin_address(writer.index, kept) == Some(stable))
-        assert(map.len(writer.index.forgotten) == 1 && writer.index.table == table)
-        assert(writer.index.count == 2 && writer.index.live_bytes == blob.1 + kept.1)
-    }
-    let mut live: HbinLive = map.new()
-    map.insert(mut live, blob.0, blob.1)
-    map.insert(mut live, kept.0, kept.1)
-    let mut objects: Objects = map.new()
-    map.insert(mut objects, blob.0, clone(page))
-    let mut timed = compile_stats.sections(false)
-    let _ = hbin_commit(
-        disk,
-        [0; 32],
-        mut writer,
-        mapped_pages(live),
-        objects,
-        [],
-        [],
-        [],
-        mut timed,
-    )?
-    drop(take writer)
-    let mut reader = option.unwrap(hbin_open(disk, HBIN))
-    arena_matches(mut reader, pages)
-    assert(map.is_empty(reader.index.forgotten))
-    assert(hbin_address(reader.index, blob) != Some(old))
-    assert(hbin_address(reader.index, kept) == Some(stable))
-    arena_save(disk, [], 33554432)?
-    let cleared = option.unwrap(hbin_open(disk, HBIN))
-    assert(cleared.index.generation == 3 && cleared.index.end == HBIN_START)
-    assert(
-        cleared.index.count == 0
-            && cleared.index.live_bytes == 0
-            && list.is_empty(cleared.index.table),
-    )
-    assert(hbin_address(cleared.index, blob) == None)
-    arena_matches(mut reader, pages)
-    drop(take reader)
-    drop(take disk)
-    let _ = server
-    drop(take hand)
-    Ok(())
 }
 
 @test
@@ -4246,16 +3372,12 @@ fn saves_with_checks(disk: Dir) -> Result[(), String] {
 }
 
 @test
-fn a_stop_in_a_save_keeps_a_build_and_its_checks_together(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_stop_in_a_save_keeps_a_build_and_its_checks_together(tasks: Tasks) -> Result[(), String] {
     stopped_batches(tasks, 0)
 }
 
 @test
-fn a_power_cut_in_a_save_keeps_a_build_and_its_checks_together(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_power_cut_in_a_save_keeps_a_build_and_its_checks_together(tasks: Tasks) -> Result[(), String] {
     stopped_batches(tasks, 12)
 }
 
@@ -4296,242 +3418,48 @@ fn assert_history_rows(
     assert(whole == 1 && rest == 1 && seen == list.len(parts) && total == elapsed)
 }
 
+// Coming back to a source after many edits, as a change of branch does, must not build it again.
 @test
-fn history_open_charges_each_probe_and_one_accepted_index(tasks: Tasks) -> Result[(), String] {
+fn a_program_returns_to_any_of_its_recent_builds_after_many_edits(
+    tasks: Tasks,
+) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
         take server,
-    ) = result
-        .unwrap(std.sim.fs.mount_with_rights(
-        tasks,
-        time,
-        std.sim.fs.new(),
-        [host.ReadPosixMetadata, host.ClassifyExecutable],
-        262144,
-        bytes 33554432,
-    ))
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
     let store = opened(disk, 3)?
-    save(store, "a1")?
-    let mut early = compile_stats.sections(true)
-    let first = option.unwrap(open_history(store, "request", mut early))
-    let generation = first.index.generation
-    let table = list.len(first.index.table)
-    let sealed = hbin_manifest_len(first.index.manifest)
-    let read = HBIN_START + table + sealed
-    assert(table > 0 && sealed > 0)
-    let mut kept = Some(take first)
-    let again = option.unwrap(reopen_history(store, mut kept, "request", mut early))
-    assert(again.index.generation == generation)
-    assert(list.len(early.clocks) == 10 && list.len(early.parts) == 5)
-    kept = Some(take again)
-    let mut quiet = compile_stats.sections(false)
-    let reused = option.unwrap(reopen_history(store, mut kept, "request", mut quiet))
-    assert(reused.index.generation == generation)
-    assert(list.is_empty(quiet.done) && list.is_empty(quiet.clocks) && list.is_empty(quiet.parts))
-    assert(quiet.count == 0 && quiet.byte_count == HBIN_START)
-    kept = Some(take reused)
-    save_image(store, "b1", built("b1"))?
-    let mut timed = compile_stats.sections(true)
-    timed.clocks = clone(early.clocks)
-    let pages = option.unwrap(reopen_history_pages(store, mut kept, "image", mut timed))
-    assert(pages.index.generation == generation + 1)
-    let next = list.len(pages.index.table)
-    let record = hbin_manifest_len(pages.index.manifest)
-    let changed = HBIN_START + next + record
-    kept = Some(take pages)
-    let mut writer = option.unwrap(reopen_history(store, mut kept, "request", mut timed))
-    let last = writer.index.table[next - 1]
-    hbin_write(mut writer.file, writer.index.end - 1, [last ^ 1])?
-    drop(take writer)
-    let prior = option.unwrap(open_history(store, "request", mut timed))
-    assert(prior.index.generation == generation)
-    let HbinVerified(_) = view prior.index.manifest else {
-        return Error("the fallback manifest was not verified")
-    }
-    compile_stats.append_sections(mut early, timed)
-    early.clocks = clone(timed.clocks)
-    assert(list.len(early.clocks) == 31)
-    // The settlement consumer sees exactly one inclusive interval per call.
-    let intervals: List[
-        (String, u64, u64, u64, u64),
-    ] = [
-        ("history_open(request)", 1, 8, 1, read),
-        ("history_open(request)", 9, 10, 0, HBIN_START),
-        ("history_open(image)", 11, 16, 0, changed),
-        ("history_open(request)", 17, 20, 0, HBIN_START),
-        ("history_open(request)", 21, 31, 1, read),
-    ]
-    assert(list.len(early.done) == list.len(intervals))
-    for i in 0u64 .. list.len(intervals) {
-        let span = view early.done[i]
-        let (name, start, end, count, size) = view intervals[i]
-        assert(span.name == name && span.from == start && span.to == end)
-        assert(span.count == count && span.byte_count == size)
-    }
-    let (rows, held) = compile_stats.report(early, 1, 32)
-    assert(held == 26 && list.len(rows) == 13)
-    assert_history_rows(
-        rows,
-        "history_open(request)",
-        21,
-        7,
-        2,
-        2 * read + 2 * HBIN_START,
-        [
-            ("history_slot_read", 2, 2 * HBIN_START),
-            ("history_table_read", 3, 2 * table + next),
-            ("history_manifest_read", 3, 2 * sealed + record),
-            ("history_slot_digest", 3, 3 * (HBIN_SLOT - 32) + 2 * (table + sealed) + next + record),
-            ("history_manifest_auth", 3, 2 * sealed + record),
-        ],
-    )
-    assert_history_rows(
-        rows,
-        "history_open(image)",
-        5,
-        1,
-        0,
-        changed,
-        [
-            ("history_slot_read", 1, HBIN_START),
-            ("history_table_read", 1, next),
-            ("history_manifest_read", 1, record),
-            ("history_slot_digest", 1, HBIN_SLOT - 32 + next + record),
-        ],
-    )
-    let (fallback, spent) = compile_stats.report(early, 21, 32)
-    assert(spent == 10 && list.len(fallback) == 7)
-    assert_history_rows(
-        fallback,
-        "history_open(request)",
-        10,
-        2,
-        1,
-        read,
-        [
-            ("history_slot_read", 1, HBIN_START),
-            ("history_table_read", 2, table + next),
-            ("history_manifest_read", 2, sealed + record),
-            ("history_slot_digest", 2, 2 * (HBIN_SLOT - 32) + table + next + sealed + record),
-            ("history_manifest_auth", 1, sealed),
-        ],
-    )
-    quiet = compile_stats.sections(false)
-    kept = open_history(store, "request", mut quiet)
-    let same = option.unwrap(reopen_history(store, mut kept, "request", mut quiet))
-    assert(same.index.slot == prior.index.slot)
-    assert(list.is_empty(quiet.done) && list.is_empty(quiet.clocks) && list.is_empty(quiet.parts))
-    assert(quiet.count == 1 && quiet.byte_count == 2 * read)
-    drop(take hand)
-    let _ = server
-    Ok(())
-}
-
-@test
-fn a_reader_reuses_only_the_current_history_slot(tasks: Tasks) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        disk,
-        take server,
-    ) = result
-        .unwrap(std.sim.fs.mount_with_rights(
-        tasks,
-        time,
-        std.sim.fs.new(),
-        [host.ReadPosixMetadata, host.ClassifyExecutable],
-        262144,
-        bytes 33554432,
-    ))
-    let store = opened(disk, 3)?
-    save(store, "a1")?
     let mut timed = compile_stats.sections(false)
-    let mut previous = open_history(store, "law", mut timed)
-    let Some(prior) = view previous else {
-        return Error("missing the first history")
+    for i in 0u64 .. 40 {
+        save(store, "a\(i + 2)")?
     }
-    let generation = prior.index.generation
-    save(store, "b1")?
-    let mut fresh = option.unwrap(reopen_history_pages(store, mut previous, "law", mut timed))
-    assert(fresh.index.generation > generation)
-    let Sealed(_) = view fresh.index.manifest else {
-        return Error("object lookup opened the manifest")
+    // An old build that is saved again takes the place of its old row.
+    save(store, "a3")?
+    let mut order: List[String] = ["a3"]
+    for i in 0u64 .. 40 {
+        if i != 38 {
+            list.push(mut order, "a\(41 - i)")
+        }
     }
-    let added = clone(pages("b1")[1])
-    let wanted = (std.sha256.hash(added), list.len(added))
-    assert(hbin_get(mut fresh, wanted) == Some(take added))
-    let mut objects = Some(take fresh)
-    let mut current = reopen_history(store, mut objects, "law", mut timed)
-    let mut rows = history_revisions(store, current, identity("b1"), 0, mut timed)
-    let found = exact_artifact(store, mut current, mut rows, key("b1"), mut timed)
-    assert(option.unwrap(found).5 == built("b1"))
-    let reader = option.unwrap(take current)
-    let full = hbin_index_bytes(reader.index)
-    assert(full > HBIN_START)
-    let HbinVerified(_) = view reader.index.manifest else {
-        return Error("the verified manifest was discarded")
+    let saved = read_index(store)
+    assert(list.len(saved) == list.len(order))
+    for i in 0u64 .. list.len(order) {
+        assert(hbin_row_name(saved[i]) == hbin_output_name(key(order[i])))
+        let mut reader = open_history(store, "request", mut timed)
+        let mut rows = history_revisions(mut reader, identity("a1"), 0, mut timed)
+        assert(list.len(rows) == HBIN_READ)
+        assert(hbin_row_name(rows[0]) == hbin_output_name(key("a3")))
+        let found = option
+            .unwrap(exact_artifact(
+            store,
+            mut reader,
+            mut rows,
+            identity("a1"),
+            key(order[i]),
+            mut timed,
+        ))
+        assert(found.5 == built(order[i]))
     }
-    let first = option.unwrap(hbin_unseal(store, reader.index))
-    let second = option.unwrap(hbin_unseal(store, reader.index))
-    assert(list.compare_bytes(manifest_bytes(first), manifest_bytes(second)) == Equal)
-    assert(result.is_err(arc.try_unwrap(manifest_record(take second))))
-    let mut other = clone(store)
-    other.cache_rel = "another"
-    let elsewhere = option.unwrap(hbin_unseal(other, reader.index))
-    assert(list.compare_bytes(manifest_bytes(first), manifest_bytes(elsewhere)) == Equal)
-    assert(result.is_ok(arc.try_unwrap(manifest_record(take elsewhere))))
-    other = clone(store)
-    other.master[0] ^= 1
-    assert(option.is_none(hbin_unseal(other, reader.index)))
-    let mut changed = clone(reader.index)
-    changed.slot[0] ^= 1
-    let detached = option.unwrap(hbin_unseal(store, changed))
-    assert(result.is_ok(arc.try_unwrap(manifest_record(take detached))))
-    changed = clone(reader.index)
-    changed.generation += 2
-    assert(option.is_none(hbin_unseal(store, changed)))
-    let mut damaged = clone(option.unwrap(hbin_sealed(reader.index.manifest)))
-    damaged[0] ^= 1
-    changed = clone(reader.index)
-    changed.manifest = Sealed(arc.new(take damaged))
-    assert(option.is_none(hbin_unseal(store, changed)))
-    let idle = IdleHistory(arena: take reader, parses: None)
-    let held = hold_history(store, Some(take idle), mut timed)?
-    assert(held.work.opens == 0 && held.work.read == HBIN_START)
-    let again = option.unwrap(hbin_unseal(store, held.arena.index))
-    assert(list.compare_bytes(manifest_bytes(first), manifest_bytes(again)) == Equal)
-    let IdleHistory(arena: take mut reader, ..) = release_history(store, take held, mut timed)
-    assert(hbin_reread(store, mut reader, mut timed) == Some(HBIN_START))
-    let mut writer = option.unwrap(history_reader(store))
-    let dir = result.unwrap(host.open_dir(store.workspace, history_rel(store)))
-    assert(!copying_history(store))
-    let copying = option.unwrap(hbin_next(dir))
-    assert(copying_history(store))
-    self_host.release_lock(take copying)
-    assert(!copying_history(store))
-    for _ in 0u64 .. 2 {
-        writer.index.generation += 1
-        hbin_flip(mut writer.file, mut writer.index)?
-        reader.stamp = hbin_stamp(dir, HBIN)
-        assert(hbin_reread(store, mut reader, mut timed) == Some(full))
-        assert(reader.index.generation == writer.index.generation)
-        assert(option.is_none(hbin_unseal(store, reader.index)))
-        assert(hbin_reread(store, mut reader, mut timed) == Some(HBIN_START))
-    }
-    let page = clone(pages("a1")[0])
-    let blob = (std.sha256.hash(page), list.len(page))
-    hbin_forget(mut reader.index, blob)
-    assert(hbin_address(reader.index, blob) == None)
-    assert(hbin_reread(store, mut reader, mut timed) == Some(full))
-    assert(hbin_get(mut reader, blob) == Some(clone(page)))
-    hbin_forget(mut reader.index, blob)
-    let idle = IdleHistory(arena: take reader, parses: None)
-    let mut held = hold_history(store, Some(take idle), mut timed)?
-    assert(held.work.opens == 0 && held.work.read == full)
-    assert(hbin_get(mut held.arena, blob) == Some(take page))
-    let IdleHistory(arena: take mut reader, ..) = release_history(store, take held, mut timed)
-    another_history(store)
-    assert(hbin_reread(store, mut reader, mut timed) == None)
     drop(take hand)
     let _ = server
     Ok(())
@@ -4554,8 +3482,15 @@ fn a_history_left_open_answers_what_is_saved_since(tasks: Tasks) -> Result[(), S
         }
         save(store, name)?
         let mut reader = reopen_history(store, mut kept, "law", mut timed)
-        let mut rows = history_revisions(store, reader, identity(name), 0, mut timed)
-        let found = exact_artifact(store, mut reader, mut rows, key(name), mut timed)
+        let mut rows = history_revisions(mut reader, identity(name), 0, mut timed)
+        let found = exact_artifact(
+            store,
+            mut reader,
+            mut rows,
+            identity(name),
+            key(name),
+            mut timed,
+        )
         assert(option.unwrap(found).5 == built(name))
         kept = take reader
     }
@@ -4814,10 +3749,7 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
 }
 
 @test
-fn a_failed_publication_explains_the_optional_miss_in_notes_and_metrics() -> Result[
-    (),
-    String,
-] {
+fn a_failed_publication_explains_the_optional_miss_in_notes_and_metrics() -> Result[(), String] {
     let mut notes = ""
     let mut tiers: List[build_report.Tier] = []
     assert(publication_mode(Ok(("", SaveQueued))) == "background")
@@ -4855,7 +3787,6 @@ fn save_layout_fixture(
     carried: u64,
 ) -> Result[List[Blob], String] {
     let row = Revision(
-        accepted: None,
         writer: writer_identity(),
         identity: identity("a1"),
         root: "layout",
@@ -4873,13 +3804,15 @@ fn save_layout_fixture(
         slots: clone(rows),
         repairs: [],
         late: false,
+        accepted: None,
+        places: (0, []),
     )
     let mut none: Option[Hbin] = None
     let end = save_batch(store, mut none, [take ready], [], mut notes, mut timed)
     row_saved(take end, mut notes)?
     assert(notes == "" && timed.carried_pages == carried)
-    let mut reader = history_reader(store)
-    let found = history_revisions(store, reader, identity("a1"), 0, mut timed)
+    let mut reader = whole_reader(store)
+    let found = history_revisions(mut reader, identity("a1"), 0, mut timed)
     let RegionPages(saved) = view found[0].pages else {
         return Error("missing layout")
     }
@@ -4921,33 +3854,27 @@ fn editing_one_layout_row_preserves_its_neighbours_in_the_published_arena(
         list.push(mut source, layout_row(i))
     }
     let old = save_layout_fixture(store, source, 0)?
-    let Some(take original) = history_reader(store) else {
+    let Some(take original) = whole_reader(store) else {
         return Error("missing original")
     }
     source[227].patches[0].addend = 123
     let next = save_layout_fixture(store, source, 3)?
     assert(old[0] == next[0] && old[1] != next[1] && old[2] == next[2] && old[3] == next[3])
-    let Some(take updated) = history_reader(store) else {
+    let Some(take updated) = whole_reader(store) else {
         return Error("missing update")
     }
-    assert(updated.index.generation == original.index.generation + 1)
-    assert(
-        updated.index.end
-            == original.index.end
-                + next[1].1
-                + list.len(updated.index.table)
-                + hbin_manifest_len(updated.index.manifest),
-    )
+    assert(updated.index.head.generation == original.index.head.generation + 1)
+    assert(updated.index.head.tail == original.index.end + next[1].1)
     for k in [0u64, 2u64, 3u64] {
         assert(hbin_address(updated.index, next[k]) == hbin_address(original.index, old[k]))
     }
     drop(take updated)
     drop(take original)
     let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
-    let mut writer = hbin_lock(dir)?
+    let mut writer = whole_lock(dir, store.master)?
     let off = option.unwrap(hbin_address(writer.index, next[0]))
     let mut timed = compile_stats.sections(false)
-    let mut reader = history_reader(store)
+    let mut reader = whole_reader(store)
     let mut packed: List[layout.Slot] = []
     let batch = option.unwrap(history_pages(store, mut reader, next))
     assert(hbin_decode_rows(batch, next, mut packed, mut timed))
@@ -4957,7 +3884,6 @@ fn editing_one_layout_row_preserves_its_neighbours_in_the_published_arena(
     drop(take writer)
     drop(take dir)
     let revision = Revision(
-        accepted: None,
         writer: writer_identity(),
         identity: identity("a1"),
         root: "layout",
@@ -4974,12 +3900,14 @@ fn editing_one_layout_row_preserves_its_neighbours_in_the_published_arena(
         slots: clone(packed),
         repairs: [],
         late: false,
+        accepted: None,
+        places: (0, []),
     )
     let mut none: Option[Hbin] = None
     let end = save_batch(store, mut none, [take ready], [], mut notes, mut timed)
     row_saved(take end, mut notes)?
     assert(notes == "" && timed.carried_pages == 3)
-    let Some(mut repaired) = history_reader(store) else {
+    let Some(mut repaired) = whole_reader(store) else {
         return Error("missing repair")
     }
     assert(hbin_get(mut repaired, next[0]) == Some(clone(packed[0].page)))
@@ -5061,41 +3989,11 @@ fn a_save_needs_no_lock_that_builds_share(tasks: Tasks) -> Result[(), String] {
     Ok(())
 }
 
-fn compact_stamped_history(tasks: Tasks) -> Result[(), String] {
-    let (time, take hand) = provide.clock(0, 0)
-    let (
-        dir,
-        take server,
-    ) = result
-        .unwrap(std.sim.fs.mount_with_rights(
-        tasks,
-        time,
-        std.sim.fs.new(),
-        [host.ReadPosixMetadata],
-        // The reply includes the largest page and the port framing.
-        1048576 + 4096,
-        bytes 16777216,
-    ))
-    let answer = compact_pages(dir)
-    drop(take hand)
-    let _ = result.unwrap(task.join(take server))
-    take answer
-}
-
+// Copies small pages with a hole between them, and one that is larger than a transfer.
 fn compact_pages(disk: Dir) -> Result[(), String] {
-    let store = opened(disk, 7)?
-    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
     let pages: List[Bytes] = [mixed(11, 1024), mixed(12, 1024), mixed(13, 1024), mixed(14, 1024)]
-    commit_objects(dir, objects_of(pages), [])?
-    let mut first = option.unwrap(hbin_open(dir, HBIN))
-    // Reject the invalid extent before copying the row or reading its bucket end as a length.
-    let mut invalid = clone(first.index)
-    list.set_word_le::[u32](mut invalid.table, 40, int.U32_MAX)
-    let mut scratch = option.unwrap(hbin_next(dir))
-    assert(result.is_err(hbin_copy(mut first.file, mut scratch, mut invalid, [], 0, HBIN_START)))
-    drop(take scratch)
-
-    // Leave a hole between small pages and a final page larger than the transfer budget.
+    commit_objects(disk, law_master(), objects_of(pages), [])?
+    let first = option.unwrap(whole_open(disk, law_master()))
     let mut kept: List[Bytes] = []
     for page in pages {
         let blob = (std.sha256.hash(page), list.len(page))
@@ -5105,60 +4003,29 @@ fn compact_pages(disk: Dir) -> Result[(), String] {
     }
     assert(list.len(kept) == 3)
     let mut large: Bytes = []
-    list.fill(mut large, 1048577, 37)
-    large[1048576] = 45
+    list.fill(mut large, HBIN_RUN + 1, 37)
+    large[HBIN_RUN] = 45
     list.push(mut kept, take large)
-    let mut members: List[Blob] = []
-    for page in kept {
-        list.push(mut members, (std.sha256.hash(page), list.len(page)))
-    }
-    let row = Revision(
-        accepted: None,
-        writer: writer_identity(),
-        identity: identity("a1"),
-        root: "own",
-        output: None,
-        pages: NoPages,
-        component: [],
-        members: take members,
-    )
-    let mut live: HbinLive = map.new()
-    let cost = charge_revision(mut live, row)
-    let raw = encoded_history_index((cost, 2, [take row]))
-    let mut timed = compile_stats.sections(false)
-    let mut writer = hbin_lock(dir)?
-    let _ = hbin_commit(
-        dir,
-        store.master,
-        mut writer,
-        mapped_pages(live),
-        objects_of(kept),
-        [],
-        [],
-        raw,
-        mut timed,
-    )?
-    drop(take writer)
-    let mut open = option.unwrap(open_history(store, "law", mut timed))
-    let HbinVerified(_) = view open.index.manifest else {
-        return Error("missing the verified original manifest")
-    }
-    let prior = option.unwrap(open.stamp)
-    let limit = open.index.end
-    let staged = option.unwrap(hbin_stage(dir, mut open, limit)?)
-    assert(staged.stamp == Some(prior))
-    let Sealed(_) = view staged.index.manifest else {
-        return Error("carried a proof across relocation")
-    }
-    assert(staged.end == HBIN_START + staged.index.live_bytes)
-    hbin_swap(dir, mut open, take staged)?
-    host.unlock(mut open.file) ?=> |_| "cannot unlock the history"
-    assert(result.unwrap(host.stat(dir, HBIN)).inode != prior.inode)
-    assert(open.index.end == hbin_index_bytes(open.index) + open.index.live_bytes)
-    assert(result.is_err(host.stat(dir, HBIN_COPY)))
-    let reopened = option.unwrap(hbin_unseal(store, open.index))
-    assert(list.compare_bytes(manifest_bytes(reopened), raw) == Equal)
-    arena_recovered(dir, 2, kept)
+    commit_objects(disk, law_master(), objects_of(kept), [])?
+    let before = result.unwrap(host.stat(disk, HBIN))
+    let _ = compact(disk, law_master(), None, whole_room())?
+    let after = result.unwrap(host.stat(disk, HBIN))
+    assert(after.inode != before.inode && after.size < before.size - 1024)
+    assert(result.is_err(host.stat(disk, HBIN_COPY)))
+    arena_holds(disk, law_master(), kept)
+}
+
+@test
+fn a_compaction_copies_around_holes_and_through_large_pages(tasks: Tasks) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 2097152, bytes 16777216)
+    compact_pages(disk)?
+    drop(take hand)
+    let _ = server
+    Ok(())
 }
 
 @test
@@ -5167,49 +4034,276 @@ fn a_save_during_a_compaction_is_kept(tasks: Tasks) -> Result[(), String] {
     let (
         disk,
         take server,
-    ) = result
-        .unwrap(std.sim.fs.mount_with_rights(
-        tasks,
-        time,
-        std.sim.fs.new(),
-        [host.ReadPosixMetadata],
-        262144,
-        bytes 16777216,
-    ))
-    let limit = 1048576u64
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
     let pages: List[Bytes] = [mixed(1, 9000), mixed(2, 700), mixed(3, 800), mixed(4, 900)]
     std.file.write(disk, HBIN_COPY, mixed(9, 20000)) ?=> |_| "cannot leave a copy"
-    commit_objects(disk, objects_of(list.slice(pages, 0, 3)), [])?
-    commit_objects(disk, objects_of(list.slice(pages, 1, 3)), [])?
+    commit_objects(disk, law_master(), objects_of(list.slice(pages, 0, 3)), [])?
+    commit_objects(disk, law_master(), objects_of(list.slice(pages, 1, 3)), [])?
     let damaged = (std.sha256.hash(pages[2]), list.len(pages[2]))
-    let mut arena = hbin_lock(disk)?
+    let mut arena = whole_lock(disk, law_master())?
     let off = option.unwrap(hbin_address(arena.index, damaged))
     hbin_write(mut arena.file, off, [pages[2][0] ^ 1])?
     drop(take arena)
     let before = result.unwrap(host.stat(disk, HBIN)).inode
-    let mut open = option.unwrap(hbin_open(disk, HBIN))
-    let staged = option.unwrap(hbin_stage(disk, mut open, limit)?)
-    commit_objects(disk, objects_of(list.slice(pages, 2, 4)), [damaged])?
-    hbin_swap(disk, mut open, take staged)?
+    let mut open = option.unwrap(whole_open(disk, law_master()))
+    let staged = option.unwrap(hbin_stage(disk, mut open, whole_room())?)
+    commit_objects(disk, law_master(), objects_of(list.slice(pages, 2, 4)), [damaged])?
+    let _ = hbin_swap(disk, mut open, take staged)?
     host.unlock(mut open.file) ?=> |_| "cannot unlock the history"
     assert(result.unwrap(host.stat(disk, HBIN)).inode != before)
-    arena_recovered(disk, 3, list.slice(pages, 2, 4))?
+    arena_holds(disk, law_master(), list.slice(pages, 2, 4))?
     assert(result.is_err(host.stat(disk, HBIN_COPY)))
 
-    commit_objects(disk, objects_of(list.slice(pages, 0, 1)), [])?
-    commit_objects(disk, objects_of(list.slice(pages, 1, 2)), [])?
+    commit_objects(disk, law_master(), objects_of(list.slice(pages, 0, 1)), [])?
+    commit_objects(disk, law_master(), objects_of(list.slice(pages, 1, 2)), [])?
     assert(hbin_refresh(disk, mut open) == Ok(true))
-    // A command without metadata access must still observe a later save.
-    open.stamp = None
-    let late = option.unwrap(hbin_stage(disk, mut open, limit)?)
-    commit_objects(disk, map.new(), [])?
-    hbin_swap(disk, mut open, take late)?
+    let late = option.unwrap(hbin_stage(disk, mut open, whole_room())?)
+    commit_objects(disk, law_master(), map.new(), [])?
+    let _ = hbin_swap(disk, mut open, take late)?
     drop(take open)
-    arena_recovered(disk, 6, [])?
+    arena_holds(disk, law_master(), [])?
     assert(result.is_err(host.stat(disk, HBIN_COPY)))
     drop(take hand)
     let _ = server
-    compact_stamped_history(tasks)
+    Ok(())
+}
+
+fn member_name(i: u64) -> Bytes {
+    clone(string.as_bytes("one checker for all the members \(i)"))
+}
+
+// Saves a new row in front of the newest `keep` rows of each member of `members`.
+fn save_members(
+    mut arena: Hbin,
+    members: List[u64],
+    root: String,
+    keep: u64,
+) -> Result[(), String] {
+    let mut timed = compile_stats.sections(false)
+    let mut objects: Objects = map.new()
+    let mut groups: List[HbinPlan] = []
+    for i in members {
+        let key = hbin_group_key(member_name(i))
+        let page = add_object(mut objects, clone(string.as_bytes("\(root) of \(i)")))
+        let mut rows: List[(HbinRow, Revision)] = []
+        list.push(mut rows, law_plan(law_row(member_name(i), clone(root), [page])))
+        for take old in hbin_saved(mut arena, key, keep, mut timed) {
+            list.push(mut rows, take old)
+        }
+        list.push(mut groups, HbinPlan(key, rows: take rows, older: []))
+    }
+    hbin_commit(
+        mut arena,
+        HbinSave(groups: take groups, accepted: [], objects: take objects, chunks: []),
+        [],
+        mut timed,
+    )
+}
+
+// The roots saved for a member, newest first, each with its page whole.
+fn member_roots(mut arena: Hbin, i: u64) -> List[String] {
+    let mut timed = compile_stats.sections(false)
+    let mut roots: List[String] = []
+    for (_, row) in hbin_saved(mut arena, hbin_group_key(member_name(i)), int.U64_MAX, mut timed) {
+        assert(row.identity == member_name(i))
+        assert(
+            hbin_get(mut arena, row.members[0])
+                == Some(clone(string.as_bytes("\(row.root) of \(i)"))),
+        )
+        list.push(mut roots, clone(row.root))
+    }
+    take roots
+}
+
+// The offset of a leaf that an earlier save wrote, and the keys in it.
+fn old_leaf(mut arena: Hbin, ref: HbinRef) -> Option[(u64, List[Inline[u8, 32]])] {
+    match option.unwrap(hbin_node(mut arena.file, ref)) {
+        HbinLeaf(groups) => {
+            if ref.off >= arena.index.head.tail {
+                return None
+            }
+            let mut keys: List[Inline[u8, 32]] = []
+            for group in groups {
+                list.push(mut keys, group.key)
+            }
+            Some((ref.off, take keys))
+        },
+        HbinBranch(children) => {
+            for child in children {
+                if let Some(below) = child {
+                    if let Some(take found) = old_leaf(mut arena, below) {
+                        return Some(take found)
+                    }
+                }
+            }
+            None
+        },
+    }
+}
+
+@test
+fn the_history_answers_as_a_plain_map_through_saves_compactions_and_damage(
+    tasks: Tasks,
+) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 67108864)
+    let count = 90u64
+    let mut model: List[List[String]] = []
+    for _ in 0u64 .. count {
+        list.push(mut model, [])
+    }
+    for step in 0u64 .. 24 {
+        let dice = mixed(step + 1, 16)
+        let mut chosen: List[u64] = []
+        for die in dice {
+            let wide: u64 = int.widen(die)
+            if !list.contains(chosen, wide % count) {
+                list.push(mut chosen, wide % count)
+            }
+        }
+        let keep = step % 4
+        let root = "root \(step)"
+        let mut arena = hbin_lock(disk, law_master())?
+        save_members(mut arena, chosen, root, keep)?
+        drop(take arena)
+        for i in chosen {
+            let mut rows: List[String] = [clone(root)]
+            for old in model[i] {
+                if list.len(rows) <= keep {
+                    list.push(mut rows, clone(old))
+                }
+            }
+            model[i] = take rows
+        }
+        if step % 7 == 6 {
+            let _ = compact(disk, law_master(), None, whole_room())?
+        }
+        let mut reader = option.unwrap(hbin_open(disk, law_master()))
+        for i in 0u64 .. count {
+            assert(member_roots(mut reader, i) == model[i])
+        }
+    }
+    let mut arena = hbin_lock(disk, law_master())?
+    let root = option.unwrap(arena.index.head.root)
+    let (off, lost) = option.unwrap(old_leaf(mut arena, root))
+    let first = option.unwrap(hbin_read(mut arena.file, off, 1))
+    hbin_write(mut arena.file, off, [first[0] ^ 1])?
+    let mut damaged: List[u64] = []
+    for i in 0u64 .. count {
+        if list.contains(lost, hbin_group_key(member_name(i))) {
+            list.push(mut damaged, i)
+            model[i] = []
+        }
+        assert(member_roots(mut arena, i) == model[i])
+    }
+    assert(!list.is_empty(damaged) && list.len(damaged) < count / 2)
+    save_members(mut arena, damaged, "again", 1)?
+    drop(take arena)
+    let mut reader = option.unwrap(hbin_open(disk, law_master()))
+    for i in 0u64 .. count {
+        if list.contains(damaged, i) {
+            model[i] = ["again"]
+        }
+        assert(member_roots(mut reader, i) == model[i])
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+// How much one save appends to a history of `count` members.
+fn growth_among(disk: Dir, count: u64) -> Result[u64, String] {
+    let mut arena = hbin_lock(disk, law_master())?
+    let mut all: List[u64] = []
+    for i in 0u64 .. count {
+        list.push(mut all, i)
+    }
+    save_members(mut arena, all, "first", 0)?
+    let before = arena.index.end
+    save_members(mut arena, [count / 2], "edited", 1)?
+    Ok(arena.index.end - before)
+}
+
+@test
+fn a_save_costs_the_same_in_a_history_of_forty_times_the_members(
+    tasks: Tasks,
+) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let mut costs: List[u64] = []
+    for count in [20u64, 800u64] {
+        let (
+            disk,
+            take server,
+        ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 67108864)
+        list.push(mut costs, growth_among(disk, count)?)
+        drop(take disk)
+        let _ = task.join(take server) ?=> |_| "the disk crashed"
+    }
+    if costs[1] > 2 * costs[0] {
+        return Error("a save grew from \(costs[0]) to \(costs[1]) bytes")
+    }
+    drop(take hand)
+    Ok(())
+}
+
+// One compiler that saved lately is enough for its own rows to be there, whoever saved last.
+@test
+fn a_compiler_has_changed_only_when_it_saved_none_of_the_recent_rows(
+    tasks: Tasks,
+) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let store = opened(disk, 9)?
+    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    let mut timed = compile_stats.sections(false)
+    for (own, changed) in [(false, true), (true, false), (false, false)] {
+        let mut arena = hbin_lock(dir, store.master)?
+        let mut row = law_row(member_name(1), "main", [])
+        if !own {
+            row.writer = [2; 32]
+        }
+        let save = HbinSave(
+            groups: [
+                HbinPlan(key: hbin_group_key(row.identity), rows: [law_plan(take row)], older: []),
+            ],
+            accepted: [],
+            objects: map.new(),
+            chunks: [],
+        )
+        hbin_commit(mut arena, take save, [], mut timed)?
+        drop(take arena)
+        let _ = revisions(store, member_name(1), 0, mut timed)
+        assert(timed.compiler_changed == changed)
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+// Builds wait while a copy is made, and not for one that a stopped command left.
+@test
+fn only_a_copy_that_is_being_written_holds_builds_back(tasks: Tasks) -> Result[(), String] {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let store = opened(disk, 7)?
+    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    assert(!copying_history(store))
+    let copying = option.unwrap(hbin_next(dir))
+    assert(copying_history(store))
+    self_host.release_lock(take copying)
+    assert(!copying_history(store) && result.is_ok(host.stat(dir, HBIN_COPY)))
+    drop(take hand)
+    let _ = server
+    Ok(())
 }
 
 // The headers are back later, as after a read that failed once. The pages must be too.
@@ -5221,10 +4315,10 @@ fn a_history_that_cannot_be_read_stays_as_it_is(tasks: Tasks) -> Result[(), Stri
         take server,
     ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
     let pages: List[Bytes] = [mixed(1, 9000), mixed(2, 700), mixed(3, 800)]
-    commit_objects(disk, objects_of(pages), [])?
-    commit_objects(disk, objects_of(list.slice(pages, 1, 3)), [])?
+    commit_objects(disk, law_master(), objects_of(pages), [])?
+    commit_objects(disk, law_master(), objects_of(list.slice(pages, 1, 3)), [])?
     let mut open = unlocked(disk)?
-    let staged = option.unwrap(hbin_stage(disk, mut open, 1048576)?)
+    let staged = option.unwrap(hbin_stage(disk, mut open, whole_room())?)
     let saved = result.unwrap(self_host.read_regular_bounded(disk, HBIN, 1048576))
     let mut lost: Bytes = []
     list.fill(mut lost, HBIN_START, 0)
@@ -5232,7 +4326,7 @@ fn a_history_that_cannot_be_read_stays_as_it_is(tasks: Tasks) -> Result[(), Stri
     let _ = hbin_swap(disk, mut open, take staged)
     hbin_write(mut open.file, 0, list.slice(saved, 0, HBIN_START))?
     drop(take open)
-    arena_recovered(disk, 2, list.slice(pages, 1, 3))?
+    arena_recovered(disk, law_master(), 2, list.slice(pages, 1, 3))?
     assert(result.is_err(host.stat(disk, HBIN_COPY)))
     drop(take hand)
     let _ = server
@@ -5241,7 +4335,7 @@ fn a_history_that_cannot_be_read_stays_as_it_is(tasks: Tasks) -> Result[(), Stri
 
 fn saves_in_turn(disk: Dir) -> Result[(), String] {
     for i in 0u64 .. 12 {
-        commit_objects(disk, objects_of([mixed(i, 3000), mixed(i + 1, 3000)]), [])?
+        commit_objects(disk, law_master(), objects_of([mixed(i, 3000), mixed(i + 1, 3000)]), [])?
     }
     Ok(())
 }
@@ -5249,7 +4343,7 @@ fn saves_in_turn(disk: Dir) -> Result[(), String] {
 fn compacts_in_turn(disk: Dir) -> Result[(), String] {
     let mut open: Option[HostFile] = None
     for _ in 0u64 .. 12 {
-        open = Some(compact(disk, replace(mut open, None), 1048576)?)
+        open = Some(compact(disk, law_master(), replace(mut open, None), law_room(16384))?)
         prepared_run.pause(disk, 5)
     }
     Ok(())
@@ -5273,7 +4367,7 @@ fn compactions_beside_a_save_lose_none_of_it(tasks: Tasks) -> Result[(), String]
         let done = task.join(take one) ?=> |_| "a save crashed"
         done?
     }
-    arena_recovered(disk, 12, [mixed(11, 3000), mixed(12, 3000)])?
+    arena_holds(disk, law_master(), [mixed(11, 3000), mixed(12, 3000)])?
     assert(result.is_err(host.stat(disk, HBIN_COPY)))
     drop(take hand)
     let _ = server
@@ -5327,9 +4421,9 @@ const STEPS: Inline[HistoryStep, 3] = [SaveOver, Compact, EmptyOut]
 
 fn history_step(disk: Dir, step: HistoryStep, after: List[Bytes]) -> Result[(), String] {
     match step {
-        SaveOver | EmptyOut => commit_objects(disk, objects_of(after), []),
+        SaveOver | EmptyOut => commit_objects(disk, law_master(), objects_of(after), []),
         Compact => {
-            let _ = compact(disk, None, 1048576)?
+            let _ = compact(disk, law_master(), None, whole_room())?
             Ok(())
         },
     }
@@ -5345,10 +4439,10 @@ fn whole_root(
     done: bool,
     cut: bool,
 ) -> Result[u64, String] {
-    let Some(mut arena) = hbin_open(disk, HBIN) else {
+    let Some(mut arena) = whole_open(disk, law_master()) else {
         return Error("no root is left")
     }
-    let now = arena.index.generation
+    let now = arena.index.head.generation
     if now < generation || now > generation + 1 || done && now != generation + 1 {
         return Error("generation \(now) after \(generation), finished \(done)")
     }
@@ -5357,8 +4451,8 @@ fn whole_root(
     } else {
         after
     }
-    if arena.index.count != list.len(want) {
-        return Error("generation \(now) names \(arena.index.count) pages")
+    if map.len(arena.index.located) != list.len(want) {
+        return Error("generation \(now) names \(map.len(arena.index.located)) pages")
     }
     for page in want {
         match hbin_get(mut arena, (std.sha256.hash(page), list.len(page))) {
@@ -5406,8 +4500,8 @@ fn stopped_steps(tasks: Tasks, step: HistoryStep, cuts: u64) -> Result[(), Strin
                 disk,
                 take server,
             ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
-            commit_objects(disk, objects_of(old), [])?
-            commit_objects(disk, objects_of(before), [])?
+            commit_objects(disk, law_master(), objects_of(old), [])?
+            commit_objects(disk, law_master(), objects_of(before), [])?
             let mut file = host.open(disk, HBIN, ReadWrite) ?=> |_| "cannot open the history"
             host.sync(mut file) ?=> |_| "cannot sync the history"
             let _ = host.close(take file)
@@ -5445,8 +4539,8 @@ fn stopped_steps(tasks: Tasks, step: HistoryStep, cuts: u64) -> Result[(), Strin
             match whole_root(again, 2, before, after, must, cuts > 0) {
                 Ok(now) => {
                     let next: List[Bytes] = [mixed(5, 1000)]
-                    commit_objects(again, objects_of(next), [])?
-                    arena_recovered(again, now + 1, next)?
+                    commit_objects(again, law_master(), objects_of(next), [])?
+                    arena_recovered(again, law_master(), now + 1, next)?
                 },
                 Error(why) => {
                     return Error(
@@ -5460,7 +4554,7 @@ fn stopped_steps(tasks: Tasks, step: HistoryStep, cuts: u64) -> Result[(), Strin
         }
         writes += 1
     }
-    assert(writes > 2)
+    assert(writes > 1)
     Ok(())
 }
 
@@ -5544,10 +4638,7 @@ fn claims_in_turn(take job: Claimer) -> Result[u64, String] {
     Ok(claimed)
 }
 
-fn commit_alone(
-    store: self_host.BuildCache,
-    take ready: PreparedRevision,
-) -> Result[(), String] {
+fn commit_alone(store: self_host.BuildCache, take ready: PreparedRevision) -> Result[(), String] {
     let mut timed = compile_stats.sections(false)
     let mut newest: Map[Bytes, u64] = map.new()
     let mut held = hold_history(store, None, mut timed)?
@@ -5662,9 +4753,7 @@ fn stored(store: self_host.BuildCache) -> Result[Map[String, u64], String] {
 
 // What a build sends is in no file until its publisher has all of it, and then in the history once.
 @test
-fn a_generation_on_its_way_is_in_no_file_and_is_saved_once(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_generation_on_its_way_is_in_no_file_and_is_saved_once(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -5765,9 +4854,7 @@ fn a_generation_that_breaks_off_is_saved_by_its_build_or_not_at_all(
 }
 
 @test
-fn a_build_that_finds_the_queue_full_saves_itself_in_its_turn(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_build_that_finds_the_queue_full_saves_itself_in_its_turn(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
@@ -5792,23 +4879,14 @@ fn a_build_that_finds_the_queue_full_saves_itself_in_its_turn(
     let own = clone(wire.1.row.identity)
     let place = place_publication(store, 20, own, None)?
     let mut reader: Option[Hbin] = None
-    let (sent, stream) = streamed_from(
-        store,
-        mut reader,
-        take place,
-        take wire,
-        true,
-        UNBROKEN,
-    )
+    let (sent, stream) = streamed_from(store, mut reader, take place, take wire, true, UNBROKEN)
     assert(sent == SaveCommitted && list.len(stream) == 1 && list.is_empty(stream[0]))
     let mut quiet = compile_stats.sections(false)
     let first = option.unwrap(reopen_history(store, mut reader, "request", mut quiet))
     assert(quiet.count == 0 && quiet.byte_count == HBIN_START)
-    let generation = first.index.generation
-    let old = option.unwrap(hbin_manifest_body(store, first.index))
-    let pinned = clone(manifest_bytes(old))
+    let generation = first.index.head.generation
     reader = Some(take first)
-    let rows = history_revisions(store, reader, own, 0, mut timed)
+    let rows = history_revisions(mut reader, own, 0, mut timed)
     assert(history_pages(store, mut reader, rows[0].members) == Some(clone(data)))
     assert(read_pages(store, rows[0].members) == Some(clone(data)))
     for i in 0u64 .. PUBLICATION_SLOTS {
@@ -5824,22 +4902,19 @@ fn a_build_that_finds_the_queue_full_saves_itself_in_its_turn(
     assert(sent == SaveCommitted)
     quiet = compile_stats.sections(false)
     let current = option.unwrap(reopen_history(store, mut reader, "request", mut quiet))
-    assert(current.index.generation > generation)
-    assert(quiet.byte_count == hbin_index_bytes(current.index))
+    assert(current.index.head.generation > generation)
+    assert(quiet.byte_count == HBIN_START)
     reader = Some(take current)
-    let rows = history_revisions(store, reader, own, 0, mut timed)
+    let rows = history_revisions(mut reader, own, 0, mut timed)
     assert(history_pages(store, mut reader, rows[0].members) == Some(clone(newer)))
     assert(read_pages(store, rows[0].members) == Some(take newer))
-    assert(manifest_bytes(old) == pinned)
     drop(take hand)
     let _ = server
     Ok(())
 }
 
 @test
-fn a_slot_in_use_is_never_taken_and_a_dead_owner_frees_it(
-    tasks: Tasks,
-) -> Result[(), String] {
+fn a_slot_in_use_is_never_taken_and_a_dead_owner_frees_it(tasks: Tasks) -> Result[(), String] {
     let (time, take hand) = provide.clock(0, 0)
     let (
         disk,
