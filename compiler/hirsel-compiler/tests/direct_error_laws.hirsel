@@ -584,6 +584,128 @@ fn is_core_unit(m: source.syntax.Module, unit: String) -> bool {
     false
 }
 
+// In this fixture an embedded user callback can call a named core function.
+// Check the written call and its binding independently of the marker's word.
+fn callback_core_site(
+    m: source.syntax.Module,
+    c: check.Checked,
+    b: ir.Body,
+    k: u64,
+) -> Option[u64] {
+    let ir.Call(call: cid) = b.insts[k] else {
+        return None
+    }
+    let ir.Direct(target) = b.calls[int.widen(cid.id)].callee else {
+        return None
+    }
+    let callee: u64 = int.widen(target)
+    if callee >= list.len(m.functions)
+        || m.units[int.widen(m.functions[callee].unit)].package != check.CORE_PACKAGE {
+        return None
+    }
+    let o = b.origins[k]
+    let at: u64 = int.widen(ir.written_at(o))
+    let row = at >> ir.INLINE_SITE
+    if row == 0 {
+        return None
+    }
+    assert(row <= list.len(b.inlined))
+    let base = b.inlined[row - 1].base
+    let Some(owner) = check.numbered_source(c, base >> 32) else {
+        fail("missing inline source")
+    }
+    assert(owner < list.len(m.functions) && !check.signature_only(m.functions[owner]))
+    let unit = view m.units[int.widen(m.functions[owner].unit)]
+    if unit.package == check.CORE_PACKAGE || unit.name == check.STD_DERIVED {
+        return None
+    }
+    assert(o.site == ir.written_at(o))
+    assert(base == lower.task_base(check.task_number(m, c, owner)))
+    let body = m.functions[owner].body
+    let span = source.syntax.expr_span(m, body)
+    let offset = at & ((1u64 << ir.INLINE_SITE) - 1)
+    assert(offset > 0 && offset <= int.widen::[u32, u64](span.len))
+    let pos = span.start + ir.narrow(offset - 1)
+    for id in check.body_expressions(m, body) {
+        let e = source.syntax.ExprId(index: id)
+        let source.syntax.Call(..) = source.syntax.expr(m, e) else {
+            continue
+        }
+        let i: u64 = int.widen(id)
+        if source.syntax.expr_span(m, e).start == pos
+            && c.kind[i] == check.FUNCTION
+            && c.target[i] == target {
+            return Some(base + offset)
+        }
+    }
+    fail("inline source does not name this call")
+}
+
+fn reached_marker_word(b: ir.Body, blk: u64) -> Option[u64] {
+    let r = b.blocks[blk].insts
+    let mut word: Option[u64] = None
+    for k in int.widen(r.start) .. ir.end(r) {
+        let ir.Call(call: cid) = b.insts[k] else {
+            continue
+        }
+        let row = view b.calls[int.widen(cid.id)]
+        if let ir.Runtime(sp) = row.callee && ir.spelled(b, sp, "task_reached") {
+            assert(word == None && row.fail == None && direct.is_clean(b, row))
+            assert(row.args.len == 1 && row.results.len == 0)
+            let ir.ByValue(arg) = b.args[int.widen(row.args.start)] else {
+                fail("expected a caller site by value")
+            }
+            for i in int.widen(r.start) .. k {
+                if let ir.Const(result: v, bits: bits) = b.insts[i] && v == arg {
+                    assert(word == None)
+                    word = Some(bits)
+                }
+            }
+            assert(word != None, "missing constant caller site")
+        }
+    }
+    word
+}
+
+// A shared marker must account for every incoming edge. Even a jump from
+// another cold block would bypass the check of the originating call.
+fn check_core_reached(m: source.syntax.Module, c: check.Checked, b: ir.Body) -> bool {
+    let normal = normal_reachable_blocks(b)
+    let mut markers: List[Option[u64]] = []
+    let mut incoming: List[bool] = []
+    list.fill(mut incoming, list.len(b.blocks), false)
+    for blk in 0u64 .. list.len(b.blocks) {
+        let marker = reached_marker_word(b, blk)
+        if marker != None {
+            assert(blk != 0 && !normal[blk])
+        }
+        list.push(mut markers, marker)
+    }
+    for blk in 0u64 .. list.len(b.blocks) {
+        let mut next: List[u64] = []
+        ir.successors(b, blk, mut next)
+        for to in next {
+            assert(markers[to] == None)
+        }
+        let r = b.blocks[blk].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let Some(to) = ir.fail_of(b, b.insts[k]) {
+                let t: u64 = int.widen(to.id)
+                assert(markers[t] == callback_core_site(m, c, b, k))
+                incoming[t] = true
+            }
+        }
+    }
+    let mut found = false
+    for blk in 0u64 .. list.len(b.blocks) {
+        if markers[blk] != None {
+            assert(incoming[blk])
+            found = true
+        }
+    }
+    found
+}
+
 fn check_with_core(
     take core_src: String,
     take main_src: String,
@@ -677,6 +799,7 @@ fn core_reached_task_ir_is_cold_path_only_and_stamps_caller_site() -> Result[(),
         ?=> |why| "task x86 \(why)"
     let mut saw_user_reached = false
     let mut saw_core_body = false
+    let mut saw_callback_reached = false
     for i in 0u64 .. list.len(x86_warm.inputs.rows) {
         let row = view x86_warm.inputs.rows[i]
         let b = view native.input_body(row)
@@ -705,8 +828,10 @@ fn core_reached_task_ir_is_cold_path_only_and_stamps_caller_site() -> Result[(),
             }
             if is_core_unit(tm, u) {
                 saw_core_body = true
+                if check_core_reached(tm, tc, b) {
+                    saw_callback_reached = true
+                }
                 for blk in 0u64 .. list.len(b.blocks) {
-                    assert(!block_calls_runtime(b, blk, "task_reached"))
                     if n == "leaf" || n == "outer" {
                         assert(b.raises[blk] == 0)
                     }
@@ -723,6 +848,7 @@ fn core_reached_task_ir_is_cold_path_only_and_stamps_caller_site() -> Result[(),
     }
     assert(saw_user_reached)
     assert(saw_core_body)
+    assert(saw_callback_reached, "expected an inlined callback calling core")
 
     let plain_src =
         #|fn indirect_div(f: fn(u64, u64) -> u64, a: u64, b: u64) -> u64 {
