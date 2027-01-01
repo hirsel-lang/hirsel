@@ -291,6 +291,62 @@ fn matches_at(raw: Bytes, at: u64, answer: Digest) -> bool {
     true
 }
 
+// Two bits per parameter, starting at the low end. A leading one preserves
+// arity. Only a plan that describes the entire row can stand for its digest
+// across unit dictionaries. Never collapse extra paths, even after a whole read.
+fn access_plan(row: source.borrow_contract.BorrowContract) -> (u32, bool) {
+    if list.len(row.params) > 15 {
+        return (0, false)
+    }
+    let mut complete = !row.source_result && list.is_empty(row.results)
+    let mut plan = 1u32
+    for i in 0u64 .. list.len(row.params) {
+        let a = view row.params[list.len(row.params) - i - 1]
+        plan <<= 2
+        if list.is_empty(a.reads) && list.is_empty(a.writes) {
+            plan |= 1
+        } else if list.is_empty(a.writes) && list.len(a.reads) == 1 && list.is_empty(a.reads[0]) {
+            plan |= 2
+        } else if list.is_empty(a.reads) && list.len(a.writes) == 1 && list.is_empty(a.writes[0]) {
+            plan |= 3
+        } else {
+            complete = false
+        }
+    }
+    (plan, complete)
+}
+
+// Each solver row must own its lists. Zero digits need the original paths.
+fn planned_contract(
+    row: source.borrow_contract.BorrowContract,
+    code: u32,
+) -> source.borrow_contract.BorrowContract {
+    if code == 0 {
+        return ir.dup(row)
+    }
+    let mut params: List[source.borrow_contract.ParamAccess] = list.with_capacity(
+        list.len(row.params),
+    )
+    let mut plan = code
+    while plan > 1 {
+        let digit = plan & 3
+        let access = if digit == 0 {
+            ir.dup(row.params[list.len(params)])
+        } else if digit == 1 {
+            empty_access()
+        } else {
+            whole_access(digit == 3)
+        }
+        list.push(mut params, take access)
+        plan >>= 2
+    }
+    source.borrow_contract.BorrowContract(
+        params: take params,
+        results: if list.is_empty(row.results) { [] } else { ir.dup(row.results) },
+        source_result: row.source_result,
+    )
+}
+
 // The inference pass consumes a dense vector. Keep its addressing local
 // to this projection, independent of the persistent unit boundaries.
 fn project_loans(
@@ -300,6 +356,9 @@ fn project_loans(
     mut out: LoanPages,
     mut timed: compile_stats.Sections,
 ) {
+    // First row of each complete plan here, first row and plan per slot on each page.
+    let mut whole: Map[u32, u32] = map.new()
+    let mut slots: List[(u32, u32)] = []
     list.reserve(mut out.retained, root.count)
     list.reserve(mut out.hashes, root.count)
     let mut buf: Bytes = []
@@ -310,22 +369,35 @@ fn project_loans(
         if states[p] == 2 {
             compile_stats.handled(mut timed, range.count, 0)
         }
-        let mut slots: List[u32] = []
+        ir.clear(mut slots)
         if states[p] != 0 {
-            ir.fill(mut slots, list.len(range.rest), NONE)
+            ir.fill(mut slots, list.len(range.rest), (NONE, 0u32))
         }
         for k in 0u64 .. range.count {
             let i = first + k
             if let Some(held) = view range.index && !dirty[i] {
                 let slot: u64 = int.widen(held.page.values[k])
-                let digest = if slots[slot] == NONE {
-                    slots[slot] = ir.narrow(i)
-                    borrow_contract_digest_into(range.rest[slot], mut buf)
+                let contract = view range.rest[slot]
+                if slots[slot].0 == NONE {
+                    let (plan, complete) = access_plan(contract)
+                    let mut first: u32 = ir.narrow(i)
+                    if complete {
+                        if let Some(prior) = ir.map_get(whole, plan) {
+                            first = prior
+                        } else {
+                            ir.map_insert(mut whole, plan, first)
+                        }
+                    }
+                    slots[slot] = (first, plan)
+                }
+                let (first, plan) = slots[slot]
+                let digest = if int.widen(first) == i {
+                    borrow_contract_digest_into(contract, mut buf)
                 } else {
-                    out.hashes[int.widen(slots[slot])]
+                    out.hashes[int.widen(first)]
                 }
                 list.push(mut out.hashes, digest)
-                list.push(mut out.retained, Some(ir.dup(range.rest[slot])))
+                list.push(mut out.retained, Some(planned_contract(contract, plan)))
             } else {
                 list.push(mut out.retained, None)
                 list.push(mut out.hashes, [0; 8])
@@ -388,6 +460,28 @@ fn compare_ranges[T](root: PageRoot[T], bodies: List[Digest], changed: List[bool
     take states
 }
 
+// Pages that still match precede the callers read from reopened pages.
+// Keep this order in one chain per fact, without a list allocation per row.
+type LoanReader: plain = ReadingPage(u64) | ReadingCaller(u64)
+
+type LoanReaders {
+    ends: List[(u64, u64)],
+    links: List[(LoanReader, u64)]
+}
+
+fn add_loan_reader(mut readers: LoanReaders, fact: u64, reader: LoanReader) {
+    // One-based links leave zero for the end of a chain.
+    list.push(mut readers.links, (reader, 0u64))
+    let at = list.len(readers.links)
+    let (first, last) = readers.ends[fact]
+    if last == 0 {
+        readers.ends[fact] = (at, at)
+    } else {
+        readers.links[last - 1].1 = at
+        readers.ends[fact] = (first, at)
+    }
+}
+
 fn opening_loans(
     prior: Checkpoint,
     changed: List[bool],
@@ -440,16 +534,15 @@ fn opening_loans(
     compile_stats.leave(mut timed, "borrow_values")
     compile_stats.enter(mut timed)
     let mut pending: List[u64] = []
-    let mut reverse: List[List[u64]] = []
+    let mut readers = LoanReaders(ends: [], links: [])
     for p in 0u64 .. list.len(states) {
         if states[p] != 2 {
             list.push(mut pending, p)
         }
     }
     if !list.is_empty(pending) {
-        for _ in 0u64 .. n {
-            list.push(mut reverse, [])
-        }
+        ir.fill(mut readers.ends, n, (0u64, 0u64))
+        list.reserve(mut readers.links, n)
         for p in 0u64 .. list.len(states) {
             if states[p] != 2 {
                 continue
@@ -457,21 +550,20 @@ fn opening_loans(
             let Some(held) = view root.ranges[p].index else {
                 continue
             }
+            let first = root.ranges[p].first - root.base
+            let end = first + root.ranges[p].count
             let raw = view held.page.reads
             let nreads = ir.word_le::[u64](raw, 0)
             for k in 0u64 .. nreads {
                 let v = ir.word_le::[u64](raw, 8 + k * 40) - root.base
-                list.push(mut reverse[v], p)
+                // A row enters work only after its own page has left state 2.
+                if v < first || v >= end {
+                    add_loan_reader(mut readers, v, ReadingPage(p))
+                }
             }
         }
     }
-    let mut callers: List[List[u64]] = []
     let mut work: List[u64] = []
-    if !list.is_empty(pending) {
-        for _ in 0u64 .. n {
-            list.push(mut callers, [])
-        }
-    }
     while !list.is_empty(pending) || !list.is_empty(work) {
         while let Some(p) = list.pop(mut pending) {
             let range = view root.ranges[p]
@@ -500,7 +592,7 @@ fn opening_loans(
                 if valid {
                     for g in out.reads[i] {
                         let j: u64 = int.widen(g)
-                        list.push(mut callers[j], i)
+                        add_loan_reader(mut readers, j, ReadingCaller(i))
                         if dirty[j] {
                             dirty[i] = true
                         }
@@ -513,16 +605,19 @@ fn opening_loans(
             }
         }
         while let Some(i) = list.pop(mut work) {
-            for p in reverse[i] {
-                if states[p] == 2 {
-                    states[p] = 1
-                    list.push(mut pending, p)
-                }
-            }
-            for j in callers[i] {
-                if !dirty[j] {
-                    dirty[j] = true
-                    list.push(mut work, j)
+            let mut at = readers.ends[i].0
+            while at != 0 {
+                let (reader, next_link) = readers.links[at - 1]
+                at = next_link
+                match reader {
+                    ReadingPage(p) => if states[p] == 2 {
+                        states[p] = 1
+                        list.push(mut pending, p)
+                    },
+                    ReadingCaller(j) => if !dirty[j] {
+                        dirty[j] = true
+                        list.push(mut work, j)
+                    },
                 }
             }
         }
