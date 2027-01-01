@@ -4830,7 +4830,15 @@ fn fresh_count(mut a: Asm, d: u8, s: u8) -> Result[(), EncodeFault] {
     low_op(mut a, [0x31], d, d, false, false)
 }
 
-fn count_bits_v3(mut a: Asm, wide: bool, leading: bool, d: u8, s: u8) -> Result[(), EncodeFault] {
+fn scan_code(leading: bool) -> u8 {
+    if leading {
+        0xBD
+    } else {
+        0xBC
+    }
+}
+
+fn count_bits_v3(mut a: Asm, wide: bool, code: u8, d: u8, s: u8) -> Result[(), EncodeFault] {
     fresh_count(mut a, d, s)?
     start(mut a)
     byte(mut a, 0xF3)?
@@ -4839,14 +4847,7 @@ fn count_bits_v3(mut a: Asm, wide: bool, leading: bool, d: u8, s: u8) -> Result[
         byte(mut a, prefix)?
     }
     byte(mut a, 0x0F)?
-    byte(
-        mut a,
-        if leading {
-            0xBD
-        } else {
-            0xBC
-        },
-    )?
+    byte(mut a, code)?
     byte(mut a, modrm(3, d, s))
 }
 
@@ -4854,7 +4855,7 @@ type BitCount32 {
     dst: u8,
     src: u8,
     invert: bool,
-    leading: bool,
+    code: u8,
     dead: u64,
     end: u64,
 }
@@ -4907,7 +4908,7 @@ fn bit_count32_finish(
         dst: d,
         src: src,
         invert: invert,
-        leading: leading,
+        code: scan_code(leading),
         dead: w & ~reg_bit(d),
         end: k + 1,
     ))
@@ -4926,6 +4927,26 @@ fn bit_count32(
     input_at: u64,
 ) -> Option[BitCount32] {
     if j >= table_at || j == input_at {
+        return None
+    }
+    if let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[j] {
+        let k = past(ops, j + 1)
+        if k < table_at && k != input_at {
+            if let machine.BitCount(
+                op: machine.Popcnt,
+                dst: to,
+                src: r,
+            ) = ops[k] && r == d && flags_dead(ops, k) {
+                return Some(BitCount32(
+                    dst: to,
+                    src: s,
+                    invert: false,
+                    code: 0xB8,
+                    dead: reg_bit(d) & ~reg_bit(to),
+                    end: k + 1,
+                ))
+            }
+        }
         return None
     }
     let mut at = j
@@ -5095,15 +5116,73 @@ fn bit_count32(
     None
 }
 
+fn paired_count32(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+    first: BitCount32,
+    limit: u64,
+) -> Option[BitCount32] {
+    if first.invert || first.dead == 0 || first.code == 0xB8 {
+        return None
+    }
+    let leading = first.code == 0xBD
+    let mut at = first.end
+    let mut k = next_op(ops, mut at)?
+    let mut shifted: Option[u8] = None
+    if leading {
+        let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: 32) = ops[k] else {
+            return None
+        }
+        shifted = Some(d)
+        k = next_op(ops, mut at)?
+    }
+    let machine.Arith(op: machine.Or, dst: a, src: b) = ops[k] else {
+        return None
+    }
+    if a == b || k >= limit {
+        return None
+    }
+    let (src, mask) = if first.dead & reg_bit(a) != 0 {
+        (b, a)
+    } else {
+        (a, b)
+    }
+    if first.dead & reg_bit(mask) == 0
+        || first.dead & reg_bit(src) != 0
+        || (leading && shifted != Some(src)) {
+        return None
+    }
+    let (m, r) = word_source(p, ops, k, mask)?
+    let machine.Imm(dst: d, bits: bits) = ops[m] else {
+        return None
+    }
+    if m < j
+        || r != mask
+        || d != r
+        || (leading && !lower32_stop_mask(bits))
+        || (!leading && !upper32_stop_mask(bits)) {
+        return None
+    }
+    let dead = first.dead
+        | reg_bit(a)
+        | if leading {
+            reg_bit(src)
+        } else {
+            0
+        }
+    bit_count32_finish(ops, at, a, src, false, leading, dead, limit, limit)
+}
+
 fn emit_bit_count32(mut a: Asm, t: BitCount32) -> Result[(), EncodeFault] {
     if t.invert {
         if t.dst != t.src {
             low_op(mut a, [0x89], t.src, t.dst, false, false)?
         }
         low_op(mut a, [0xF7], 2, t.dst, false, false)?
-        count_bits_v3(mut a, false, t.leading, t.dst, t.dst)
+        count_bits_v3(mut a, false, t.code, t.dst, t.dst)
     } else {
-        count_bits_v3(mut a, false, t.leading, t.dst, t.src)
+        count_bits_v3(mut a, false, t.code, t.dst, t.src)
     }
 }
 
@@ -5471,15 +5550,15 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 byte(mut a, 0x0F)?
                 byte(mut a, 0xC8 | (d & 7))?
             } else if b == machine.Popcnt {
-                fresh_count(mut a, d, s)?
-                start(mut a)
-                byte(mut a, 0xF3)?
-                byte(mut a, rex(true, d, s))?
-                byte(mut a, 0x0F)?
-                byte(mut a, 0xB8)?
-                byte(mut a, modrm(3, d, s))?
+                count_bits_v3(mut a, true, 0xB8, d, s)?
             } else if a.v3 {
-                count_bits_v3(mut a, true, b == machine.Clz || b == machine.ClzNonZero, d, s)?
+                count_bits_v3(
+                    mut a,
+                    true,
+                    scan_code(b == machine.Clz || b == machine.ClzNonZero),
+                    d,
+                    s,
+                )?
             } else if b == machine.CtzNonZero || b == machine.ClzNonZero {
                 fresh_count(mut a, d, s)?
                 start(mut a)
@@ -7716,7 +7795,7 @@ fn encode_entry_with(
                         count_bits_v3(
                             mut a,
                             true,
-                            b == machine.Clz || b == machine.ClzNonZero,
+                            scan_code(b == machine.Clz || b == machine.ClzNonZero),
                             d,
                             r,
                         )?
@@ -7733,6 +7812,31 @@ fn encode_entry_with(
                             let mut t = found
                             if t.dead != 0 && list.is_empty(ins) {
                                 find_live_ins(p, mut ins, mut scratch)
+                            }
+                            if let Some(
+                                pair,
+                            ) = paired_count32(
+                                p,
+                                blk.ops,
+                                j,
+                                t,
+                                last,
+                            ) && pair.end <= last
+                                && (
+                                    run_index >= list.len(runs)
+                                        || runs[run_index].first >= first + pair.end
+                                ) {
+                                if live_at(p, ins, mut scratch.tail, i, pair.end) & pair.dead == 0 {
+                                    emit_bit_count32(mut a, t)?
+                                    emit_bit_count32(mut a, pair)?
+                                    held = None
+                                    copied = None
+                                    stored = None
+                                    resume = pair.end
+                                    zero = None
+                                    zero_regs = 0
+                                    continue
+                                }
                             }
                             if t.dead == 0
                                 || live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
