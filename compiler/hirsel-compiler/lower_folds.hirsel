@@ -590,7 +590,7 @@ fn fold_magnitude(nodes: List[FoldNode], at: u64, signed: bool) -> Option[u64] {
 }
 
 fn fold_check(nodes: List[FoldNode], f: FoldTotal, single: bool) -> FoldCheck {
-    if f.check == FoldSafe || f.op != ir.Add && f.op != ir.Sub {
+    if f.check != CheckTerms || f.op != ir.Add && f.op != ir.Sub {
         return f.check
     }
     let signed = rw_signed(f.ty)
@@ -640,7 +640,7 @@ fn fold_choice(
     branch: u64,
     settled: List[Option[bool]],
     aliases: List[(u64, u64)],
-) -> Option[(u64, bool, u64)] {
+) -> Option[(u64, bool, u64, u64)] {
     let acc = ir.value_name(ir.param(b, q.head, pos))
     let back = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
     let mut out = word_before(aliases, back)
@@ -652,10 +652,13 @@ fn fold_choice(
         }
         let (join, a) = fold_arm(b, q, u, settled, yes, out)?
         let (other, d) = fold_arm(b, q, u, settled, no, out)?
-        if join != other || (a == acc) == (d == acc) {
+        if join != other || a == acc && d == acc {
             return None
         }
         test = ir.value_name(v)
+        if a != acc && d != acc {
+            return Some((test, true, word_before(aliases, a), word_before(aliases, d)))
+        }
         taken = d == acc
         out = word_before(
             aliases,
@@ -666,7 +669,7 @@ fn fold_choice(
             },
         )
     }
-    Some((test, taken, out))
+    Some((test, taken, out, PR_NONE))
 }
 
 fn fold_position_type(b: ir.Body, s: Sums, u: Turned, c: Counted, out: u64) -> Option[ir.Int] {
@@ -700,6 +703,53 @@ fn fold_position_type(b: ir.Body, s: Sums, u: Turned, c: Counted, out: u64) -> O
     None
 }
 
+fn fold_delta(b: ir.Body, s: Sums, u: Turned, acc: u64, out: u64) -> Option[(ir.Int, u64)] {
+    let ir.Binary(
+        op: op,
+        left: x,
+        right: y,
+        ty: ty,
+        fail: Some(_),
+        ..,
+    ) = lane_def(b, u, out)? else {
+        return None
+    }
+    let v = ir.value_name(y)
+    if ir.value_name(x) != acc
+        || s.root[v] != PR_NONE
+        || s.offset[v] > greatest(ty)
+        || s.offset[v] > greatest(ir.I64) {
+        return None
+    }
+    if op == ir.Add {
+        Some((ty, s.offset[v]))
+    } else if op == ir.Sub {
+        Some((ty, int.wrapping_sub(0u64, s.offset[v])))
+    } else {
+        None
+    }
+}
+
+fn fold_selected(mut tree: FoldTree, ty: ir.Int, mask: u64, a: u64, d: u64, mut f: FoldTotal) {
+    let x = order.min(a, int.wrapping_sub(0u64, a))
+    let y = order.min(d, int.wrapping_sub(0u64, d))
+    f.check = CheckSpan(order.max(1u64, order.max(x, y)))
+    f.ty = ty
+    let bits = if rw_width(tree.nodes[mask].ty) == rw_width(ty) {
+        mask
+    } else {
+        fold_node(mut tree, ty, FoldCast(mask, true))
+    }
+    let other = fold_node(mut tree, ty, FoldBits(d))
+    if a == PK_ONES {
+        f.term = fold_node(mut tree, ty, FoldOp(ir.BitOr, bits, other))
+    } else {
+        let diff = fold_node(mut tree, ty, FoldBits(a ^ d))
+        let part = fold_node(mut tree, ty, FoldOp(ir.BitAnd, bits, diff))
+        f.term = fold_node(mut tree, ty, FoldOp(ir.BitXor, part, other))
+    }
+}
+
 fn fold_step(
     b: ir.Body,
     s: Sums,
@@ -709,7 +759,7 @@ fn fold_step(
     bounds: SplitBounds,
     q: Turning,
     pos: u64,
-    choice: (u64, bool, u64),
+    choice: (u64, bool, u64, u64),
     mut tree: FoldTree,
 ) -> Option[FoldTotal] {
     let acc = ir.value_name(ir.param(b, q.head, pos))
@@ -717,6 +767,22 @@ fn fold_step(
     let mut taken = choice.1
     let mut out = choice.2
     let mut f = fold_initial(pos)
+    if choice.3 != PR_NONE {
+        let (ty, a) = fold_delta(b, s, u, acc, out)?
+        let (other, d) = fold_delta(b, s, u, acc, choice.3)?
+        if ty != other {
+            return None
+        }
+        let mask = fold_condition(b, s, u, c, g, test, d != PK_ONES, TREE_DEPTH, mut tree)?
+        if d == PK_ONES {
+            fold_selected(mut tree, ty, mask, d, a, mut f)
+        } else {
+            fold_selected(mut tree, ty, mask, a, d, mut f)
+        }
+        ir.push(mut tree.proofs, out)
+        ir.push(mut tree.proofs, choice.3)
+        return Some(f)
+    }
     for _ in 0u64 .. 2 {
         if test == PR_NONE {
             if let Some(
@@ -868,7 +934,35 @@ fn fold_step(
             term = ir.value_name(l)
         }
     }
-    f.term = if f.count && f.check == FoldSafe && rw_width(ty) > 8 && rw_width(tree.nodes[f.mask].ty) == 8 {
+    if f.check == CheckTerms && f.scale == 1 && rw_signed(ty) && (op == ir.Add || op == ir.Sub) {
+        if let Some(
+            ir.Call(..),
+        ) = lane_def(b, u, term) && machine.inline_select(b, def_in(u, term)) {
+            let (cond, yes, no, _) = select_picked(b, def_in(u, term))
+            let a = ir.value_name(yes)
+            let d = ir.value_name(no)
+            if s.root[a] == PR_NONE && s.root[d] == PR_NONE {
+                let mask = fold_condition(
+                    b,
+                    s,
+                    u,
+                    c,
+                    g,
+                    ir.value_name(cond),
+                    true,
+                    TREE_DEPTH,
+                    mut tree,
+                )?
+                fold_selected(mut tree, ty, mask, s.offset[a], s.offset[d], mut f)
+                return Some(f)
+            }
+        }
+    }
+    f
+        .term = if f.count
+        && f.check == FoldSafe
+        && rw_width(ty) > 8
+        && rw_width(tree.nodes[f.mask].ty) == 8 {
         let one = fold_node(mut tree, ir.U8, FoldBits(1))
         fold_resize(mut tree, one, ty)
     } else {
@@ -1186,7 +1280,7 @@ fn fold_body(
             continue
         }
         let choice = fold_choice(b, u, q, pos, branch, settled, tree.aliases)?
-        if branch != PR_NONE && list.len(g.params) == fixed + 2 {
+        if branch != PR_NONE && choice.3 == PR_NONE && list.len(g.params) == fixed + 2 {
             if let Some(ty) = fold_position_type(b, s, u, c, choice.2) {
                 if position != None || !choice.1 {
                     return None
@@ -1813,7 +1907,12 @@ fn fold_room(mut w: ir.Body, mut g: Front, f: FoldTotal) -> u64 {
     let seed = ir.value_name(g.params[f.at])
     let max = front_constant(mut w, mut g, greatest(f.ty))
     let up = front_word(mut w, mut g, ir.Sub, max, seed)
-    if rw_signed(f.ty) {
+    let bidirectional = if let CheckSpan(_) = f.check {
+        true
+    } else {
+        rw_signed(f.ty)
+    }
+    if bidirectional {
         let min = front_constant(mut w, mut g, fuse_min(f.ty))
         let down = front_word(mut w, mut g, ir.Sub, seed, min)
         fold_scalar(mut w, mut g, ir.Min, ir.U64, down, up)
