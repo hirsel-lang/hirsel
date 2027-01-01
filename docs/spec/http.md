@@ -1553,7 +1553,7 @@ via a validator. A gone alias can check only the encoded keys.
 | 6 | u64 | a **string** of canonical decimal, because JSON numbers above 2^53 are not portable | canonical decimal |
 | 7-9 | i8, i16, i32 | a number matching `-?(0\|[1-9][0-9]*)`, in range, with no `-0` | the same |
 | 10 | i64 | a **string** of canonical decimal | canonical decimal |
-| 11, 12 | f32, f64 | below | refused at bind |
+| 11, 12, 22 | f32, f64, f16 | below | refused at bind |
 | 13 | String | a string. `\u` escapes decode; a lone surrogate gives 400. The output escapes `"`, `\` and U+0000-U+001F as `\u00XX`, and nothing else | path: percent-decoded; query: form-decoded (`+` is a space, then percent-decoding). Must be UTF-8 |
 | 14 | `List[u8]` (Bytes) | a string in RFC 4648 §4 base64 with padding; non-canonical padding bits give 400 | refused |
 | 14 | `List[E]` | an array, in order. An E with LEAST 0 is refused at bind | query only, below |

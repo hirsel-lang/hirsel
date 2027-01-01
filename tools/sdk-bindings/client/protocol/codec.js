@@ -181,6 +181,13 @@ function decodeString(b) { try { return utf8.decode(b); } catch { mf('invalid UT
 function keyString(b) { let k = ''; for (const x of b) k += x.toString(16).padStart(2, '0'); return k; }
 function readBool(r) { const b = r.byte(); if (b > 1) mf('bool'); return b === 1; }
 function readChar(r) { const c = r.count(); if (c > 0x10ffff || c >= 0xd800 && c <= 0xdfff) mf('char'); return String.fromCodePoint(c); }
+function readF16(r) {
+  const bits = r.view.getUint16(r.take(2), true), magnitude = bits & 0x7fff;
+  if (magnitude > 0x7c00 && bits !== 0x7e00) mf('noncanonical NaN');
+  const exp = magnitude >> 10, frac = magnitude & 1023;
+  const x = exp === 31 ? (frac ? NaN : Infinity) : exp ? (1024 + frac) * 2 ** (exp - 25) : frac * 2 ** -24;
+  return bits & 0x8000 ? -x : x;
+}
 function readF32(r) { const at = r.take(4), v = r.view.getFloat32(at, true); if (Number.isNaN(v) && r.view.getUint32(at, true) !== 0x7fc00000) mf('noncanonical NaN'); return v; }
 function readF64(r) { const at = r.take(8), v = r.view.getFloat64(at, true); if (Number.isNaN(v) && r.view.getBigUint64(at, true) !== 0x7ff8000000000000n) mf('noncanonical NaN'); return v; }
 function readParts(ps, r) { const vs = new Array(ps.length); for (let i = 0; i < ps.length; i++) vs[i] = ps[i](r); return vs; }
@@ -230,6 +237,7 @@ function compileReader(root, defs, key, bounded = false) {
       case 0: return () => undefined;
       case 1: return readBool;
       case 2: return readChar;
+      case 22: return readF16;
       case 11: return readF32;
       case 12: return readF64;
       case 13: return r => decodeString(key ? readKey(r) : readSpan(r));
@@ -266,6 +274,21 @@ function writeChar(v, w) {
   const c = v.codePointAt(0);
   if (v.length !== (c > 0xffff ? 2 : 1) || (c >= 0xd800 && c < 0xe000)) bad('expected char');
   w.count(c);
+}
+function writeF16(v, w) {
+  if (typeof v !== 'number') bad('expected float');
+  const x = Math.abs(v), sign = v < 0 || Object.is(v, -0) ? 0x8000 : 0;
+  let bits;
+  if (Number.isNaN(v)) bits = 0x7e00;
+  else if (x >= 65520) bits = sign | 0x7c00;
+  else {
+    const exponent = Math.max(-14, Math.floor(Math.log2(x)));
+    const scaled = x * 2 ** (10 - exponent);
+    const int = Math.floor(scaled), rest = scaled - int;
+    const rounded = int + (rest > 0.5 || (rest === 0.5 && (int & 1)) ? 1 : 0);
+    bits = sign | ((exponent + 14) * 1024 + rounded);
+  }
+  w.scalar(2, dataView.setUint16, bits, true);
 }
 function writeF32(v, w) { if (typeof v !== 'number') bad('expected float'); Number.isNaN(v) ? w.scalar(4, dataView.setUint32, 0x7fc00000, true) : w.scalar(4, dataView.setFloat32, v, true); }
 function writeF64(v, w) { if (typeof v !== 'number') bad('expected float'); Number.isNaN(v) ? w.scalar(8, dataView.setBigUint64, 0x7ff8000000000000n, true) : w.scalar(8, dataView.setFloat64, v, true); }
@@ -323,6 +346,7 @@ function compileWriter(root, defs, key, bounded = false) {
       case 0: return writeUnit;
       case 1: return writeBool;
       case 2: return writeChar;
+      case 22: return writeF16;
       case 11: return writeF32;
       case 12: return writeF64;
       case 13: return (v, w) => writeString(v, w, key);
@@ -424,6 +448,7 @@ function scalars(key) {
   'unit bool char u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 string'.split(' ').forEach((name, op) => {
     if (!key || op === 1 || integers[op] || op === 13) result[name] = makeCodec([op], [], key);
   });
+  if (!key) result.f16 = makeCodec([22]);
   result.bytes = makeCodec([14,[3]], [], key);
   return Object.freeze(result);
 }

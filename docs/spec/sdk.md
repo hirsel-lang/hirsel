@@ -967,7 +967,7 @@ A type expression is an array starting with its codec schema opcode.
 | `[0]`, `[1]`, `[2]` | Unit, bool, char |
 | `[3]`, `[4]`, `[5]`, `[6]` | u8, u16, u32, u64 |
 | `[7]`, `[8]`, `[9]`, `[10]` | i8, i16, i32, i64 |
-| `[11]`, `[12]`, `[13]` | f32, f64, String |
+| `[11]`, `[12]`, `[13]`, `[22]` | f32, f64, String, f16 |
 | `[14, T]` | List of `T`, with `[14, [3]]` the codec form of Bytes |
 | `[15, K, V]` | Map with key type `K` and value type `V` |
 | `[16, T]` | Option of `T` |
@@ -976,6 +976,11 @@ A type expression is an array starting with its codec schema opcode.
 | `[19, i]` | Reference to definition `i` in this AST |
 | `[20]` | Never |
 | `[21, T]` | Descending ordered key of type `T` |
+
+Opcode 22 encodes the two binary16 bytes in little-endian order. Generated
+bindings use Hirsel `f16`, Swift `Float16`, JavaScript `number` and Rust
+`hirsel_client::codec::F16(pub u16)`. The Rust field holds the raw bits.
+Writers canonicalize NaNs to `0x7e00`. Readers reject other NaN encodings.
 
 ## Shared client runtime
 
@@ -1590,7 +1595,7 @@ Primitive values are plain text:
 - bool is `true` or `false`.
 - Integers are decimal, with `-` only for signed types, and must fit their width
   exactly.
-- f32 and f64 are a finite decimal, `NaN`, `inf` or `-inf`.
+- f16, f32 and f64 are a finite decimal, `NaN`, `inf` or `-inf`.
 - char is one Unicode scalar.
 - String is the raw text.
 - Bytes is hex with an even number of digits.
@@ -1604,7 +1609,7 @@ one mapping below. The same mapping prints outcomes.
 - bool is a JSON boolean.
 - Every integer type is an exact JSON integer, including u64 and i64 values
   beyond 2^53. A fraction, an exponent or an out-of-range value is refused.
-- f32 and f64 are JSON numbers, or the strings `"NaN"`, `"inf"` and `"-inf"`.
+- f16, f32 and f64 are JSON numbers, or the strings `"NaN"`, `"inf"` and `"-inf"`.
 - char and String are JSON strings.
 - Bytes (List[u8]) is a hex string.
 - Other lists are arrays.

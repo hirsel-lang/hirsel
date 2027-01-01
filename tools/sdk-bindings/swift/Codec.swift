@@ -145,6 +145,17 @@ extension Unicode.Scalar: WireValue {
     public func write(_ writer: inout WireWriter) { writer.word(value) }
 }
 
+extension Float16: WireValue {
+    public static func read(_ reader: inout WireReader) throws -> Self {
+        let bits = try reader.word(UInt16.self)
+        let value = Self(bitPattern: bits)
+        guard !value.isNaN || bits == 0x7e00 else { throw HirselCodecError.noncanonicalNaN }
+        return value
+    }
+
+    public func write(_ writer: inout WireWriter) { writer.word(isNaN ? 0x7e00 : bitPattern) }
+}
+
 extension Float: WireValue {
     public static func read(_ reader: inout WireReader) throws -> Self {
         let bits = try reader.word(UInt32.self)

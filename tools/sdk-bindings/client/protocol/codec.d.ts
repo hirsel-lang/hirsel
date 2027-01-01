@@ -23,7 +23,7 @@ export function ownedLength(bytes: Uint8Array, message?: string): number;
 export function snapshot(source: ArrayBuffer | Uint8Array): Uint8Array<ArrayBuffer>;
 /** @internal */
 export function stableSpan(bytes: Uint8Array): Uint8Array<ArrayBuffer>;
-type Scalars = {unit: undefined; bool: boolean; char: string; u8: number; u16: number; u32: number; u64: bigint; i8: number; i16: number; i32: number; i64: bigint; f32: number; f64: number; string: string; bytes: Uint8Array};
+type Scalars = {unit: undefined; bool: boolean; char: string; u8: number; u16: number; u32: number; u64: bigint; i8: number; i16: number; i32: number; i64: bigint; f16: number; f32: number; f64: number; string: string; bytes: Uint8Array};
 export const values: {readonly [K in keyof Scalars]: Codec<Scalars[K]>};
 export const keys: {readonly [K in 'bool' | 'u8' | 'u16' | 'u32' | 'u64' | 'i8' | 'i16' | 'i32' | 'i64' | 'string' | 'bytes']: Codec<Scalars[K]>};
 /** @internal Descriptor nodes produced by the checked codec witness. */
