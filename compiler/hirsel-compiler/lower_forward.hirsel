@@ -336,8 +336,9 @@ pkg fn forward_choices_groups(
             ir.validate(b, ir.After)?
         }
     }
-    // The two header searches only write on success. A changed body needs fresh slots and flow.
-    let mut flow: Option[PrFlow] = None
+    // A changed body needs new slot ownership. The ordinary flow owner checks
+    // every exit, including failure edges and any edge IDs changed by compaction.
+    let mut flow = nothing_known()
     for _ in 0u64 .. 4 {
         let Some(take slots) = forward_header_slots(b, slot_groups) else {
             break
@@ -345,7 +346,6 @@ pkg fn forward_choices_groups(
         let ptrs = forward_header_ptr_slots(mut b, out, mut slot_groups, slots, mut flow)
         let slots = if ptrs {
             drop(take slots)
-            flow = None
             ir.validate(b, ir.After)?
             let Some(take next) = forward_header_slots(b, slot_groups) else {
                 break
@@ -356,7 +356,6 @@ pkg fn forward_choices_groups(
         }
         let hdrs = forward_local_headers(mut b, out, mut slot_groups, take slots, mut flow)
         if hdrs {
-            flow = None
             ir.validate(b, ir.After)?
         }
         if !ptrs && !hdrs {
@@ -451,12 +450,6 @@ fn lane_header(mut s: Sums, mut headers: List[HeldWord], at: HeldWord, v: u64) {
     hold(mut headers, at, v)
 }
 
-fn prepare_forward_flow(b: ir.Body, mut ready: Option[PrFlow]) {
-    if option.is_none(view ready) {
-        ready = pr_flow(pr_exits(b))
-    }
-}
-
 type LaneSum: plain {
     left: u64,
     left_offset: u64,
@@ -493,12 +486,12 @@ fn lane_sum(
     }
 }
 
-fn forward_lanes(mut b: ir.Body, mut ready: Option[PrFlow]) -> bool {
-    if !lane_after_store(b) || option.is_none(view ready) && !single_words(b) {
+fn forward_lanes(mut b: ir.Body, mut ready: Known) -> bool {
+    if !lane_after_store(b) || !single_words(b) {
         return false
     }
-    prepare_forward_flow(b, mut ready)
-    let Some(flow) = view ready else {
+    let _ = know_flow(b, mut ready)
+    let Some(flow) = view ready.flow else {
         return false
     }
     let mut sums = plain_sums(b)
@@ -1234,7 +1227,7 @@ fn forward_header_ptr_slots(
     out: u32,
     mut groups: List[(u32, u32)],
     slots: ForwardHeaderSlots,
-    mut flow: Option[PrFlow],
+    mut flow: Known,
 ) -> bool {
     let low = view slots.low
     let overlap = view slots.overlap
@@ -1311,11 +1304,11 @@ fn forward_header_ptr_slots(
     if !any_cand_slot {
         return false
     }
-    prepare_forward_flow(b, mut flow)
-    let Some(f) = view flow else {
+    let _ = know_flow(b, mut flow)
+    let Some(f) = view flow.flow else {
         return false
     }
-    let split_idom = split_idoms(f, nb)
+    let split_idom = view f.split
     let info = analyze(b, check.NONE, groups)
     let vdef = hdr_value_defs(b)
     let exposed = exposed_slots(b)
@@ -1366,14 +1359,11 @@ fn forward_header_ptr_slots(
     let na = list.len(b.addresses)
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, ni, false)
-    let mut claimed: List[bool] = ir.empty_list()
-    ir.fill(mut claimed, ni, false)
     let mut moved_val: List[bool] = ir.empty_list()
     ir.fill(mut moved_val, nv, false)
     let mut protected_val: List[bool] = ir.empty_list()
     ir.fill(mut protected_val, nv, false)
     let mut to: List[u64] = ir.empty_list()
-    let mut renamed = false
     let mut any = false
     let mut dead_ranges: List[(u64, u64)] = ir.empty_list()
     let can_compact = out == check.NONE || out == 0
@@ -1441,8 +1431,8 @@ fn forward_header_ptr_slots(
                             if pk == NO_INDEX
                                 || info.inst_block[pk] != t
                                 || pk >= k
-                                || claimed[pk]
-                                || claimed[k] {
+                                || gone[pk]
+                                || gone[k] {
                                 ok = false
                                 break
                             }
@@ -1471,7 +1461,7 @@ fn forward_header_ptr_slots(
                         if ak == 1 {
                             let ri = ir.value_name(res)
                             if machine.is_wide(b, res)
-                                || claimed[k]
+                                || gone[k]
                                 || ri >= nv
                                 || vdef.count[ri] != 1
                                 || vdef.inst[ri] != k
@@ -1573,7 +1563,7 @@ fn forward_header_ptr_slots(
         }
         for (pk, a) in places {
             let aid: u64 = int.widen(a.id)
-            if rem_uses[aid] != 0 || info.addr_defs[aid] != 1 || claimed[pk] {
+            if rem_uses[aid] != 0 || info.addr_defs[aid] != 1 || gone[pk] {
                 ok = false
                 break
             }
@@ -1587,18 +1577,13 @@ fn forward_header_ptr_slots(
             pr_grow(mut to, nv)
             to[ri] = ir.value_name(st_val)
             moved_val[ri] = true
-            renamed = true
             gone[rk] = true
-            claimed[rk] = true
         }
         for (pk, _) in places {
             gone[pk] = true
-            claimed[pk] = true
         }
         gone[st_place] = true
-        claimed[st_place] = true
         gone[st_k] = true
-        claimed[st_k] = true
         if can_compact {
             ir.push(mut dead_ranges, (s, s))
         }
@@ -1607,61 +1592,7 @@ fn forward_header_ptr_slots(
     if !any {
         return false
     }
-    if renamed {
-        let n_to = list.len(to)
-        for i in 0u64 .. n_to {
-            let mut cur = to[i]
-            for _ in 0u64 .. n_to {
-                if cur == PR_NONE || cur >= n_to || to[cur] == PR_NONE || to[cur] == cur {
-                    break
-                }
-                cur = to[cur]
-            }
-            to[i] = cur
-        }
-        pr_rename_rows(mut b, to)
-        for k in 0u64 .. ni {
-            b.insts[k] = pr_rename_inst(b.insts[k], to)
-        }
-    }
-    let has_origins = !list.is_empty(b.origins)
-    let mut insts: List[ir.Inst] = list.with_capacity(ni)
-    let mut origins: List[ir.Origin] = if has_origins {
-        list.with_capacity(ni)
-    } else {
-        ir.empty_list()
-    }
-    for t in 0u64 .. nb {
-        let start: u32 = ir.narrow(list.len(insts))
-        let r = b.blocks[t].insts
-        for k in int.widen(r.start) .. ir.end(r) {
-            if gone[k] {
-                continue
-            }
-            ir.push(mut insts, b.insts[k])
-            if has_origins {
-                ir.push(mut origins, b.origins[k])
-            }
-        }
-        b.blocks[t]
-            .insts = ir.Range(start: start, len: ir.narrow(list.len(insts) - int.widen(start)))
-    }
-    b.insts = take insts
-    if has_origins {
-        b.origins = take origins
-    }
-    if !list.is_empty(dead_ranges) {
-        let mut params: List[List[u64]] = ir.empty_list()
-        let mut args: List[List[u64]] = ir.empty_list()
-        for _ in 0u64 .. nb {
-            ir.push(mut params, ir.empty_list())
-        }
-        for _ in 0u64 .. list.len(b.edges) {
-            ir.push(mut args, ir.empty_list())
-        }
-        let _ = compact_body(mut b, mut dead_ranges, params, args)
-        shift_slot_groups(mut groups, dead_ranges)
-    }
+    finish_headers(mut b, mut groups, gone, take to, [], take dead_ranges)
     true
 }
 
@@ -1674,7 +1605,7 @@ fn forward_local_headers(
     out: u32,
     mut groups: List[(u32, u32)],
     take slots: ForwardHeaderSlots,
-    mut flow: Option[PrFlow],
+    mut flow: Known,
 ) -> bool {
     let ForwardHeaderSlots(low: take low, owner: take slot_grp, overlap: take overlap) = take slots
     let ns = list.len(low)
@@ -1692,8 +1623,15 @@ fn forward_local_headers(
     ir.fill(mut grp_loc_bad, ng, false)
     let mut any_cand_grp = false
     for t in 0u64 .. nb {
+        // An accepted header must initialize each word in the block of its Locate.
+        let mut stores = 0u64
+        let mut narrowest = NO_INDEX
         let r = b.blocks[t].insts
         for k in int.widen(r.start) .. ir.end(r) {
+            if let ir.Store(..) = b.insts[k] {
+                stores += 1
+                continue
+            }
             let ir.Locate(result: v, address: a) = b.insts[k] else {
                 continue
             }
@@ -1727,14 +1665,15 @@ fn forward_local_headers(
             grp_loc_blk[gi] = t
             grp_loc_addr[gi] = a
             grp_loc_val[gi] = v
-            any_cand_grp = true
+            narrowest = least(narrowest, w)
         }
+        any_cand_grp = any_cand_grp || stores >= narrowest
     }
     if !any_cand_grp {
         return false
     }
-    prepare_forward_flow(b, mut flow)
-    let Some(f) = view flow else {
+    let _ = know_flow(b, mut flow)
+    let Some(f) = view flow.flow else {
         return false
     }
     let blocked = forward_blocked(b, groups)
@@ -1816,18 +1755,15 @@ fn forward_local_headers(
     let mut first_esc: List[(u64, u64)] = []
     ir.fill(mut first_esc, nb, (NO_INDEX, NO_INDEX))
     let mut stack: List[u64] = []
-    let split_idom = split_idoms(f, nb)
-    let idom = pr_idoms(f, nb)
+    let split_idom = view f.split
+    let idom = view f.idom
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, ni, false)
-    let mut claimed: List[bool] = ir.empty_list()
-    ir.fill(mut claimed, ni, false)
     let mut moved_val: List[bool] = ir.empty_list()
     ir.fill(mut moved_val, nv, false)
     let mut protected_val: List[bool] = ir.empty_list()
     ir.fill(mut protected_val, nv, false)
     let mut to: List[u64] = ir.empty_list()
-    let mut renamed = false
     let mut any = false
     let mut dead_ranges: List[(u64, u64)] = ir.empty_list()
     let mut sink_plans: List[LocalHeaderPlan] = ir.empty_list()
@@ -1852,8 +1788,8 @@ fn forward_local_headers(
             || loc_place < int.widen(def_r.start)
             || loc_place >= loc_k
             || ir.fail_of(b, b.insts[loc_place]) != None
-            || claimed[loc_place]
-            || claimed[loc_k] {
+            || gone[loc_place]
+            || gone[loc_k] {
             continue
         }
         // Find the `width` whole-word initialization stores in `loc_blk`.
@@ -1897,8 +1833,8 @@ fn forward_local_headers(
                 || pk < int.widen(def_r.start)
                 || pk >= k
                 || ir.fail_of(b, b.insts[pk]) != None
-                || claimed[pk]
-                || claimed[k] {
+                || gone[pk]
+                || gone[k] {
                 init_ok = false
                 break
             }
@@ -2011,14 +1947,12 @@ fn forward_local_headers(
                 && hdr_val_dominates_inst(split_idom, f, vdef, sv, rt, rk)
             let (owner, first) = first_esc[rt]
             let pre_escape = owner != gi || rk < first
-            if dom_ok && val_dom_ok && pre_escape && !claimed[rk] && !protected_val[ri] {
+            if dom_ok && val_dom_ok && pre_escape && !gone[rk] && !protected_val[ri] {
                 pr_grow(mut to, nv)
                 to[ri] = ir.value_name(sv)
                 protected_val[ir.value_name(sv)] = true
                 moved_val[ri] = true
-                renamed = true
                 gone[rk] = true
-                claimed[rk] = true
                 forwarded_here = true
                 any = true
                 let aid: u64 = int.widen(a.id)
@@ -2031,9 +1965,8 @@ fn forward_local_headers(
         }
         for (pt, pk, a) in field_places {
             let aid: u64 = int.widen(a.id)
-            if remaining[aid] == 0 && info.addr_def_inst[aid] == pk && !claimed[pk] {
+            if remaining[aid] == 0 && info.addr_def_inst[aid] == pk && !gone[pk] {
                 gone[pk] = true
-                claimed[pk] = true
             } else {
                 ir.push(mut rem_blocks, pt)
             }
@@ -2052,7 +1985,6 @@ fn forward_local_headers(
                 // No remaining use of the header anywhere: delete the init stores and slot group.
                 for k in init_insts {
                     gone[k] = true
-                    claimed[k] = true
                 }
                 moved_val[loc_vi] = true
                 if can_compact {
@@ -2120,7 +2052,6 @@ fn forward_local_headers(
                 }
                 for k in init_insts {
                     gone[k] = true
-                    claimed[k] = true
                 }
                 moved_val[loc_vi] = true
                 ir.push(
@@ -2137,7 +2068,22 @@ fn forward_local_headers(
         return false
     }
     hdr_sort_sink_plans(mut sink_plans)
-    if renamed {
+    finish_headers(mut b, mut groups, gone, take to, sink_plans, take dead_ranges)
+    true
+}
+
+// Both header passes only remove instructions unless a local header moves to a later block.
+// Use the ordinary renaming compactor for deletions, including its out-of-order fallback.
+// Validation on entry guarantees one origin per instruction.
+fn finish_headers(
+    mut b: ir.Body,
+    mut groups: List[(u32, u32)],
+    gone: List[bool],
+    take to: List[u64],
+    sink_plans: List[LocalHeaderPlan],
+    take dead_ranges: List[(u64, u64)],
+) {
+    if !list.is_empty(to) {
         let n_to = list.len(to)
         for i in 0u64 .. n_to {
             let mut cur = to[i]
@@ -2149,27 +2095,37 @@ fn forward_local_headers(
             }
             to[i] = cur
         }
-        pr_rename_rows(mut b, to)
-        for k in 0u64 .. ni {
-            b.insts[k] = pr_rename_inst(b.insts[k], to)
-        }
     }
-    let has_origins = !list.is_empty(b.origins)
-    let mut insts: List[ir.Inst] = list.with_capacity(ni)
-    let mut origins: List[ir.Origin] = if has_origins {
-        list.with_capacity(ni)
+    if list.is_empty(sink_plans) {
+        pr_remove(mut b, to, gone)
     } else {
-        ir.empty_list()
+        if !list.is_empty(to) {
+            pr_rename_rows(mut b, to)
+        }
+        sink_headers(mut b, gone, to, sink_plans)
     }
-    for t in 0u64 .. nb {
+    if !list.is_empty(dead_ranges) {
+        let _ = compact_body(mut b, mut dead_ranges, [], [])
+        shift_slot_groups(mut groups, dead_ranges)
+    }
+}
+
+fn sink_headers(
+    mut b: ir.Body,
+    gone: List[bool],
+    to: List[u64],
+    sink_plans: List[LocalHeaderPlan],
+) {
+    let ni = list.len(b.insts)
+    let mut insts: List[ir.Inst] = list.with_capacity(ni)
+    let mut origins: List[ir.Origin] = list.with_capacity(ni)
+    for t in 0u64 .. list.len(b.blocks) {
         let start: u32 = ir.narrow(list.len(insts))
         for plan in view sink_plans {
             if plan.sink_blk == t {
                 for k in view plan.init_insts {
-                    ir.push(mut insts, b.insts[k])
-                    if has_origins {
-                        ir.push(mut origins, b.origins[k])
-                    }
+                    ir.push(mut insts, pr_rename_inst(b.insts[k], to))
+                    ir.push(mut origins, b.origins[k])
                 }
             }
         }
@@ -2178,31 +2134,14 @@ fn forward_local_headers(
             if gone[k] {
                 continue
             }
-            ir.push(mut insts, b.insts[k])
-            if has_origins {
-                ir.push(mut origins, b.origins[k])
-            }
+            ir.push(mut insts, pr_rename_inst(b.insts[k], to))
+            ir.push(mut origins, b.origins[k])
         }
         b.blocks[t]
             .insts = ir.Range(start: start, len: ir.narrow(list.len(insts) - int.widen(start)))
     }
     b.insts = take insts
-    if has_origins {
-        b.origins = take origins
-    }
-    if !list.is_empty(dead_ranges) {
-        let mut params: List[List[u64]] = ir.empty_list()
-        let mut args: List[List[u64]] = ir.empty_list()
-        for _ in 0u64 .. nb {
-            ir.push(mut params, ir.empty_list())
-        }
-        for _ in 0u64 .. list.len(b.edges) {
-            ir.push(mut args, ir.empty_list())
-        }
-        let _ = compact_body(mut b, mut dead_ranges, params, args)
-        shift_slot_groups(mut groups, dead_ranges)
-    }
-    true
+    b.origins = take origins
 }
 
 // Remove the slot groups that only whole-word stores name and that hold a word also stored in
@@ -2317,15 +2256,7 @@ fn drop_unread_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)]) -> 
     }
     b.insts = take insts
     b.origins = take origins
-    let mut drop_param_blk: List[List[u64]] = ir.empty_list()
-    for _ in 0u64 .. list.len(b.blocks) {
-        ir.push(mut drop_param_blk, ir.empty_list())
-    }
-    let mut drop_edge_arg: List[List[u64]] = ir.empty_list()
-    for _ in 0u64 .. list.len(b.edges) {
-        ir.push(mut drop_edge_arg, ir.empty_list())
-    }
-    let _ = compact_body(mut b, mut ranges, drop_param_blk, drop_edge_arg)
+    let _ = compact_body(mut b, mut ranges, [], [])
     shift_slot_groups(mut groups, ranges)
     true
 }
@@ -4856,15 +4787,7 @@ fn apply_tagged_plans(
     }
     b.origins = take origins
     b.insts = take new_insts
-    let mut drop_param_blk: List[List[u64]] = ir.empty_list()
-    for _ in 0u64 .. nb {
-        ir.push(mut drop_param_blk, ir.empty_list())
-    }
-    let mut drop_edge_arg: List[List[u64]] = ir.empty_list()
-    for _ in 0u64 .. list.len(b.edges) {
-        ir.push(mut drop_edge_arg, ir.empty_list())
-    }
-    let _ = compact_body(mut b, mut elim_ranges, drop_param_blk, drop_edge_arg)
+    let _ = compact_body(mut b, mut elim_ranges, [], [])
     shift_slot_groups(mut slot_groups, elim_ranges)
     ir.validate(b, ir.After)
 }
@@ -5277,15 +5200,7 @@ fn forward_snapshots(mut b: ir.Body, info: BodyInfo, mut groups: List[(u32, u32)
         }
     }
     pr_remove(mut b, [], gone)
-    let mut params: List[List[u64]] = []
-    let mut args: List[List[u64]] = []
-    for _ in b.blocks {
-        ir.push(mut params, [])
-    }
-    for _ in b.edges {
-        ir.push(mut args, [])
-    }
-    let _ = compact_body(mut b, mut ranges, params, args)
+    let _ = compact_body(mut b, mut ranges, [], [])
     shift_slot_groups(mut groups, ranges)
     true
 }
@@ -6134,15 +6049,7 @@ fn remove_slots(
 ) {
     let mut ranges = take ranges
     pr_remove(mut b, [], gone)
-    let mut params: List[List[u64]] = []
-    let mut args: List[List[u64]] = []
-    for _ in b.blocks {
-        ir.push(mut params, [])
-    }
-    for _ in b.edges {
-        ir.push(mut args, [])
-    }
-    let _ = compact_body(mut b, mut ranges, params, args)
+    let _ = compact_body(mut b, mut ranges, [], [])
     shift_slot_groups(mut groups, ranges)
 }
 
@@ -6534,11 +6441,12 @@ fn mark_addr_live(
     }
 }
 
-fn dropped_positions(positions: List[u64], count: u32) -> List[bool] {
+// Only join forwarding removes parameters and edge arguments. Other edits have no drop table.
+fn dropped_positions(rows: List[List[u64]], at: u64, count: u32) -> List[bool] {
     let mut dropped: List[bool] = []
-    if !list.is_empty(positions) {
+    if !list.is_empty(rows) && !list.is_empty(rows[at]) {
         ir.fill(mut dropped, int.widen(count), false)
-        for i in positions {
+        for i in rows[at] {
             dropped[i] = true
         }
     }
@@ -6553,7 +6461,7 @@ fn mark_edge_live(
 ) {
     let eid: u64 = int.widen(e.id)
     let r = b.edges[eid].args
-    let dropped = dropped_positions(drop_edge_arg[eid], r.len)
+    let dropped = dropped_positions(drop_edge_arg, eid, r.len)
     for i in 0u64 .. int.widen(r.len) {
         if list.is_empty(dropped) || !dropped[i] {
             live_val[ir.value_name(b.pool[int.widen(r.start) + i])] = true
@@ -6594,7 +6502,7 @@ fn compact_body(
     ir.fill(mut live_addr, na, false)
     for t in 0u64 .. nb {
         let blk = b.blocks[t]
-        let dropped = dropped_positions(drop_param_blk[t], blk.params.len)
+        let dropped = dropped_positions(drop_param_blk, t, blk.params.len)
         for i in 0u64 .. int.widen(blk.params.len) {
             if list.is_empty(dropped) || !dropped[i] {
                 live_val[ir.value_name(b.pool[int.widen(blk.params.start) + i])] = true
@@ -6823,7 +6731,7 @@ fn compact_body(
     for t in 0u64 .. nb {
         let r = b.blocks[t].params
         let p_start: u32 = ir.narrow(list.len(new_pool))
-        let dropped = dropped_positions(drop_param_blk[t], r.len)
+        let dropped = dropped_positions(drop_param_blk, t, r.len)
         for i in 0u64 .. int.widen(r.len) {
             if list.is_empty(dropped) || !dropped[i] {
                 let v = b.pool[int.widen(r.start) + i]
@@ -6918,7 +6826,7 @@ fn compact_body(
         edge_map[e] = ir.narrow(list.len(new_edges))
         let edge = b.edges[e]
         let e_start: u32 = ir.narrow(list.len(new_pool))
-        let dropped = dropped_positions(drop_edge_arg[e], edge.args.len)
+        let dropped = dropped_positions(drop_edge_arg, e, edge.args.len)
         for i in 0u64 .. int.widen(edge.args.len) {
             if list.is_empty(dropped) || !dropped[i] {
                 let v = b.pool[int.widen(edge.args.start) + i]
