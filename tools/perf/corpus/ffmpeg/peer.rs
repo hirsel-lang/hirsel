@@ -33,6 +33,9 @@ fn fold<A>(label: &str, reps: usize, mut a: Vec<A>, kernel: impl Fn(&[A]) -> u64
     let ps = start.elapsed().as_nanos() * 1000 / (reps * 16384) as u128;
     println!("{label}\t{ps}\t{h:016x}");
 }
+fn to_signed(v: f32) -> i32 {
+    v as i32
+}
 
 fn next(s: u64) -> u64 {
     let a = s ^ (s << 13);
@@ -69,8 +72,17 @@ fn clip_wide(v: i32) -> u16 {
 fn halves_of(n: usize, seed: u64) -> Vec<u16> {
     gen(n, seed, |s| (s >> 32) as u16)
 }
+fn signed_words_of(n: usize, seed: u64) -> Vec<i32> {
+    gen(n, seed, |s| (s >> 32) as i32)
+}
+fn longs_of(n: usize, seed: u64) -> Vec<i64> {
+    gen(n, seed, |s| (s >> 32) as i32 as i64)
+}
 fn samples_of(n: usize, seed: u64) -> Vec<f32> {
     gen(n, seed, |s| (s >> 32) as i32 as f32 * (1.0 / 2147483648.0))
+}
+fn doubles_of(n: usize, seed: u64) -> Vec<f64> {
+    gen(n, seed, |s| (s >> 32) as i32 as f64 * (1.0 / 2147483648.0))
 }
 fn bytes_of(n: usize, seed: u64) -> Vec<u8> {
     gen(n, seed, |s| (s >> 32) as u8)
@@ -1901,189 +1913,1265 @@ fn expand_and_swap(a: &[u8], d: &mut [u8]) {
     }
 }
 
+#[inline(never)]
+fn product_f32(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * b[i];
+    }
+}
+
+#[inline(never)]
+fn gain_f32(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * 0.75f32;
+    }
+}
+
+#[inline(never)]
+fn gain_add_f32(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = b[i] + a[i] * 0.75f32;
+    }
+}
+
+#[inline(never)]
+fn dot_f32(a: &[f32], b: &[f32]) -> u64 {
+    let mut acc = 0.0f32;
+    for i in 0usize..a.len() {
+        acc += a[i] * b[i];
+    }
+    acc.to_bits() as u64
+}
+
+#[inline(never)]
+fn complex_accumulate_f32(a: &[f32], b: &[f32], c: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        d[j] = c[j] + (a[j] * b[j] - a[j + 1] * b[j + 1]);
+        d[j + 1] = c[j + 1] + (a[j + 1] * b[j] + a[j] * b[j + 1]);
+    }
+}
+
+#[inline(never)]
+fn fft_stage_f32(a: &[f32], b: &[f32], c: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        let re = b[j] * c[j] - b[j + 1] * c[j + 1];
+        let im = b[j + 1] * c[j] + b[j] * c[j + 1];
+        d[j] = a[j] + re;
+        d[j + 1] = a[j + 1] + im;
+        d[32768 + j] = a[j] - re;
+        d[32769 + j] = a[j + 1] - im;
+    }
+}
+
+#[inline(never)]
+fn product_f64(a: &[f64], b: &[f64], d: &mut [f64]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * b[i];
+    }
+}
+
+#[inline(never)]
+fn gain_f64(a: &[f64], d: &mut [f64]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * 0.75f64;
+    }
+}
+
+#[inline(never)]
+fn gain_add_f64(a: &[f64], b: &[f64], d: &mut [f64]) {
+    for i in 0usize..d.len() {
+        d[i] = b[i] + a[i] * 0.75f64;
+    }
+}
+
+#[inline(never)]
+fn dot_f64(a: &[f64], b: &[f64]) -> u64 {
+    let mut acc = 0.0f64;
+    for i in 0usize..a.len() {
+        acc += a[i] * b[i];
+    }
+    acc.to_bits()
+}
+
+#[inline(never)]
+fn complex_accumulate_f64(a: &[f64], b: &[f64], c: &[f64], d: &mut [f64]) {
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        d[j] = c[j] + (a[j] * b[j] - a[j + 1] * b[j + 1]);
+        d[j + 1] = c[j + 1] + (a[j + 1] * b[j] + a[j] * b[j + 1]);
+    }
+}
+
+#[inline(never)]
+fn fft_stage_f64(a: &[f64], b: &[f64], c: &[f64], d: &mut [f64]) {
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        let re = b[j] * c[j] - b[j + 1] * c[j + 1];
+        let im = b[j + 1] * c[j] + b[j] * c[j + 1];
+        d[j] = a[j] + re;
+        d[j + 1] = a[j + 1] + im;
+        d[32768 + j] = a[j] - re;
+        d[32769 + j] = a[j + 1] - im;
+    }
+}
+
+#[inline(never)]
+fn mul_add_f32(a: &[f32], b: &[f32], c: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * b[i] + c[i];
+    }
+}
+
+#[inline(never)]
+fn reverse_product(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * b[16383 - i];
+    }
+}
+
+#[inline(never)]
+fn fold_window(a: &[f32], b: &[f32], c: &[f32], d: &mut [f32]) {
+    for i in 0usize..a.len() {
+        let j = 16383 - i;
+        let u = c[i];
+        let v = c[32767 - i];
+        d[i] = a[i] * v - b[j] * u;
+        d[32767 - i] = a[i] * u + b[j] * v;
+    }
+}
+
+#[inline(never)]
+fn float_butterfly(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..a.len() {
+        d[i] = a[i] + b[i];
+        d[i + 16384] = a[i] - b[i];
+    }
+}
+
+#[inline(never)]
+fn cosine_rotation(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        d[i] = a[j] * b[j] + a[j + 1] * b[j + 1];
+        d[32767 - i] = a[j] * b[j + 1] - a[j + 1] * b[j];
+    }
+}
+
+#[inline(never)]
+fn clip_word(a: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        d[i] = high(-8388608, low(8388607, a[i]));
+    }
+}
+
+#[inline(never)]
+fn clip_float(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = f32::min(0.75f32, f32::max(-0.75f32, a[i]));
+    }
+}
+
+#[inline(never)]
+fn power_three_quarters(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let amp = f32::abs(a[i]);
+        d[i] = f32::sqrt(amp * f32::sqrt(amp));
+    }
+}
+
+#[inline(never)]
+fn signed_bands(a: &[f32], b: &[f32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let v = to_signed(f32::min(8191.0f32, f32::abs(a[i]) * 12000.0f32 + 0.4054f32));
+        d[i] = if b[i] > 0.0f32 { v } else { -v };
+    }
+}
+
+#[inline(never)]
+fn fixed24(a: &[f32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        d[i] = to_signed(f32::round_ties_even(a[i] * 8388608.0f32));
+    }
+}
+
+#[inline(never)]
+fn float_to_pcm(a: &[f32], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        d[i] = clamp16(to_signed(f32::round_ties_even(a[i] * 32768.0f32)));
+    }
+}
+
+#[inline(never)]
+fn exponent_min(a: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let mut best = a[i];
+        for j in 1usize..6 {
+            let val = a[i + 16384 * j];
+            if val < best {
+                best = val;
+            }
+        }
+        d[i] = best;
+    }
+}
+
+#[inline(never)]
+fn exponent_count(a: &[i32], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let val: u32 = (mag(a[i] >> 8)) as u32;
+        d[i] = (u32::leading_zeros(val) - 8) as u8;
+    }
+}
+
+#[inline(never)]
+fn mantissa_bits(a: &[u8], b: &[u8], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let j = 16 * i;
+        let v1: i32 = a[j + 1] as i32;
+        let v2: i32 = a[j + 2] as i32;
+        let v3: i32 = a[j + 3] as i32;
+        let v4: i32 = a[j + 4] as i32;
+        let mut sum = v1 / 3 * 5 + v2 / 3 * 7 + v3 * 3 + v4 / 2 * 7;
+        for k in 5usize..16 {
+            let cnt: i32 = a[j + k] as i32;
+            let bits: i32 = b[k] as i32;
+            sum += cnt * bits;
+        }
+        d[i] = sum;
+    }
+}
+
+#[inline(never)]
+fn stereo_energy_i32(a: &[i32], b: &[i32], d: &mut [i64]) {
+    for i in 0usize..16384 {
+        let mut ll = 0i64;
+        let mut rr = 0i64;
+        let mut plus = 0i64;
+        let mut minus = 0i64;
+        for j in i * 4..i * 4 + 4 {
+            let l: i64 = (a[j] >> 12) as i64;
+            let r: i64 = (b[j] >> 12) as i64;
+            ll += l * l;
+            rr += r * r;
+            plus += (l + r) * (l + r);
+            minus += (l - r) * (l - r);
+        }
+        d[4 * i] = ll;
+        d[4 * i + 1] = rr;
+        d[4 * i + 2] = plus;
+        d[4 * i + 3] = minus;
+    }
+}
+
+#[inline(never)]
+fn stereo_energy_f32(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let mut ll = 0.0f32;
+        let mut rr = 0.0f32;
+        let mut plus = 0.0f32;
+        let mut minus = 0.0f32;
+        for j in i * 4..i * 4 + 4 {
+            let l = a[j];
+            let r = b[j];
+            ll += l * l;
+            rr += r * r;
+            plus += (l + r) * (l + r);
+            minus += (l - r) * (l - r);
+        }
+        d[4 * i] = ll;
+        d[4 * i + 1] = rr;
+        d[4 * i + 2] = plus;
+        d[4 * i + 3] = minus;
+    }
+}
+
+#[inline(never)]
+fn uncouple(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..a.len() {
+        let value = if a[i] > 0.0f32 { b[i] } else { -b[i] };
+        let test = b[i] > 0.0f32;
+        d[i] = if test { a[i] } else { a[i] + value };
+        d[i + 16384] = if test { a[i] - value } else { a[i] };
+    }
+}
+
+#[inline(never)]
+fn deemphasis(a: &[f32], d: &mut [f32]) {
+    let mut state = 0.0f32;
+    for i in 0usize..d.len() {
+        state = a[i] + state * 0.85f32;
+        d[i] = state;
+    }
+}
+
+#[inline(never)]
+fn comb_delay_15(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let j = i + 2;
+        let first = if j < 15 { 0.0f32 } else { d[j - 15] };
+        let second = if j < 16 { 0.0f32 } else { d[j - 16] };
+        let third = if j < 17 { 0.0f32 } else { d[j - 17] };
+        let fourth = if j < 18 { 0.0f32 } else { d[j - 18] };
+        let fifth = if j < 19 { 0.0f32 } else { d[j - 19] };
+        d[i] = a[i] + (third * 0.4f32 + (second + fourth) * 0.1f32 + (first + fifth) * 0.05f32);
+    }
+}
+
+#[inline(never)]
+fn comb_delay_512(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let j = i + 2;
+        let first = if j < 512 { 0.0f32 } else { d[j - 512] };
+        let second = if j < 513 { 0.0f32 } else { d[j - 513] };
+        let third = if j < 514 { 0.0f32 } else { d[j - 514] };
+        let fourth = if j < 515 { 0.0f32 } else { d[j - 515] };
+        let fifth = if j < 516 { 0.0f32 } else { d[j - 516] };
+        d[i] = a[i] + (third * 0.4f32 + (second + fourth) * 0.1f32 + (first + fifth) * 0.05f32);
+    }
+}
+
+#[inline(never)]
+fn comb_delay_1022(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let j = i + 2;
+        let first = if j < 1022 { 0.0f32 } else { d[j - 1022] };
+        let second = if j < 1023 { 0.0f32 } else { d[j - 1023] };
+        let third = if j < 1024 { 0.0f32 } else { d[j - 1024] };
+        let fourth = if j < 1025 { 0.0f32 } else { d[j - 1025] };
+        let fifth = if j < 1026 { 0.0f32 } else { d[j - 1026] };
+        d[i] = a[i] + (third * 0.4f32 + (second + fourth) * 0.1f32 + (first + fifth) * 0.05f32);
+    }
+}
+
+#[inline(never)]
+fn welch_window(a: &[i32], d: &mut [f64]) {
+    for i in 0usize..d.len() {
+        let pos = (i as f64) * (2.0f64 / 16383.0) - 1.0;
+        let amp: f64 = a[i] as f64;
+        d[i] = amp * (1.0 - pos * pos);
+    }
+}
+
+#[inline(never)]
+fn autocorrelation(a: &[f64]) -> u64 {
+    let mut acc = 0.0f64;
+    for i in 0usize..16384 {
+        acc += a[i] * a[i + 5];
+    }
+    acc.to_bits()
+}
+
+#[inline(never)]
+fn outer_triangle(a: &[f64], b: &[f64], d: &mut [f64]) {
+    for i in 0usize..d.len() {
+        let row = (i >> 7) & 127;
+        let col = i & 127;
+        d[i] = if col >= row {
+            b[i] + a[row] * a[col]
+        } else {
+            b[i]
+        };
+    }
+}
+
+#[inline(never)]
+fn predict_linear(a: &[f64], b: &[f64], d: &mut [f64]) {
+    for i in 0usize..d.len() {
+        let mut sum = 0.0f64;
+        for j in 0usize..8 {
+            sum += a[8 * i + j] * b[j];
+        }
+        d[i] = sum;
+    }
+}
+
+#[inline(never)]
+fn inverse_colour_float(a: &[f32], b: &[f32], c: &[f32], d: &mut [f32]) {
+    for i in 0usize..a.len() {
+        d[i] = a[i] + 1.402f32 * c[i];
+        d[i + 16384] = a[i] - 0.344136f32 * b[i] - 0.714136f32 * c[i];
+        d[i + 32768] = a[i] + 1.772f32 * b[i];
+    }
+}
+
+#[inline(never)]
+fn inverse_colour_int(a: &[i64], b: &[i64], c: &[i64], d: &mut [i64]) {
+    for i in 0usize..a.len() {
+        let green = a[i] - ((b[i] + c[i]) >> 2);
+        d[i] = green + c[i];
+        d[16384 + i] = green;
+        d[32768 + i] = green + b[i];
+    }
+}
+
+#[inline(never)]
+fn multiply_q31(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let l: i64 = a[i] as i64;
+        let r: i64 = b[i] as i64;
+        let val: i32 = ((l * r + 1073741824) >> 31) as i32;
+        d[i] = val;
+    }
+}
+
+#[inline(never)]
+fn mul_add_q31(a: &[i32], b: &[i32], c: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let l: i64 = a[i] as i64;
+        let r: i64 = b[i] as i64;
+        let val: i32 = ((l * r + 1073741824) >> 31) as i32;
+        d[i] = i32::wrapping_add(val, c[i]);
+    }
+}
+
+#[inline(never)]
+fn reverse_q31(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let l: i64 = a[i] as i64;
+        let r: i64 = b[16383 - i] as i64;
+        let val: i32 = ((l * r + 1073741824) >> 31) as i32;
+        d[i] = val;
+    }
+}
+
+#[inline(never)]
+fn window_q31(a: &[i32], b: &[i32], c: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        let l: i64 = (a[i] >> 1) as i64;
+        let r: i64 = (b[16383 - i] >> 1) as i64;
+        let u: i64 = c[i] as i64;
+        let v: i64 = c[32767 - i] as i64;
+        let left: i32 = ((l * v - r * u + 1073741824) >> 31) as i32;
+        let right: i32 = ((l * u + r * v + 1073741824) >> 31) as i32;
+        d[i] = left;
+        d[32767 - i] = right;
+    }
+}
+
+#[inline(never)]
+fn scaled_window_q31(a: &[i32], b: &[i32], c: &[i32], d: &mut [i16]) {
+    for i in 0usize..a.len() {
+        let l: i64 = (a[i] >> 1) as i64;
+        let r: i64 = (b[16383 - i] >> 1) as i64;
+        let u: i64 = c[i] as i64;
+        let v: i64 = c[32767 - i] as i64;
+        let left: i32 = ((l * v - r * u + 1073741824) >> 31) as i32;
+        let right: i32 = ((l * u + r * v + 1073741824) >> 31) as i32;
+        d[i] = clamp16((left + 8192) >> 14);
+        d[32767 - i] = clamp16((right + 8192) >> 14);
+    }
+}
+
+#[inline(never)]
+fn wrapping_butterfly(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        d[i] = i32::wrapping_add(a[i], b[i]);
+        d[i + 16384] = i32::wrapping_sub(a[i], b[i]);
+    }
+}
+
+#[inline(never)]
+fn dot_q31(a: &[i32], b: &[i32]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let l: i64 = (a[i] >> 8) as i64;
+        let r: i64 = (b[i] >> 8) as i64;
+        acc += l * r;
+    }
+    ((acc + 1073741824) >> 31) as u64
+}
+
+#[inline(never)]
+fn dot_pcm(a: &[i16], b: &[i16]) -> u64 {
+    let mut acc = 0i32;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        acc = i32::wrapping_add(acc, x * y);
+    }
+    acc as u32 as u64
+}
+
+#[inline(never)]
+fn decode_left_side(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        d[2 * i] = a[i];
+        d[2 * i + 1] = i32::wrapping_sub(a[i], b[i]);
+    }
+}
+
+#[inline(never)]
+fn decode_right_side(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        d[2 * i] = i32::wrapping_add(a[i], b[i]);
+        d[2 * i + 1] = b[i];
+    }
+}
+
+#[inline(never)]
+fn decode_mid_side(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        let mid = i32::wrapping_sub(a[i], b[i] >> 1);
+        d[2 * i] = i32::wrapping_add(mid, b[i]);
+        d[2 * i + 1] = mid;
+    }
+}
+
+#[inline(never)]
+fn zip_pcm(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        d[i * 2] = a[i];
+        d[2 * i + 1] = b[i];
+    }
+}
+
+#[inline(never)]
+fn restore_bits(a: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        d[i] = i32::wrapping_shl(a[i], 5);
+    }
+}
+
+#[inline(never)]
+fn restore_wide_bits(a: &[i64], d: &mut [i64]) {
+    for i in 0usize..d.len() {
+        d[i] = a[i] * 32;
+    }
+}
+
+#[inline(never)]
+fn weighted_stereo(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        let side = i32::wrapping_sub(a[i], i32::wrapping_mul(b[i], 19) >> 6);
+        d[i] = i32::wrapping_add(side, b[i]);
+        d[i + 16384] = side;
+    }
+}
+
+#[inline(never)]
+fn append_bits(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        d[i] = i32::wrapping_shl(a[i], 6) | (b[i] & 63);
+    }
+}
+
+#[inline(never)]
+fn restore_sum(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        d[i] = i32::wrapping_add(a[i], b[i]);
+    }
+}
+
+#[inline(never)]
+fn restore_difference(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        d[i] = i32::wrapping_sub(b[i], a[i]);
+    }
+}
+
+#[inline(never)]
+fn planar_side(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..a.len() {
+        let mid = i32::wrapping_sub(a[i], b[i] >> 1);
+        d[i] = mid;
+        d[i + 16384] = i32::wrapping_add(mid, b[i]);
+    }
+}
+
+#[inline(never)]
+fn restore_weighted(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let scale = i32::wrapping_add(i32::wrapping_mul(b[i] >> 3, 91), 128) >> 8;
+        d[i] = i32::wrapping_sub(i32::wrapping_shl(scale, 3), a[i]);
+    }
+}
+
+#[inline(never)]
+fn predict_i16(a: &[i16], d: &mut [i32]) {
+    let mut prev = 0i32;
+    let mut older = prev;
+    for i in 0usize..d.len() {
+        let pred = i32::wrapping_add(i32::wrapping_mul(prev, 2), older) >> 2;
+        older = prev;
+        prev = i32::wrapping_add(a[i] as i32, pred);
+        d[i] = prev;
+    }
+}
+
+#[inline(never)]
+fn predict_i32(a: &[i32], d: &mut [i32]) {
+    let mut prev = 0i32;
+    let mut older = prev;
+    for i in 0usize..d.len() {
+        let pred = i32::wrapping_add(i32::wrapping_mul(prev, 2), older) >> 2;
+        older = prev;
+        prev = i32::wrapping_add(a[i], pred);
+        d[i] = prev;
+    }
+}
+
+#[inline(never)]
+fn predict_i64(a: &[i64], d: &mut [i64]) {
+    let mut prev = 0i64;
+    let mut older = prev;
+    for i in 0usize..d.len() {
+        let pred = prev - (older >> 1);
+        older = prev;
+        prev = (a[i] >> 4) + (pred >> 1);
+        d[i] = prev;
+    }
+}
+
+#[inline(never)]
+fn stereo_interpolate(a: &[f32], b: &[f32], d: &mut [f32]) {
+    let mut gain = 0.25f32;
+    for i in 0usize..a.len() {
+        gain += 0.0000152587890625f32;
+        let anti = 1.0f32 - gain;
+        d[i] = gain * a[i] + anti * b[i];
+        d[i + 16384] = anti * a[i] + gain * b[i];
+    }
+}
+
+#[inline(never)]
+fn add_energy(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let re = a[i * 2];
+        let im = a[i * 2 + 1];
+        d[i] = b[i] + (re * re + im * im);
+    }
+}
+
+#[inline(never)]
+fn scale_pair(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        d[i * 2] = a[i * 2] * b[i];
+        d[i * 2 + 1] = a[i * 2 + 1] * b[i];
+    }
+}
+
+#[inline(never)]
+fn hybrid_band(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let mut re = 0.0f32;
+        let mut im = 0.0f32;
+        for j in 0usize..6 {
+            let left = 2 * (i + j);
+            let right = 2 * (i + 12 - j);
+            re += (a[left] + a[right]) * b[2 * j] - (a[left + 1] - a[right + 1]) * b[2 * j + 1];
+            im += (a[left + 1] + a[right + 1]) * b[2 * j] + (a[left] - a[right]) * b[2 * j + 1];
+        }
+        d[2 * i] = re + a[2 * i + 12] * b[12];
+        d[2 * i + 1] = im + a[2 * i + 13] * b[12];
+    }
+}
+
+#[inline(never)]
+fn zip_bands(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..a.len() {
+        let j = (i & 63) * 256 + (i >> 6);
+        d[i * 2] = a[j];
+        d[i * 2 + 1] = b[j];
+    }
+}
+
+#[inline(never)]
+fn split_bands(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = (i & 63) * 256 + (i >> 6);
+        d[j] = a[2 * i];
+        d[16384 + j] = a[2 * i + 1];
+    }
+}
+
+#[inline(never)]
+fn polyphase_float(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for j in 0usize..8 {
+            let tap = (i & 15) * 8 + j;
+            left += b[tap] * a[i + 7 - j];
+            right += b[255 - tap] * a[i + 7 - j];
+        }
+        d[i * 2] = left;
+        d[i * 2 + 1] = right;
+    }
+}
+
+#[inline(never)]
+fn polyphase_fixed(a: &[i32], b: &[i32], d: &mut [i32]) {
+    for i in 0usize..16384 {
+        let mut left = 0i64;
+        let mut right = 0i64;
+        for j in 0usize..8 {
+            let tap = (i & 15) * 8 + j;
+            let sample: i64 = (a[i + 7 - j] >> 8) as i64;
+            let lo_tap: i64 = (b[tap] >> 8) as i64;
+            let hi_tap: i64 = (b[255 - tap] >> 8) as i64;
+            left += lo_tap * sample;
+            right += hi_tap * sample;
+        }
+        d[i * 2] = high(-8388608, low(8388607, ((left + 4194304) >> 23) as i32));
+        d[i * 2 + 1] = high(-8388608, low(8388607, ((right + 4194304) >> 23) as i32));
+    }
+}
+
+#[inline(never)]
+fn two_phase(a: &[i32], d: &mut [i32]) {
+    let mut prev = 0i64;
+    for i in 0usize..a.len() {
+        let cur: i64 = (a[i] >> 8) as i64;
+        let left = (cur * 2097471 + prev * 6291137 + 4194304) >> 23;
+        let right = (cur * 6291137 + prev * 2097471 + 4194304) >> 23;
+        prev = cur;
+        d[2 * i] = (left) as i32;
+        d[2 * i + 1] = (right) as i32;
+    }
+}
+
+#[inline(never)]
+fn even_odd_fir(a: &[i16], b: &[i16], d: &mut [i32]) {
+    for i in 0usize..16384 {
+        let mut even = 0i32;
+        let mut odd = 0i32;
+        for j in 0usize..12 {
+            let u: i32 = a[2 * (i + j)] as i32;
+            let v: i32 = a[2 * (i + j) + 1] as i32;
+            let tap: i32 = b[j] as i32;
+            let flip: i32 = b[11 - j] as i32;
+            even += u * (tap >> 4);
+            odd += v * (flip >> 4);
+        }
+        d[i * 2] = even;
+        d[i * 2 + 1] = odd;
+    }
+}
+
+#[inline(never)]
+fn analyse_bands_4(a: &[i16], b: &[i16], c: &[i16], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let mut sum = 0i32;
+        for j in 0usize..4 {
+            let mut band = 0i32;
+            for k in 0usize..5 {
+                let idx = j + 4 * k;
+                let sig: i32 = a[i + idx] as i32;
+                let tap: i32 = b[idx] as i32;
+                band += (sig >> 2) * (tap >> 2);
+            }
+            let weight: i32 = c[j] as i32;
+            sum += (band >> 15) * (weight >> 2);
+        }
+        d[i] = sum;
+    }
+}
+
+#[inline(never)]
+fn analyse_bands_8(a: &[i16], b: &[i16], c: &[i16], d: &mut [i32]) {
+    for i in 0usize..d.len() {
+        let mut sum = 0i32;
+        for j in 0usize..8 {
+            let mut band = 0i32;
+            for k in 0usize..5 {
+                let idx = j + 8 * k;
+                let sig: i32 = a[i + idx] as i32;
+                let tap: i32 = b[idx] as i32;
+                band += (sig >> 2) * (tap >> 2);
+            }
+            let weight: i32 = c[j] as i32;
+            sum += (band >> 15) * (weight >> 2);
+        }
+        d[i] = sum;
+    }
+}
+
+#[inline(never)]
+fn block_scale(a: &[i32], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let mut mask = 1u32;
+        for j in 0usize..8 {
+            mask = mask | ((mag(a[8 * i + j] >> 1)) as u32);
+        }
+        d[i] = (31 - u32::leading_zeros(mask)) as u8;
+    }
+}
+
+#[inline(never)]
+fn sum_five(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let j = (i >> 6) * 320 + (i & 63);
+        d[i] = a[j] + a[j + 64] + a[j + 128] + a[j + 192] + a[j + 256];
+    }
+}
+
+#[inline(never)]
+fn complex_energy(a: &[f32]) -> u64 {
+    let mut imag = 0.0f32;
+    let mut acc = 0.0f32;
+    for i in 0usize..16384 {
+        imag += a[2 * i + 1] * a[2 * i + 1];
+        acc += a[2 * i] * a[2 * i];
+    }
+    (acc + imag).to_bits() as u64
+}
+
+#[inline(never)]
+fn negate_odd(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        d[i] = if i & 1 == 0 { a[i] } else { -a[i] };
+    }
+}
+
+#[inline(never)]
+fn pre_shuffle(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = i & 31;
+        let base = (i >> 5) * 64;
+        d[2 * i] = if j == 0 { a[base] } else { -a[base + 64 - j] };
+        d[2 * i + 1] = a[base + j + 1];
+    }
+}
+
+#[inline(never)]
+fn post_shuffle(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = i & 31;
+        let base = (i >> 5) * 64;
+        d[2 * i] = -a[base + 63 - j];
+        d[2 * i + 1] = a[base + j];
+    }
+}
+
+#[inline(never)]
+fn split_negative(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = i & 31;
+        let base = (i >> 5) * 64;
+        d[base + j] = a[base + 63 - 2 * j];
+        d[base + 63 - j] = -a[base + 62 - 2 * j];
+    }
+}
+
+#[inline(never)]
+fn mirror_butterfly(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..a.len() {
+        let r = b[16383 - i];
+        d[i] = a[i] - r;
+        d[32767 - i] = a[i] + r;
+    }
+}
+
+#[inline(never)]
+fn complex_lag(a: &[f32], d: &mut [f32]) {
+    let mut left = 0.0f32;
+    let mut right = 0.0f32;
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        let re = a[j] * a[j + 2] + a[j + 1] * a[j + 3];
+        let im = a[j] * a[j + 3] - a[j + 1] * a[j + 2];
+        left += re;
+        right += im;
+        d[j] = left;
+        d[j + 1] = right;
+    }
+}
+
+#[inline(never)]
+fn complex_two_lag(a: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = i * 2;
+        d[j] = a[j + 4] + 0.25f32 * a[j + 2] - 0.125f32 * a[j + 3] + 0.0625f32 * a[j]
+            - 0.5f32 * a[j + 1];
+        d[j + 1] = a[j + 5]
+            + 0.25f32 * a[j + 3]
+            + 0.125f32 * a[j + 2]
+            + 0.0625f32 * a[j + 1]
+            + 0.5f32 * a[j];
+    }
+}
+
+#[inline(never)]
+fn strided_gain(a: &[f32], b: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = (i & 255) * 80 + 2 * ((i >> 8) % 40);
+        d[i * 2] = a[j] * b[i];
+        d[i * 2 + 1] = a[j + 1] * b[i];
+    }
+}
+
+#[inline(never)]
+fn harmonic_noise(a: &[f32], b: &[f32], c: &[f32], e: &[f32], d: &mut [f32]) {
+    for i in 0usize..16384 {
+        let j = 2 * i;
+        let k = 2 * (i & 511);
+        let tone = b[i] > 0.0f32;
+        d[j] = a[j] + if tone { b[i] } else { c[i] * e[k] };
+        d[j + 1] = a[j + 1] + if tone { 0.0f32 } else { c[i] * e[k + 1] };
+    }
+}
+
+#[inline(never)]
+fn synthesis_window(a: &[f32], b: &[f32], c: &[f32], d: &mut [f32]) {
+    for i in 0usize..d.len() {
+        let phase = i & 15;
+        let base = i & 15872;
+        let mut sum = b[i];
+        for j in 0usize..8 {
+            let k = j * 64;
+            sum += c[k + phase] * (-a[base + k + 15 - phase])
+                + c[k + 32 + phase] * a[base + k + 16 + phase];
+        }
+        d[i] = sum;
+    }
+}
+
+#[inline(never)]
+fn dot_update_i16(a: &[i16], b: &[i16], c: &[i16], d: &mut [i32]) {
+    let mut state = 0i32;
+    for i in 0usize..a.len() {
+        let u: i32 = a[i] as i32;
+        let v: i32 = b[i] as i32;
+        let w: i32 = c[i] as i32;
+        let update: i16 = (u + 7 * w) as i16;
+        d[i] = (update) as i32;
+        state = i32::wrapping_add(state, i32::wrapping_mul(u, v));
+        d[16384] = state;
+    }
+}
+
+#[inline(never)]
+fn dot_update_i32(a: &[i32], b: &[i32], c: &[i32], d: &mut [i32]) {
+    let mut state = 0i32;
+    for i in 0usize..a.len() {
+        let u = a[i];
+        let v = b[i];
+        d[i] = i32::wrapping_add(u, i32::wrapping_mul(c[i], 7));
+        state = i32::wrapping_add(state, i32::wrapping_mul(u, v));
+        d[16384] = state;
+    }
+}
+
+#[inline(never)]
+fn encode_adaptive(a: &[i32], b: &[i32], c: &[i32], e: &[i32], d: &mut [i32]) {
+    let mut prev = 0i32;
+    for i in 0usize..d.len() {
+        let sign = if prev < 0 {
+            -1i32
+        } else if prev > 0 {
+            1i32
+        } else {
+            0i32
+        };
+        let mut sum = 1024i32;
+        for j in 0usize..8 {
+            let idx = i * 8 + j;
+            let tap = i32::wrapping_add(b[idx], i32::wrapping_mul(sign, c[idx] >> 26));
+            sum = i32::wrapping_add(sum, i32::wrapping_mul(tap, e[idx]));
+        }
+        prev = i32::wrapping_sub(a[i], sum >> 11);
+        d[i] = prev;
+    }
+}
+
+#[inline(never)]
+fn decode_adaptive(a: &[i32], b: &[i32], c: &[i32], e: &[i32], d: &mut [i32]) {
+    let mut prev = 0i32;
+    for i in 0usize..d.len() {
+        let sign = if prev < 0 {
+            -1i32
+        } else if prev > 0 {
+            1i32
+        } else {
+            0i32
+        };
+        let mut sum = 1024i32;
+        for j in 0usize..8 {
+            let idx = i * 8 + j;
+            let tap = i32::wrapping_add(b[idx], i32::wrapping_mul(sign, c[idx] >> 26));
+            sum = i32::wrapping_add(sum, i32::wrapping_mul(tap, e[idx]));
+        }
+        prev = a[i];
+        d[i] = i32::wrapping_add(prev, sum >> 11);
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("list") {
         for (name, count) in [
-            ("avg_up", 1381),
-            ("blend_q6", 1090),
-            ("alpha_over", 745),
-            ("screen", 851),
-            ("rgb_luma", 746),
-            ("high_depth", 1500),
-            ("sat_add", 1668),
-            ("sat_sub", 1397),
-            ("clamp_band", 935),
-            ("abs_diff", 1183),
-            ("threshold_planes", 144),
-            ("median3", 915),
-            ("residual_add", 157),
-            ("q15_abs", 1145),
-            ("q15_add", 929),
-            ("q15_halfdiff", 1838),
-            ("q15_round_mac", 645),
-            ("q15_leaky", 1149),
-            ("dequant_band", 195),
-            ("level_shift", 2533),
-            ("uv_split", 994),
-            ("uv_zip", 1474),
-            ("rgb_flip", 1042),
-            ("rgba_drop", 1213),
-            ("alpha_channel", 3083),
-            ("mirror_uv", 938),
-            ("transpose128", 943),
-            ("transpose4", 526),
-            ("q15_iq_power", 1185),
-            ("haar_pair", 850),
-            ("hadamard4", 393),
-            ("complex_mul", 233),
-            ("mid_side", 830),
-            ("rotate_q14", 589),
-            ("fir4", 539),
-            ("fir6", 363),
-            ("q15_decimate", 750),
-            ("box_2x2", 394),
-            ("maxpool_2x2", 306),
-            ("sobel_x", 344),
-            ("laplace", 305),
-            ("gaussian3", 246),
-            ("unsharp", 319),
-            ("edge_vote", 242),
-            ("vertical_interp", 485),
-            ("sad", 1296),
-            ("ssd", 1659),
-            ("sad_i16", 1266),
-            ("motion_sad", 804),
-            ("masked_sad", 180),
-            ("q15_energy", 1890),
-            ("q15_lag", 1549),
-            ("black_count", 1623),
-            ("band_count", 1619),
-            ("q4_dot", 761),
-            ("bit_intersection", 1356),
-            ("q4_unpack", 1226),
-            ("pack_nibbles", 1204),
-            ("unpack_10x3", 1036),
-            ("pack_10x3", 747),
-            ("rgb565", 955),
-            ("rgb565_red", 1216),
-            ("byte_lut", 1606),
-            ("nibble_class", 992),
-            ("q4_codebook", 828),
-            ("mask_merge", 3052),
-            ("compare_mask", 1282),
-            ("movemask8", 347),
-            ("compress_bytes", 221),
-            ("mask_indices", 911),
-            ("prefix_i16", 1238),
-            ("iir_q15", 356),
-            ("biquad", 312),
-            ("lpc_residual", 1246),
-            ("delta_reconstruct", 2461),
-            ("sliding_sum", 1246),
-            ("weighted_prefix", 1045),
-            ("mask_parity", 1925),
-            ("histogram", 1681),
-            ("blend_grainmerge", 512),
-            ("blend_and", 23475),
-            ("blend_average", 1913),
-            ("blend_darken", 1739),
-            ("blend_grainextract", 509),
-            ("blend_hardmix", 1313),
-            ("blend_lighten", 1691),
-            ("blend_multiply", 1154),
-            ("blend_or", 23475),
-            ("blend_phoenix", 1024),
-            ("blend_xor", 23475),
-            ("blend_extremity", 1141),
-            ("blend_negation", 894),
-            ("sat_add_wide", 1585),
-            ("blend_grainmerge_wide", 1011),
-            ("blend_and_wide", 10006),
-            ("blend_average_wide", 1749),
-            ("blend_darken_wide", 1672),
-            ("blend_grainextract_wide", 900),
-            ("abs_diff_wide", 1251),
-            ("blend_extremity_wide", 1130),
-            ("blend_negation_wide", 922),
-            ("blend_lighten_wide", 1700),
-            ("blend_or_wide", 3677),
-            ("blend_phoenix_wide", 1061),
-            ("sat_sub_wide", 1515),
+            ("avg_up", 1861),
+            ("blend_q6", 1356),
+            ("alpha_over", 911),
+            ("screen", 1051),
+            ("rgb_luma", 908),
+            ("high_depth", 1822),
+            ("sat_add", 2041),
+            ("sat_sub", 1545),
+            ("clamp_band", 1118),
+            ("abs_diff", 1440),
+            ("threshold_planes", 180),
+            ("median3", 1112),
+            ("residual_add", 193),
+            ("q15_abs", 1507),
+            ("q15_add", 1176),
+            ("q15_halfdiff", 2348),
+            ("q15_round_mac", 709),
+            ("q15_leaky", 1365),
+            ("dequant_band", 224),
+            ("level_shift", 3037),
+            ("uv_split", 1154),
+            ("uv_zip", 1440),
+            ("rgb_flip", 1277),
+            ("rgba_drop", 1460),
+            ("alpha_channel", 3633),
+            ("mirror_uv", 1076),
+            ("transpose128", 1088),
+            ("transpose4", 606),
+            ("q15_iq_power", 1353),
+            ("haar_pair", 1141),
+            ("hadamard4", 608),
+            ("complex_mul", 273),
+            ("mid_side", 1120),
+            ("rotate_q14", 662),
+            ("fir4", 636),
+            ("fir6", 414),
+            ("q15_decimate", 885),
+            ("box_2x2", 445),
+            ("maxpool_2x2", 357),
+            ("sobel_x", 401),
+            ("laplace", 345),
+            ("gaussian3", 273),
+            ("unsharp", 350),
+            ("edge_vote", 265),
+            ("vertical_interp", 533),
+            ("sad", 1390),
+            ("ssd", 1827),
+            ("sad_i16", 1324),
+            ("motion_sad", 892),
+            ("masked_sad", 194),
+            ("q15_energy", 2008),
+            ("q15_lag", 1650),
+            ("black_count", 1739),
+            ("band_count", 1739),
+            ("q4_dot", 812),
+            ("bit_intersection", 1615),
+            ("q4_unpack", 1403),
+            ("pack_nibbles", 1293),
+            ("unpack_10x3", 1069),
+            ("pack_10x3", 975),
+            ("rgb565", 983),
+            ("rgb565_red", 1269),
+            ("byte_lut", 1705),
+            ("nibble_class", 1014),
+            ("q4_codebook", 848),
+            ("mask_merge", 4180),
+            ("compare_mask", 1594),
+            ("movemask8", 373),
+            ("compress_bytes", 232),
+            ("mask_indices", 916),
+            ("prefix_i16", 1338),
+            ("iir_q15", 377),
+            ("biquad", 334),
+            ("lpc_residual", 1336),
+            ("delta_reconstruct", 2665),
+            ("sliding_sum", 1338),
+            ("weighted_prefix", 1158),
+            ("mask_parity", 2312),
+            ("histogram", 2236),
+            ("blend_grainmerge", 578),
+            ("blend_and", 27743),
+            ("blend_average", 2134),
+            ("blend_darken", 1988),
+            ("blend_grainextract", 597),
+            ("blend_hardmix", 1390),
+            ("blend_lighten", 1963),
+            ("blend_multiply", 1356),
+            ("blend_or", 27743),
+            ("blend_phoenix", 1116),
+            ("blend_xor", 27743),
+            ("blend_extremity", 1333),
+            ("blend_negation", 1056),
+            ("sat_add_wide", 1988),
+            ("blend_grainmerge_wide", 1116),
+            ("blend_and_wide", 10899),
+            ("blend_average_wide", 2252),
+            ("blend_darken_wide", 2035),
+            ("blend_grainextract_wide", 1197),
+            ("abs_diff_wide", 1557),
+            ("blend_extremity_wide", 1324),
+            ("blend_negation_wide", 1090),
+            ("blend_lighten_wide", 2041),
+            ("blend_or_wide", 11516),
+            ("blend_phoenix_wide", 1233),
+            ("sat_sub_wide", 1705),
             ("clear_coefficients", 30000),
-            ("fill_plane", 3229),
-            ("swap_words", 874),
-            ("swap_halves", 2432),
-            ("round_dequant", 1310),
-            ("clip_signed", 195),
-            ("bias_signed", 200),
-            ("unpack_pixels", 2737),
-            ("pixel_delta", 2269),
-            ("add_bytes", 25431),
-            ("subtract_bytes", 25431),
-            ("add_ten_bit", 9390),
-            ("basis_add", 1485),
-            ("overlap_weight", 1384),
-            ("shrink_coefficients", 604),
-            ("pixel_sum", 2422),
-            ("pixel_norm", 1811),
-            ("sad_unsigned16", 1290),
-            ("field_curvature", 942),
-            ("comb_metric", 532),
-            ("field_variation", 1118),
-            ("mixed_ssd", 1511),
-            ("band_offset", 806),
-            ("edge_offset", 185),
-            ("reverse_bytes", 1464),
-            ("contrast", 562),
-            ("out_of_range", 827),
-            ("alpha_kind", 948),
-            ("pad_edges", 754),
-            ("emulate_edge", 538),
-            ("encode_median_256", 680),
-            ("decode_median_256", 263),
-            ("encode_median_1024", 610),
-            ("decode_median_1024", 249),
-            ("left_ten_bit", 1209),
-            ("restore_gradient", 789),
+            ("fill_plane", 2787),
+            ("swap_words", 922),
+            ("swap_halves", 2725),
+            ("round_dequant", 1822),
+            ("clip_signed", 201),
+            ("bias_signed", 222),
+            ("unpack_pixels", 2963),
+            ("pixel_delta", 2787),
+            ("add_bytes", 29064),
+            ("subtract_bytes", 29064),
+            ("add_ten_bit", 10173),
+            ("basis_add", 1705),
+            ("overlap_weight", 1557),
+            ("shrink_coefficients", 681),
+            ("pixel_sum", 2725),
+            ("pixel_norm", 2041),
+            ("sad_unsigned16", 1365),
+            ("field_curvature", 977),
+            ("comb_metric", 597),
+            ("field_variation", 1253),
+            ("mixed_ssd", 1700),
+            ("band_offset", 908),
+            ("edge_offset", 214),
+            ("reverse_bytes", 1988),
+            ("contrast", 640),
+            ("out_of_range", 923),
+            ("alpha_kind", 1122),
+            ("pad_edges", 891),
+            ("emulate_edge", 579),
+            ("encode_median_256", 769),
+            ("decode_median_256", 292),
+            ("encode_median_1024", 719),
+            ("decode_median_1024", 295),
+            ("left_ten_bit", 1400),
+            ("restore_gradient", 933),
             ("left_delta", 30000),
-            ("zip_halves", 1744),
-            ("biased_prefix", 1190),
-            ("paeth", 130),
-            ("four_prefixes", 1264),
-            ("restore_green_8", 645),
-            ("restore_green_10", 658),
+            ("zip_halves", 2090),
+            ("biased_prefix", 1393),
+            ("paeth", 160),
+            ("four_prefixes", 1515),
+            ("restore_green_8", 844),
+            ("restore_green_10", 800),
             ("copy_plane", 30000),
-            ("load_quads", 521),
-            ("store_quads", 918),
-            ("unpack_flags", 431),
-            ("pack_flags", 408),
-            ("replicate_bit", 1577),
-            ("replicate_pair", 21047),
-            ("replicate_quad", 21047),
-            ("narrow_byte", 3179),
-            ("widen_half", 3528),
-            ("widen_word", 3098),
-            ("byte_to_float", 1156),
-            ("float_scale", 7443),
-            ("float_offset", 7629),
-            ("left_align", 2295),
-            ("right_align", 12986),
-            ("tile_dither", 737),
-            ("colour_cube", 577),
-            ("horizontal_fir", 1042),
-            ("vertical_fir", 1154),
-            ("permute_2103", 775),
-            ("permute_0321", 761),
-            ("permute_1230", 773),
-            ("permute_3012", 764),
-            ("permute_3210", 765),
-            ("permute_3102", 763),
-            ("permute_2013", 720),
-            ("permute_1203", 755),
-            ("permute_2130", 775),
-            ("drop_and_swap", 1178),
-            ("expand_and_swap", 958),
+            ("load_quads", 618),
+            ("store_quads", 1126),
+            ("unpack_flags", 501),
+            ("pack_flags", 507),
+            ("replicate_bit", 1850),
+            ("replicate_pair", 25431),
+            ("replicate_quad", 14194),
+            ("narrow_byte", 3633),
+            ("widen_half", 3913),
+            ("widen_word", 3722),
+            ("byte_to_float", 1246),
+            ("float_scale", 8361),
+            ("float_offset", 8597),
+            ("left_align", 2839),
+            ("right_align", 16496),
+            ("tile_dither", 890),
+            ("colour_cube", 656),
+            ("horizontal_fir", 1285),
+            ("vertical_fir", 1397),
+            ("permute_2103", 970),
+            ("permute_0321", 969),
+            ("permute_1230", 969),
+            ("permute_3012", 975),
+            ("permute_3210", 975),
+            ("permute_3102", 970),
+            ("permute_2013", 861),
+            ("permute_1203", 949),
+            ("permute_2130", 951),
+            ("drop_and_swap", 1464),
+            ("expand_and_swap", 1139),
+            ("product_f32", 5450),
+            ("gain_f32", 6858),
+            ("gain_add_f32", 5262),
+            ("dot_f32", 1359),
+            ("complex_accumulate_f32", 489),
+            ("fft_stage_f32", 342),
+            ("product_f64", 3098),
+            ("gain_f64", 2725),
+            ("gain_add_f64", 2879),
+            ("dot_f64", 1183),
+            ("complex_accumulate_f64", 496),
+            ("fft_stage_f64", 389),
+            ("mul_add_f32", 5926),
+            ("reverse_product", 1106),
+            ("fold_window", 533),
+            ("float_butterfly", 683),
+            ("cosine_rotation", 493),
+            ("clip_word", 1569),
+            ("clip_float", 248),
+            ("power_three_quarters", 400),
+            ("signed_bands", 76),
+            ("fixed24", 586),
+            ("float_to_pcm", 513),
+            ("exponent_min", 239),
+            ("exponent_count", 1369),
+            ("mantissa_bits", 128),
+            ("stereo_energy_i32", 108),
+            ("stereo_energy_f32", 129),
+            ("uncouple", 90),
+            ("deemphasis", 399),
+            ("comb_delay_15", 295),
+            ("comb_delay_512", 314),
+            ("comb_delay_1022", 318),
+            ("welch_window", 787),
+            ("autocorrelation", 1362),
+            ("outer_triangle", 717),
+            ("predict_linear", 190),
+            ("inverse_colour_float", 464),
+            ("inverse_colour_int", 447),
+            ("multiply_q31", 2028),
+            ("mul_add_q31", 1581),
+            ("reverse_q31", 1060),
+            ("window_q31", 448),
+            ("scaled_window_q31", 123),
+            ("wrapping_butterfly", 948),
+            ("dot_q31", 1397),
+            ("dot_pcm", 2701),
+            ("decode_left_side", 1350),
+            ("decode_right_side", 1553),
+            ("decode_mid_side", 1365),
+            ("zip_pcm", 1589),
+            ("restore_bits", 6707),
+            ("restore_wide_bits", 2565),
+            ("weighted_stereo", 988),
+            ("append_bits", 2041),
+            ("restore_sum", 5172),
+            ("restore_difference", 5401),
+            ("planar_side", 940),
+            ("restore_weighted", 1213),
+            ("predict_i16", 556),
+            ("predict_i32", 547),
+            ("predict_i64", 823),
+            ("stereo_interpolate", 552),
+            ("add_energy", 1022),
+            ("scale_pair", 569),
+            ("hybrid_band", 65),
+            ("zip_bands", 590),
+            ("split_bands", 221),
+            ("polyphase_float", 127),
+            ("polyphase_fixed", 73),
+            ("two_phase", 667),
+            ("even_odd_fir", 51),
+            ("analyse_bands_4", 39),
+            ("analyse_bands_8", 29),
+            ("block_scale", 172),
+            ("sum_five", 532),
+            ("complex_energy", 1243),
+            ("negate_odd", 1467),
+            ("pre_shuffle", 564),
+            ("post_shuffle", 630),
+            ("split_negative", 497),
+            ("mirror_butterfly", 674),
+            ("complex_lag", 544),
+            ("complex_two_lag", 355),
+            ("strided_gain", 503),
+            ("harmonic_noise", 158),
+            ("synthesis_window", 71),
+            ("dot_update_i16", 762),
+            ("dot_update_i32", 994),
+            ("encode_adaptive", 67),
+            ("decode_adaptive", 87),
         ] {
             println!("{name}\t{count}");
         }
@@ -3838,6 +4926,956 @@ fn main() {
                 vec![0u8; n * 4],
                 |x| *x as u64,
                 |a, d| expand_and_swap(a, d),
+            );
+        }
+        "product_f32" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| product_f32(a, &b, d),
+            );
+        }
+        "gain_f32" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| gain_f32(a, d),
+            );
+        }
+        "gain_add_f32" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| gain_add_f32(a, &b, d),
+            );
+        }
+        "dot_f32" => {
+            let b = samples_of(n, 168);
+            fold(only, reps, samples_of(n, 71), |a| dot_f32(a, &b));
+        }
+        "complex_accumulate_f32" => {
+            let b = samples_of(2 * n, 168);
+            let c = samples_of(2 * n, 265);
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| complex_accumulate_f32(a, &b, &c, d),
+            );
+        }
+        "fft_stage_f32" => {
+            let b = samples_of(2 * n, 168);
+            let c = samples_of(2 * n, 265);
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 4],
+                |x| x.to_bits() as u64,
+                |a, d| fft_stage_f32(a, &b, &c, d),
+            );
+        }
+        "product_f64" => {
+            let b = doubles_of(n, 168);
+            measure(
+                only,
+                reps,
+                doubles_of(n, 71),
+                vec![0.0f64; n],
+                |x| x.to_bits(),
+                |a, d| product_f64(a, &b, d),
+            );
+        }
+        "gain_f64" => {
+            measure(
+                only,
+                reps,
+                doubles_of(n, 71),
+                vec![0.0f64; n],
+                |x| x.to_bits(),
+                |a, d| gain_f64(a, d),
+            );
+        }
+        "gain_add_f64" => {
+            let b = doubles_of(n, 168);
+            measure(
+                only,
+                reps,
+                doubles_of(n, 71),
+                vec![0.0f64; n],
+                |x| x.to_bits(),
+                |a, d| gain_add_f64(a, &b, d),
+            );
+        }
+        "dot_f64" => {
+            let b = doubles_of(n, 168);
+            fold(only, reps, doubles_of(n, 71), |a| dot_f64(a, &b));
+        }
+        "complex_accumulate_f64" => {
+            let b = doubles_of(2 * n, 168);
+            let c = doubles_of(2 * n, 265);
+            measure(
+                only,
+                reps,
+                doubles_of(2 * n, 71),
+                vec![0.0f64; n * 2],
+                |x| x.to_bits(),
+                |a, d| complex_accumulate_f64(a, &b, &c, d),
+            );
+        }
+        "fft_stage_f64" => {
+            let b = doubles_of(2 * n, 168);
+            let c = doubles_of(2 * n, 265);
+            measure(
+                only,
+                reps,
+                doubles_of(2 * n, 71),
+                vec![0.0f64; n * 4],
+                |x| x.to_bits(),
+                |a, d| fft_stage_f64(a, &b, &c, d),
+            );
+        }
+        "mul_add_f32" => {
+            let b = samples_of(n, 168);
+            let c = samples_of(n, 265);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| mul_add_f32(a, &b, &c, d),
+            );
+        }
+        "reverse_product" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| reverse_product(a, &b, d),
+            );
+        }
+        "fold_window" => {
+            let b = samples_of(n, 168);
+            let c = samples_of(n * 2, 265);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| fold_window(a, &b, &c, d),
+            );
+        }
+        "float_butterfly" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| float_butterfly(a, &b, d),
+            );
+        }
+        "cosine_rotation" => {
+            let b = samples_of(2 * n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| cosine_rotation(a, &b, d),
+            );
+        }
+        "clip_word" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| clip_word(a, d),
+            );
+        }
+        "clip_float" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| clip_float(a, d),
+            );
+        }
+        "power_three_quarters" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| power_three_quarters(a, d),
+            );
+        }
+        "signed_bands" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| signed_bands(a, &b, d),
+            );
+        }
+        "fixed24" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| fixed24(a, d),
+            );
+        }
+        "float_to_pcm" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| float_to_pcm(a, d),
+            );
+        }
+        "exponent_min" => {
+            measure(
+                only,
+                reps,
+                bytes_of(n * 6, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| exponent_min(a, d),
+            );
+        }
+        "exponent_count" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| exponent_count(a, d),
+            );
+        }
+        "mantissa_bits" => {
+            let b = bytes_of(16, 168);
+            measure(
+                only,
+                reps,
+                bytes_of(16 * n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| mantissa_bits(a, &b, d),
+            );
+        }
+        "stereo_energy_i32" => {
+            let b = signed_words_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n * 4, 71),
+                vec![0i64; n * 4],
+                |x| *x as u64,
+                |a, d| stereo_energy_i32(a, &b, d),
+            );
+        }
+        "stereo_energy_f32" => {
+            let b = samples_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n * 4, 71),
+                vec![0.0f32; n * 4],
+                |x| x.to_bits() as u64,
+                |a, d| stereo_energy_f32(a, &b, d),
+            );
+        }
+        "uncouple" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| uncouple(a, &b, d),
+            );
+        }
+        "deemphasis" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| deemphasis(a, d),
+            );
+        }
+        "comb_delay_15" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| comb_delay_15(a, d),
+            );
+        }
+        "comb_delay_512" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| comb_delay_512(a, d),
+            );
+        }
+        "comb_delay_1022" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| comb_delay_1022(a, d),
+            );
+        }
+        "welch_window" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0.0f64; n],
+                |x| x.to_bits(),
+                |a, d| welch_window(a, d),
+            );
+        }
+        "autocorrelation" => {
+            fold(only, reps, doubles_of(n + 5, 71), |a| autocorrelation(a));
+        }
+        "outer_triangle" => {
+            let b = doubles_of(n, 168);
+            measure(
+                only,
+                reps,
+                doubles_of(n, 71),
+                vec![0.0f64; n],
+                |x| x.to_bits(),
+                |a, d| outer_triangle(a, &b, d),
+            );
+        }
+        "predict_linear" => {
+            let b = doubles_of(8, 168);
+            measure(
+                only,
+                reps,
+                doubles_of(n * 8, 71),
+                vec![0.0f64; n],
+                |x| x.to_bits(),
+                |a, d| predict_linear(a, &b, d),
+            );
+        }
+        "inverse_colour_float" => {
+            let b = samples_of(n, 168);
+            let c = samples_of(n, 265);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 3],
+                |x| x.to_bits() as u64,
+                |a, d| inverse_colour_float(a, &b, &c, d),
+            );
+        }
+        "inverse_colour_int" => {
+            let b = longs_of(n, 168);
+            let c = longs_of(n, 265);
+            measure(
+                only,
+                reps,
+                longs_of(n, 71),
+                vec![0i64; n * 3],
+                |x| *x as u64,
+                |a, d| inverse_colour_int(a, &b, &c, d),
+            );
+        }
+        "multiply_q31" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| multiply_q31(a, &b, d),
+            );
+        }
+        "mul_add_q31" => {
+            let b = signed_words_of(n, 168);
+            let c = signed_words_of(n, 265);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| mul_add_q31(a, &b, &c, d),
+            );
+        }
+        "reverse_q31" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| reverse_q31(a, &b, d),
+            );
+        }
+        "window_q31" => {
+            let b = signed_words_of(n, 168);
+            let c = signed_words_of(n * 2, 265);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| window_q31(a, &b, &c, d),
+            );
+        }
+        "scaled_window_q31" => {
+            let b = signed_words_of(n, 168);
+            let c = signed_words_of(n * 2, 265);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i16; n * 2],
+                |x| *x as u16 as u64,
+                |a, d| scaled_window_q31(a, &b, &c, d),
+            );
+        }
+        "wrapping_butterfly" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| wrapping_butterfly(a, &b, d),
+            );
+        }
+        "dot_q31" => {
+            let b = signed_words_of(n, 168);
+            fold(only, reps, signed_words_of(n, 71), |a| dot_q31(a, &b));
+        }
+        "dot_pcm" => {
+            let b = shorts_of(n, 168);
+            fold(only, reps, shorts_of(n, 71), |a| dot_pcm(a, &b));
+        }
+        "decode_left_side" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| decode_left_side(a, &b, d),
+            );
+        }
+        "decode_right_side" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| decode_right_side(a, &b, d),
+            );
+        }
+        "decode_mid_side" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| decode_mid_side(a, &b, d),
+            );
+        }
+        "zip_pcm" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| zip_pcm(a, &b, d),
+            );
+        }
+        "restore_bits" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| restore_bits(a, d),
+            );
+        }
+        "restore_wide_bits" => {
+            measure(
+                only,
+                reps,
+                longs_of(n, 71),
+                vec![0i64; n],
+                |x| *x as u64,
+                |a, d| restore_wide_bits(a, d),
+            );
+        }
+        "weighted_stereo" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| weighted_stereo(a, &b, d),
+            );
+        }
+        "append_bits" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| append_bits(a, &b, d),
+            );
+        }
+        "restore_sum" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| restore_sum(a, &b, d),
+            );
+        }
+        "restore_difference" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| restore_difference(a, &b, d),
+            );
+        }
+        "planar_side" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| planar_side(a, &b, d),
+            );
+        }
+        "restore_weighted" => {
+            let b = signed_words_of(n, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| restore_weighted(a, &b, d),
+            );
+        }
+        "predict_i16" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| predict_i16(a, d),
+            );
+        }
+        "predict_i32" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| predict_i32(a, d),
+            );
+        }
+        "predict_i64" => {
+            measure(
+                only,
+                reps,
+                longs_of(n, 71),
+                vec![0i64; n],
+                |x| *x as u64,
+                |a, d| predict_i64(a, d),
+            );
+        }
+        "stereo_interpolate" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| stereo_interpolate(a, &b, d),
+            );
+        }
+        "add_energy" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| add_energy(a, &b, d),
+            );
+        }
+        "scale_pair" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| scale_pair(a, &b, d),
+            );
+        }
+        "hybrid_band" => {
+            let b = samples_of(13, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n * 2 + 24, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| hybrid_band(a, &b, d),
+            );
+        }
+        "zip_bands" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| zip_bands(a, &b, d),
+            );
+        }
+        "split_bands" => {
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| split_bands(a, d),
+            );
+        }
+        "polyphase_float" => {
+            let b = samples_of(256, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n + 7, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| polyphase_float(a, &b, d),
+            );
+        }
+        "polyphase_fixed" => {
+            let b = signed_words_of(256, 168);
+            measure(
+                only,
+                reps,
+                signed_words_of(n + 7, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| polyphase_fixed(a, &b, d),
+            );
+        }
+        "two_phase" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| two_phase(a, d),
+            );
+        }
+        "even_odd_fir" => {
+            let b = shorts_of(12, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(2 * n + 22, 71),
+                vec![0i32; n * 2],
+                |x| *x as u32 as u64,
+                |a, d| even_odd_fir(a, &b, d),
+            );
+        }
+        "analyse_bands_4" => {
+            let b = shorts_of(40, 168);
+            let c = shorts_of(8, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n + 40, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| analyse_bands_4(a, &b, &c, d),
+            );
+        }
+        "analyse_bands_8" => {
+            let b = shorts_of(40, 168);
+            let c = shorts_of(8, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n + 40, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| analyse_bands_8(a, &b, &c, d),
+            );
+        }
+        "block_scale" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(8 * n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| block_scale(a, d),
+            );
+        }
+        "sum_five" => {
+            measure(
+                only,
+                reps,
+                samples_of(n * 5, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| sum_five(a, d),
+            );
+        }
+        "complex_energy" => {
+            fold(only, reps, samples_of(n * 2, 71), |a| complex_energy(a));
+        }
+        "negate_odd" => {
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| negate_odd(a, d),
+            );
+        }
+        "pre_shuffle" => {
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| pre_shuffle(a, d),
+            );
+        }
+        "post_shuffle" => {
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| post_shuffle(a, d),
+            );
+        }
+        "split_negative" => {
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| split_negative(a, d),
+            );
+        }
+        "mirror_butterfly" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| mirror_butterfly(a, &b, d),
+            );
+        }
+        "complex_lag" => {
+            measure(
+                only,
+                reps,
+                samples_of(n * 2 + 2, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| complex_lag(a, d),
+            );
+        }
+        "complex_two_lag" => {
+            measure(
+                only,
+                reps,
+                samples_of(n * 2 + 4, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| complex_two_lag(a, d),
+            );
+        }
+        "strided_gain" => {
+            let b = samples_of(n, 168);
+            measure(
+                only,
+                reps,
+                samples_of(20480, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| strided_gain(a, &b, d),
+            );
+        }
+        "harmonic_noise" => {
+            let b = samples_of(n, 168);
+            let c = samples_of(n, 265);
+            let e = samples_of(1024, 362);
+            measure(
+                only,
+                reps,
+                samples_of(2 * n, 71),
+                vec![0.0f32; n * 2],
+                |x| x.to_bits() as u64,
+                |a, d| harmonic_noise(a, &b, &c, &e, d),
+            );
+        }
+        "synthesis_window" => {
+            let b = samples_of(n, 168);
+            let c = samples_of(512, 265);
+            measure(
+                only,
+                reps,
+                samples_of(n, 71),
+                vec![0.0f32; n],
+                |x| x.to_bits() as u64,
+                |a, d| synthesis_window(a, &b, &c, d),
+            );
+        }
+        "dot_update_i16" => {
+            let b = shorts_of(n, 168);
+            let c = shorts_of(n, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i32; 16385],
+                |x| *x as u32 as u64,
+                |a, d| dot_update_i16(a, &b, &c, d),
+            );
+        }
+        "dot_update_i32" => {
+            let b = signed_words_of(n, 168);
+            let c = signed_words_of(n, 265);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; 16385],
+                |x| *x as u32 as u64,
+                |a, d| dot_update_i32(a, &b, &c, d),
+            );
+        }
+        "encode_adaptive" => {
+            let b = signed_words_of(n * 8, 168);
+            let c = signed_words_of(n * 8, 265);
+            let e = signed_words_of(n * 8, 362);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| encode_adaptive(a, &b, &c, &e, d),
+            );
+        }
+        "decode_adaptive" => {
+            let b = signed_words_of(n * 8, 168);
+            let c = signed_words_of(n * 8, 265);
+            let e = signed_words_of(n * 8, 362);
+            measure(
+                only,
+                reps,
+                signed_words_of(n, 71),
+                vec![0i32; n],
+                |x| *x as u32 as u64,
+                |a, d| decode_adaptive(a, &b, &c, &e, d),
             );
         }
         _ => std::process::exit(2),
