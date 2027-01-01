@@ -931,6 +931,46 @@ fn fold_fits_word(op: ir.BinaryOp, term: (i64, i64), count: u64, seed: u64) -> b
     within(total, ir.I32)
 }
 
+fn fold_linear(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+    ty: ir.Int,
+    depth: u64,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    if depth == 0 || list.len(tree.nodes) > TREE_GROUP_NODES {
+        return None
+    }
+    if v == c.count || steady(b, s, u, g, v, LOOP_DEPTH) {
+        return Some(fold_node(mut tree, ty, FoldWord(v)))
+    }
+    if let Some(inner) = lane_narrowing(b, s, u, v, rw_width(ty) / 8) {
+        return fold_linear(b, s, u, c, g, inner, ty, depth - 1, mut tree)
+    }
+    let ir.Binary(op: op, ty: kind, left: l, right: r, ..) = lane_def(b, u, v)? else {
+        return None
+    }
+    if rw_width(kind) < rw_width(ty) || op != ir.Add && op != ir.Sub && op != ir.Mul {
+        return None
+    }
+    let mut a = ir.value_name(l)
+    let mut d = ir.value_name(r)
+    if op == ir.Mul && !steady(b, s, u, g, d, LOOP_DEPTH) {
+        if !steady(b, s, u, g, a, LOOP_DEPTH) {
+            return None
+        }
+        a = ir.value_name(r)
+        d = ir.value_name(l)
+    }
+    let x = fold_linear(b, s, u, c, g, a, ty, depth - 1, mut tree)?
+    let y = fold_linear(b, s, u, c, g, d, ty, depth - 1, mut tree)?
+    Some(fold_node(mut tree, ty, FoldOp(op, x, y)))
+}
+
 fn fold_step(
     b: ir.Body,
     s: Sums,
@@ -941,6 +981,7 @@ fn fold_step(
     q: Turning,
     pos: u64,
     choice: (u64, bool, u64, u64),
+    unloaded: bool,
     mut tree: FoldTree,
 ) -> Option[FoldTotal] {
     let acc = ir.value_name(ir.param(b, q.head, pos))
@@ -1095,6 +1136,10 @@ fn fold_step(
     }
     f.op = op
     f.ty = ty
+    if unloaded && f.mask == PR_NONE && f.check == FoldSafe && (op == ir.Add || op == ir.Sub) {
+        f.term = fold_linear(b, s, u, c, g, term, ty, TREE_DEPTH, mut tree)?
+        return Some(f)
+    }
     if op == ir.Add || op == ir.Sub {
         if f.mask != PR_NONE {
             f.count = word_is(words_of(s), term, 1)
@@ -1534,7 +1579,19 @@ fn fold_body(
             }
             same_arm = choice.1
         }
-        let mut f = fold_step(b, s, u, c, g, bounds, q, pos, choice, mut tree)?
+        let mut f = fold_step(
+            b,
+            s,
+            u,
+            c,
+            g,
+            bounds,
+            q,
+            pos,
+            choice,
+            list.is_empty(reads),
+            mut tree,
+        )?
         f.check = fold_check(tree, bounds, f, list.len(g.params) == fixed + 1)
         if f.search != None && (fixed != 1 || list.len(g.params) != 2 || b.task_base != 0) {
             return None
@@ -1599,9 +1656,6 @@ fn fold_body(
                 || f.check != FoldSafe
                 || f.bias != PR_NONE
                 || f.op != ir.Add && f.op != ir.Sub {
-                return None
-            }
-            let FoldWord(_) = tree.nodes[f.term].atom else {
                 return None
             }
         }
@@ -2647,6 +2701,46 @@ fn fold_position(
     chosen
 }
 
+fn fold_series_sum(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    nodes: List[FoldNode],
+    at: u64,
+    span: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> u64 {
+    if let FoldWord(v) = nodes[at].atom {
+        if v != c.count {
+            let term = carry(b, s, u, mut g, mut w, v)
+            return front_word(mut w, mut g, ir.Mul, term, span)
+        }
+        let one = front_constant(mut w, mut g, 1)
+        let prior = front_word(mut w, mut g, ir.Sub, span, one)
+        let odd = front_word(mut w, mut g, ir.BitOr, prior, one)
+        let half = front_word(mut w, mut g, ir.Shr, span, one)
+        let triangle = front_word(mut w, mut g, ir.Mul, half, odd)
+        let start = ir.value_name(g.params[c.at])
+        let base = front_word(mut w, mut g, ir.Mul, start, span)
+        return front_word(mut w, mut g, ir.Add, base, triangle)
+    }
+    let FoldOp(op, l, r) = nodes[at].atom else {
+        fail("nonlinear sum")
+    }
+    let x = fold_series_sum(b, s, u, c, nodes, l, span, mut g, mut w)
+    let y = if op == ir.Mul {
+        let FoldWord(v) = nodes[r].atom else {
+            fail("varying multiplier")
+        }
+        carry(b, s, u, mut g, mut w, v)
+    } else {
+        fold_series_sum(b, s, u, c, nodes, r, span, mut g, mut w)
+    }
+    front_word(mut w, mut g, op, x, y)
+}
+
 fn fold_prefix(
     b: ir.Body,
     s: Sums,
@@ -2674,11 +2768,7 @@ fn fold_prefix(
         let mut left = clone(g.params)
         left[c.at] = value_of(next)
         for f in plan.totals {
-            let FoldWord(v) = plan.nodes[f.term].atom else {
-                fail("expected invariant")
-            }
-            let term = carry(b, s, u, mut g, mut w, v)
-            let delta = front_word(mut w, mut g, ir.Mul, term, span)
+            let delta = fold_series_sum(b, s, u, c, plan.nodes, f.term, span, mut g, mut w)
             let total = front_word(mut w, mut g, f.op, ir.value_name(left[f.at]), delta)
             let zero = front_constant(mut w, mut g, 0)
             left[f.at] = value_of(
