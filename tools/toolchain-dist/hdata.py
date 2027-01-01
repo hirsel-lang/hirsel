@@ -145,7 +145,7 @@ def images():
         staged = work / f'.release-images.{os.getpid()}'
         try:
             subprocess.run([compiler(), 'build', 'toolchain-dist/images', '--frozen', '--grant', 'Stdout',
-                            '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.', '--no-debug-bundle',
+                            '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.',
                             '-o', staged.name],
                            cwd=work, stdout=sys.stderr, check=True)
             staged.replace(target)

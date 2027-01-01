@@ -181,7 +181,7 @@ read -r triple target tools <<<"$host"
     "$HIRSEL" lock . --offline --package-store "$repo/core/vendor"
 )
 # Runs a build again with the digest its refusal names, when the program's grants need approval.
-args=(--frozen --package-store "$repo/core/vendor" --target "$triple" --no-debug-bundle)
+args=(--frozen --package-store "$repo/core/vendor" --target "$triple")
 if [[ $arch == x86_64 ]]; then
     (cd "$work/source" && "$HIRSEL" build candidate --frozen --package-store "$repo/core/vendor" -o hirsel-candidate)
     mv "$work/source/hirsel-candidate" "$work/"
@@ -193,6 +193,6 @@ chmod a-w hirsel-release
 mv hirsel-sdk-dist hirsel-release "$work/"
 # The resumable client needs the host runtime's network grants.
 if [[ $arch == x86_64 ]]; then
-    "$HIRSEL" build install --frozen --package-store "$repo/core/vendor" --no-debug-bundle -o hirsel-install-mirror
+    "$HIRSEL" build install --frozen --package-store "$repo/core/vendor" -o hirsel-install-mirror
     mv hirsel-install-mirror "$work/"
 fi

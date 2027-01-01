@@ -5,7 +5,7 @@ The native `store-chaos` executable records durable acknowledgements and checks 
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 mkdir -p target
-"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --no-debug-bundle -o target/store-chaos
+"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . -o target/store-chaos
 "$HIRSEL" test tools/store-chaos --frozen --all --grant Fs --grant Stdout -j 2
 "$HIRSEL" test tools/store-chaos/stage --frozen --all --grant Fs --grant Stdin --grant Stdout -j 2
 ```
@@ -134,7 +134,7 @@ work=$(mktemp -d target/store-fixture.XXXXXXXX)
 mapfile -t args <"$work/args"
 "$HIRSEL" lock "$work/src" --offline --package-store core/vendor
 "$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor \
-  --no-debug-bundle "${args[@]}" -o "$work/fixture"
+  "${args[@]}" -o "$work/fixture"
 ```
 
 Both hosts launch the fixture with `--hirsel-fault-disk=stdio`, send the 64-byte HFD1 plan on standard input and read receipts from standard error while draining regular fixture replies from standard output. The checker hashes the fixture, checks the handshake and pairs each completion with its issue before reporting it. On APFS, each manifest rename must follow a successful full sync on the same inode. Each host handles requests to fill the disposable volume. It verifies the held inode and mount identity before creating the fill file and releases the hold only after the fill succeeds. Direct's private disk runtime uses synchronous I/O and refuses ring-only plans.
@@ -149,7 +149,7 @@ mkdir -p target "$evidence"
 work=$(mktemp -d target/apfs-work.XXXXXX)
 base=$(cd "$work" && pwd -P)
 install -m 700 FIXTURE "$work/fixture"
-flags=(--frozen --no-debug-bundle)
+flags=(--frozen)
 "$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_policy "${flags[@]}" --dir "$work" --grant Stderr -o target/apfs-policy
 target/apfs-policy "$base"
 sign="$work/sign.hdata system"

@@ -1460,7 +1460,7 @@ def release_images(work: Path, compiler: Path | None = None) -> Path:
         shutil.copytree(ROOT / "tools/toolchain-dist/images", scratch / "images")
         subprocess.run([Path(compiler).resolve(), "build", "images", "--frozen",
                         "--grant", "Stdout", "--grant", "Stderr", "--grant", "ReadOnlyDir=.",
-                        "--no-debug-bundle", "-o", "release-images"], cwd=scratch, stdout=sys.stderr, check=True)
+                        "-o", "release-images"], cwd=scratch, stdout=sys.stderr, check=True)
         (scratch / "release-images").replace(work / "release-images")
     return work / "release-images"
 

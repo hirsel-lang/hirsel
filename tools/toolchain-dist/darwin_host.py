@@ -102,7 +102,7 @@ def build(output, work, archives):
     (output / 'libexec/hirsel').mkdir(parents=True)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
     reader = output / 'libexec/hirsel/hirsel-read-source'
-    run([output / 'hirsel', 'build', ROOT / 'compiler' / reader.name, '--no-debug-bundle',
+    run([output / 'hirsel', 'build', ROOT / 'compiler' / reader.name,
          '-o', reader], env=install, stdout=subprocess.DEVNULL)
     hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
     hdata.programs(output / 'hirsel', scratch, 'darwin', output=output / 'libexec/hirsel')

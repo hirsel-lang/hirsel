@@ -1971,8 +1971,6 @@ A file with no policy, more than one, or a policy that is malformed or
 contradicts itself is refused with exit 1. The policy is what the file says about
 itself. It does not prove who built the file, or that the code obeys it.
 
-`--no-debug-bundle` is accepted only for source executable builds.
-
 `hirsel build --recipe HASH --json` builds from a published recipe without
 checking source. Its `result` is `{ accepted, native }`.
 `hirsel build --emit recipe --json` publishes the recipe and does not build.
