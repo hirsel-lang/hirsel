@@ -41,6 +41,9 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" windows --workload generic --car
 # Compare two ways to split 256 arithmetic steps in Hirsel.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" split-report --workload split --mode release
 
+# Measure extra work in one helper with alternating program order.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" slope-report --workload slope --mode release --rounds 6
+
 # Five release rounds for one of the paired workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
   --benchmarks "$BENCHMARKS" --workload heap --mode release
@@ -87,6 +90,7 @@ With `--silk`, put [Silk](https://github.com/silk-lang/silk) on `PATH` and keep 
 | `generic` | A four-sample window, a generic map and a weighted reduction over 16 distinct sensor records. The edit changes one weight in the shared reducer |
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
 | `split` | Hirsel only. Run the same 256 steps in eight and sixteen helpers. Requires explicit selection |
+| `slope` | Hirsel only. Run 32 and 512 steps in one helper. Requires explicit selection |
 | `compiler` | Hirsel's production compiler and two local dependencies. Add `--compiler PATH` |
 
 The repository paths supply Git objects. They need the public benchmarks commit `49c4c9606b81f23d52507e10edcbda78b29d22c6` and the Hirsel commit `3ee359bca18610de052950159d6cc17b50f50893` respectively. The runner reads committed inputs without editing the checkouts. It creates a three-package workspace for the compiler with its test-only dependencies removed. Setup, locking, Go standard library preparation, result checks and hashing happen outside the timer.
@@ -106,6 +110,16 @@ The 16 source instantiations keep the edit within Hirsel's 32-row limit for name
 Use `--workload split` to run `split-8` and `split-16` together. The programs use fresh package and helper names. Both start with the argument count XOR 17. The edit changes 17 to 18 in the first helper. Each step computes `((y * 131) ^ salt) % 1000000007` with consecutive salts from 10000 through 10255. Eight helpers each run 32 steps and sixteen each run 16. The runner checks identical answers on 0, 1, 17, 129 and 257 arguments, including after undo. Check mode emits no executable.
 
 The two trials keep `generated.rate` at 17 and record separate template hashes. They stay outside the peer comparisons and reject `--cargo` and `--silk`. In the viewer, choose **256 steps · Both splits** and open **Hirsel stage costs → Inspect individual commands → Back-end work** on a body edit. Compare each command’s IR before and after inlining alongside its back-end CPU. The January 1 budget uses the count before inlining. Shorter helpers may expose more work during inlining even when the incoming count falls.
+
+### Cost per added IR operation
+
+Use `--workload slope` for a pair of single-helper programs. Each uses the split diagnostic’s arithmetic, salts starting at 10000 and XOR edit from 17 to 18. The two sizes have different answers. For each size, the runner checks five argument counts against that size’s reference outputs before and after the edit and again after undo. Fresh identities and alternating order keep the trials separate. Both arithmetic diagnostics stay outside the seven default workloads.
+
+Choose **One helper · Both sizes** in release or dev mode. The viewer pairs first builds and edits separately within each round. It checks the source templates, answers, compiler, flags, route and outer phases. Both commands must emit the same number of members. Each edit must recheck the changed helper alone and emit one member. The member cache misses, inline and encode body counts and direct encoding count must agree.
+
+Each rate is `(reading at 512 steps − reading at 32 steps) / 4800`. The difference in measured IR operations before inlining must be exactly 4,800. User instructions and CPU ns each cover the outer back-end stages once. The viewer keeps signed differences and marks missing readings independently with a dash. The median and p95 controls leave these per-round rates unchanged. Inspect individual commands for actual clocks, including any front-end work that varied across first builds.
+
+The January 1 service budget uses measured incoming operations `I` and emissions `M`. It gives `max((1845 I + 4200 M) / 5, 1200 I / 20)` CPU ns. At equal emissions the difference works out to 369 CPU ns per added operation. This reference depends on the observed volume and covers only back-end service.
 
 ## Read the comparison
 
