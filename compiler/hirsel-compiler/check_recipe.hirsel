@@ -526,15 +526,7 @@ fn resolve_member_selected(
         }
         let explore = result.is_ok(outcome)
             && option.is_none(single)
-            && collect_discovered(
-                mut m,
-                c,
-                opened,
-                mut pending,
-                mut settled,
-                complete,
-                mut known_waits,
-            )
+            && collect_discovered(m, c, opened, mut pending, mut settled, complete, mut known_waits)
         let settle = !requested(c) && !explore
         if settle && complete && !c.waits.again {
             if stats.enabled {
@@ -758,7 +750,7 @@ fn settled_waits(
 
 // Solve direct calls without publishing effects or tentative refusals.
 fn discovered_waits(
-    mut m: source.syntax.Module,
+    m: source.syntax.Module,
     opened: OpenBodies,
     mut pending: WaitGraph,
     watchers: List[(u32, u32)],
@@ -777,23 +769,21 @@ fn discovered_waits(
     if !watched {
         return false
     }
-    let _ = propagate_waits(mut m, mut pending, true)
-    let accepted = list.is_empty(pending.refused)
+    let _ = propagate_waits(m, mut pending, true)
+    if !list.is_empty(pending.refused) {
+        return false
+    }
     let mut repeat = false
-    if accepted {
-        ir.fill(mut known, list.len(m.functions) - list.len(known), false)
-        for (target, caller) in watchers {
-            if m.functions[int.widen(target)].waits && !known[int.widen(target)] {
-                settled[int.widen(caller)] = false
-                repeat = true
-            }
+    ir.fill(mut known, list.len(m.functions) - list.len(known), false)
+    for (target, caller) in watchers {
+        let i: u64 = int.widen(target)
+        if effective_wait(m, pending.solved, i) && !known[i] {
+            settled[int.widen(caller)] = false
+            repeat = true
         }
     }
-    for i in pending.raised {
-        if accepted {
-            known[int.widen(i)] = true
-        }
-        m.functions[int.widen(i)].waits = false
+    for i in pending.solved.raised {
+        known[int.widen(i)] = true
     }
     repeat
 }
@@ -803,7 +793,7 @@ fn discovered_waits(
 // of the callback again. Retain the frontier for the subsequent visit
 // with the inferred effect, including the newly materialized bodies.
 fn collect_discovered(
-    mut m: source.syntax.Module,
+    m: source.syntax.Module,
     c: Ctx,
     opened: OpenBodies,
     mut pending: WaitDiscovery,
@@ -848,7 +838,7 @@ fn collect_discovered(
             }
             if let Some(take mut early) = take first {
                 if discovered_waits(
-                    mut m,
+                    m,
                     opened,
                     mut early,
                     pending.calls.watchers,
@@ -867,11 +857,42 @@ fn collect_discovered(
     }
     let mut calls = replace(mut pending.calls, no_waits())
     let watchers = ir.dup(calls.watchers)
-    if discovered_waits(mut m, opened, mut calls, watchers, mut settled, mut known) {
+    if discovered_waits(m, opened, mut calls, watchers, mut settled, mut known) {
         pending.round = LastWaits
         return true
     }
     false
+}
+
+// One flag per node for this solve, including cleanup nodes after
+// the functions. The journal preserves the order of newly waiting functions
+// for diagnostics, publication and undo. Input waits never enter it.
+type SolvedWaits {
+    reached: List[bool],
+    raised: List[u32]
+}
+
+fn no_solved_waits() -> SolvedWaits {
+    SolvedWaits(reached: [], raised: [])
+}
+
+fn wait_reached(solved: SolvedWaits, i: u64) -> bool {
+    i < list.len(solved.reached) && solved.reached[i]
+}
+
+// Both projections work before and after the checked module is published.
+fn effective_wait(m: source.syntax.Module, solved: SolvedWaits, i: u64) -> bool {
+    m.functions[i].waits || wait_reached(solved, i)
+}
+
+fn declared_wait(m: source.syntax.Module, solved: SolvedWaits, i: u64) -> bool {
+    m.functions[i].waits && !wait_reached(solved, i)
+}
+
+fn set_inferred_waits(mut m: source.syntax.Module, raised: List[u32], waits: bool) {
+    for i in raised {
+        m.functions[int.widen(i)].waits = waits
+    }
 }
 
 // A direct use propagates a wait to the caller. A use in a callback type,
@@ -894,8 +915,9 @@ type WaitGraph {
     guarded: bool,
     seeds: List[u32],
     uses: List[(u32, u32)],
+    // Effects read while checking this round, before its calls are solved.
     known: List[bool],
-    raised: List[u32],
+    solved: SolvedWaits,
     refused: List[bool],
     again: bool
 }
@@ -916,7 +938,7 @@ fn no_waits() -> WaitGraph {
         seeds: [],
         uses: [],
         known: [],
-        raised: [],
+        solved: no_solved_waits(),
         refused: [],
         again: false,
     )
@@ -998,7 +1020,10 @@ fn infer_waits(
     }
     let span = compile_stats.open(mut stats.sections)
     attach_open_waits(m, opened, mut c.waits)
-    let solved = propagate_waits(mut m, mut c.waits, inspect)
+    let solved = propagate_waits(m, mut c.waits, inspect)
+    // Diagnostics, later checks and lowering consume a checked module,
+    // including the effects established before any fail-fast refusal.
+    set_inferred_waits(mut m, c.waits.solved.raised, true)
     compile_stats.close(mut stats.sections, span, "wait_inference", list.len(c.waits.uses))
     compile_stats.lap(mut stats, compile_stats.BODIES, 0)
     if !inspect && !c.waits.again && !list.is_empty(c.item.inspection.refusals) {
@@ -1012,8 +1037,8 @@ fn infer_waits(
     }
     // Headers see the effect of opaque imports immediately. A body can acquire the
     // same effect through a call, after the header pass and before kernel checks.
-    if !list.is_empty(c.waits.raised) && list.is_empty(c.item.inspection.refusals) {
-        for row in c.waits.raised {
+    if !list.is_empty(c.waits.solved.raised) && list.is_empty(c.item.inspection.refusals) {
+        for row in c.waits.solved.raised {
             let i: u64 = int.widen(row)
             let f = m.functions[i]
             if f.secret_fn {
@@ -1033,7 +1058,7 @@ fn infer_waits(
 // Propagate each newly inferred effect once over the reverse call graph.
 // Only a change to a type-dependent use asks for another body round.
 fn propagate_waits(
-    mut m: source.syntax.Module,
+    m: source.syntax.Module,
     mut graph: WaitGraph,
     inspect: bool,
 ) -> Result[(), u32] {
@@ -1044,10 +1069,10 @@ fn propagate_waits(
         return Ok(())
     }
     let functions = list.len(m.functions)
-    let mut cleanup: List[bool] = []
-    ir.fill(mut cleanup, list.len(m.records) + 1, false)
+    let nodes = functions + list.len(m.records) + 1
+    ir.fill(mut graph.solved.reached, nodes, false)
     let mut first: List[u32] = []
-    ir.fill(mut first, functions + list.len(cleanup), NONE)
+    ir.fill(mut first, nodes, NONE)
     let calls = list.len(graph.uses)
     let mut needed = list.len(graph.required)
     let mut links: List[u32] = list.with_capacity(calls + needed)
@@ -1079,10 +1104,10 @@ fn propagate_waits(
             at += 1
             let i: u64 = int.widen(callee)
             if i >= functions {
-                if replace(mut cleanup[i - functions], true) {
+                if graph.solved.reached[i] {
                     continue
                 }
-            } else if m.functions[i].waits {
+            } else if effective_wait(m, graph.solved, i) {
                 continue
             } else if needed > 0 && waiting[i].0 > 0 {
                 waiting[i].1 = true
@@ -1098,9 +1123,9 @@ fn propagate_waits(
                 }
                 continue
             }
+            graph.solved.reached[i] = true
             if i < functions {
-                m.functions[i].waits = true
-                ir.push(mut graph.raised, callee)
+                ir.push(mut graph.solved.raised, callee)
             }
             let mut edge = first[i]
             while edge != NONE {
@@ -1139,7 +1164,7 @@ fn propagate_waits(
     if needed == 0 {
         ir.clear(mut graph.required)
     }
-    learn_cleanup(m, mut graph, cleanup)
+    learn_cleanup(m, mut graph)
     Ok(())
 }
 
@@ -1149,10 +1174,10 @@ fn cleanup_literal(m: source.syntax.Module, expr: u32) -> u32 {
     task_cleanup(m) + 1 + expr
 }
 
-fn learn_cleanup(m: source.syntax.Module, mut graph: WaitGraph, cleanup: List[bool]) {
+fn learn_cleanup(m: source.syntax.Module, mut graph: WaitGraph) {
     let n = list.len(m.functions)
     for (target, expr) in graph.cleanup.literals {
-        if cleanup[int.widen(target) - n] {
+        if graph.solved.reached[int.widen(target)] {
             let at: u64 = int.widen(cleanup_literal(m, expr))
             if at >= list.len(graph.known) {
                 ir.fill(mut graph.known, at + 1 - list.len(graph.known), false)
@@ -1163,11 +1188,12 @@ fn learn_cleanup(m: source.syntax.Module, mut graph: WaitGraph, cleanup: List[bo
         }
     }
     if graph.again {
-        if n + list.len(cleanup) > list.len(graph.known) {
-            ir.fill(mut graph.known, n + list.len(cleanup) - list.len(graph.known), false)
+        let nodes = list.len(graph.solved.reached)
+        if nodes > list.len(graph.known) {
+            ir.fill(mut graph.known, nodes - list.len(graph.known), false)
         }
-        for k in 0u64 .. list.len(cleanup) {
-            graph.known[n + k] = cleanup[k]
+        for k in n .. nodes {
+            graph.known[k] = graph.solved.reached[k]
         }
     }
 }
