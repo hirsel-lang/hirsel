@@ -2251,7 +2251,9 @@ fn lane_tree(
                 return Some(list.len(nodes) - 1)
             }
             let mut stream = found
-            if stream.width != width && float || stream.offset < 0 {
+            if stream.width != width && float || stream.offset < 0
+                && !(float && stream.offset == -1 && stream.shift == PR_NONE
+                    && stream.other == PR_NONE && map_simple(stream, width)) {
                 return None
             }
             stream.signed = at.signed && stream.width < width
@@ -2388,7 +2390,14 @@ fn lane_tree(
             let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, arithmetic)?
             let left = lane_tree(b, s, u, c, g, width, arithmetic, l, depth - 1, mut nodes)?
             let right = lane_tree(b, s, u, c, g, width, arithmetic, r, depth - 1, mut nodes)?
-            LaneMath(math: math, left: left, right: right, checked: ir.fail_of(b, inst) != None)
+            if let (FloatMap(op: machine.FMul | machine.FAdd, reverse: false), LoadedLane(_)) =
+                (math, nodes[left].made)
+                && s.root[r] == PR_NONE
+                && pk_mag_finite(s.offset[r] & (if width == 8 { PK_MAG64 } else { PK_MAG32 }), width == 8) {
+                LaneMath(math: math, left: right, right: left, checked: false)
+            } else {
+                LaneMath(math: math, left: left, right: right, checked: ir.fail_of(b, inst) != None)
+            }
         }
     }
     if float && list.len(nodes) >= POLY_NODES {
@@ -3688,7 +3697,12 @@ fn lane_base(
     } else {
         carry(b, s, u, mut g, mut w, stream.base)
     }
-    let base = if stream.offset == 0 {
+    let base = if stream.offset == -1 {
+        let one = front_constant(mut w, mut g, 1)
+        let count = ir.value_name(g.params[count_at])
+        front_require(mut w, mut g, one, count)
+        front_word(mut w, mut g, ir.Sub, base, stride)
+    } else if stream.offset == 0 {
         base
     } else {
         let delta: u64 = int.truncate(stream.offset)
@@ -3741,6 +3755,32 @@ fn lane_displacement(s: Sums, g: Front, stream: LaneStream, pairs: u64) -> Optio
         return None
     }
     Some(ir.narrow(s.offset[shift] * stream.width))
+}
+
+fn lane_windows(
+    s: Sums,
+    g: Front,
+    nodes: List[LaneNode],
+    pairs: u64,
+    mut bases: List[(u64, u32)],
+) {
+    for j in 1u64 .. list.len(nodes) {
+        let LoadedLane(src) = nodes[j].made else { continue }
+        if rises_with(g, src.shift) != None {
+            continue
+        }
+        for i in 0u64 .. j {
+            let LoadedLane(origin) = nodes[i].made else { continue }
+            if bases[i].1 != 0 || rises_with(g, origin.shift) != None {
+                continue
+            }
+            if let Some(gap) = map_lag(s, src, origin)
+                && gap != 0 && gap <= (65536 - 16 * pairs) / src.width {
+                bases[j] = (bases[i].0, ir.narrow(gap * src.width))
+                break
+            }
+        }
+    }
 }
 
 // If every write is a later column of one array, one spacing check separates
@@ -4990,7 +5030,9 @@ fn vector_prefix(
         }
         // A wide group can otherwise spill a separate pointer for each
         // shifted input and output, even when they share a single array.
-        if list.len(stores) > 3 && !irregular {
+        if list.len(stores) == 1 && defer_inputs && stream.width >= 4 {
+            lane_windows(s, g, nodes, pairs, mut bases)
+        } else if list.len(stores) > 3 && !irregular {
             for j in 0u64 .. list.len(nodes) {
                 let LoadedLane(src) = nodes[j].made else {
                     continue
@@ -5235,11 +5277,17 @@ fn vector_prefix(
     // both the arithmetic and the loads without mixing different streams.
     let expressions = if direct { 0u64 } else { list.len(nodes) }
     for k in 0u64 .. expressions {
-        let (src, off) = bases[k]
-        let pointer = if defer_inputs && src != PR_NONE && src != address {
+        let (src, displacement) = bases[k]
+        let mut off = displacement
+        let mut pointer = if defer_inputs && src != PR_NONE && src != address {
             front_word(mut w, mut g, ir.Add, src, offset)
         } else {
             src
+        }
+        if off % 16 != 0 {
+            let delta = front_constant(mut w, mut g, int.widen(off))
+            pointer = front_word(mut w, mut g, ir.Add, pointer, delta)
+            off = 0
         }
         for i in 0u64 .. pairs {
             let at = k * pairs + i
