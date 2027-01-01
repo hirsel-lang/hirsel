@@ -153,6 +153,9 @@ fn select_arm(b: ir.Body, f: PrFlow, first: ir.EdgeId, mut def: List[u64]) -> Op
             }
             ir.push(mut arm.work, k)
         }
+        if let ir.Return(..) = b.blocks[s].term {
+            return Some(take arm)
+        }
         let ir.Jump(out) = b.blocks[s].term else {
             return None
         }
@@ -740,6 +743,69 @@ fn select_drop(mut arm: SelectArm, gone: List[u64]) {
     arm.steps = take steps
 }
 
+fn select_return(b: ir.Body, f: PrFlow, arm: SelectArm) -> Option[ir.ValueId] {
+    let e = b.edges[settled_edge(b, f, arm.out)]
+    let t: u64 = int.widen(e.target.id)
+    let block = b.blocks[t]
+    let ir.Return(r) = block.term else {
+        return None
+    }
+    if r.len != 1 || t == 0 || f.exc[t] || !list.is_empty(arm.steps)
+        || block.insts.len != 0 && !list.contains(arm.work, int.widen(block.insts.start)) {
+        return None
+    }
+    let v = sub_block_param(b, t, e, b.pool[int.widen(r.start)])
+    if machine.is_wide(b, v) {
+        return None
+    }
+    Some(v)
+}
+
+fn select_cost(b: ir.Body, arm: SelectArm) -> u64 {
+    let mut cost = list.len(arm.work)
+    for k in arm.work {
+        if let ir.Binary(op: ir.Mul, ..) = b.insts[k] {
+            cost += 2
+        } else if let ir.Call(..) = b.insts[k] {
+            cost += 1
+        }
+    }
+    cost
+}
+
+fn select_extreme(
+    b: ir.Body,
+    def: List[u64],
+    guard: ir.ValueId,
+    holds: bool,
+    result: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let k = def[ir.value_name(result)]
+    if k == PR_NONE || !machine.inline_select(b, k) {
+        return None
+    }
+    let (test, a, d, _) = select_picked(b, k)
+    let ir.Compare(op: op, ty: ty, left: x, right: c, ..) = mask_inst(b, def, test)? else {
+        return None
+    }
+    let (on_equal, other) = if op == ir.Eq { (a, d) } else { (d, a) }
+    if op != ir.Eq && op != ir.Ne || other != x {
+        return None
+    }
+    let bits = word_const(b, def, c)?
+    let low = if rw_signed(ty) { ~greatest(ty) } else { 0u64 }
+    if bits != low && bits != greatest(ty) {
+        return None
+    }
+    let relation = if bits == low { ir.Ge } else { ir.Le }
+    let bound = CmpForm(op: relation, ty, left: x, right: on_equal)
+    if guard_decides(b, def, guard, holds, bound)? {
+        Some(x)
+    } else {
+        None
+    }
+}
+
 fn select_plan(
     b: ir.Body,
     f: PrFlow,
@@ -759,8 +825,31 @@ fn select_plan(
     let left = b.edges[yes.out]
     let right = b.edges[no.out]
     let join: u64 = int.widen(left.target.id)
-    if left.target != right.target
-        || left.args.len != right.args.len
+    if left.target != right.target {
+        let mut a = select_return(b, f, yes)?
+        let mut d = select_return(b, f, no)?
+        if select_cost(b, yes) + select_cost(b, no) > SELECT_TEST
+            || (yes.picked || no.picked) && !list.is_empty(f.headers) {
+            return None
+        }
+        select_defs(b, mut def)
+        if yes.picked {
+            a = option.unwrap_or(select_extreme(b, def, v, true, a), a)
+        }
+        if no.picked {
+            d = option.unwrap_or(select_extreme(b, def, v, false, d), d)
+        }
+        return Some(SelectPlan(
+            block: t,
+            condition: v,
+            yes: take yes,
+            no: take no,
+            join: PR_NONE,
+            steps: [],
+            slots: [SelectSlot(yes: a, no: d, tail: [])],
+        ))
+    }
+    if left.args.len != right.args.len
         || join == 0
         || join == t
         || f.exc[join]
@@ -781,7 +870,10 @@ fn select_plan(
             || list.len(yes.work) + list.len(no.work) > SELECT_WORK / 2 {
             return None
         }
-    } else if !select_loaded(b, f, def, ways, v, SELECT_LOADED) {
+    } else if !(left.args.len == 1 && list.is_empty(f.headers)
+        && list.is_empty(yes.steps) && list.is_empty(no.steps)
+        && select_cost(b, yes) + select_cost(b, no) <= SELECT_TEST)
+        && !select_loaded(b, f, def, ways, v, SELECT_LOADED) {
         return None
     }
     if select_addresses(b, f, t, join, int.widen(left.args.len), mut ways)
@@ -1046,7 +1138,7 @@ fn store_choice(b: ir.Body, f: PrFlow, t: u64) -> Option[StoreChoice] {
 
 // Branches whose ways only choose words, on what the program loaded. Both ways' words are worked
 // out first, and one jump hands on the chosen ones.
-fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+fn merged_arms(b: ir.Body, mut known: Known, nested: bool) -> Option[ir.Body] {
     let Some(f) = view known.flow else {
         return None
     }
@@ -1071,6 +1163,7 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut w = ir.dup(b)
     let callee = intrinsic_name(mut w, machine.SELECT_WORD)
     let mut repeats = false
+    let mut returned = false
     for x in view plans {
         let start = list.len(w.insts)
         let own = b.blocks[x.block].insts
@@ -1082,10 +1175,17 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
         repeats = repeats || !list.is_empty(x.yes.work) && !list.is_empty(x.no.work)
+            || x.join == PR_NONE && (x.yes.picked || x.no.picked)
         let out = select_emit(b, mut w, def, callee, x, late)
         w.blocks[x.block].insts = pk_range(start, list.len(w.insts))
-        let exit = fresh_edge(mut w, x.join, out)
-        w.blocks[x.block].term = ir.Jump(exit)
+        if x.join == PR_NONE {
+            let result = pk_pool(mut w, out)
+            w.blocks[x.block].term = ir.Return(result)
+            returned = returned || x.block != 0 && list.len(f.preds[x.block]) == 1
+        } else {
+            let exit = fresh_edge(mut w, x.join, out)
+            w.blocks[x.block].term = ir.Jump(exit)
+        }
     }
     for x in stores {
         let start = list.len(w.insts)
@@ -1113,7 +1213,17 @@ fn merged_arms(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         w.blocks[x.block].term = ir.Jump(x.resume)
         repeats = true
     }
-    let clean = keep_reached(w, reached_blocks(w))
+    let mut clean = keep_reached(w, reached_blocks(w))
+    if returned && !nested && know_flow(clean, mut known) {
+        if let Some(after) = view known.flow {
+            let _ = pr_same_params(mut clean, after, PR_NONE)
+        }
+        if know_flow(clean, mut known) {
+            if let Some(take picked) = merged_arms(clean, mut known, true) {
+                return Some(take picked)
+            }
+        }
+    }
     if repeats {
         return Some(option.unwrap_or(reuse_words(clean, mut known), clean))
     }
@@ -1393,11 +1503,11 @@ fn selected_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     if let Some(take w) = take joined {
         if know_flow(w, mut known) {
-            if let Some(take merged) = merged_arms(w, mut known) {
+            if let Some(take merged) = merged_arms(w, mut known, false) {
                 return Some(take merged)
             }
         }
         return Some(take w)
     }
-    merged_arms(b, mut known)
+    merged_arms(b, mut known, false)
 }
