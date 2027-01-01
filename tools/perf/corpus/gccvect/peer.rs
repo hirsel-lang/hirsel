@@ -83,6 +83,12 @@ fn to_i32(x: u64) -> i32 {
 fn bits_i32(x: i32) -> u64 {
     x as u64
 }
+fn to_i64(x: u64) -> i64 {
+    x.wrapping_mul(13) as i64
+}
+fn bits_i64(x: i64) -> u64 {
+    x as u64
+}
 fn to_i8(x: u64) -> i8 {
     x.wrapping_mul(13) as i8
 }
@@ -2754,6 +2760,1404 @@ fn zero_map_u8_u64_fixed(a: &[u8], _b: &[u8], _ix: &[usize], z: &mut [u64], _n: 
     }
     0
 }
+
+#[inline(never)]
+fn abs_map_f64_2d_runtime(a: &[f64], _b: &[f64], _ix: &[usize], z: &mut [f64], n: usize) -> u64 {
+    for row in 0..n / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: f64 = a[col * (n / 64) + row];
+            z[i] = x.abs();
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn abs_map_i8_runtime(a: &[i8], _b: &[i8], _ix: &[usize], z: &mut [i8], n: usize) -> u64 {
+    for i in 0..n {
+        let x: i8 = a[i];
+        z[i] = x.wrapping_abs();
+    }
+    0
+}
+
+#[inline(never)]
+fn add_fold_f32_stride2_runtime(
+    a: &[f32],
+    _b: &[f32],
+    _ix: &[usize],
+    _z: &mut [f32],
+    n: usize,
+) -> u64 {
+    let mut v = 0.0f32;
+    for i in 0..n {
+        let x: f32 = a[i * 2];
+        v = v + x;
+    }
+    bits_f32(v)
+}
+
+#[inline(never)]
+fn add_fold_f32_stride4_conditional_runtime(
+    a: &[f32],
+    _b: &[f32],
+    _ix: &[usize],
+    _z: &mut [f32],
+    n: usize,
+) -> u64 {
+    let mut v = 0.0f32;
+    for i in 0..n {
+        if a[i * 4] > 63.0f32 {
+            let x: f32 = a[i * 4];
+            v = v + x;
+        }
+    }
+    bits_f32(v)
+}
+
+#[inline(never)]
+fn add_fold_f32_stride4_fixed(
+    a: &[f32],
+    _b: &[f32],
+    _ix: &[usize],
+    _z: &mut [f32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0.0f32;
+    for i in 0..8192 {
+        let x: f32 = a[i * 4];
+        v = v + x;
+    }
+    bits_f32(v)
+}
+
+#[inline(never)]
+fn add_fold_f64_conditional_runtime(
+    a: &[f64],
+    _b: &[f64],
+    _ix: &[usize],
+    _z: &mut [f64],
+    n: usize,
+) -> u64 {
+    let mut v = 0.0f64;
+    for i in 0..n {
+        if a[i] > 63.0f64 {
+            let x: f64 = a[i];
+            v = v + x;
+        }
+    }
+    bits_f64(v)
+}
+
+#[inline(never)]
+fn add_fold_f64_reverse_runtime(
+    a: &[f64],
+    _b: &[f64],
+    _ix: &[usize],
+    _z: &mut [f64],
+    n: usize,
+) -> u64 {
+    let mut v = 0.0f64;
+    for i in 0..n {
+        let x: f64 = a[n - 1 - i];
+        v = v + x;
+    }
+    bits_f64(v)
+}
+
+#[inline(never)]
+fn add_fold_f64_stride4_fixed(
+    a: &[f64],
+    _b: &[f64],
+    _ix: &[usize],
+    _z: &mut [f64],
+    _n: usize,
+) -> u64 {
+    let mut v = 0.0f64;
+    for i in 0..8192 {
+        let x: f64 = a[i * 4];
+        v = v + x;
+    }
+    bits_f64(v)
+}
+
+#[inline(never)]
+fn add_fold_u16_fixed(a: &[u16], _b: &[u16], _ix: &[usize], _z: &mut [u16], _n: usize) -> u64 {
+    let mut v = 0u16;
+    for i in 0..8192 {
+        let x: u16 = a[i];
+        v = v.wrapping_add(x);
+    }
+    bits_u16(v)
+}
+
+#[inline(never)]
+fn add_fold_u16_stride4_runtime(
+    a: &[u16],
+    _b: &[u16],
+    _ix: &[usize],
+    _z: &mut [u16],
+    n: usize,
+) -> u64 {
+    let mut v = 0u16;
+    for i in 0..n {
+        let x: u16 = a[i * 4];
+        v = v.wrapping_add(x);
+    }
+    bits_u16(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_2d_fixed(a: &[u32], _b: &[u32], _ix: &[usize], _z: &mut [u32], _n: usize) -> u64 {
+    let mut v = 0u32;
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let x: u32 = a[col * (8192 / 64) + row];
+            v = v.wrapping_add(x);
+        }
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_conditional_fixed(
+    a: &[u32],
+    _b: &[u32],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..8192 {
+        if a[i] > 63u32 {
+            let x: u32 = a[i];
+            v = v.wrapping_add(x);
+        }
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_gather_conditional_fixed(
+    a: &[u32],
+    _b: &[u32],
+    ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..8192 {
+        if a[ix[i]] > 63u32 {
+            let x: u32 = a[ix[i]];
+            v = v.wrapping_add(x);
+        }
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_gather_fixed(
+    a: &[u32],
+    _b: &[u32],
+    ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..8192 {
+        let x: u32 = a[ix[i]];
+        v = v.wrapping_add(x);
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_gather_runtime(
+    a: &[u32],
+    _b: &[u32],
+    ix: &[usize],
+    _z: &mut [u32],
+    n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..n {
+        let x: u32 = a[ix[i]];
+        v = v.wrapping_add(x);
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_stride2_fixed(
+    a: &[u32],
+    _b: &[u32],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..8192 {
+        let x: u32 = a[i * 2];
+        v = v.wrapping_add(x);
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_stride2_runtime(
+    a: &[u32],
+    _b: &[u32],
+    _ix: &[usize],
+    _z: &mut [u32],
+    n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..n {
+        let x: u32 = a[i * 2];
+        v = v.wrapping_add(x);
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_stride3_fixed(
+    a: &[u32],
+    _b: &[u32],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..8192 {
+        let x: u32 = a[i * 3];
+        v = v.wrapping_add(x);
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_u64_fixed(a: &[u32], _b: &[u32], _ix: &[usize], _z: &mut [u64], _n: usize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..8192 {
+        let x: u64 = a[i] as u64;
+        v = v.wrapping_add(x);
+    }
+    bits_u64(v)
+}
+
+#[inline(never)]
+fn add_fold_u32_u8_gather_runtime(
+    a: &[u32],
+    _b: &[u32],
+    ix: &[usize],
+    _z: &mut [u8],
+    n: usize,
+) -> u64 {
+    let mut v = 0u8;
+    for i in 0..n {
+        let x: u8 = a[ix[i]] as u8;
+        v = v.wrapping_add(x);
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn add_fold_u64_gather_fixed(
+    a: &[u64],
+    _b: &[u64],
+    ix: &[usize],
+    _z: &mut [u64],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u64;
+    for i in 0..8192 {
+        let x: u64 = a[ix[i]];
+        v = v.wrapping_add(x);
+    }
+    bits_u64(v)
+}
+
+#[inline(never)]
+fn add_fold_u64_reverse_fixed(
+    a: &[u64],
+    _b: &[u64],
+    _ix: &[usize],
+    _z: &mut [u64],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u64;
+    for i in 0..8192 {
+        let x: u64 = a[8192 - 1 - i];
+        v = v.wrapping_add(x);
+    }
+    bits_u64(v)
+}
+
+#[inline(never)]
+fn add_fold_u64_u32_2d_fixed(
+    a: &[u64],
+    _b: &[u64],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let x: u32 = a[col * (8192 / 64) + row] as u32;
+            v = v.wrapping_add(x);
+        }
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u64_u32_runtime(a: &[u64], _b: &[u64], _ix: &[usize], _z: &mut [u32], n: usize) -> u64 {
+    let mut v = 0u32;
+    for i in 0..n {
+        let x: u32 = a[i] as u32;
+        v = v.wrapping_add(x);
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u8_fixed(a: &[u8], _b: &[u8], _ix: &[usize], _z: &mut [u8], _n: usize) -> u64 {
+    let mut v = 0u8;
+    for i in 0..8192 {
+        let x: u8 = a[i];
+        v = v.wrapping_add(x);
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn add_fold_u8_runtime(a: &[u8], _b: &[u8], _ix: &[usize], _z: &mut [u8], n: usize) -> u64 {
+    let mut v = 0u8;
+    for i in 0..n {
+        let x: u8 = a[i];
+        v = v.wrapping_add(x);
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn add_fold_u8_u32_conditional_fixed(
+    a: &[u8],
+    _b: &[u8],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 0u32;
+    for i in 0..8192 {
+        if a[i] > 63u8 {
+            let x: u32 = a[i] as u32;
+            v = v.wrapping_add(x);
+        }
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn add_fold_u8_u64_fixed(a: &[u8], _b: &[u8], _ix: &[usize], _z: &mut [u64], _n: usize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..8192 {
+        let x: u64 = a[i] as u64;
+        v = v.wrapping_add(x);
+    }
+    bits_u64(v)
+}
+
+#[inline(never)]
+fn add_map_f32_2d_runtime(a: &[f32], b: &[f32], _ix: &[usize], z: &mut [f32], n: usize) -> u64 {
+    for row in 0..n / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: f32 = a[col * (n / 64) + row];
+            let y: f32 = b[i];
+            z[i] = x + y;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f32_conditional_fixed(
+    a: &[f32],
+    b: &[f32],
+    _ix: &[usize],
+    z: &mut [f32],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        if a[i] > 63.0f32 {
+            let x: f32 = a[i];
+            let y: f32 = b[i];
+            z[i] = x + y;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f32_early_batch(a: &[f32], b: &[f32], _ix: &[usize], z: &mut [f32], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        if a[i] > 126.0f32 {
+            break;
+        }
+        let x: f32 = a[i];
+        let y: f32 = b[i];
+        z[i] = x + y;
+        let i = j * 4 + 1;
+        if a[i] > 126.0f32 {
+            break;
+        }
+        let x: f32 = a[i];
+        let y: f32 = b[i];
+        z[i] = x + y;
+        let i = j * 4 + 2;
+        if a[i] > 126.0f32 {
+            break;
+        }
+        let x: f32 = a[i];
+        let y: f32 = b[i];
+        z[i] = x + y;
+        let i = j * 4 + 3;
+        if a[i] > 126.0f32 {
+            break;
+        }
+        let x: f32 = a[i];
+        let y: f32 = b[i];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f32_early_runtime(a: &[f32], b: &[f32], _ix: &[usize], z: &mut [f32], n: usize) -> u64 {
+    for i in 0..n {
+        if a[i] > 126.0f32 {
+            break;
+        }
+        let x: f32 = a[i];
+        let y: f32 = b[i];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f32_overlap_runtime(
+    a: &[f32],
+    _b: &[f32],
+    _ix: &[usize],
+    z: &mut [f32],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: f32 = a[i];
+        let y: f32 = z[i + 1];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f32_reverse_fixed(a: &[f32], b: &[f32], _ix: &[usize], z: &mut [f32], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: f32 = a[8192 - 1 - i];
+        let y: f32 = b[i];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f32_scatter_fixed(a: &[f32], b: &[f32], ix: &[usize], z: &mut [f32], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: f32 = a[i];
+        let y: f32 = b[i];
+        z[ix[i]] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f64_conditional_fixed(
+    a: &[f64],
+    b: &[f64],
+    _ix: &[usize],
+    z: &mut [f64],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        if a[i] > 63.0f64 {
+            let x: f64 = a[i];
+            let y: f64 = b[i];
+            z[i] = x + y;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f64_conditional_runtime(
+    a: &[f64],
+    b: &[f64],
+    _ix: &[usize],
+    z: &mut [f64],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        if a[i] > 63.0f64 {
+            let x: f64 = a[i];
+            let y: f64 = b[i];
+            z[i] = x + y;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f64_f32_batch(a: &[f64], b: &[f64], _ix: &[usize], z: &mut [f32], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        let x: f64 = a[i];
+        let y: f64 = b[i];
+        z[i] = (x + y) as f32;
+        let i = j * 4 + 1;
+        let x: f64 = a[i];
+        let y: f64 = b[i];
+        z[i] = (x + y) as f32;
+        let i = j * 4 + 2;
+        let x: f64 = a[i];
+        let y: f64 = b[i];
+        z[i] = (x + y) as f32;
+        let i = j * 4 + 3;
+        let x: f64 = a[i];
+        let y: f64 = b[i];
+        z[i] = (x + y) as f32;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f64_stride3_runtime(
+    a: &[f64],
+    b: &[f64],
+    _ix: &[usize],
+    z: &mut [f64],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: f64 = a[i * 3];
+        let y: f64 = b[i];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f64_stride4_fixed(a: &[f64], b: &[f64], _ix: &[usize], z: &mut [f64], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: f64 = a[i * 4];
+        let y: f64 = b[i];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_f64_stride4_runtime(
+    a: &[f64],
+    b: &[f64],
+    _ix: &[usize],
+    z: &mut [f64],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: f64 = a[i * 4];
+        let y: f64 = b[i];
+        z[i] = x + y;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_2d_conditional_fixed(
+    a: &[u16],
+    b: &[u16],
+    _ix: &[usize],
+    z: &mut [u16],
+    _n: usize,
+) -> u64 {
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            if a[col * (8192 / 64) + row] > 63u16 {
+                let x: u16 = a[col * (8192 / 64) + row];
+                let y: u16 = b[i];
+                z[i] = x.wrapping_add(y);
+            }
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_2d_fixed(a: &[u16], b: &[u16], _ix: &[usize], z: &mut [u16], _n: usize) -> u64 {
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u16 = a[col * (8192 / 64) + row];
+            let y: u16 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_overlap_fixed(
+    a: &[u16],
+    _b: &[u16],
+    _ix: &[usize],
+    z: &mut [u16],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        let x: u16 = a[i];
+        let y: u16 = z[i + 1];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_stride2_fixed(a: &[u16], b: &[u16], _ix: &[usize], z: &mut [u16], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u16 = a[i * 2];
+        let y: u16 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_stride3_fixed(a: &[u16], b: &[u16], _ix: &[usize], z: &mut [u16], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u16 = a[i * 3];
+        let y: u16 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_stride4_fixed(a: &[u16], b: &[u16], _ix: &[usize], z: &mut [u16], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u16 = a[i * 4];
+        let y: u16 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_u32_batch(a: &[u16], b: &[u16], _ix: &[usize], z: &mut [u32], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        let x: u32 = a[i] as u32;
+        let y: u32 = b[i] as u32;
+        z[i] = x.wrapping_add(y);
+        let i = j * 4 + 1;
+        let x: u32 = a[i] as u32;
+        let y: u32 = b[i] as u32;
+        z[i] = x.wrapping_add(y);
+        let i = j * 4 + 2;
+        let x: u32 = a[i] as u32;
+        let y: u32 = b[i] as u32;
+        z[i] = x.wrapping_add(y);
+        let i = j * 4 + 3;
+        let x: u32 = a[i] as u32;
+        let y: u32 = b[i] as u32;
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u16_u32_fixed(a: &[u16], b: &[u16], _ix: &[usize], z: &mut [u32], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u32 = a[i] as u32;
+        let y: u32 = b[i] as u32;
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_2d_runtime(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u32], n: usize) -> u64 {
+    for row in 0..n / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u32 = a[col * (n / 64) + row];
+            let y: u32 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_early_fixed(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u32], _n: usize) -> u64 {
+    for i in 0..8192 {
+        if a[i] > 126u32 {
+            break;
+        }
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_gather_conditional_fixed(
+    a: &[u32],
+    b: &[u32],
+    ix: &[usize],
+    z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        if a[ix[i]] > 63u32 {
+            let x: u32 = a[ix[i]];
+            let y: u32 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_gather_conditional_runtime(
+    a: &[u32],
+    b: &[u32],
+    ix: &[usize],
+    z: &mut [u32],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        if a[ix[i]] > 63u32 {
+            let x: u32 = a[ix[i]];
+            let y: u32 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_gather_fixed(a: &[u32], b: &[u32], ix: &[usize], z: &mut [u32], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u32 = a[ix[i]];
+        let y: u32 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_gather_runtime(a: &[u32], b: &[u32], ix: &[usize], z: &mut [u32], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u32 = a[ix[i]];
+        let y: u32 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_stride2_conditional_fixed(
+    a: &[u32],
+    b: &[u32],
+    _ix: &[usize],
+    z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        if a[i * 2] > 63u32 {
+            let x: u32 = a[i * 2];
+            let y: u32 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_stride4_conditional_runtime(
+    a: &[u32],
+    b: &[u32],
+    _ix: &[usize],
+    z: &mut [u32],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        if a[i * 4] > 63u32 {
+            let x: u32 = a[i * 4];
+            let y: u32 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_stride4_runtime(
+    a: &[u32],
+    b: &[u32],
+    _ix: &[usize],
+    z: &mut [u32],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: u32 = a[i * 4];
+        let y: u32 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_u16_batch(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u16], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = (x.wrapping_add(y)) as u16;
+        let i = j * 4 + 1;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = (x.wrapping_add(y)) as u16;
+        let i = j * 4 + 2;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = (x.wrapping_add(y)) as u16;
+        let i = j * 4 + 3;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = (x.wrapping_add(y)) as u16;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_u16_runtime(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u16], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = (x.wrapping_add(y)) as u16;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_u64_gather_fixed(
+    a: &[u32],
+    b: &[u32],
+    ix: &[usize],
+    z: &mut [u64],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        let x: u64 = a[ix[i]] as u64;
+        let y: u64 = b[i] as u64;
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_u64_runtime(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u64], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u64 = a[i] as u64;
+        let y: u64 = b[i] as u64;
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_u8_2d_fixed(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u8], _n: usize) -> u64 {
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u32 = a[col * (8192 / 64) + row];
+            let y: u32 = b[i];
+            z[i] = (x.wrapping_add(y)) as u8;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u32_u8_stride2_fixed(
+    a: &[u32],
+    b: &[u32],
+    _ix: &[usize],
+    z: &mut [u8],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        let x: u32 = a[i * 2];
+        let y: u32 = b[i];
+        z[i] = (x.wrapping_add(y)) as u8;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u64_gather_runtime(a: &[u64], b: &[u64], ix: &[usize], z: &mut [u64], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u64 = a[ix[i]];
+        let y: u64 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u64_stride4_runtime(
+    a: &[u64],
+    b: &[u64],
+    _ix: &[usize],
+    z: &mut [u64],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: u64 = a[i * 4];
+        let y: u64 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u64_u8_runtime(a: &[u64], b: &[u64], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u64 = a[i];
+        let y: u64 = b[i];
+        z[i] = (x.wrapping_add(y)) as u8;
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_2d_fixed(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], _n: usize) -> u64 {
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u8 = a[col * (8192 / 64) + row];
+            let y: u8 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_2d_runtime(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for row in 0..n / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u8 = a[col * (n / 64) + row];
+            let y: u8 = b[i];
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_batch(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+        let i = j * 4 + 1;
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+        let i = j * 4 + 2;
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+        let i = j * 4 + 3;
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_early_runtime(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for i in 0..n {
+        if a[i] > 126u8 {
+            break;
+        }
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_overlap_fixed(a: &[u8], _b: &[u8], _ix: &[usize], z: &mut [u8], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u8 = a[i];
+        let y: u8 = z[i + 1];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_overlap_runtime(a: &[u8], _b: &[u8], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u8 = a[i];
+        let y: u8 = z[i + 1];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_stride2_runtime(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u8 = a[i * 2];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_stride4_runtime(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u8 = a[i * 4];
+        let y: u8 = b[i];
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_u32_2d_fixed(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u32], _n: usize) -> u64 {
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u32 = a[col * (8192 / 64) + row] as u32;
+            let y: u32 = b[i] as u32;
+            z[i] = x.wrapping_add(y);
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_u32_stride2_fixed(
+    a: &[u8],
+    b: &[u8],
+    _ix: &[usize],
+    z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        let x: u32 = a[i * 2] as u32;
+        let y: u32 = b[i] as u32;
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn add_map_u8_u64_runtime(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u64], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u64 = a[i] as u64;
+        let y: u64 = b[i] as u64;
+        z[i] = x.wrapping_add(y);
+    }
+    0
+}
+
+#[inline(never)]
+fn and_fold_u16_u8_runtime(a: &[u16], _b: &[u16], _ix: &[usize], _z: &mut [u8], n: usize) -> u64 {
+    let mut v = 127u8;
+    for i in 0..n {
+        let x: u8 = a[i] as u8;
+        v = v & x;
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn and_fold_u32_fixed(a: &[u32], _b: &[u32], _ix: &[usize], _z: &mut [u32], _n: usize) -> u64 {
+    let mut v = 127u32;
+    for i in 0..8192 {
+        let x: u32 = a[i];
+        v = v & x;
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn and_fold_u32_stride4_fixed(
+    a: &[u32],
+    _b: &[u32],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 127u32;
+    for i in 0..8192 {
+        let x: u32 = a[i * 4];
+        v = v & x;
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn and_fold_u32_u8_runtime(a: &[u32], _b: &[u32], _ix: &[usize], _z: &mut [u8], n: usize) -> u64 {
+    let mut v = 127u8;
+    for i in 0..n {
+        let x: u8 = a[i] as u8;
+        v = v & x;
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn and_fold_u64_u32_stride3_fixed(
+    a: &[u64],
+    _b: &[u64],
+    _ix: &[usize],
+    _z: &mut [u32],
+    _n: usize,
+) -> u64 {
+    let mut v = 127u32;
+    for i in 0..8192 {
+        let x: u32 = a[i * 3] as u32;
+        v = v & x;
+    }
+    bits_u32(v)
+}
+
+#[inline(never)]
+fn and_fold_u64_u8_runtime(a: &[u64], _b: &[u64], _ix: &[usize], _z: &mut [u8], n: usize) -> u64 {
+    let mut v = 127u8;
+    for i in 0..n {
+        let x: u8 = a[i] as u8;
+        v = v & x;
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn and_fold_u8_runtime(a: &[u8], _b: &[u8], _ix: &[usize], _z: &mut [u8], n: usize) -> u64 {
+    let mut v = 127u8;
+    for i in 0..n {
+        let x: u8 = a[i];
+        v = v & x;
+    }
+    bits_u8(v)
+}
+
+#[inline(never)]
+fn and_map_u32_batch(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u32], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x & y;
+        let i = j * 4 + 1;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x & y;
+        let i = j * 4 + 2;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x & y;
+        let i = j * 4 + 3;
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x & y;
+    }
+    0
+}
+
+#[inline(never)]
+fn and_map_u32_early_runtime(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u32], n: usize) -> u64 {
+    for i in 0..n {
+        if a[i] > 126u32 {
+            break;
+        }
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x & y;
+    }
+    0
+}
+
+#[inline(never)]
+fn and_map_u32_overlap_runtime(
+    a: &[u32],
+    _b: &[u32],
+    _ix: &[usize],
+    z: &mut [u32],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: u32 = a[i];
+        let y: u32 = z[i + 1];
+        z[i] = x & y;
+    }
+    0
+}
+
+#[inline(never)]
+fn and_map_u32_runtime(a: &[u32], b: &[u32], _ix: &[usize], z: &mut [u32], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u32 = a[i];
+        let y: u32 = b[i];
+        z[i] = x & y;
+    }
+    0
+}
+
+#[inline(never)]
+fn and_map_u8_fixed(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x & y;
+    }
+    0
+}
+
+#[inline(never)]
+fn and_map_u8_runtime(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u8], n: usize) -> u64 {
+    for i in 0..n {
+        let x: u8 = a[i];
+        let y: u8 = b[i];
+        z[i] = x & y;
+    }
+    0
+}
+
+#[inline(never)]
+fn and_map_u8_u64_2d_fixed(a: &[u8], b: &[u8], _ix: &[usize], z: &mut [u64], _n: usize) -> u64 {
+    for row in 0..8192 / 64 {
+        for col in 0..64 {
+            let i = row * 64 + col;
+            let x: u64 = a[col * (8192 / 64) + row] as u64;
+            let y: u64 = b[i] as u64;
+            z[i] = x & y;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn ashr_map_i16_fixed(a: &[i16], _b: &[i16], _ix: &[usize], z: &mut [i16], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: i16 = a[i];
+        z[i] = x >> 3;
+    }
+    0
+}
+
+#[inline(never)]
+fn ashr_map_i16_i8_conditional_runtime(
+    a: &[i16],
+    _b: &[i16],
+    _ix: &[usize],
+    z: &mut [i8],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        if a[i] > 63i16 {
+            let x: i16 = a[i];
+            z[i] = (x >> 3) as i8;
+        }
+    }
+    0
+}
+
+#[inline(never)]
+fn ashr_map_i16_stride4_fixed(
+    a: &[i16],
+    _b: &[i16],
+    _ix: &[usize],
+    z: &mut [i16],
+    _n: usize,
+) -> u64 {
+    for i in 0..8192 {
+        let x: i16 = a[i * 4];
+        z[i] = x >> 3;
+    }
+    0
+}
+
+#[inline(never)]
+fn ashr_map_i32_batch(a: &[i32], _b: &[i32], _ix: &[usize], z: &mut [i32], _n: usize) -> u64 {
+    for j in 0..8192 / 4 {
+        let i = j * 4 + 0;
+        let x: i32 = a[i];
+        z[i] = x >> 3;
+        let i = j * 4 + 1;
+        let x: i32 = a[i];
+        z[i] = x >> 3;
+        let i = j * 4 + 2;
+        let x: i32 = a[i];
+        z[i] = x >> 3;
+        let i = j * 4 + 3;
+        let x: i32 = a[i];
+        z[i] = x >> 3;
+    }
+    0
+}
+
+#[inline(never)]
+fn ashr_map_i32_i64_fixed(a: &[i32], _b: &[i32], _ix: &[usize], z: &mut [i64], _n: usize) -> u64 {
+    for i in 0..8192 {
+        let x: i64 = a[i] as i64;
+        z[i] = x >> 3;
+    }
+    0
+}
+
+#[inline(never)]
+fn ashr_map_i32_scatter_runtime(
+    a: &[i32],
+    _b: &[i32],
+    ix: &[usize],
+    z: &mut [i32],
+    n: usize,
+) -> u64 {
+    for i in 0..n {
+        let x: i32 = a[i];
+        z[ix[i]] = x >> 3;
+    }
+    0
+}
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 2 {
@@ -2957,6 +4361,104 @@ narrow_map_u32_u16_fixed\t6975\n\
 zero_map_u8_u16_fixed\t6821\n\
 zero_map_u8_u32_runtime\t7267\n\
 zero_map_u8_u64_fixed\t6165\n\
+abs_map_f64_2d_runtime\t1999\n\
+abs_map_i8_runtime\t3851\n\
+add_fold_f32_stride2_runtime\t2935\n\
+add_fold_f32_stride4_conditional_runtime\t647\n\
+add_fold_f32_stride4_fixed\t3123\n\
+add_fold_f64_conditional_runtime\t627\n\
+add_fold_f64_reverse_runtime\t3213\n\
+add_fold_f64_stride4_fixed\t3229\n\
+add_fold_u16_fixed\t93901\n\
+add_fold_u16_stride4_runtime\t3221\n\
+add_fold_u32_2d_fixed\t4361\n\
+add_fold_u32_conditional_fixed\t3213\n\
+add_fold_u32_gather_conditional_fixed\t3171\n\
+add_fold_u32_gather_fixed\t5869\n\
+add_fold_u32_gather_runtime\t5601\n\
+add_fold_u32_stride2_fixed\t6391\n\
+add_fold_u32_stride2_runtime\t6425\n\
+add_fold_u32_stride3_fixed\t6425\n\
+add_fold_u32_u64_fixed\t6459\n\
+add_fold_u32_u8_gather_runtime\t3107\n\
+add_fold_u64_gather_fixed\t4345\n\
+add_fold_u64_reverse_fixed\t4659\n\
+add_fold_u64_u32_2d_fixed\t5087\n\
+add_fold_u64_u32_runtime\t5841\n\
+add_fold_u8_fixed\t122071\n\
+add_fold_u8_runtime\t122071\n\
+add_fold_u8_u32_conditional_fixed\t2845\n\
+add_fold_u8_u64_fixed\t122071\n\
+add_map_f32_2d_runtime\t2009\n\
+add_map_f32_conditional_fixed\t917\n\
+add_map_f32_early_batch\t1939\n\
+add_map_f32_early_runtime\t1929\n\
+add_map_f32_overlap_runtime\t1481\n\
+add_map_f32_reverse_fixed\t2299\n\
+add_map_f32_scatter_fixed\t2287\n\
+add_map_f64_conditional_fixed\t771\n\
+add_map_f64_conditional_runtime\t869\n\
+add_map_f64_f32_batch\t2793\n\
+add_map_f64_stride3_runtime\t2971\n\
+add_map_f64_stride4_fixed\t2039\n\
+add_map_f64_stride4_runtime\t2035\n\
+add_map_u16_2d_conditional_fixed\t889\n\
+add_map_u16_2d_fixed\t2417\n\
+add_map_u16_overlap_fixed\t2381\n\
+add_map_u16_stride2_fixed\t4751\n\
+add_map_u16_stride3_fixed\t4787\n\
+add_map_u16_stride4_fixed\t4883\n\
+add_map_u16_u32_batch\t5841\n\
+add_map_u16_u32_fixed\t5625\n\
+add_map_u32_2d_runtime\t2389\n\
+add_map_u32_early_fixed\t3977\n\
+add_map_u32_gather_conditional_fixed\t693\n\
+add_map_u32_gather_conditional_runtime\t719\n\
+add_map_u32_gather_fixed\t3519\n\
+add_map_u32_gather_runtime\t3419\n\
+add_map_u32_stride2_conditional_fixed\t931\n\
+add_map_u32_stride4_conditional_runtime\t735\n\
+add_map_u32_stride4_runtime\t3951\n\
+add_map_u32_u16_batch\t5307\n\
+add_map_u32_u16_runtime\t5173\n\
+add_map_u32_u64_gather_fixed\t3317\n\
+add_map_u32_u64_runtime\t4731\n\
+add_map_u32_u8_2d_fixed\t2357\n\
+add_map_u32_u8_stride2_fixed\t4329\n\
+add_map_u64_gather_runtime\t2539\n\
+add_map_u64_stride4_runtime\t3791\n\
+add_map_u64_u8_runtime\t4181\n\
+add_map_u8_2d_fixed\t2381\n\
+add_map_u8_2d_runtime\t2403\n\
+add_map_u8_batch\t6599\n\
+add_map_u8_early_runtime\t4455\n\
+add_map_u8_overlap_fixed\t3689\n\
+add_map_u8_overlap_runtime\t3723\n\
+add_map_u8_stride2_runtime\t4845\n\
+add_map_u8_stride4_runtime\t5813\n\
+add_map_u8_u32_2d_fixed\t2423\n\
+add_map_u8_u32_stride2_fixed\t4863\n\
+add_map_u8_u64_runtime\t5601\n\
+and_fold_u16_u8_runtime\t5955\n\
+and_fold_u32_fixed\t64249\n\
+and_fold_u32_stride4_fixed\t5927\n\
+and_fold_u32_u8_runtime\t5955\n\
+and_fold_u64_u32_stride3_fixed\t5927\n\
+and_fold_u64_u8_runtime\t5955\n\
+and_fold_u8_runtime\t122071\n\
+and_map_u32_batch\t4625\n\
+and_map_u32_early_runtime\t4625\n\
+and_map_u32_overlap_runtime\t2331\n\
+and_map_u32_runtime\t15651\n\
+and_map_u8_fixed\t122071\n\
+and_map_u8_runtime\t122071\n\
+and_map_u8_u64_2d_fixed\t2343\n\
+ashr_map_i16_fixed\t93901\n\
+ashr_map_i16_i8_conditional_runtime\t2853\n\
+ashr_map_i16_stride4_fixed\t5785\n\
+ashr_map_i32_batch\t6671\n\
+ashr_map_i32_i64_fixed\t5841\n\
+ashr_map_i32_scatter_runtime\t2957\n\
 "
         );
         return;
@@ -3840,6 +5342,606 @@ zero_map_u8_u64_fixed\t6165\n\
             127,
         ),
         "zero_map_u8_u64_fixed" => run(rounds, zero_map_u8_u64_fixed, to_u8, to_u64, bits_u64, 127),
+        "abs_map_f64_2d_runtime" => run(
+            rounds,
+            abs_map_f64_2d_runtime,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "abs_map_i8_runtime" => run(rounds, abs_map_i8_runtime, to_i8, to_i8, bits_i8, 127),
+        "add_fold_f32_stride2_runtime" => run(
+            rounds,
+            add_fold_f32_stride2_runtime,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_fold_f32_stride4_conditional_runtime" => run(
+            rounds,
+            add_fold_f32_stride4_conditional_runtime,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_fold_f32_stride4_fixed" => run(
+            rounds,
+            add_fold_f32_stride4_fixed,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_fold_f64_conditional_runtime" => run(
+            rounds,
+            add_fold_f64_conditional_runtime,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_fold_f64_reverse_runtime" => run(
+            rounds,
+            add_fold_f64_reverse_runtime,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_fold_f64_stride4_fixed" => run(
+            rounds,
+            add_fold_f64_stride4_fixed,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_fold_u16_fixed" => run(rounds, add_fold_u16_fixed, to_u16, to_u16, bits_u16, 127),
+        "add_fold_u16_stride4_runtime" => run(
+            rounds,
+            add_fold_u16_stride4_runtime,
+            to_u16,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_fold_u32_2d_fixed" => {
+            run(rounds, add_fold_u32_2d_fixed, to_u32, to_u32, bits_u32, 127)
+        }
+        "add_fold_u32_conditional_fixed" => run(
+            rounds,
+            add_fold_u32_conditional_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_gather_conditional_fixed" => run(
+            rounds,
+            add_fold_u32_gather_conditional_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_gather_fixed" => run(
+            rounds,
+            add_fold_u32_gather_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_gather_runtime" => run(
+            rounds,
+            add_fold_u32_gather_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_stride2_fixed" => run(
+            rounds,
+            add_fold_u32_stride2_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_stride2_runtime" => run(
+            rounds,
+            add_fold_u32_stride2_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_stride3_fixed" => run(
+            rounds,
+            add_fold_u32_stride3_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u32_u64_fixed" => run(
+            rounds,
+            add_fold_u32_u64_fixed,
+            to_u32,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_fold_u32_u8_gather_runtime" => run(
+            rounds,
+            add_fold_u32_u8_gather_runtime,
+            to_u32,
+            to_u8,
+            bits_u8,
+            127,
+        ),
+        "add_fold_u64_gather_fixed" => run(
+            rounds,
+            add_fold_u64_gather_fixed,
+            to_u64,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_fold_u64_reverse_fixed" => run(
+            rounds,
+            add_fold_u64_reverse_fixed,
+            to_u64,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_fold_u64_u32_2d_fixed" => run(
+            rounds,
+            add_fold_u64_u32_2d_fixed,
+            to_u64,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u64_u32_runtime" => run(
+            rounds,
+            add_fold_u64_u32_runtime,
+            to_u64,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u8_fixed" => run(rounds, add_fold_u8_fixed, to_u8, to_u8, bits_u8, 127),
+        "add_fold_u8_runtime" => run(rounds, add_fold_u8_runtime, to_u8, to_u8, bits_u8, 127),
+        "add_fold_u8_u32_conditional_fixed" => run(
+            rounds,
+            add_fold_u8_u32_conditional_fixed,
+            to_u8,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_fold_u8_u64_fixed" => run(rounds, add_fold_u8_u64_fixed, to_u8, to_u64, bits_u64, 127),
+        "add_map_f32_2d_runtime" => run(
+            rounds,
+            add_map_f32_2d_runtime,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f32_conditional_fixed" => run(
+            rounds,
+            add_map_f32_conditional_fixed,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f32_early_batch" => run(
+            rounds,
+            add_map_f32_early_batch,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f32_early_runtime" => run(
+            rounds,
+            add_map_f32_early_runtime,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f32_overlap_runtime" => run(
+            rounds,
+            add_map_f32_overlap_runtime,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f32_reverse_fixed" => run(
+            rounds,
+            add_map_f32_reverse_fixed,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f32_scatter_fixed" => run(
+            rounds,
+            add_map_f32_scatter_fixed,
+            to_f32,
+            to_f32,
+            bits_f32,
+            127,
+        ),
+        "add_map_f64_conditional_fixed" => run(
+            rounds,
+            add_map_f64_conditional_fixed,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_map_f64_conditional_runtime" => run(
+            rounds,
+            add_map_f64_conditional_runtime,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_map_f64_f32_batch" => {
+            run(rounds, add_map_f64_f32_batch, to_f64, to_f32, bits_f32, 127)
+        }
+        "add_map_f64_stride3_runtime" => run(
+            rounds,
+            add_map_f64_stride3_runtime,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_map_f64_stride4_fixed" => run(
+            rounds,
+            add_map_f64_stride4_fixed,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_map_f64_stride4_runtime" => run(
+            rounds,
+            add_map_f64_stride4_runtime,
+            to_f64,
+            to_f64,
+            bits_f64,
+            127,
+        ),
+        "add_map_u16_2d_conditional_fixed" => run(
+            rounds,
+            add_map_u16_2d_conditional_fixed,
+            to_u16,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_map_u16_2d_fixed" => run(rounds, add_map_u16_2d_fixed, to_u16, to_u16, bits_u16, 127),
+        "add_map_u16_overlap_fixed" => run(
+            rounds,
+            add_map_u16_overlap_fixed,
+            to_u16,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_map_u16_stride2_fixed" => run(
+            rounds,
+            add_map_u16_stride2_fixed,
+            to_u16,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_map_u16_stride3_fixed" => run(
+            rounds,
+            add_map_u16_stride3_fixed,
+            to_u16,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_map_u16_stride4_fixed" => run(
+            rounds,
+            add_map_u16_stride4_fixed,
+            to_u16,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_map_u16_u32_batch" => {
+            run(rounds, add_map_u16_u32_batch, to_u16, to_u32, bits_u32, 127)
+        }
+        "add_map_u16_u32_fixed" => {
+            run(rounds, add_map_u16_u32_fixed, to_u16, to_u32, bits_u32, 127)
+        }
+        "add_map_u32_2d_runtime" => run(
+            rounds,
+            add_map_u32_2d_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_early_fixed" => run(
+            rounds,
+            add_map_u32_early_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_gather_conditional_fixed" => run(
+            rounds,
+            add_map_u32_gather_conditional_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_gather_conditional_runtime" => run(
+            rounds,
+            add_map_u32_gather_conditional_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_gather_fixed" => run(
+            rounds,
+            add_map_u32_gather_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_gather_runtime" => run(
+            rounds,
+            add_map_u32_gather_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_stride2_conditional_fixed" => run(
+            rounds,
+            add_map_u32_stride2_conditional_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_stride4_conditional_runtime" => run(
+            rounds,
+            add_map_u32_stride4_conditional_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_stride4_runtime" => run(
+            rounds,
+            add_map_u32_stride4_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u32_u16_batch" => {
+            run(rounds, add_map_u32_u16_batch, to_u32, to_u16, bits_u16, 127)
+        }
+        "add_map_u32_u16_runtime" => run(
+            rounds,
+            add_map_u32_u16_runtime,
+            to_u32,
+            to_u16,
+            bits_u16,
+            127,
+        ),
+        "add_map_u32_u64_gather_fixed" => run(
+            rounds,
+            add_map_u32_u64_gather_fixed,
+            to_u32,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_map_u32_u64_runtime" => run(
+            rounds,
+            add_map_u32_u64_runtime,
+            to_u32,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_map_u32_u8_2d_fixed" => {
+            run(rounds, add_map_u32_u8_2d_fixed, to_u32, to_u8, bits_u8, 127)
+        }
+        "add_map_u32_u8_stride2_fixed" => run(
+            rounds,
+            add_map_u32_u8_stride2_fixed,
+            to_u32,
+            to_u8,
+            bits_u8,
+            127,
+        ),
+        "add_map_u64_gather_runtime" => run(
+            rounds,
+            add_map_u64_gather_runtime,
+            to_u64,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_map_u64_stride4_runtime" => run(
+            rounds,
+            add_map_u64_stride4_runtime,
+            to_u64,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "add_map_u64_u8_runtime" => {
+            run(rounds, add_map_u64_u8_runtime, to_u64, to_u8, bits_u8, 127)
+        }
+        "add_map_u8_2d_fixed" => run(rounds, add_map_u8_2d_fixed, to_u8, to_u8, bits_u8, 127),
+        "add_map_u8_2d_runtime" => run(rounds, add_map_u8_2d_runtime, to_u8, to_u8, bits_u8, 127),
+        "add_map_u8_batch" => run(rounds, add_map_u8_batch, to_u8, to_u8, bits_u8, 127),
+        "add_map_u8_early_runtime" => {
+            run(rounds, add_map_u8_early_runtime, to_u8, to_u8, bits_u8, 127)
+        }
+        "add_map_u8_overlap_fixed" => {
+            run(rounds, add_map_u8_overlap_fixed, to_u8, to_u8, bits_u8, 127)
+        }
+        "add_map_u8_overlap_runtime" => run(
+            rounds,
+            add_map_u8_overlap_runtime,
+            to_u8,
+            to_u8,
+            bits_u8,
+            127,
+        ),
+        "add_map_u8_stride2_runtime" => run(
+            rounds,
+            add_map_u8_stride2_runtime,
+            to_u8,
+            to_u8,
+            bits_u8,
+            127,
+        ),
+        "add_map_u8_stride4_runtime" => run(
+            rounds,
+            add_map_u8_stride4_runtime,
+            to_u8,
+            to_u8,
+            bits_u8,
+            127,
+        ),
+        "add_map_u8_u32_2d_fixed" => run(
+            rounds,
+            add_map_u8_u32_2d_fixed,
+            to_u8,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u8_u32_stride2_fixed" => run(
+            rounds,
+            add_map_u8_u32_stride2_fixed,
+            to_u8,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "add_map_u8_u64_runtime" => {
+            run(rounds, add_map_u8_u64_runtime, to_u8, to_u64, bits_u64, 127)
+        }
+        "and_fold_u16_u8_runtime" => {
+            run(rounds, and_fold_u16_u8_runtime, to_u16, to_u8, bits_u8, 127)
+        }
+        "and_fold_u32_fixed" => run(rounds, and_fold_u32_fixed, to_u32, to_u32, bits_u32, 127),
+        "and_fold_u32_stride4_fixed" => run(
+            rounds,
+            and_fold_u32_stride4_fixed,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "and_fold_u32_u8_runtime" => {
+            run(rounds, and_fold_u32_u8_runtime, to_u32, to_u8, bits_u8, 127)
+        }
+        "and_fold_u64_u32_stride3_fixed" => run(
+            rounds,
+            and_fold_u64_u32_stride3_fixed,
+            to_u64,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "and_fold_u64_u8_runtime" => {
+            run(rounds, and_fold_u64_u8_runtime, to_u64, to_u8, bits_u8, 127)
+        }
+        "and_fold_u8_runtime" => run(rounds, and_fold_u8_runtime, to_u8, to_u8, bits_u8, 127),
+        "and_map_u32_batch" => run(rounds, and_map_u32_batch, to_u32, to_u32, bits_u32, 127),
+        "and_map_u32_early_runtime" => run(
+            rounds,
+            and_map_u32_early_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "and_map_u32_overlap_runtime" => run(
+            rounds,
+            and_map_u32_overlap_runtime,
+            to_u32,
+            to_u32,
+            bits_u32,
+            127,
+        ),
+        "and_map_u32_runtime" => run(rounds, and_map_u32_runtime, to_u32, to_u32, bits_u32, 127),
+        "and_map_u8_fixed" => run(rounds, and_map_u8_fixed, to_u8, to_u8, bits_u8, 127),
+        "and_map_u8_runtime" => run(rounds, and_map_u8_runtime, to_u8, to_u8, bits_u8, 127),
+        "and_map_u8_u64_2d_fixed" => run(
+            rounds,
+            and_map_u8_u64_2d_fixed,
+            to_u8,
+            to_u64,
+            bits_u64,
+            127,
+        ),
+        "ashr_map_i16_fixed" => run(rounds, ashr_map_i16_fixed, to_i16, to_i16, bits_i16, 127),
+        "ashr_map_i16_i8_conditional_runtime" => run(
+            rounds,
+            ashr_map_i16_i8_conditional_runtime,
+            to_i16,
+            to_i8,
+            bits_i8,
+            127,
+        ),
+        "ashr_map_i16_stride4_fixed" => run(
+            rounds,
+            ashr_map_i16_stride4_fixed,
+            to_i16,
+            to_i16,
+            bits_i16,
+            127,
+        ),
+        "ashr_map_i32_batch" => run(rounds, ashr_map_i32_batch, to_i32, to_i32, bits_i32, 127),
+        "ashr_map_i32_i64_fixed" => run(
+            rounds,
+            ashr_map_i32_i64_fixed,
+            to_i32,
+            to_i64,
+            bits_i64,
+            127,
+        ),
+        "ashr_map_i32_scatter_runtime" => run(
+            rounds,
+            ashr_map_i32_scatter_runtime,
+            to_i32,
+            to_i32,
+            bits_i32,
+            127,
+        ),
         _ => std::process::exit(2),
     };
     println!("{}\t{}\t{:016x}", args[2], ps, h);
