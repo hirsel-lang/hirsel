@@ -60,6 +60,8 @@ The disk tier named `gpu` uses the ordinary build store. Its key covers the pinn
 
 Use `--release --remote` with a matching client and build pool. A miss sends the captured job with both compiler identities. The driver validates the reply against the request digest. A missing client, incompatible pool or invalid reply fails the request. There is no implicit local retry. Compiling a shader on a remote CPU does not execute it on a GPU.
 
+The commissioned pool carries the complete pinned build batch as one release snapshot. Canonical options select `hirsel.gpu.job.v1`, page zero and `--release` without entry, grants or root override. The manifest, options and batch header leave 33,554,060 bytes for a job on a pool miss. The worker validates both pins and the snapshot before compiling. The publisher binds the checked reply to the full batch digest in the separate `gpu-build-cache/v1` scope. A signed pool hit still reports `remote` because the local driver contacted the client.
+
 The build response includes `result.artifact`, `sha256`, `bytes` and `result.gpu` with stage, product, entry and origin (`local`, `remote` or `cache`). `--report-phases`, `--self-profile`, `--metrics` and `--generate-trace` use the [build profiling tools](profiling.md). Read `gpu_capture`, `gpu_cache`, `gpu_backend`, `gpu_publish` and `gpu_output` as elapsed compiler work. Backend time includes transport on a remote miss. Skipped backend and publication phases are absent. Time dispatch, completion and readback separately on the device.
 
 ### Entry points and resources
