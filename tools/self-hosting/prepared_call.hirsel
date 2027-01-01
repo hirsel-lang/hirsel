@@ -1618,7 +1618,15 @@ fn compile_workspace(
     if let Some(key) = view check_key && !refreshed {
         if let Some(
             take hit,
-        ) = restored_check(cache, root_hex, key, source_content, started, mut shared.sections) {
+        ) = restored_check(
+            cache,
+            root_hex,
+            key,
+            source_content,
+            started,
+            mut shared.history,
+            mut shared.sections,
+        ) {
             role = true
             return take hit
         }
@@ -1631,6 +1639,7 @@ fn compile_workspace(
                 other,
                 source_content,
                 started,
+                mut shared.history,
                 mut shared.sections,
             ) {
                 role = false
@@ -1690,7 +1699,8 @@ fn compile_workspace(
                     return input_refusal(root_hex, why)
                 }
             }
-            match compile_input(
+            let mut reader = input_history(mut hot, mut shared)
+            let outcome = compile_input(
                 programs,
                 i,
                 mut role,
@@ -1719,7 +1729,10 @@ fn compile_workspace(
                 started,
                 false,
                 observe,
-            ) {
+                mut reader,
+            )
+            keep_input_history(mut hot, mut shared, take reader)
+            match take outcome {
                 Accepted(_, _) => {}
                 Refused(take counts, take found) => return Refused(take counts, take found),
                 Failed(status, take why) => return Failed(status, take why),
@@ -1813,6 +1826,7 @@ fn compile_workspace(
         check.captured_hashes(mut extended, check.take_captured_hashes(mut reads))
         state.program.parses = replace(mut reads, take extended)
     }
+    let mut reader = input_history(mut hot, mut shared)
     let outcome = compile_input(
         programs,
         if tests || list.is_empty(programs) {
@@ -1854,7 +1868,9 @@ fn compile_workspace(
         started,
         census,
         observe,
+        mut reader,
     )
+    keep_input_history(mut hot, mut shared, take reader)
     if let Some(mut state) = hot && tests {
         let mut program = replace(mut state.program.parses, check.source_reads(false))
         check.captured_hashes(mut program, check.take_captured_hashes(mut reads))
@@ -1910,6 +1926,153 @@ fn asks_release(cache: WatchCheckCache) -> bool {
     }
 }
 
+// A test may still need pages from the parent's open file. Only a snapshot
+// opened for this input can answer new queries.
+type InputHistory {
+    kept: Option[prepared_run.Hbin],
+    snapshot: Option[prepared_run.Hbin],
+    query: Option[prepared_run.HistoryQuery],
+}
+
+fn input_history(mut hot: Option[ResidentCompiler], mut shared: SharedProofs) -> InputHistory {
+    let kept = if let Some(mut held) = hot {
+        replace(mut held.history, None)
+    } else {
+        replace(mut shared.history, None)
+    }
+    InputHistory(kept: take kept, snapshot: None, query: None)
+}
+
+fn keep_input_history(
+    mut hot: Option[ResidentCompiler],
+    mut shared: SharedProofs,
+    take reader: InputHistory,
+) {
+    let InputHistory(kept: take kept, snapshot: take snapshot, ..) = take reader
+    let left = if option.is_some(view snapshot) {
+        take snapshot
+    } else {
+        take kept
+    }
+    if let Some(mut held) = hot {
+        held.history = take left
+    } else {
+        shared.history = take left
+    }
+}
+
+fn input_revisions(
+    store: self_host.BuildCache,
+    mut reader: InputHistory,
+    identity: Bytes,
+    others: u64,
+    mut timed: compile_stats.Sections,
+) -> List[prepared_run.Revision] {
+    if option.is_none(view reader.query) {
+        reader.query = prepared_run.history_query(store, reader.snapshot, mut timed)
+    }
+    prepared_run.query_revisions(reader.query, identity, others, mut timed)
+}
+
+fn request_revisions(
+    store: self_host.BuildCache,
+    mut reader: InputHistory,
+    identity: Bytes,
+    mut timed: compile_stats.Sections,
+) -> List[prepared_run.Revision] {
+    reader.snapshot = prepared_run.reopen_history(store, mut reader.kept, "request", mut timed)
+    input_revisions(store, mut reader, identity, 0, mut timed)
+}
+
+// End the loan before the caller can return a refusal or a failed build.
+fn with_check_reader[R](
+    mut reader: InputHistory,
+    mut held: prepared_run.HeldCheck,
+    read: scoped fn(mut prepared_run.HeldCheck) -> R,
+) -> R {
+    prepared_run.swap_reader(mut held, mut reader.snapshot)
+    let result = read(mut held)
+    prepared_run.swap_reader(mut held, mut reader.snapshot)
+    take result
+}
+
+fn keep_checkpoint(mut held: ResidentCompiler, tests: bool, take checkpoint: check.Checkpoint) {
+    if tests {
+        held.tests.checkpoint = take checkpoint
+    } else {
+        held.program.checkpoint = take checkpoint
+    }
+}
+
+fn complete_checkpoint(
+    storage: Option[self_host.BuildCache],
+    mut reader: InputHistory,
+    mut held: prepared_run.HeldCheck,
+    mut checkpoint: check.Checkpoint,
+    mut timed: compile_stats.Sections,
+) {
+    let Some(store) = view storage else {
+        return
+    }
+    let ready = with_check_reader(
+        mut reader,
+        mut held,
+        scoped fn(mut pages: prepared_run.HeldCheck) -> bool {
+            prepared_run.whole_check(store, mut pages, mut checkpoint, mut timed)
+        },
+    )
+    if !ready {
+        checkpoint = check.no_checkpoint()
+        prepared_run.drop_check(mut held)
+    }
+}
+
+// Completes the account for a whole executable, whether read or already resident.
+fn restored_whole(
+    mut counts: Counts,
+    plan: compiler_flags_core.NativePlan,
+    storage: Option[self_host.BuildCache],
+    required: bool,
+    trusted: bool,
+    take info: (String, Option[(u64, u64)], (u64, u64)),
+    take tiers: List[build_report.Tier],
+    take sections: compile_stats.Sections,
+    started: u64,
+    waited: Option[u64],
+    hit_stages: compile_stats.ArtifactHitStages,
+) {
+    let (take digest, reach, (files, source_bytes)) = take info
+    counts.std_prelowered = true
+    counts.files = files
+    counts.source_bytes = source_bytes
+    counts
+        .native_artifact = Some(compiler_flags_core.NativeArtifact(
+        plan: clone(plan),
+        runtime_sha256: take digest,
+        origin: compiler_flags_core.RestoredArtifact,
+    ))
+    if let Some((bodies, declarations)) = reach {
+        counts.reachable = Some(check.BuildReach(bodies, declarations))
+    }
+    note_lookups(mut counts, take tiers, waited)
+    let observe = sections.enabled
+    finish_restored(mut counts, take sections, started, waited, hit_stages)
+    if observe {
+        note_execution(
+            mut counts,
+            storage,
+            required,
+            plan.write_cache,
+            true,
+            trusted,
+            "disabled",
+            "none",
+            true,
+            "restore",
+        )
+    }
+}
+
 fn compile_input(
     programs: List[compiler_flags_core.AppProgram],
     program_index: u64,
@@ -1939,119 +2102,7 @@ fn compile_input(
     started: u64,
     census: bool,
     observe: bool,
-) -> PackageOutcome {
-    let mut kept = if let Some(mut held) = hot {
-        replace(mut held.history, None)
-    } else {
-        replace(mut shared.history, None)
-    }
-    let mut snapshot: Option[prepared_run.Hbin] = None
-    let outcome = compile_with(
-        programs,
-        program_index,
-        mut role,
-        mut delivery,
-        tools,
-        dirs,
-        packed,
-        mut cache,
-        member,
-        capture,
-        source_content,
-        take selected,
-        mut library,
-        n_place,
-        take charge_report,
-        take build,
-        take grants,
-        take exec,
-        part,
-        plan,
-        mut hot,
-        mut shared,
-        mut next_reads,
-        defer_parses,
-        report_reach,
-        started,
-        census,
-        observe,
-        mut kept,
-        mut snapshot,
-    )
-    let left = if option.is_some(view snapshot) {
-        take snapshot
-    } else {
-        take kept
-    }
-    if let Some(mut held) = hot {
-        held.history = take left
-    } else {
-        shared.history = take left
-    }
-    take outcome
-}
-
-// Completes the account for a whole executable, whether read or already resident.
-fn restored_whole(
-    mut counts: Counts,
-    plan: compiler_flags_core.NativePlan,
-    take info: (String, Option[(u64, u64)], (u64, u64)),
-    take tiers: List[build_report.Tier],
-    take sections: compile_stats.Sections,
-    started: u64,
-    waited: Option[u64],
-    hit_stages: compile_stats.ArtifactHitStages,
-) {
-    let (take digest, reach, (files, source_bytes)) = take info
-    counts.std_prelowered = true
-    counts.files = files
-    counts.source_bytes = source_bytes
-    counts
-        .native_artifact = Some(compiler_flags_core.NativeArtifact(
-        plan: clone(plan),
-        runtime_sha256: take digest,
-        origin: compiler_flags_core.RestoredArtifact,
-    ))
-    if let Some((bodies, declarations)) = reach {
-        counts.reachable = Some(check.BuildReach(bodies, declarations))
-    }
-    note_lookups(mut counts, take tiers, waited)
-    finish_restored(mut counts, take sections, started, waited, hit_stages)
-}
-
-// `kept` is the history that an earlier request left open. `snapshot` is the one history that this
-// request reads and names pages of, once it has opened it.
-fn compile_with(
-    programs: List[compiler_flags_core.AppProgram],
-    program_index: u64,
-    mut role: bool,
-    mut delivery: Option[ResidentHit],
-    tools: Dir,
-    dirs: Option[(Dir, Dir)],
-    packed: Option[Dir],
-    mut cache: WatchCheckCache,
-    member: String,
-    capture: Bytes,
-    source_content: self_host.Content,
-    take selected: MemberRequest,
-    mut library: Library,
-    n_place: Option[u64],
-    take charge_report: Option[String],
-    take build: Option[NativeBuild],
-    take grants: List[native.Grant],
-    take exec: Option[native.Grant],
-    part: CheckPart,
-    plan: Option[compiler_flags_core.NativePlan],
-    mut hot: Option[ResidentCompiler],
-    mut shared: SharedProofs,
-    mut next_reads: check.SourceReads,
-    defer_parses: bool,
-    report_reach: bool,
-    started: u64,
-    census: bool,
-    observe: bool,
-    mut kept: Option[prepared_run.Hbin],
-    mut snapshot: Option[prepared_run.Hbin],
+    mut reader: InputHistory,
 ) -> PackageOutcome {
     let mut hit_stages = shared.hit_stages
     let mut hit_at = if hit_stages.active {
@@ -2166,7 +2217,6 @@ fn compile_with(
         return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
     }
     let mut history: List[prepared_run.Revision] = []
-    let mut query: Option[prepared_run.HistoryQuery] = None
     let mut sections = replace(mut shared.sections, compile_stats.sections(observe))
     let proofs = if instance_limit == None
         && (checking || !tests && option.is_some(view revision)) {
@@ -2220,21 +2270,19 @@ fn compile_with(
                 Some((_, dir)) => Some(clone(dir)),
                 None => None,
             }
-            // A build that leaves nothing takes no flight, so its index can say first whether
-            // anything there has a key to compare.
-            let leaves = write_cache || retains
+            // A report has its own verified image. A miss still needs the
+            // revision history, just like a build that can save or retain.
+            let key_first = write_cache || retains || reported
             if hit_stages.active {
                 native.lap(mut hit_at, mut hit_stages.grants_key_ns)
             }
-            if !leaves {
-                snapshot = prepared_run.reopen_history(store, mut kept, "request", mut sections)
-                query = prepared_run.history_query(store, snapshot, mut sections)
-                history = prepared_run.query_revisions(query, identity, 0, mut sections)
+            if !key_first {
+                history = request_revisions(store, mut reader, identity, mut sections)
             }
             if hit_stages.active {
                 hit_at = native.clock_ns()
             }
-            if leaves || reported || !list.is_empty(history) || asks_release(cache) {
+            if key_first || !list.is_empty(history) || asks_release(cache) {
                 let artifact = prepared_run.artifact_key(
                     tools,
                     plan,
@@ -2283,18 +2331,13 @@ fn compile_with(
                         generics: take generics,
                         evidence: take judged,
                     ) = take made
-                    let art: prepared_run.Artifact = (
-                        clone(want),
-                        take from,
-                        reach,
-                        read,
-                        None,
-                        take image,
-                    )
-                    if prepared_run.current_artifact_verified(
+                    if prepared_run.current_artifact_parts(
                         tools,
                         cache,
-                        art,
+                        want,
+                        from,
+                        None,
+                        image,
                         want,
                         shell_hex,
                         source_digest,
@@ -2303,7 +2346,7 @@ fn compile_with(
                         if write_cache {
                             prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
                         }
-                        let mut counts = unit_counts(input.units, root_hex)
+                        let mut counts = unit_counts([], root_hex)
                         counts.debug = take debug
                         counts.frames = take frames
                         counts.generics = take generics
@@ -2311,32 +2354,20 @@ fn compile_with(
                         if hit_stages.active {
                             native.lap(mut hit_at, mut hit_stages.artifact_verify_ns)
                         }
-                        let (_, take digest, reach, read, _, take binary) = take art
                         restored_whole(
                             mut counts,
                             plan,
-                            (take digest, reach, read),
+                            storage,
+                            required,
+                            trusted,
+                            (take from, reach, read),
                             take tiers,
                             take sections,
                             started,
                             waited,
                             hit_stages,
                         )
-                        if observe {
-                            note_execution(
-                                mut counts,
-                                storage,
-                                required,
-                                write_cache,
-                                true,
-                                trusted,
-                                "disabled",
-                                "none",
-                                true,
-                                "restore",
-                            )
-                        }
-                        return Accepted(take counts, take binary)
+                        return Accepted(take counts, take image)
                     }
                 }
                 list.push(mut tiers, executable_tier(found, false, false))
@@ -2389,10 +2420,8 @@ fn compile_with(
             } else if hit_stages.active {
                 native.lap(mut hit_at, mut hit_stages.flight_wait_ns)
             }
-            if leaves && !retained {
-                snapshot = prepared_run.reopen_history(store, mut kept, "request", mut sections)
-                query = prepared_run.history_query(store, snapshot, mut sections)
-                history = prepared_run.query_revisions(query, identity, 0, mut sections)
+            if key_first && !retained {
+                history = request_revisions(store, mut reader, identity, mut sections)
             }
             if let Some(want) = view exact {
                 let kept = list.len(history)
@@ -2401,7 +2430,7 @@ fn compile_with(
                 } else {
                     prepared_run.exact_artifact(
                         store,
-                        mut snapshot,
+                        mut reader.snapshot,
                         mut history,
                         want,
                         mut sections,
@@ -2520,11 +2549,14 @@ fn compile_with(
                     }
                 }
                 if let Some((take info, take payload)) = take restored {
-                    let mut counts = unit_counts(input.units, root_hex)
+                    let mut counts = unit_counts([], root_hex)
                     counts.notes = take save_notes
                     restored_whole(
                         mut counts,
                         plan,
+                        storage,
+                        required,
+                        trusted,
                         take info,
                         take tiers,
                         take sections,
@@ -2532,20 +2564,6 @@ fn compile_with(
                         waited,
                         hit_stages,
                     )
-                    if observe {
-                        note_execution(
-                            mut counts,
-                            storage,
-                            required,
-                            write_cache,
-                            true,
-                            trusted,
-                            "disabled",
-                            "none",
-                            true,
-                            "restore",
-                        )
-                    }
                     return match take payload {
                         OwnedImage(take image) => Accepted(take counts, take image),
                         HeldImage(take hit) => {
@@ -2578,7 +2596,7 @@ fn compile_with(
                             mut saved,
                             tools,
                             store,
-                            mut snapshot,
+                            mut reader.snapshot,
                             identity,
                             history,
                             cache,
@@ -2631,7 +2649,7 @@ fn compile_with(
                                 Unapproved(take why) => Unapproved(take why),
                             }
                         }
-                        let reason = if prepared_run.component_saved(history) {
+                        let reason = if !write_cache || prepared_run.component_saved(history) {
                             "changed"
                         } else {
                             "absent"
@@ -2790,21 +2808,19 @@ fn compile_with(
     let retained = !list.is_empty(last.proofs)
     let reads_checks = checking && !retained && !shared.loaded
     if let (Some(store), Some(identity)) = (view storage, view proofs) {
-        if option.is_none(view snapshot)
+        if option.is_none(view reader.snapshot)
             && (reads_checks || !checking && option.is_none(view prior)) {
-            query = None
-            snapshot = prepared_run.reopen_history(store, mut kept, "checks", mut stats.sections)
-        }
-        if reads_checks {
-            if option.is_none(view query) {
-                query = prepared_run.history_query(store, snapshot, mut stats.sections)
-            }
-            history = prepared_run.query_revisions(
-                query,
-                identity,
-                OTHER_CHECKS,
+            reader.query = None
+            reader
+                .snapshot = prepared_run.reopen_history(
+                store,
+                mut reader.kept,
+                "checks",
                 mut stats.sections,
             )
+        }
+        if reads_checks {
+            history = input_revisions(store, mut reader, identity, OTHER_CHECKS, mut stats.sections)
         }
     }
     // The store loads body pages for the requested outline. A production read cannot
@@ -2820,39 +2836,42 @@ fn compile_with(
     if let (
         Some(store),
         Some(identity),
-    ) = (
-        view storage,
-        view proofs,
-    ) && !resume && list.is_empty(last.proofs) && build != None && list.is_empty(m.faults) {
-        let selected = reads_checks && option.is_some(view snapshot)
-        if option.is_none(view snapshot) {
-            query = None
-            snapshot = prepared_run.open_history(store, "check", mut stats.sections)
+    ) = (view storage, view proofs) && !resume && list.is_empty(last.proofs) {
+        let checkpoint = build != None && list.is_empty(m.faults)
+        let selected = reads_checks && option.is_some(view reader.snapshot)
+        if checkpoint && option.is_none(view reader.snapshot) {
+            reader.query = None
+            reader.snapshot = prepared_run.open_history(store, "check", mut stats.sections)
         }
-        if !selected {
-            if option.is_none(view query) {
-                query = prepared_run.history_query(store, snapshot, mut stats.sections)
-            }
-            check_rows = Some(prepared_run.query_revisions(
-                query,
+        // A build without a shared checkpoint still needs these rows in prior_revision.
+        if !selected && (checkpoint || !checking && option.is_some(view reader.query)) {
+            check_rows = Some(input_revisions(
+                store,
+                mut reader,
                 identity,
                 OTHER_CHECKS,
                 mut stats.sections,
             ))
         }
-        let rows = match view check_rows {
-            Some(found) => view found,
-            None => view history,
+        if checkpoint {
+            let rows = match view check_rows {
+                Some(found) => view found,
+                None => view history,
+            }
+            let saved = with_check_reader(
+                mut reader,
+                mut held_check,
+                scoped fn(mut pages: prepared_run.HeldCheck) -> Option[check.Checkpoint] {
+                    prepared_run.shared_checkpoint(store, rows, mut pages, mut stats)
+                },
+            )
+            if let Some(take cp) = take saved {
+                last = take cp
+            }
+            compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
         }
-        prepared_run.swap_reader(mut held_check, mut snapshot)
-        if let Some(
-            take cp,
-        ) = prepared_run.shared_checkpoint(store, rows, mut held_check, mut stats) {
-            last = take cp
-        }
-        prepared_run.swap_reader(mut held_check, mut snapshot)
-        compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
     }
+    reader.query = None
     let mut proving = if !provable || !list.is_empty(m.faults) {
         NoProofs
     } else if retains || write_cache && option.is_some(view storage) {
@@ -2866,7 +2885,7 @@ fn compile_with(
             match view check_rows {
                 Some(rows) => !list.is_empty(rows),
                 None => !reads_checks
-                    && saved_checks(storage, snapshot, proofs, mut stats.sections),
+                    && saved_checks(storage, reader.snapshot, proofs, mut stats.sections),
             }
         ) {
         KeyedProofs
@@ -2901,7 +2920,7 @@ fn compile_with(
                 take code,
             ) = prepared_run.prior_code(
                 store,
-                mut snapshot,
+                mut reader.snapshot,
                 history,
                 root_hex,
                 next,
@@ -2914,7 +2933,7 @@ fn compile_with(
     } else if let Some(store) = view storage {
         prepared_run.prior_revision(
             store,
-            mut snapshot,
+            mut reader.snapshot,
             history,
             proofs,
             take check_rows,
@@ -3005,7 +3024,7 @@ fn compile_with(
             if let Some(take pages) = replace(mut shared.test_pages, None) {
                 if !prepared_run.test_ranges(
                     store,
-                    mut kept,
+                    mut reader.kept,
                     take pages,
                     mut checkpoint,
                     next,
@@ -3023,20 +3042,26 @@ fn compile_with(
     let deferred = if checking && incremental {
         list.filled(list.len(checkpoint.proofs), true)
     } else if let Some(store) = view storage && !resume && !checking {
-        prepared_run.deferred_index(store, mut snapshot, history, chosen_rev, guard)
+        prepared_run.deferred_index(store, mut reader.snapshot, history, chosen_rev, guard)
     } else {
         native.deferred_bodies(lowering)
     }
-    prepared_run.swap_reader(mut held_check, mut snapshot)
     if let Some(store) = view storage && !resume && !checking {
-        if !prepared_run.ready_proofs(
-            store,
-            mut checkpoint,
-            next,
-            deferred,
+        let ready = with_check_reader(
+            mut reader,
             mut held_check,
-            mut stats.sections,
-        ) {
+            scoped fn(mut pages: prepared_run.HeldCheck) -> bool {
+                prepared_run.ready_proofs(
+                    store,
+                    mut checkpoint,
+                    next,
+                    deferred,
+                    mut pages,
+                    mut stats.sections,
+                )
+            },
+        )
+        if !ready {
             checkpoint = check.no_checkpoint()
             prepared_run.drop_check(mut held_check)
         }
@@ -3074,17 +3099,13 @@ fn compile_with(
         ) {
             check.CheckSettled(take settled) => take settled,
             check.ProofsWanted(deferred: take again) => {
-                if let Some(store) = view storage {
-                    if !prepared_run.whole_check(
-                        store,
-                        mut held_check,
-                        mut checkpoint,
-                        mut stats.sections,
-                    ) {
-                        checkpoint = check.no_checkpoint()
-                        prepared_run.drop_check(mut held_check)
-                    }
-                }
+                complete_checkpoint(
+                    storage,
+                    mut reader,
+                    mut held_check,
+                    mut checkpoint,
+                    mut stats.sections,
+                )
                 compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
                 let input_again = check.scanned_build_input(
                     m,
@@ -3117,11 +3138,7 @@ fn compile_with(
                 mut diagnostic,
             ) else {
                 if let Some(mut held) = hot && took_hot {
-                    if tests {
-                        held.tests.checkpoint = take checkpoint
-                    } else {
-                        held.program.checkpoint = take checkpoint
-                    }
+                    keep_checkpoint(mut held, tests, take checkpoint)
                 }
                 return Failed(65, "could not read the checked capture")
             }
@@ -3129,11 +3146,7 @@ fn compile_with(
             if let Some(s) = view shell {
                 if let Error(_) = standalone.bind_target(mut m, s.bytes) {
                     if let Some(mut held) = hot && took_hot {
-                        if tests {
-                            held.tests.checkpoint = take checkpoint
-                        } else {
-                            held.program.checkpoint = take checkpoint
-                        }
+                        keep_checkpoint(mut held, tests, take checkpoint)
                     }
                     let why = "invalid core.target declarations"
                     return Refused(take counts, [plain_diag("refusal", why)])
@@ -3142,27 +3155,19 @@ fn compile_with(
             if !list.is_empty(m.clones) {
                 if let Error(r) = check.install_clone_bodies(mut m) {
                     if let Some(mut held) = hot && took_hot {
-                        if tests {
-                            held.tests.checkpoint = take checkpoint
-                        } else {
-                            held.program.checkpoint = take checkpoint
-                        }
+                        keep_checkpoint(mut held, tests, take checkpoint)
                     }
                     return Refused(take counts, [refusal_diag(m, capture, r)])
                 }
             }
             stats = compile_stats.check_stats(observe)
-            if let Some(store) = view storage {
-                if !prepared_run.whole_check(
-                    store,
-                    mut held_check,
-                    mut checkpoint,
-                    mut stats.sections,
-                ) {
-                    checkpoint = check.no_checkpoint()
-                    prepared_run.drop_check(mut held_check)
-                }
-            }
+            complete_checkpoint(
+                storage,
+                mut reader,
+                mut held_check,
+                mut checkpoint,
+                mut stats.sections,
+            )
             let again = check.scanned_build_input(m, Some(clone(entry)), build, checkpoint, scanned)
             let mut unused = check.no_checkpoint()
             let mut none = check.no_handover()
@@ -3211,19 +3216,12 @@ fn compile_with(
     } else {
         check.check_refusals_observed(mut m, Some(entry), checking, mut counts.rechecked, mut stats)
     }
-    if checking || result.is_err(view outcome) {
-        prepared_run.swap_reader(mut held_check, mut snapshot)
-    }
     let mut checked = match take outcome {
         Ok(take checked) => take checked,
         Error(refusals) => {
             if let Some(mut held) = hot {
                 if took_hot {
-                    if tests {
-                        held.tests.checkpoint = take checkpoint
-                    } else {
-                        held.program.checkpoint = take checkpoint
-                    }
+                    keep_checkpoint(mut held, tests, take checkpoint)
                 }
             } else {
                 settle_proofs(mut shared, part, mut checkpoint, mut made, 0)
@@ -3278,11 +3276,7 @@ fn compile_with(
                     let mut disk = clone(made)
                     settle_proofs(mut shared, part, mut checkpoint, mut disk, counts.rechecked)
                 }
-                if tests {
-                    held.tests.checkpoint = take made
-                } else {
-                    held.program.checkpoint = take made
-                }
+                keep_checkpoint(mut held, tests, take made)
             }
         } else {
             settle_proofs(mut shared, part, mut checkpoint, mut made, counts.rechecked)
@@ -3404,13 +3398,12 @@ fn compile_with(
     if revision != None {
         at = native.clock_ns()
     }
-    prepared_run.swap_reader(mut held_check, mut snapshot)
     if revision != None {
         if let Some(store) = view storage && !resume {
             let mut timed = replace(mut checked.stats.sections, compile_stats.sections(false))
             lowering = prepared_run.saved_lowering_with(
                 store,
-                mut snapshot,
+                mut reader.snapshot,
                 history,
                 chosen_rev,
                 guard,
@@ -3419,7 +3412,13 @@ fn compile_with(
             let (
                 take members,
                 take pages,
-            ) = prepared_run.prior_members_with(store, mut snapshot, history, chosen_rev, mut timed)
+            ) = prepared_run.prior_members_with(
+                store,
+                mut reader.snapshot,
+                history,
+                chosen_rev,
+                mut timed,
+            )
             previous = take members
             loaded = take pages
             // A resident writer may have published only the executable. That row
@@ -3489,7 +3488,7 @@ fn compile_with(
             option.unwrap_or(
                 prepared_run.previous_image(
                     store,
-                    mut snapshot,
+                    mut reader.snapshot,
                     history,
                     lowering,
                     mut checked.stats.sections,
@@ -3502,7 +3501,6 @@ fn compile_with(
     } else {
         native.Unverified([])
     }
-    prepared_run.swap_reader(mut held_check, mut snapshot)
     let mut page_basis: prepared_run.PriorParts = if let Some(
         (_, identity),
     ) = view revision && write_cache {
@@ -3824,14 +3822,21 @@ fn compile_with(
             }
         }
         compile_stats.enter(mut checked.stats.sections)
-        if needed_count == 0
-            || !prepared_run.restore_columns(
-                storage,
+        let loaded = needed_count != 0
+            && with_check_reader(
+                mut reader,
                 mut held_check,
-                mut checkpoint,
-                wanted,
-                mut checked.stats.sections,
-            ) {
+                scoped fn(mut pages: prepared_run.HeldCheck) -> bool {
+                    prepared_run.restore_columns(
+                        storage,
+                        mut pages,
+                        mut checkpoint,
+                        wanted,
+                        mut checked.stats.sections,
+                    )
+                },
+            )
+        if !loaded {
             return Failed(70, "cannot load requested checked bodies")
         }
         compile_stats.leave(mut checked.stats.sections, "restore_columns")
@@ -4086,14 +4091,19 @@ fn compile_with(
             counts.bodies_reused = compile_stats.reused_bodies(stats, counts.rechecked)
             let mut retain = retains && revision != None && proving == KeptProofs
             if let Some(store) = view storage && retain {
-                retain = prepared_run.whole_check(
-                    store,
+                retain = with_check_reader(
+                    mut reader,
                     mut held_check,
-                    mut checkpoint,
-                    mut stats.sections,
+                    scoped fn(mut pages: prepared_run.HeldCheck) -> bool {
+                        prepared_run.whole_check(
+                            store,
+                            mut pages,
+                            mut checkpoint,
+                            mut stats.sections,
+                        )
+                    },
                 )
             }
-            prepared_run.swap_reader(mut held_check, mut snapshot)
             let retire = resident && (saving || retain) && proved && !required && !remarks
             let tables = if retire {
                 Some((take req, take checked))
@@ -4196,7 +4206,7 @@ fn compile_with(
                             } else if background {
                                 clone(members.pages)
                             } else {
-                                prepared_run.whole_pages(store, mut snapshot, members)
+                                prepared_run.whole_pages(store, mut reader.snapshot, members)
                             },
                             own: take own,
                             held: take held,
@@ -4270,7 +4280,7 @@ fn compile_with(
                     } else if let Some(checks) = view proofs && !list.is_empty(checkpoint.proofs) {
                         prepared_run.keep_checks(
                             store,
-                            mut snapshot,
+                            mut reader.snapshot,
                             checks,
                             replace(mut checkpoint, check.no_checkpoint()),
                             take held_check,
@@ -4302,7 +4312,7 @@ fn compile_with(
                         take staged,
                         take slot,
                         store,
-                        mut snapshot,
+                        mut reader.snapshot,
                         take page_basis,
                         identity,
                         root_hex,

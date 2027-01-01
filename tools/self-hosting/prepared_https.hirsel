@@ -2674,20 +2674,6 @@ fn object_exists(dir: Dir, name: String) -> bool {
     false
 }
 
-fn read_index(
-    store: self_host.BuildCache,
-    reading: bool,
-    mut timed: compile_stats.Sections,
-) -> (u64, List[Revision]) {
-    let Some(take snapshot) = open_history(store, "accepted", mut timed) else {
-        return (0, [])
-    }
-    compile_stats.enter(mut timed)
-    let found = hbin_revisions(store, snapshot.index, reading, mut timed)
-    compile_stats.leave(mut timed, "history_read")
-    take found
-}
-
 fn hbin_revisions(
     store: self_host.BuildCache,
     index: HbinIndex,
@@ -2719,6 +2705,23 @@ fn skip_history_array(raw: Bytes, mut at: u64, width: u64) -> Result[(), std.cod
     Ok(())
 }
 
+// Validate the variable fields of a check in place. Only a selected row needs
+// to own the key and the names of all its checks.
+fn skip_history_check(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
+    if std.codec.take_tag(raw, mut at, 2)? == 0 {
+        return Ok(())
+    }
+    let _ = std.codec.take_bytes_view(raw, mut at)?
+    let _ = std.codec.take_with(raw, mut at, std.codec.of::[(u64, u64, u64, u64)]())?
+    let row = std.codec.of::[(String, u64, Option[Inline[u32, 8]])]()
+    let count = std.codec.take_count(raw, mut at, std.codec.least(row))?
+    for _ in 0u64 .. count {
+        let _ = std.codec.take_string_view(raw, mut at)?
+        let _ = std.codec.take_with(raw, mut at, std.codec.of::[(u64, Option[Inline[u32, 8]])]())?
+    }
+    Ok(())
+}
+
 fn skip_history_image(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
     let _ = std.codec.take_option(raw, mut at, std.codec.of::[Blob]())?
     skip_history_array(raw, mut at, std.codec.least(std.codec.of::[Blob]()))?
@@ -2746,7 +2749,16 @@ fn skip_history_programs(raw: Bytes, mut at: u64) -> Result[(), std.codec.Decode
 fn skip_revision_tail(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
     let _ = std.codec.take_string_view(raw, mut at)?
     if std.codec.take_tag(raw, mut at, 2)? == 1 {
-        let _ = std.codec.take_with(raw, mut at, std.codec.of::[ArtifactInfo]())?
+        let _ = std.codec.take_bytes_view(raw, mut at)?
+        let _ = std.codec.take_string_view(raw, mut at)?
+        let _ = std.codec.take_with(
+            raw,
+            mut at,
+            std.codec.of::[(Option[(u64, u64)], (u64, u64))](),
+        )?
+        if std.codec.take_tag(raw, mut at, 2)? == 1 {
+            let _ = std.codec.take_bytes_view(raw, mut at)?
+        }
         skip_history_image(raw, mut at)?
     }
     let width = std.codec.least(std.codec.of::[Blob]())
@@ -2789,7 +2801,7 @@ fn index_revisions(
     let mut changed_writer = false
     for _ in 0u64 .. count {
         let start = at
-        let _ = std.codec.take_option(raw, mut at, std.codec.of::[CheckArtifact]())?
+        skip_history_check(raw, mut at)?
         let saved_writer = std.codec.take_bytes_view(raw, mut at)?
         let saved_identity = std.codec.take_bytes_view(raw, mut at)?
         let end = at
@@ -2842,22 +2854,50 @@ fn matching_revisions(
     Ok(take rows)
 }
 
+fn indexed_check(
+    index: HistoryQuery,
+    root: String,
+    key: Bytes,
+) -> Result[Option[CheckArtifact], std.codec.DecodeError] {
+    for (start, _, end, _) in index.rows {
+        let mut at = start
+        if std.codec.take_tag(index.raw, mut at, 2)? == 0 {
+            continue
+        }
+        let mut name = end
+        if std.codec.take_string_view(index.raw, mut name)? != root {
+            continue
+        }
+        let mut first = at
+        if std.codec.take_bytes_view(index.raw, mut at)? == key {
+            return Ok(Some(
+                std.codec.take_with(index.raw, mut first, std.codec.of::[CheckArtifact]())?,
+            ))
+        }
+    }
+    Ok(None)
+}
+
 pub fn exact_check(
     store: self_host.BuildCache,
+    mut kept: Option[Hbin],
     root: String,
     key: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Option[CheckArtifact] {
-    let (_, take rows) = read_index(store, true, mut timed)
-    let writer = writer_identity()
-    for row in view rows {
-        if let Some(
-            saved,
-        ) = view row.accepted && row.root == root && row.writer == writer && saved.key == key {
-            return Some(clone(saved))
-        }
+    let reader = reopen_history(store, mut kept, "accepted", mut timed)
+    kept = take reader
+    let Some(snapshot) = view kept else {
+        return None
     }
-    None
+    compile_stats.enter(mut timed)
+    let found = if let Some(index) = history_index(store, snapshot, mut timed) {
+        result.unwrap_or(indexed_check(index, root, key), None)
+    } else {
+        None
+    }
+    compile_stats.leave(mut timed, "history_read")
+    take found
 }
 
 // Two checks may lend each other proofs when their identities start with the same digest.
@@ -2888,6 +2928,15 @@ pub fn history_revisions(
     query_revisions(query, identity, others, mut timed)
 }
 
+fn history_index(
+    store: self_host.BuildCache,
+    snapshot: Hbin,
+    mut timed: compile_stats.Sections,
+) -> Option[HistoryQuery] {
+    let raw = hbin_unseal(store, snapshot.index)?
+    result.ok(index_revisions(take raw, store.capacity, mut timed))
+}
+
 pub fn history_query(
     store: self_host.BuildCache,
     reader: Option[Hbin],
@@ -2898,11 +2947,7 @@ pub fn history_query(
     }
     compile_stats.enter(mut timed)
     timed.compiler_changed = false
-    let query = if let Some(take raw) = hbin_unseal(store, snapshot.index) {
-        result.ok(index_revisions(take raw, store.capacity, mut timed))
-    } else {
-        None
-    }
+    let query = history_index(store, snapshot, mut timed)
     compile_stats.leave(mut timed, "history_read")
     take query
 }
