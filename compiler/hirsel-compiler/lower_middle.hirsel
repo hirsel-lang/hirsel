@@ -230,7 +230,8 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
     if progression && fault != None {
         return None
     }
-    let mut factor = option.unwrap_or(by, base)
+    let term_factor = option.unwrap_or(by, base)
+    let mut factor = term_factor
     let mut powers = 0u64
     if base != i {
         while list.contains(inside, sites.home[ir.value_name(factor)]) {
@@ -240,20 +241,26 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
             let ir.Binary(op: ir.Mul, ty: k, left: left, right: right, fail: trap, ..) = crc_def(b, at, factor)? else {
                 return None
             }
-            if k != kind || trap != fault || right != count {
+            if right != count {
                 return None
+            }
+            if trap != None {
+                if k != ir.U64 || trap != fault || checked == 0 {
+                    return None
+                }
+                checked -= 1
             }
             powers += 1
             factor = left
         }
     }
-    if fault != None && powers != checked {
+    if checked != 0 {
         return None
     }
-    let scale = if base == i || word_const(b, at, factor) == Some(1) {
+    let scale = if base == i || word_const(b, at, term_factor) == Some(1) {
         None
     } else {
-        Some(factor)
+        Some(term_factor)
     }
     let guard = if stacked {
         let ir.Branch(condition: cond, ..) = h.term else {
@@ -314,6 +321,38 @@ fn series_op(mut w: ir.Body, s: WordSeries, op: ir.BinaryOp, x: ir.ValueId, y: i
     result
 }
 
+fn series_factor(
+    b: ir.Body,
+    at: List[u64],
+    mut w: ir.Body,
+    s: WordSeries,
+    by: ir.ValueId,
+) -> ir.ValueId {
+    let mut factor = by
+    let mut chain: List[u64] = []
+    for _ in 0u64 .. s.powers {
+        let i = at[ir.value_name(factor)]
+        let ir.Binary(left: left, ..) = b.insts[i] else {
+            fail("missing series factor")
+        }
+        ir.push(mut chain, i)
+        factor = left
+    }
+    if let Some(value) = word_const(b, at, factor) {
+        factor = predicate_const(mut w, value, s.origin)
+    }
+    while let Some(i) = ir.pop(mut chain) {
+        let ir.Binary(ty: ty, fail: trap, ..) = b.insts[i] else {
+            fail("missing series product")
+        }
+        let result = fresh_value(mut w)
+        let step = ir.Binary(op: ir.Mul, ty, result, left: factor, right: s.count, fail: trap)
+        predicate_push(mut w, step, b.origins[i])
+        factor = result
+    }
+    factor
+}
+
 fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: WordSeries) {
     let start = list.len(w.insts)
     if s.guard != None {
@@ -323,27 +362,38 @@ fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: 
         }
     }
     let origin = s.origin
+    let checked = if let Some((depth, floor, cost)) = s.guard {
+        let used = predicate_binary(mut w, ir.Mul, s.count, cost, origin)
+        let left = predicate_binary(mut w, ir.Sub, depth, used, origin)
+        let enough = series_compare(mut w, depth, used, origin)
+        let above = series_compare(mut w, left, floor, origin)
+        let safe = predicate_binary(mut w, ir.BitAnd, enough, above, origin)
+        Some((depth, left, safe))
+    } else {
+        None
+    }
+    let body = list.len(w.insts)
     let mut sum = s.count
     if s.progression {
         let one = predicate_const(mut w, 1, origin)
-        let half = predicate_binary(mut w, ir.Shr, s.count, one, origin)
-        let prev = predicate_binary(mut w, ir.Sub, s.count, one, origin)
-        let odd = predicate_binary(mut w, ir.BitOr, prev, one, origin)
-        sum = predicate_binary(mut w, ir.Mul, half, odd, origin)
-        if s.descending {
-            sum = predicate_binary(mut w, ir.Add, sum, s.count, origin)
+        if s.mask != int.U64_MAX || checked != None {
+            let op = if s.descending { ir.Add } else { ir.Sub }
+            let adjacent = predicate_binary(mut w, op, s.count, one, origin)
+            let product = predicate_binary(mut w, ir.Mul, s.count, adjacent, origin)
+            sum = predicate_binary(mut w, ir.Shr, product, one, origin)
+        } else {
+            let half = predicate_binary(mut w, ir.Shr, s.count, one, origin)
+            let prev = predicate_binary(mut w, ir.Sub, s.count, one, origin)
+            let odd = predicate_binary(mut w, ir.BitOr, prev, one, origin)
+            sum = predicate_binary(mut w, ir.Mul, half, odd, origin)
+            if s.descending {
+                sum = predicate_binary(mut w, ir.Add, sum, s.count, origin)
+            }
         }
     }
     if let Some(by) = s.scale {
-        let factor = if let Some(value) = word_const(b, at, by) {
-            predicate_const(mut w, value, origin)
-        } else {
-            by
-        }
+        let factor = series_factor(b, at, mut w, s, by)
         sum = series_op(mut w, s, ir.Mul, factor, sum)
-    }
-    for _ in 0u64 .. s.powers {
-        sum = series_op(mut w, s, ir.Mul, sum, s.count)
     }
     if word_const(b, at, s.seed) != Some(0) {
         sum = series_op(mut w, s, ir.Add, s.seed, sum)
@@ -361,12 +411,19 @@ fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: 
             sum = predicate_call(mut w, machine.SELECT_WORD, [empty, s.seed, low], origin)
         }
     }
-    if let Some((depth, floor, cost)) = s.guard {
-        let used = predicate_binary(mut w, ir.Mul, s.count, cost, origin)
-        let left = predicate_binary(mut w, ir.Sub, depth, used, origin)
-        let enough = series_compare(mut w, depth, used, origin)
-        let above = series_compare(mut w, left, floor, origin)
-        let safe = predicate_binary(mut w, ir.BitAnd, enough, above, origin)
+    if let Some((depth, left, safe)) = checked {
+        let exit = b.blocks[lane_target(b, s.done)]
+        if let ir.Return(sent) = exit.term && sent.len == 1 && exit.insts.len == 0
+            && b.pool[int.widen(sent.start)] == ir.param(b, s.head, 1 - s.slot) {
+            let result = pk_pool(mut w, [sum])
+            let fast = crc_block(mut w, ir.Return(result))
+            let yes = fresh_edge(mut w, fast, [])
+            let no = ir.EdgeId(id: ir.narrow(s.first))
+            w.blocks[s.entry].term = ir.Branch(condition: safe, yes, no)
+            w.blocks[s.entry].insts = pk_range(start, body)
+            w.blocks[fast].insts = pk_range(body, list.len(w.insts))
+            return
+        }
         let initial = if s.descending {
             s.count
         } else {
