@@ -19,14 +19,6 @@ type LaneMap: plain =
     | LimitMap(maximum: bool)
     | ChooseFloat(inclusive: bool, reverse: bool, take_left: bool)
 
-type FoldInput: plain =
-    FoldRead
-    | FoldOther(LaneStream)
-    | FoldProduct(other: LaneStream, signed_x: bool, signed_y: bool)
-    | FoldOffset(u64)
-    | FoldChecked(at: u64, scale: u64, mask: u64, clear: bool)
-    | FoldSelected(test: ir.CompareOp, signed: bool, limit: u64)
-
 type LaneSearch: plain {
     needles: Inline[u64, 3],
     mismatch: Option[LaneStream],
@@ -34,13 +26,9 @@ type LaneSearch: plain {
     first_or: u64
 }
 
-type LaneCount: plain =
-    CountWhere(test: ir.CompareOp, signed: bool, limit: u64)
-    | CountUntil(LaneSearch)
-
 type LaneWork =
-    FoldLanes(op: ir.BinaryOp, ty: ir.Int, input: FoldInput)
-    | CountLanes(LaneCount)
+    FoldLanes(FoldPlan)
+    | CountLanes(LaneSearch)
     | CountBytePair(first: u64, second: u64)
     | MaskLanes(mask: LaneStream, needle: u64, call: ir.CallId, rhs: u64, reverse: bool)
     | FillLanes(value: u64, second: Option[LaneStream])
@@ -109,7 +97,6 @@ type LaneMiss: plain =
     | MissInvertedPair
     | MissLaterChange
     | MissUpdate
-    | MissInitial
     | MissReduction
     | MissReductionWidth
     | MissOperation
@@ -159,7 +146,6 @@ fn lane_miss_word(miss: LaneMiss) -> String {
         MissInvertedPair => "byte_pair_counts_misses",
         MissLaterChange => "total_changes_after_branch",
         MissUpdate => "unsupported_branch_update",
-        MissInitial => "initial_total_too_wide",
         MissReduction => "unsupported_reduction",
         MissReductionWidth => "reduction_width_mismatch",
         MissOperation => "unsupported_lane_operation",
@@ -585,256 +571,6 @@ fn adds_one(s: Sums, inst: ir.Inst, acc: u64) -> bool {
     }
     ir.value_name(l) == acc && word_is(words_of(s), ir.value_name(r), 1)
         || ir.value_name(r) == acc && word_is(words_of(s), ir.value_name(l), 1)
-}
-
-// A comparison of the loaded lane with a value the loop leaves alone, the lane on the left.
-fn lane_test(
-    b: ir.Body,
-    s: Sums,
-    u: Turned,
-    g: Front,
-    read: u64,
-    condition: u64,
-) -> Result[(ir.CompareOp, bool, u64), LaneMiss] {
-    let Some(ir.Compare(op: op, ty: kind, left: l, right: r, ..)) = lane_def(b, u, condition) else {
-        return Error(MissTest)
-    }
-    if kind != ir.U32 && kind != ir.I32 {
-        return Error(MissTest)
-    }
-    let (test, limit) = if ir.value_name(l) == read {
-        (op, ir.value_name(r))
-    } else if ir.value_name(r) == read {
-        (mirrored(op), ir.value_name(l))
-    } else {
-        return Error(MissTest)
-    }
-    if limit == read {
-        return Error(MissTest)
-    }
-    if !steady(b, s, u, g, limit, LOOP_DEPTH) {
-        return Error(MissTestLimit)
-    }
-    Ok((test, kind == ir.I32, limit))
-}
-
-fn product_factor(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[(u64, bool)] {
-    let mut read = v
-    if let ir.Binary(
-        op: ir.Shl,
-        ty: ir.I8,
-        left: x,
-        right: n,
-        fail: None,
-        ..,
-    ) = lane_def(b, u, v)? && width == 1 && word_is(words_of(s), ir.value_name(n), 0) {
-        read = ir.value_name(x)
-    }
-    let ir.Read(address: a, ..) = lane_def(b, u, read)? else {
-        return None
-    }
-    let at = held_at(b, s, a)?
-    if at.width != width || width == 2 && !at.signed {
-        return None
-    }
-    Some((read, at.signed || read != v))
-}
-
-fn product_fold(
-    b: ir.Body,
-    s: Sums,
-    u: Turned,
-    ty: ir.Int,
-    term: u64,
-    stream: LaneStream,
-    read: u64,
-    other: LaneStream,
-    other_value: u64,
-) -> Option[LaneWork] {
-    if stream.width > 2 || stream.width != other.width || rw_width(ty) < 32 {
-        return None
-    }
-    let (ir.Mul, inner, x, y) = lane_math(b, s, u, term)? else {
-        return None
-    }
-    if rw_width(inner) < 32 || inner == ir.U32 && rw_width(ty) == 64 {
-        return None
-    }
-    let (a, sx) = product_factor(b, s, u, x, stream.width)?
-    let (d, sy) = product_factor(b, s, u, y, stream.width)?
-    let input = if a == read && d == other_value {
-        FoldProduct(other: other, signed_x: sx, signed_y: sy)
-    } else if a == other_value && d == read {
-        FoldProduct(other: other, signed_x: sy, signed_y: sx)
-    } else {
-        return None
-    }
-    Some(FoldLanes(op: ir.Add, ty: ty, input: input))
-}
-
-fn lane_fold(
-    b: ir.Body,
-    s: Sums,
-    bounds: SplitBounds,
-    q: Turning,
-    u: Turned,
-    c: Counted,
-    g: Front,
-    stream: LaneStream,
-    read: u64,
-) -> Result[LaneWork, LaneMiss] {
-    let pos = 1 - c.at
-    let acc = ir.value_name(ir.param(b, q.head, pos))
-    let out = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
-    if let Some(
-        ir.Call(call: id),
-    ) = lane_def(b, u, out) && machine.inline_select(b, def_in(u, out)) {
-        if stream.width != 4 {
-            return Error(MissTestWidth)
-        }
-        let row = b.calls[int.widen(id.id)]
-        let yes = pk_arg(b, row, 1)
-        let no = pk_arg(b, row, 2)
-        if yes == no || yes != acc && no != acc {
-            return Error(MissBothArms)
-        }
-        let increment = if no == acc {
-            yes
-        } else {
-            no
-        }
-        let Some((ir.Add, ty, l, r)) = lane_math(b, s, u, increment) else {
-            return Error(MissUpdate)
-        }
-        if l != acc && r != acc {
-            return Error(MissUpdate)
-        }
-        let most = most_initial(b, bounds, q, pos)
-        // The lanes count in 32 bits. A total that never wraps is added as a whole word, and one
-        // more on each turn must keep it within them.
-        if ty != ir.U32
-            && (
-                ty != ir.I64 && ty != ir.U64
-                    || !adds_one(s, b.insts[def_in(u, increment)], acc)
-                    || most > 4294967295
-                    || bounds.top[c.limit] > 4294967295 - most
-            ) {
-            return Error(MissUpdate)
-        }
-        if most > 4294967295 {
-            return Error(MissInitial)
-        }
-        let (test, signed, limit) = lane_test(b, s, u, g, read, pk_arg(b, row, 0))?
-        let hit = if no == acc {
-            test
-        } else {
-            ir.opposite(test)
-        }
-        let amount = if l == acc {
-            r
-        } else {
-            l
-        }
-        if amount == read {
-            return Ok(FoldLanes(
-                op: ir.Add,
-                ty: ir.U32,
-                input: FoldSelected(test: hit, signed: signed, limit: limit),
-            ))
-        }
-        if !word_is(words_of(s), amount, 1) {
-            return Error(MissUpdate)
-        }
-        return Ok(CountLanes(CountWhere(test: hit, signed: signed, limit: limit)))
-    }
-    let Some((op, ty, l, r)) = lane_math(b, s, u, out) else {
-        return Error(MissOperation)
-    }
-    if l != acc && r != acc
-        || op != ir.Add && op != ir.BitAnd && op != ir.BitOr && op != ir.BitXor {
-        return Error(MissReduction)
-    }
-    let term = if l == acc {
-        r
-    } else {
-        l
-    }
-    let mut input = FoldRead
-    if term != read {
-        if op == ir.Add {
-            if let Some(take fold) = product_fold(b, s, u, ty, term, stream, read, stream, read) {
-                return Ok(take fold)
-            }
-        }
-        let Some((ir.Add, inner, a, d)) = lane_math(b, s, u, term) else {
-            return Error(MissReduction)
-        }
-        if op != ir.Add || inner != ty || a != read && d != read {
-            return Error(MissReduction)
-        }
-        let delta = if a == read {
-            d
-        } else {
-            a
-        }
-        if !steady(b, s, u, g, delta, LOOP_DEPTH) {
-            return Error(MissReduction)
-        }
-        input = FoldOffset(delta)
-    }
-    if stream.width * 8 != rw_width(ty)
-        && !(stream.width == 1 && op == ir.Add && (ty == ir.U32 || ty == ir.U64)) {
-        return Error(MissReductionWidth)
-    }
-    Ok(FoldLanes(op: op, ty: ty, input: input))
-}
-
-fn lane_fold_pair(
-    b: ir.Body,
-    s: Sums,
-    u: Turned,
-    c: Counted,
-    q: Turning,
-    stream: LaneStream,
-    read: u64,
-    other: LaneStream,
-    other_value: u64,
-) -> Result[LaneWork, LaneMiss] {
-    let pos = 1 - c.at
-    let acc = ir.value_name(ir.param(b, q.head, pos))
-    let out = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
-    let Some((ir.Add, ty, l, r)) = lane_math(b, s, u, out) else {
-        return Error(MissStreams)
-    }
-    if l != acc && r != acc {
-        return Error(MissStreams)
-    }
-    let term = if l == acc {
-        r
-    } else {
-        l
-    }
-    if let Some(take fold) = product_fold(b, s, u, ty, term, stream, read, other, other_value) {
-        return Ok(take fold)
-    }
-    let Some((ir.Add, inner, x, y)) = lane_math(b, s, u, term) else {
-        return Error(MissStreams)
-    }
-    if inner != ty || x != read && y != read {
-        return Error(MissStreams)
-    }
-    let value = if x == read {
-        y
-    } else {
-        x
-    }
-    if value != other_value || stream.width != other.width || stream.width * 8 != rw_width(ty) {
-        return Error(MissReductionWidth)
-    }
-    if stream.width != 4 && stream.width != 8 {
-        return Error(MissReductionWidth)
-    }
-    Ok(FoldLanes(op: ir.Add, ty: ty, input: FoldOther(other)))
 }
 
 fn lane_input(
@@ -1401,7 +1137,7 @@ fn prefix_count(
             if count == 0 {
                 return None
             }
-            return Some((stream, CountLanes(CountUntil(scan))))
+            return Some((stream, CountLanes(scan)))
         }
         if !q.inside[t] {
             return None
@@ -1560,7 +1296,7 @@ fn stopped_prefixes(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         let mut g = fresh_front(b, q)
         let Some(
-            (stream, CountLanes(CountUntil(scan))),
+            (stream, CountLanes(scan)),
         ) = prefix_count(b, s, q, u, c, g, walked, settled, t) else {
             continue
         }
@@ -1883,7 +1619,6 @@ fn byte_extremum(
 fn branch_plan(
     b: ir.Body,
     s: Sums,
-    bounds: SplitBounds,
     q: Turning,
     u: Turned,
     c: Counted,
@@ -1935,47 +1670,11 @@ fn branch_plan(
     if kind == ir.U8 {
         return byte_pair_plan(b, s, q, u, c, g, walked, settled, stopped)
     }
-    let (total, taken) = changed_total(b, q, 1 - c.at, yes, no)?
-    let Some(step) = lane_def(b, u, total) else {
-        return Error(MissUpdate)
+    let (total, _) = changed_total(b, q, pos, yes, no)?
+    if let Some(step) = lane_def(b, u, total) && ir.fail_of(b, step) != None {
+        return Error(MissCheck)
     }
-    let most = most_initial(b, bounds, q, pos)
-    if ir.fail_of(b, step) != None {
-        let ir.Binary(ty: ir.U32, ..) = step else {
-            return Error(MissUpdate)
-        }
-        if !adds_one(s, step, acc) {
-            return Error(MissUpdate)
-        }
-        // The loop takes at most as many turns as its limit, and adds at most one on each.
-        if most > 4294967295 || bounds.top[c.limit] > 4294967295 - most {
-            return Error(MissCheck)
-        }
-    } else {
-        let Some((ir.Add, ir.U32, l, r)) = lane_math(b, s, u, total) else {
-            return Error(MissUpdate)
-        }
-        if !(l == acc && word_is(words_of(s), r, 1) || r == acc && word_is(words_of(s), l, 1)) {
-            return Error(MissUpdate)
-        }
-        if most > 4294967295 {
-            return Error(MissInitial)
-        }
-    }
-    let (
-        place,
-        read,
-    ) = branch_read(b, s, q, u, c, g, walked, settled, PR_NONE, def_in(u, total), PR_NONE)?
-    let (test, signed, limit) = lane_test(b, s, u, g, read, condition)?
-    if place.width != 4 {
-        return Error(MissTestWidth)
-    }
-    let hit = if taken {
-        test
-    } else {
-        ir.opposite(test)
-    }
-    Ok((place, CountLanes(CountWhere(test: hit, signed: signed, limit: limit))))
+    Error(MissUpdate)
 }
 
 fn byte_test(b: ir.Body, u: Turned, t: u64) -> Option[(u64, u64, ir.EdgeId, ir.EdgeId)] {
@@ -2059,148 +1758,6 @@ fn byte_pair_plan(
     Ok((place, CountBytePair(first: one, second: two)))
 }
 
-// A checked unsigned sum, optionally scaled and selected by a mask test. The loop
-// stops walking at the checked arithmetic or the branch. Apart from its one
-// unconditional read, only those operations may still fail. The scalar loop
-// remains the authority for failures, including which addition or multiply failed.
-fn checked_fold(
-    b: ir.Body,
-    s: Sums,
-    q: Turning,
-    u: Turned,
-    c: Counted,
-    g: Front,
-    walked: List[bool],
-    settled: List[Option[bool]],
-    stopped: u64,
-) -> Option[(LaneStream, LaneWork)] {
-    // The branch can stay inside the tick window: turn_steps has proved
-    // one closing tick on every path, and branch_read rejects other effects.
-    if stopped == q.head
-        || g.each != 1
-        || list.len(g.params) != list.len(g.rising) + 2
-        || !option.is_none(turns_miss(b, q, u, c, q.head)) {
-        return None
-    }
-    let mut at = PR_NONE
-    for i in 0u64 .. list.len(g.params) {
-        if i == c.at {
-            continue
-        }
-        let mut rising = false
-        for word in g.rising {
-            rising = rising || word.at == i
-        }
-        if !rising {
-            at = i
-        }
-    }
-    if at == PR_NONE {
-        return None
-    }
-    let acc = ir.param(b, q.head, at)
-    let mut total = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + at])
-    let mut test = PR_NONE
-    let mut taken = true
-    if let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[stopped].term {
-        if sure_edge(b, u, settled, stopped) != None {
-            return None
-        }
-        let Ok((out, hit)) = changed_total(b, q, at, yes, no) else {
-            return None
-        }
-        total = out
-        taken = hit
-        test = ir.value_name(v)
-    } else {
-        let ir.Jump(_) = b.blocks[stopped].term else {
-            return None
-        }
-    }
-    let ir.Binary(
-        op: ir.Add,
-        ty: ir.U64,
-        left: l,
-        right: r,
-        fail: Some(_),
-        ..,
-    ) = lane_def(b, u, total)? else {
-        return None
-    }
-    if l != acc && r != acc {
-        return None
-    }
-    let term = ir.value_name(
-        if l == acc {
-            r
-        } else {
-            l
-        },
-    )
-    let Ok(
-        (place, read),
-    ) = branch_read(
-        b,
-        s,
-        q,
-        u,
-        c,
-        g,
-        walked,
-        settled,
-        PR_NONE,
-        def_in(u, total),
-        def_in(u, term),
-    ) else {
-        return None
-    }
-    if place.width != 8 {
-        return None
-    }
-    let mut scale = 1u64
-    if term != read {
-        let ir.Binary(op: ir.Mul, ty: ir.U64, left: x, right: y, ..) = lane_def(b, u, term)? else {
-            return None
-        }
-        if ir.value_name(x) != read || s.root[ir.value_name(y)] != PR_NONE {
-            return None
-        }
-        scale = s.offset[ir.value_name(y)]
-        if scale == 0 || scale > 0xffff_ffff {
-            return None
-        }
-    }
-    let mut mask = 0u64
-    let mut clear = true
-    if test != PR_NONE {
-        let ir.Compare(op: op, ty: ir.U64, left: a, right: z, ..) = lane_def(b, u, test)? else {
-            return None
-        }
-        if op != ir.Eq && op != ir.Ne || !word_is(words_of(s), ir.value_name(z), 0) {
-            return None
-        }
-        let ir.Binary(
-            op: ir.BitAnd,
-            ty: ir.U64,
-            left: x,
-            right: y,
-            ..,
-        ) = lane_def(b, u, ir.value_name(a))? else {
-            return None
-        }
-        if ir.value_name(x) != read || s.root[ir.value_name(y)] != PR_NONE {
-            return None
-        }
-        mask = s.offset[ir.value_name(y)]
-        if mask == 0 {
-            return None
-        }
-        clear = (op == ir.Eq) == taken
-    }
-    let input = FoldChecked(at: at, scale: scale, mask: mask, clear: clear)
-    Some((place, FoldLanes(op: ir.Add, ty: ir.U64, input: input)))
-}
-
 fn lane_work(
     b: ir.Body,
     s: Sums,
@@ -2213,7 +1770,7 @@ fn lane_work(
     settled: List[Option[bool]],
     stopped: u64,
 ) -> Option[(LaneStream, LaneWork)] {
-    if let Some(take fold) = checked_fold(b, s, q, u, c, g, walked, settled, stopped) {
+    if let Some(take fold) = fold_plan(b, s, bounds, q, u, c, g, walked, settled, stopped) {
         return Some(take fold)
     }
     match lane_plan(b, s, bounds, q, u, c, g, walked, settled, stopped) {
@@ -2745,7 +2302,7 @@ fn lane_plan(
         return Error(miss)
     }
     if stopped != q.head {
-        return branch_plan(b, s, bounds, q, u, c, g, walked, settled, stopped)
+        return branch_plan(b, s, q, u, c, g, walked, settled, stopped)
     }
     let mut stream: Option[LaneStream] = None
     let mut read = PR_NONE
@@ -2911,20 +2468,13 @@ fn lane_plan(
         if list.len(g.params) != 2 {
             return Error(MissCarried)
         }
-        let fold = if let Some((second_stream, second_value)) = other {
-            if third_read != None {
-                return Error(MissStreams)
-            }
-            lane_fold_pair(b, s, u, c, q, place, read, second_stream, second_value)
-        } else {
-            lane_fold(b, s, bounds, q, u, c, g, place, read)
-        }
         if signed_byte {
-            let Ok(FoldLanes(input: FoldProduct(..), ..)) = fold else {
-                return Error(MissElement)
-            }
+            return Error(MissElement)
         }
-        return Ok((place, (take fold)?))
+        if other != None {
+            return Error(MissStreams)
+        }
+        return Error(fold_miss(b, s, u, q, c, place))
     }
     if list.len(g.params) != list.len(g.rising) + g.unchanged + 1 {
         return Error(MissStoreCarried)
@@ -3271,103 +2821,6 @@ fn lane_memory(mut w: ir.Body, mut g: Front, base: u64, offset: u32, pair: LaneP
             },
         )
     }
-}
-
-fn lane_mask(
-    mut w: ir.Body,
-    mut g: Front,
-    test: ir.CompareOp,
-    values: LanePair,
-    limit: LanePair,
-    flip: LanePair,
-    signed: bool,
-) -> LanePair {
-    let x = if signed {
-        values
-    } else {
-        lane_binary(mut w, mut g, "xor", values, flip)
-    }
-    let mask = match test {
-        ir.Lt | ir.Ge => lane_binary(mut w, mut g, "gt_i32", limit, x),
-        ir.Gt | ir.Le => lane_binary(mut w, mut g, "gt_i32", x, limit),
-        ir.Eq | ir.Ne => lane_binary(mut w, mut g, "eq_i32", x, limit),
-    }
-    if test == ir.Ge || test == ir.Le || test == ir.Ne {
-        let ones = lane_op2(mut w, mut g, "ones", [])
-        return lane_binary(mut w, mut g, "xor", mask, ones)
-    }
-    mask
-}
-
-fn lane_finish(
-    mut w: ir.Body,
-    mut g: Front,
-    op: ir.BinaryOp,
-    ty: ir.Int,
-    width: u64,
-    seed: u64,
-    running: List[LanePair],
-) -> u64 {
-    let vector_ty = if width == 1 && ty != ir.U8 {
-        ir.U64
-    } else {
-        ty
-    }
-    let name = lane_name(op, vector_ty)
-    let mut a = running[0]
-    let mut d = running[1]
-    if list.len(running) == 4 {
-        a = lane_binary(mut w, mut g, name, a, running[2])
-        d = lane_binary(mut w, mut g, name, d, running[3])
-    }
-    let mut both = lane_binary(mut w, mut g, name, a, d)
-    if ty == ir.U8 && op == ir.Add {
-        let zero = lane_op2(mut w, mut g, "zero", [])
-        both = lane_binary(mut w, mut g, "sad_i8", both, zero)
-    }
-    let mut part = front_word(mut w, mut g, op, ir.value_name(both.lo), ir.value_name(both.hi))
-    if (width == 2 || width == 4) && op == ir.Add {
-        let mut bits = width * 8
-        while bits < 64 {
-            let count = front_constant(mut w, mut g, bits)
-            for word in [both.lo, both.hi] {
-                let high = front_word(mut w, mut g, ir.Shr, ir.value_name(word), count)
-                part = front_word(mut w, mut g, op, part, high)
-            }
-            bits += width * 8
-        }
-    }
-    if width < 8 && op != ir.Add {
-        let mut bits = 32u64
-        while bits >= width * 8 {
-            let count = front_constant(mut w, mut g, bits)
-            let top = front_word(mut w, mut g, ir.Shr, part, count)
-            part = front_word(mut w, mut g, op, part, top)
-            bits /= 2
-        }
-    }
-    let total = front_word(mut w, mut g, op, seed, part)
-    if ty == ir.I16 || ty == ir.I32 {
-        let zero = front_constant(mut w, mut g, 0)
-        let result = fresh_value(mut w)
-        ir.push(
-            mut g.insts,
-            ir.Binary(
-                op: ir.Shl,
-                ty: ty,
-                result: result,
-                left: value_of(total),
-                right: value_of(zero),
-                fail: None,
-            ),
-        )
-        return ir.value_name(result)
-    }
-    if ty == ir.U64 {
-        return total
-    }
-    let mask = front_constant(mut w, mut g, PK_ONES >> (64 - rw_width(ty)))
-    front_word(mut w, mut g, ir.BitAnd, total, mask)
 }
 
 fn byte_hits(
@@ -4119,6 +3572,10 @@ fn vector_prefix(
     mut g: Front,
     mut w: ir.Body,
 ) {
+    if let FoldLanes(plan) = work {
+        fold_prefix(b, s, u, c, plan, mut g, mut w)
+        return
+    }
     if let WidthLanes(plan) = work {
         width_prefix(b, s, u, c, plan, mut g, mut w)
         return
@@ -4127,7 +3584,7 @@ fn vector_prefix(
         masked_prefix(b, s, u, stream, mask, needle, call, rhs, reverse, mut g, mut w)
         return
     }
-    if let CountLanes(CountUntil(scan)) = work {
+    if let CountLanes(scan) = work {
         search_prefix(b, s, u, stream, scan, mut g, mut w)
         return
     }
@@ -4166,12 +3623,8 @@ fn vector_prefix(
         4u64
     } else if expand {
         1u64
-    } else if let CountBytePair(..) | FoldLanes(input: FoldChecked(..), ..) = work {
+    } else if let CountBytePair(..) = work {
         8u64
-    } else if let FoldLanes(input: FoldProduct(..), ..) = work {
-        4u64
-    } else if let FoldLanes(input: FoldRead | FoldOffset(..), ..) = work && stream.width >= 4 {
-        4u64
     } else if let TreeLanes(
         stores: stores,
         ..,
@@ -4214,7 +3667,6 @@ fn vector_prefix(
     let mut start: List[ir.ValueId] = [value_of(count)]
     let mut params: List[ir.ValueId] = [fresh_value(mut w)]
     let mut running: List[LanePair] = ir.empty_list()
-    let mut seen: List[LanePair] = ir.empty_list()
     let mut factor = LanePair(lo: value_of(count), hi: value_of(count))
     let mut extra = factor
     let mut results: List[LanePair] = ir.empty_list()
@@ -4222,16 +3674,18 @@ fn vector_prefix(
     let mut other = PR_NONE
     let mut first = PR_NONE
     let mut third = PR_NONE
-    let mut fold_width = stream.width
-    let mut fold = ir.Add
-    let mut kind = ir.U32
     let second = match work {
         FillLanes(second: v, ..) | MapLanes(input: ShiftBy(_, v), ..) => v,
         MapLanes(
             input: ReadLanes(v) | ReadLanes2(_, v) | ReadLanes3(_, v, _) | ByteFields(dst: v, ..),
             ..,
         ) => Some(v),
-        FoldLanes(..) | CountLanes(..) | CountBytePair(..) | MaskLanes(..) | WidthLanes(..) | TreeLanes(..) => None,
+        FoldLanes(..)
+            | CountLanes(..)
+            | CountBytePair(..)
+            | MaskLanes(..)
+            | WidthLanes(..)
+            | TreeLanes(..) => None,
         MapLanes(input: BroadcastLane(..) | SameLanes, ..) => None,
     }
     if let Some(source) = second {
@@ -4345,73 +3799,8 @@ fn vector_prefix(
             }
         }
     }
-    if let FoldLanes(input: FoldOther(source), ..) = work {
-        other = lane_base(b, s, u, source, stride, c.at, mut g, mut w)
-    }
     match work {
-        FoldLanes(op: op, ty: ty, input: input) => {
-            fold = op
-            kind = ty
-            match input {
-                FoldProduct(other: source, ..) => {
-                    fold_width = rw_width(kind) / 8
-                    if source != stream {
-                        other = lane_base(b, s, u, source, stride, c.at, mut g, mut w)
-                    }
-                    if stream.width == 1 {
-                        scalar = front_constant(mut w, mut g, 8)
-                    }
-                    if fold_width == 8 {
-                        let initial = ir.value_name(g.params[1 - c.at])
-                        let adjust = product_bias(mut w, mut g, count, stream.width)
-                        seed = front_word(mut w, mut g, ir.Add, initial, adjust)
-                        let bias = front_constant(mut w, mut g, PRODUCT_BIAS)
-                        factor = lane_broadcast(mut w, mut g, bias, 4)
-                        extra = lane_op2(mut w, mut g, "zero", [])
-                    }
-                }
-                FoldChecked(scale: scale, mask: mask, ..) => {
-                    // With at most 2^32 / scale turns, inputs below 2^32
-                    // suffice for the scaled sum of the entire prefix to fit.
-                    let span = front_word(mut w, mut g, ir.Sub, last, count)
-                    let limit = front_constant(mut w, mut g, (1u64 << 32) / scale)
-                    let mut fits = PR_NONE
-                    front_below(mut w, mut g, span, limit, mut fits)
-                    front_test(mut w, mut g, fits)
-                    if mask != 0 {
-                        let bits = front_constant(mut w, mut g, mask)
-                        factor = lane_splat(mut w, mut g, bits)
-                        extra = lane_op2(mut w, mut g, "zero", [])
-                    }
-                }
-                FoldSelected(signed: signed, limit: v, ..) => {
-                    let mut limit = carry(b, s, u, mut g, mut w, v)
-                    if !signed {
-                        let sign = front_constant(mut w, mut g, 2147483648)
-                        limit = front_word(mut w, mut g, ir.BitXor, limit, sign)
-                        extra = lane_broadcast(mut w, mut g, sign, 4)
-                    }
-                    factor = lane_broadcast(mut w, mut g, limit, 4)
-                }
-                FoldOffset(v) => {
-                    scalar = carry(b, s, u, mut g, mut w, v)
-                }
-                FoldRead | FoldOther(..) => {}
-            }
-            if fold_width == 1 && kind != ir.U8 {
-                factor = lane_op2(mut w, mut g, "zero", [])
-            }
-        }
-        CountLanes(CountUntil(..)) | MaskLanes(..) | WidthLanes(..) | TreeLanes(..) => {}
-        CountLanes(CountWhere(limit: v, signed: signed, ..)) => {
-            let mut limit = carry(b, s, u, mut g, mut w, v)
-            if !signed {
-                let sign = front_constant(mut w, mut g, 2147483648)
-                limit = front_word(mut w, mut g, ir.BitXor, limit, sign)
-                extra = lane_broadcast(mut w, mut g, sign, 4)
-            }
-            factor = lane_broadcast(mut w, mut g, limit, 4)
-        }
+        FoldLanes(..) | CountLanes(..) | MaskLanes(..) | WidthLanes(..) | TreeLanes(..) => {}
         CountBytePair(first: a, second: d) => {
             let initial = ir.value_name(g.params[1 - c.at])
             let room = front_word(mut w, mut g, ir.Sub, last, count)
@@ -4485,31 +3874,12 @@ fn vector_prefix(
         FillLanes(..) | MapLanes(..) | MaskLanes(..) | WidthLanes(..) | TreeLanes(..) => true,
         FoldLanes(..) | CountLanes(..) | CountBytePair(..) => false,
     }
-    let checked = if let FoldLanes(input: FoldChecked(..), ..) = work {
-        true
-    } else {
-        false
-    }
-    let beside = (writes || checked) && !list.is_empty(g.rising)
+    let beside = writes && !list.is_empty(g.rising)
     if !writes {
-        let identity = front_constant(
-            mut w,
-            mut g,
-            if fold == ir.BitAnd {
-                PK_ONES
-            } else {
-                0
-            },
-        )
-        // Each checked fold uses four running sums and four high-bit
-        // checks twice per group. No more than eight pairs stay live.
-        for i in 0u64 .. pairs {
+        let identity = front_constant(mut w, mut g, 0)
+        for _ in 0u64 .. pairs {
             let pair = lane_pair(mut w)
-            if !checked || i < pairs / 2 {
-                ir.push(mut running, pair)
-            } else {
-                ir.push(mut seen, pair)
-            }
+            ir.push(mut running, pair)
             ir.push(mut start, value_of(identity))
             ir.push(mut start, value_of(identity))
             ir.push(mut params, pair.lo)
@@ -4637,76 +4007,7 @@ fn vector_prefix(
             lane_memory(mut w, mut g, first, off, x, false)
         }
         match work {
-            FoldLanes(input: input, ..) => {
-                if fold_width == 1 && kind != ir.U8 {
-                    let sum = lane_binary(mut w, mut g, "sad_i8", x, factor)
-                    running[i] = lane_binary(mut w, mut g, "add_i64", running[i], sum)
-                } else {
-                    let j = i % list.len(running)
-                    let value = match input {
-                        FoldSelected(test: test, signed: signed, ..) => {
-                            let mask = lane_mask(mut w, mut g, test, x, factor, extra, signed)
-                            lane_binary(mut w, mut g, "and", x, mask)
-                        }
-                        FoldChecked(mask: mask, clear: clear, ..) => {
-                            seen[j] = lane_binary(mut w, mut g, "or", seen[j], x)
-                            if mask == 0 {
-                                x
-                            } else {
-                                let bits = lane_binary(mut w, mut g, "and", x, factor)
-                                let hit = lane_binary(mut w, mut g, "eq_i64", bits, extra)
-                                lane_binary(
-                                    mut w,
-                                    mut g,
-                                    if clear {
-                                        "and"
-                                    } else {
-                                        "andnot"
-                                    },
-                                    hit,
-                                    x,
-                                )
-                            }
-                        }
-                        FoldRead | FoldOffset(..) => x,
-                        FoldProduct(signed_x: sx, signed_y: sy, ..) => {
-                            let mut y = x
-                            if other != PR_NONE {
-                                y = lane_pair(mut w)
-                                lane_memory(mut w, mut g, other, off, y, false)
-                            }
-                            let mut sum = lane_products(
-                                mut w,
-                                mut g,
-                                x,
-                                y,
-                                sx,
-                                sy,
-                                stream.width,
-                                scalar,
-                            )
-                            if fold_width == 8 {
-                                let biased = lane_binary(mut w, mut g, "add_i32", sum, factor)
-                                let lo = lane_binary(mut w, mut g, "low_i32", biased, extra)
-                                let hi = lane_binary(mut w, mut g, "high_i32", biased, extra)
-                                sum = lane_binary(mut w, mut g, "add_i64", lo, hi)
-                            }
-                            sum
-                        }
-                        FoldOther(..) => {
-                            let y = lane_pair(mut w)
-                            lane_memory(mut w, mut g, other, off, y, false)
-                            lane_binary(mut w, mut g, lane_name(fold, kind), x, y)
-                        }
-                    }
-                    running[j] = lane_binary(mut w, mut g, lane_name(fold, kind), running[j], value)
-                }
-            }
-            CountLanes(CountUntil(..)) => {}
-            CountLanes(CountWhere(test: test, signed: signed, ..)) => {
-                let mask = lane_mask(mut w, mut g, test, x, factor, extra, signed)
-                running[i] = lane_binary(mut w, mut g, "sub_i32", running[i], mask)
-            }
+            FoldLanes(..) | CountLanes(..) => {}
             CountBytePair(..) => {
                 let hit = byte_hits(mut w, mut g, x, factor, extra)
                 running[i] = lane_binary(mut w, mut g, "sub_i8", running[i], hit)
@@ -4807,10 +4108,6 @@ fn vector_prefix(
         ir.push(mut args, pair.lo)
         ir.push(mut args, pair.hi)
     }
-    for pair in seen {
-        ir.push(mut args, pair.lo)
-        ir.push(mut args, pair.hi)
-    }
     let again = fresh_edge(mut w, turn, args)
     let mut left = clone(g.params)
     left[c.at] = value_of(next)
@@ -4837,38 +4134,6 @@ fn vector_prefix(
         close_block(mut w, mut g, ir.Branch(condition: value_of(full), yes: restart, no: tail))
         byte_tail(mut w, mut g, c.at, base, factor, extra)
         return
-    }
-    if let FoldLanes(input: FoldChecked(at: at, scale: scale, ..), ..) = work {
-        let zero = front_constant(mut w, mut g, 0)
-        let high = lane_finish(mut w, mut g, ir.BitOr, ir.U64, 8, zero, seen)
-        let max = front_constant(mut w, mut g, 0xffff_ffff)
-        let raw = lane_finish(mut w, mut g, ir.Add, ir.U64, 8, zero, running)
-        let factor = front_constant(mut w, mut g, scale)
-        let part = front_word(mut w, mut g, ir.Mul, raw, factor)
-        let initial = ir.value_name(g.params[at])
-        let total = front_word(mut w, mut g, ir.Add, part, initial)
-        // No writes or charges yet. On an uncertain product, sum or carry,
-        // replay the untouched scalar loop with its original failure order.
-        let mut safe = PR_NONE
-        front_less(mut w, mut g, high, max, mut safe)
-        front_less(mut w, mut g, initial, total, mut safe)
-        front_test(mut w, mut g, safe)
-        left[at] = value_of(total)
-    } else if !list.is_empty(running) {
-        let pos = 1 - c.at
-        let mut initial = ir.value_name(left[pos])
-        if let FoldLanes(input: FoldOffset(..), ..) = work {
-            // Only the packed prefix contributes here. The tail still adds its own offset.
-            let turns = front_word(mut w, mut g, ir.Sub, next, count)
-            let bias = front_word(mut w, mut g, ir.Mul, turns, scalar)
-            initial = front_word(mut w, mut g, ir.Add, initial, bias)
-        }
-        if let FoldLanes(input: FoldProduct(..), ..) = work && fold_width == 8 {
-            let adjust = product_bias(mut w, mut g, next, stream.width)
-            initial = front_word(mut w, mut g, ir.Sub, seed, adjust)
-        }
-        let result = lane_finish(mut w, mut g, fold, kind, fold_width, initial, running)
-        left[pos] = value_of(result)
     }
     if beside {
         advance_rising(mut w, mut g, mut left, count, next)

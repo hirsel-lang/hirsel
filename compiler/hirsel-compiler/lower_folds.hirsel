@@ -1,0 +1,1573 @@
+type FoldAtom: plain + key =
+    FoldLoad(LaneStream)
+    | FoldWord(u64)
+    | FoldBits(u64)
+    | FoldOp(ir.BinaryOp, u64, u64)
+    | FoldSaturate(u64, u64)
+    | FoldCast(u64, bool)
+    | FoldCompare(ir.CompareOp, bool, u64, u64)
+    | FoldSwap(u64)
+
+type FoldNode: plain {
+    atom: FoldAtom,
+    ty: ir.Int
+}
+
+type FoldTree {
+    nodes: List[FoldNode],
+    proofs: List[u64],
+    aliases: List[(u64, u64)]
+}
+
+type FoldTotal: plain {
+    at: u64,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    term: u64,
+    mask: u64,
+    checked: bool,
+    scale: u64,
+    count: bool,
+    bias: u64,
+    search: Option[bool]
+}
+
+type FoldPlan {
+    nodes: List[FoldNode],
+    totals: List[FoldTotal],
+    turns: u64,
+    lengths: List[u64]
+}
+
+fn fold_reason(plan: FoldPlan) -> String {
+    let f = plan.totals[0]
+    if let Some(reverse) = f.search {
+        return if reverse {
+            "last_matching_lane"
+        } else {
+            "first_matching_lane"
+        }
+    }
+    if f.count {
+        return "comparison_count"
+    }
+    if f.checked {
+        if rw_signed(f.ty) {
+            return "checked_signed_reduction"
+        }
+        return "checked_unsigned_reduction"
+    }
+    "wrapping_reduction"
+}
+
+fn fold_miss(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    q: Turning,
+    c: Counted,
+    place: LaneStream,
+) -> LaneMiss {
+    let out = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + 1 - c.at])
+    if let Some(ir.Call(..)) = lane_def(b, u, out) && machine.inline_select(b, def_in(u, out)) {
+        let (cond, yes, no, _) = select_picked(b, def_in(u, out))
+        let acc = ir.param(b, q.head, 1 - c.at)
+        if yes != acc && no != acc {
+            return MissBothArms
+        }
+        if let Some(ir.Compare(left: l, right: r, ..)) = lane_def(b, u, ir.value_name(cond)) {
+            if l == acc || r == acc {
+                return MissTestLimit
+            }
+            if l == r {
+                return MissTest
+            }
+        }
+        return MissUpdate
+    }
+    if let Some((_, ty, _, _)) = lane_math(b, s, u, out) {
+        if rw_width(ty) != place.width * 8 {
+            return MissReductionWidth
+        }
+        return MissReduction
+    }
+    MissOperation
+}
+
+fn fold_kind(width: u64, signed: bool) -> ir.Int {
+    if signed {
+        return match width {
+            1 => ir.I8,
+            2 => ir.I16,
+            4 => ir.I32,
+            _ => ir.I64
+        }
+    }
+    match width {
+        1 => ir.U8,
+        2 => ir.U16,
+        4 => ir.U32,
+        _ => ir.U64
+    }
+}
+
+fn fold_node(mut tree: FoldTree, ty: ir.Int, atom: FoldAtom) -> u64 {
+    for i in 0u64 .. list.len(tree.nodes) {
+        if tree.nodes[i].ty == ty && tree.nodes[i].atom == atom {
+            return i
+        }
+    }
+    ir.push(mut tree.nodes, FoldNode(atom: atom, ty: ty))
+    list.len(tree.nodes) - 1
+}
+
+fn fold_resize(mut tree: FoldTree, node: u64, ty: ir.Int) -> u64 {
+    let from = tree.nodes[node].ty
+    if rw_width(from) == rw_width(ty) {
+        return node
+    }
+    fold_node(mut tree, ty, FoldCast(node, rw_signed(from)))
+}
+
+fn fold_read(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    a: ir.AddressId,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    let at = held_at(b, s, a)?
+    let Ok(stream) = lane_stream_at(b, s, u, c, g, at) else {
+        return None
+    }
+    Some(fold_node(mut tree, fold_kind(at.width, at.signed), FoldLoad(stream)))
+}
+
+fn fold_wide(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+    ty: ir.Int,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    let output = width_result(b, s, u, v, rw_width(ty) / 8)?
+    let mut nodes: List[WidthNode] = []
+    let mut source = output.root
+    if let Some(
+        ir.Binary(op: ir.Shl, ty: ir.I32, left: l, right: r, fail: None, ..),
+    ) = lane_def(b, u, source) && word_is(words_of(s), ir.value_name(r), 0) {
+        source = ir.value_name(l)
+    }
+    let root = width_tree(b, s, u, c, g, tree.aliases, source, TREE_DEPTH, mut nodes)?
+    let ranges = width_ranges(b, s, u, nodes, 0)?
+    let mut ids: List[u64] = []
+    for node in nodes {
+        let id = match node.op {
+            WidthRead(src, signed) => {
+                if src.step != 1 || src.offset != 0 {
+                    return None
+                }
+                let stream = LaneStream(base: src.base, width: src.width, shift: PR_NONE)
+                fold_node(mut tree, fold_kind(src.width, signed), FoldLoad(stream))
+            }
+            WidthInput => fold_node(mut tree, ir.I32, FoldWord(node.value)),
+            WidthBinary(op, l, r) => {
+                let x = fold_resize(mut tree, ids[l], ir.I32)
+                let y = fold_resize(mut tree, ids[r], ir.I32)
+                fold_node(mut tree, ir.I32, FoldOp(op, x, y))
+            }
+            WidthPower(..)
+                | WidthGreater(..)
+                | WidthShiftBy(..)
+                | WidthShift(..)
+                | WidthProduct(..) => return None,
+        }
+        ir.push(mut ids, id)
+    }
+    for node in nodes {
+        if let WidthBinary(..) = node.op {
+            ir.push(mut tree.proofs, node.value)
+        }
+    }
+    if let WidthBinary(
+        ir.Add,
+        l,
+        r,
+    ) = nodes[root]
+        .op && (ty == ir.I8 || ty == ir.I16)
+        && within(ranges[l], ty)
+        && within(ranges[r], ty)
+        && order.max(output.low, ranges[root].0) >= rw_si(fuse_min(ty))
+        && order.min(output.high, ranges[root].1) <= rw_si(greatest(ty))
+        && output.low <= rw_si(fuse_min(ty))
+        && output.high >= rw_si(greatest(ty)) {
+        let x = fold_resize(mut tree, ids[l], ty)
+        let y = fold_resize(mut tree, ids[r], ty)
+        return Some(fold_node(mut tree, ty, FoldSaturate(x, y)))
+    }
+    let mut value = ids[root]
+    if ranges[root].0 < output.low {
+        let lower = fold_node(mut tree, ir.I32, FoldBits(int.truncate(output.low)))
+        let x = fold_resize(mut tree, value, ir.I32)
+        value = fold_node(mut tree, ir.I32, FoldOp(ir.Max, x, lower))
+    }
+    if ranges[root].1 > output.high {
+        let upper = fold_node(mut tree, ir.I32, FoldBits(int.truncate(output.high)))
+        let x = fold_resize(mut tree, value, ir.I32)
+        value = fold_node(mut tree, ir.I32, FoldOp(ir.Min, x, upper))
+    }
+    Some(fold_resize(mut tree, value, ty))
+}
+
+fn fold_expr(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    value: u64,
+    ty: ir.Int,
+    depth: u64,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    if depth == 0 || list.len(tree.nodes) > TREE_GROUP_NODES {
+        return None
+    }
+    let v = word_before(tree.aliases, value)
+    let width = rw_width(ty) / 8
+    if steady(b, s, u, g, v, LOOP_DEPTH) {
+        return Some(fold_node(mut tree, ty, FoldWord(v)))
+    }
+    let inst = lane_def(b, u, v)?
+    if let ir.Read(address: a, ..) = inst {
+        let node = fold_read(b, s, u, c, g, a, mut tree)?
+        return Some(fold_resize(mut tree, node, ty))
+    }
+    if let ir.Compare(..) = inst {
+        let mask = fold_condition(b, s, u, c, g, v, true, depth - 1, mut tree)?
+        let one = fold_node(mut tree, ty, FoldBits(1))
+        let bits = fold_resize(mut tree, mask, ty)
+        return Some(fold_node(mut tree, ty, FoldOp(ir.BitAnd, bits, one)))
+    }
+    if let Some(inner) = lane_narrowing(b, s, u, v, width) {
+        return fold_expr(b, s, u, c, g, inner, ty, depth - 1, mut tree)
+    }
+    let mut nodes: List[LaneNode] = []
+    if let Some(root) = lane_tree(b, s, u, c, g, width, false, v, depth, mut nodes) {
+        let mut ids: List[u64] = []
+        for node in nodes {
+            let at = match node.made {
+                LoadedLane(src) => fold_node(mut tree, ty, FoldLoad(src)),
+                HeldLane => fold_node(mut tree, ty, FoldWord(node.value)),
+                SwappedLane(x) => fold_node(mut tree, ty, FoldSwap(ids[x])),
+                LaneMath(
+                    math: IntegerMap(op: op, ..),
+                    left: l,
+                    right: r,
+                    ..,
+                ) => fold_node(mut tree, ty, FoldOp(op, ids[l], ids[r])),
+                LaneMath(..) => return None,
+            }
+            ir.push(mut ids, at)
+        }
+        return Some(ids[root])
+    }
+    if let Some(node) = fold_wide(b, s, u, c, g, v, ty, mut tree) {
+        return Some(node)
+    }
+    let ir.Binary(op: op, ty: kind, left: l, right: r, fail: None, ..) = inst else {
+        return None
+    }
+    let a = ir.value_name(l)
+    let d = ir.value_name(r)
+    if op == ir.Shl && word_is(words_of(s), d, 0) && rw_signed(kind) {
+        let x = fold_expr(b, s, u, c, g, a, kind, depth - 1, mut tree)?
+        return Some(fold_node(mut tree, ty, FoldCast(x, true)))
+    }
+    if op != ir.Add
+        && op != ir.Sub
+        && op != ir.BitAnd
+        && op != ir.BitOr
+        && op != ir.BitXor
+        && op != ir.Mul {
+        return None
+    }
+    let inner = if rw_width(kind) < rw_width(ty) {
+        kind
+    } else {
+        ty
+    }
+    let x = fold_expr(b, s, u, c, g, a, inner, depth - 1, mut tree)?
+    let y = fold_expr(b, s, u, c, g, d, inner, depth - 1, mut tree)?
+    let term = fold_node(mut tree, inner, FoldOp(op, x, y))
+    Some(fold_resize(mut tree, term, ty))
+}
+
+fn fold_condition(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+    taken: bool,
+    depth: u64,
+    mut tree: FoldTree,
+) -> Option[u64] {
+    let inst = lane_def(b, u, v)?
+    let (test, ty, l, r, float) = if let ir.Compare(op: op, ty: ty, left: x, right: y, ..) = inst {
+        (op, ty, ir.value_name(x), ir.value_name(y), false)
+    } else {
+        let ir.Call(call: id) = inst else {
+            return None
+        }
+        let (cmp, wide) = machine.inline_float(b, def_in(u, v))?
+        let test = if cmp == machine.FLt {
+            ir.Lt
+        } else if cmp == machine.FLe {
+            ir.Le
+        } else if cmp == machine.FEq {
+            ir.Eq
+        } else {
+            return None
+        }
+        let row = b.calls[int.widen(id.id)]
+        (
+            test,
+            if wide {
+                ir.I64
+            } else {
+                ir.I32
+            },
+            pk_arg(b, row, 0),
+            pk_arg(b, row, 1),
+            true,
+        )
+    }
+    let x = fold_expr(b, s, u, c, g, l, ty, depth, mut tree)?
+    let y = fold_expr(b, s, u, c, g, r, ty, depth, mut tree)?
+    let mask = fold_node(mut tree, ty, FoldCompare(test, float, x, y))
+    if taken {
+        return Some(mask)
+    }
+    let ones = fold_node(mut tree, ty, FoldBits(PK_ONES))
+    Some(fold_node(mut tree, ty, FoldOp(ir.BitXor, mask, ones)))
+}
+
+fn fold_arm(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    settled: List[Option[bool]],
+    arm: ir.EdgeId,
+) -> Option[(u64, u64)] {
+    let mut edge: u64 = int.widen(arm.id)
+    for _ in q.blocks {
+        let next = b.edges[edge]
+        let t: u64 = int.widen(next.target.id)
+        if t == q.head || !q.inside[t] {
+            return None
+        }
+        if next.args.len == 1 {
+            return Some((t, ir.value_name(b.pool[int.widen(next.args.start)])))
+        }
+        if next.args.len != 0 {
+            return None
+        }
+        edge = sure_edge(b, u, settled, t)?
+    }
+    None
+}
+
+fn fold_initial(pos: u64) -> FoldTotal {
+    FoldTotal(
+        at: pos,
+        op: ir.Add,
+        ty: ir.U64,
+        term: PR_NONE,
+        mask: PR_NONE,
+        checked: false,
+        scale: 1,
+        count: false,
+        bias: PR_NONE,
+        search: None,
+    )
+}
+
+fn fold_step(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    bounds: SplitBounds,
+    q: Turning,
+    pos: u64,
+    branch: u64,
+    settled: List[Option[bool]],
+    mut tree: FoldTree,
+) -> Option[FoldTotal] {
+    let acc = ir.value_name(ir.param(b, q.head, pos))
+    let back = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
+    let mut out = word_before(tree.aliases, back)
+    let mut test = PR_NONE
+    let mut taken = true
+    if branch != PR_NONE {
+        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[branch].term else {
+            return None
+        }
+        let (join, a) = fold_arm(b, q, u, settled, yes)?
+        let (other, d) = fold_arm(b, q, u, settled, no)?
+        if join != other || out != ir.value_name(ir.param(b, join, 0)) || (a == acc) == (d == acc) {
+            return None
+        }
+        test = ir.value_name(v)
+        taken = d == acc
+        out = word_before(
+            tree.aliases,
+            if taken {
+                a
+            } else {
+                d
+            },
+        )
+    }
+    let mut f = fold_initial(pos)
+    for _ in 0u64 .. 2 {
+        if test == PR_NONE {
+            if let Some(
+                ir.Call(..),
+            ) = lane_def(b, u, out) && machine.inline_select(b, def_in(u, out)) {
+                let (cond, a, d, _) = select_picked(b, def_in(u, out))
+                let yes = word_before(tree.aliases, ir.value_name(a))
+                let no = word_before(tree.aliases, ir.value_name(d))
+                if (yes == acc) == (no == acc) {
+                    return None
+                }
+                test = ir.value_name(cond)
+                taken = no == acc
+                out = if taken {
+                    yes
+                } else {
+                    no
+                }
+            } else {
+                break
+            }
+        }
+        if let Some(ir.Compare(op: cmp, ty: ty, left: a, right: d, ..)) = lane_def(b, u, test) {
+            let l = word_before(tree.aliases, ir.value_name(a))
+            let r = word_before(tree.aliases, ir.value_name(d))
+            if l == acc && r == out || r == acc && l == out {
+                if cmp == ir.Eq || cmp == ir.Ne {
+                    return None
+                }
+                let op = if r == acc {
+                    cmp
+                } else {
+                    mirrored(cmp)
+                }
+                f.op = if (op == ir.Gt || op == ir.Ge) == taken {
+                    ir.Max
+                } else {
+                    ir.Min
+                }
+                f.ty = ty
+                f.term = fold_expr(b, s, u, c, g, out, ty, TREE_DEPTH, mut tree)?
+                return Some(f)
+            }
+        }
+        if f.mask != PR_NONE {
+            return None
+        }
+        f.mask = fold_condition(b, s, u, c, g, test, taken, TREE_DEPTH, mut tree)?
+        test = PR_NONE
+        if out == c.count
+            || !steady(b, s, u, g, out, LOOP_DEPTH)
+                && option.is_some(fold_expr(b, s, u, c, g, out, ir.U64, TREE_DEPTH, mut tree)) {
+            f.search = Some(true)
+            return Some(f)
+        }
+    }
+    let (
+        op,
+        ty,
+        l,
+        r,
+    ) = if let Some(
+        ir.Binary(op: op, ty: kind, left: x, right: y, fail: Some(_), ..),
+    ) = lane_def(b, u, out) {
+        f.checked = true
+        ir.push(mut tree.proofs, out)
+        (op, kind, ir.value_name(x), ir.value_name(y))
+    } else if let Some(step) = lane_math(b, s, u, out) {
+        step
+    } else {
+        let ir.Binary(
+            op: op,
+            ty: kind,
+            left: x,
+            right: y,
+            fail: None,
+            ..,
+        ) = lane_def(b, u, out)? else {
+            return None
+        }
+        if op == ir.Shl && kind == ir.I8 && word_is(words_of(s), ir.value_name(y), 0) {
+            let ir.Binary(
+                op: inner,
+                left: a,
+                right: d,
+                fail: None,
+                ..,
+            ) = lane_def(b, u, ir.value_name(x))? else {
+                return None
+            }
+            (inner, kind, ir.value_name(a), ir.value_name(d))
+        } else {
+            (op, kind, ir.value_name(x), ir.value_name(y))
+        }
+    }
+    if op != ir.Add
+        && op != ir.Sub
+        && op != ir.Mul
+        && op != ir.BitAnd
+        && op != ir.BitOr
+        && op != ir.BitXor
+        && op != ir.Min
+        && op != ir.Max {
+        return None
+    }
+    let left = word_before(tree.aliases, l)
+    let right = word_before(tree.aliases, r)
+    if left != acc && (right != acc || op == ir.Sub) {
+        return None
+    }
+    let mut term = if left == acc {
+        right
+    } else {
+        left
+    }
+    f.op = op
+    f.ty = ty
+    f.count = f.mask != PR_NONE && op == ir.Add && word_is(words_of(s), term, 1)
+    if f.checked && f.count && !rw_signed(ty) {
+        let most = most_initial(b, bounds, q, pos)
+        if most <= greatest(ty) && bounds.top[c.limit] <= greatest(ty) - most {
+            f.checked = false
+        }
+    }
+    if f.checked && (op == ir.Add || op == ir.Sub) {
+        if let Some(
+            ir.Binary(op: ir.Mul, ty: kind, left: l, right: r, fail: Some(_), ..),
+        ) = lane_def(b, u, term) && kind == ty && s.root[ir.value_name(r)] == PR_NONE {
+            let scale = s.offset[ir.value_name(r)]
+            if scale == 0 || scale > greatest(ty) {
+                return None
+            }
+            ir.push(mut tree.proofs, term)
+            f.scale = scale
+            term = ir.value_name(l)
+        }
+    }
+    f.term = fold_expr(b, s, u, c, g, term, ty, TREE_DEPTH, mut tree)?
+    if let FoldOp(
+        ir.Add,
+        x,
+        y,
+    ) = tree.nodes[f.term]
+        .atom && (op == ir.Add || op == ir.Sub) && !f.checked && f.mask == PR_NONE {
+        for (fixed, input) in [(x, y), (y, x)] {
+            if let FoldWord(v) = tree.nodes[fixed].atom {
+                f.bias = v
+                f.term = input
+                break
+            }
+        }
+    }
+    Some(f)
+}
+
+fn fold_plan(
+    b: ir.Body,
+    s: Sums,
+    bounds: SplitBounds,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    walked: List[bool],
+    settled: List[Option[bool]],
+    stopped: u64,
+) -> Option[(LaneStream, LaneWork)] {
+    let fixed = list.len(g.rising) + g.unchanged + 1
+    let first = list.len(g.params) == 1 && stopped != q.head && b.task_base == 0
+    if !first && list.len(g.params) <= fixed
+        || list.len(g.params) > fixed + 4
+        || g.each != 1
+        || option.is_some(turns_miss(b, q, u, c, q.head)) {
+        return None
+    }
+    let mut branch = PR_NONE
+    let mut checks: List[u64] = []
+    let mut reads: List[LaneStream] = []
+    let mut conditional: List[LaneStream] = []
+    for t in q.blocks {
+        if t != q.head {
+            if let Some(edge) = sure_edge(b, u, settled, t) {
+                if !q.inside[int.widen(b.edges[edge].target.id)] {
+                    return None
+                }
+            } else {
+                if t != stopped || branch != PR_NONE {
+                    return None
+                }
+                let ir.Branch(yes: yes, no: no, ..) = b.blocks[t].term else {
+                    return None
+                }
+                if !first && (!q.inside[lane_target(b, yes)] || !q.inside[lane_target(b, no)]) {
+                    return None
+                }
+                branch = t
+            }
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[k]
+            if g.bound != PR_NONE && is_tick(b, k) {
+                continue
+            }
+            if ir.fail_of(b, inst) != None && settled[k] == None {
+                let ir.Binary(result: x, ..) = inst else {
+                    return None
+                }
+                if t == q.head {
+                    return None
+                }
+                ir.push(mut checks, ir.value_name(x))
+            }
+            match inst {
+                ir.Read(result: x, address: a) => {
+                    if g.moved[ir.value_name(x)] != PR_NONE {
+                        continue
+                    }
+                    if t == q.head {
+                        return None
+                    }
+                    let Ok(stream) = lane_stream_at(b, s, u, c, g, held_at(b, s, a)?) else {
+                        return None
+                    }
+                    if walked[t] {
+                        ir.push(mut reads, stream)
+                    } else {
+                        ir.push(mut conditional, stream)
+                    }
+                }
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Call(..) if lane_call(b, k) => {}
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
+                ir.Call(..)
+                    | ir.Store(..)
+                    | ir.Tick(..)
+                    | ir.Drop(..)
+                    | ir.Literal(..)
+                    | ir.Locate(..) => return None,
+            }
+        }
+    }
+    if list.is_empty(reads) || list.len(reads) > TREE_LOADS {
+        return None
+    }
+    let mut lengths: List[u64] = []
+    for source in conditional {
+        if list.contains(reads, source) {
+            continue
+        }
+        if source.shift != PR_NONE {
+            return None
+        }
+        let mut length = PR_NONE
+        for word in g.held {
+            if word.value == front_name(u, g, source.base)
+                && own_word(s, word)
+                && word.offset == 0
+                && word.width == 8 {
+                let mut len = word
+                len.offset = 8
+                length = word_held(g.held, len)
+                break
+            }
+        }
+        if length == PR_NONE {
+            return None
+        }
+        ir.push(mut lengths, length)
+        ir.push(mut reads, source)
+    }
+    let mut tree = FoldTree(nodes: [], proofs: [], aliases: lane_aliases(b, q, bounds.way))
+    let mut totals: List[FoldTotal] = []
+    if first {
+        if branch == PR_NONE || !list.is_empty(conditional) {
+            return None
+        }
+        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[branch].term else {
+            return None
+        }
+        let test = ir.value_name(v)
+        if let Some(
+            ir.Compare(op: ir.Eq | ir.Ne, ..),
+        ) = lane_def(
+            b,
+            u,
+            test,
+        ) && option.is_some(prefix_count(b, s, q, u, c, g, walked, settled, branch)) {
+            return None
+        }
+        let hit = prefix_exit(b, s, q, c, yes)
+        if !q.inside[
+            lane_target(
+                b,
+                if hit {
+                    no
+                } else {
+                    yes
+                },
+            )
+        ]
+            || !hit && !prefix_exit(b, s, q, c, no) {
+            return None
+        }
+        let mut f = fold_initial(PR_NONE)
+        f.mask = fold_condition(b, s, u, c, g, test, hit, TREE_DEPTH, mut tree)?
+        f.search = Some(false)
+        ir.push(mut totals, f)
+    }
+    for pos in 0u64 .. list.len(g.params) {
+        let v = ir.value_name(ir.param(b, q.head, pos))
+        if pos == c.at || g.moved[v] != PR_NONE || rises_with(g, v) != None {
+            continue
+        }
+        let f = fold_step(b, s, u, c, g, bounds, q, pos, branch, settled, mut tree)?
+        if f.search != None && (fixed != 1 || list.len(g.params) != 2 || b.task_base != 0) {
+            return None
+        }
+        ir.push(mut totals, f)
+    }
+    if list.is_empty(totals)
+        || !first && list.len(totals) + fixed != list.len(g.params)
+        || list.len(tree.nodes) > TREE_GROUP_NODES {
+        return None
+    }
+    for check in checks {
+        if !listed_in(tree.proofs, check) {
+            return None
+        }
+    }
+    let mut loaded = false
+    let mut width = 8u64
+    for node in tree.nodes {
+        width = order.min(width, rw_width(node.ty) / 8)
+        if let FoldLoad(src) = node.atom {
+            if !list.contains(reads, src) {
+                return None
+            }
+            loaded = true
+        }
+    }
+    if !loaded {
+        return None
+    }
+    let f = totals[0]
+    let pairs = if f.count
+        || f.checked
+        || list.len(totals) > 1
+        || list.len(tree.nodes) > 4
+        || width == 1 && rw_width(f.ty) > 8 {
+        2u64
+    } else {
+        4u64
+    }
+    let mut turns = pairs * 16 / width
+    if s.root[c.limit] == PR_NONE && s.offset[c.limit] < turns {
+        turns = order.max(16 / width, 8)
+    }
+    let FoldTree(nodes: take nodes, ..) = take tree
+    let plan = FoldPlan(nodes: take nodes, totals: take totals, turns: turns, lengths: take lengths)
+    Some((reads[0], FoldLanes(take plan)))
+}
+
+fn fold_splat(mut w: ir.Body, mut g: Front, word: u64, width: u64) -> LanePair {
+    let v = front_constant(mut w, mut g, word)
+    lane_broadcast(mut w, mut g, v, width)
+}
+
+fn fold_blend(
+    mut w: ir.Body,
+    mut g: Front,
+    mask: LanePair,
+    yes: LanePair,
+    no: LanePair,
+) -> LanePair {
+    let a = lane_binary(mut w, mut g, "and", mask, yes)
+    let d = lane_binary(mut w, mut g, "andnot", mask, no)
+    lane_binary(mut w, mut g, "or", a, d)
+}
+
+fn fold_test(
+    mut w: ir.Body,
+    mut g: Front,
+    op: ir.CompareOp,
+    ty: ir.Int,
+    float: bool,
+    a: LanePair,
+    d: LanePair,
+) -> LanePair {
+    let width = rw_width(ty) / 8
+    if float {
+        let suffix = if width == 4 {
+            "_f32"
+        } else {
+            "_f64"
+        }
+        let name = if op == ir.Lt {
+            "lt"
+        } else if op == ir.Le {
+            "le"
+        } else {
+            "eq"
+        }
+        return lane_binary(mut w, mut g, ir.cat2(name, suffix), a, d)
+    }
+    let mut x = a
+    let mut y = d
+    let equal = op == ir.Eq || op == ir.Ne
+    if !equal && !rw_signed(ty) {
+        let flip = fold_splat(mut w, mut g, 1u64 << (width * 8 - 1), width)
+        x = lane_binary(mut w, mut g, "xor", x, flip)
+        y = lane_binary(mut w, mut g, "xor", y, flip)
+    }
+    let suffix = match width {
+        1 => "_i8",
+        2 => "_i16",
+        4 => "_i32",
+        _ => "_i64"
+    }
+    let mask = if equal {
+        lane_binary(mut w, mut g, ir.cat2("eq", suffix), x, y)
+    } else if op == ir.Lt || op == ir.Ge {
+        lane_binary(mut w, mut g, ir.cat2("gt", suffix), y, x)
+    } else {
+        lane_binary(mut w, mut g, ir.cat2("gt", suffix), x, y)
+    }
+    if op == ir.Ge || op == ir.Le || op == ir.Ne {
+        let ones = lane_op2(mut w, mut g, "ones", [])
+        return lane_binary(mut w, mut g, "xor", mask, ones)
+    }
+    mask
+}
+
+fn fold_binary(
+    mut w: ir.Body,
+    mut g: Front,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    a: LanePair,
+    d: LanePair,
+) -> LanePair {
+    let width = rw_width(ty) / 8
+    if op == ir.Min || op == ir.Max {
+        if width == 8 {
+            let test = if op == ir.Min {
+                ir.Lt
+            } else {
+                ir.Gt
+            }
+            let mask = fold_test(mut w, mut g, test, ty, false, a, d)
+            return fold_blend(mut w, mut g, mask, a, d)
+        }
+        let prefix = if op == ir.Max {
+            "max"
+        } else {
+            "min"
+        }
+        let suffix = match ty {
+            ir.I8 => "_i8",
+            ir.I16 => "_i16",
+            ir.I32 => "_i32",
+            ir.U8 => "_u8",
+            ir.U16 => "_u16",
+            ir.U32 | ir.U64 | ir.I64 => "_u32",
+        }
+        return lane_binary(mut w, mut g, ir.cat2(prefix, suffix), a, d)
+    }
+    if op == ir.Mul && width == 8 {
+        let lo = front_word(mut w, mut g, ir.Mul, ir.value_name(a.lo), ir.value_name(d.lo))
+        let hi = front_word(mut w, mut g, ir.Mul, ir.value_name(a.hi), ir.value_name(d.hi))
+        return LanePair(lo: value_of(lo), hi: value_of(hi))
+    }
+    lane_binary(mut w, mut g, lane_name(op, fold_kind(width, false)), a, d)
+}
+
+fn fold_convert(
+    mut w: ir.Body,
+    mut g: Front,
+    data: List[LanePair],
+    from: u64,
+    to: u64,
+    signed: bool,
+    at: u64,
+) -> LanePair {
+    if from == to {
+        return data[at]
+    }
+    let mut result = lane_op2(mut w, mut g, "zero", [])
+    let start = at * from / to
+    let end = (at + 1) * from / to
+    for part in start .. order.max(end, start + 1) {
+        let mut pick = [0u64, 0u64]
+        for j in 0u64 .. 16 {
+            let offset = (at * 16 + j) / to * from + j % to
+            let src = if j % to < from && offset / 16 == part {
+                offset % 16
+            } else {
+                128u64
+            }
+            pick[j / 8] |= src << (j % 8 * 8)
+        }
+        let table = lane_table(mut w, mut g, pick[0], pick[1])
+        let moved = lane_binary(mut w, mut g, "pick_i8", data[part], table)
+        result = if part == start {
+            moved
+        } else {
+            lane_binary(mut w, mut g, "or", result, moved)
+        }
+    }
+    if signed && to > from {
+        let bias = fold_splat(mut w, mut g, 1u64 << (from * 8 - 1), to)
+        let high = lane_binary(mut w, mut g, "xor", result, bias)
+        return fold_binary(mut w, mut g, ir.Sub, fold_kind(to, false), high, bias)
+    }
+    result
+}
+
+fn fold_values(
+    mut w: ir.Body,
+    mut g: Front,
+    plan: FoldPlan,
+    bases: List[u64],
+    inputs: List[LanePair],
+    used: List[bool],
+    k: u64,
+) -> List[List[LanePair]] {
+    let mut data: List[List[LanePair]] = []
+    for j in 0u64 .. list.len(plan.nodes) {
+        let node = plan.nodes[j]
+        let width = rw_width(node.ty) / 8
+        if !used[j] {
+            ir.push(mut data, [])
+            continue
+        }
+        let mut src = PR_NONE
+        if let FoldLoad(_) = node.atom {
+            let stride = front_constant(mut w, mut g, width)
+            let offset = front_word(mut w, mut g, ir.Mul, k, stride)
+            src = front_word(mut w, mut g, ir.Add, bases[j], offset)
+        }
+        let mut values: List[LanePair] = []
+        for i in 0u64 .. plan.turns * width / 16 {
+            let pair = match node.atom {
+                FoldLoad(_) => {
+                    let x = lane_pair(mut w)
+                    lane_memory(mut w, mut g, src, ir.narrow(i * 16), x, false)
+                    x
+                }
+                FoldWord(_) | FoldBits(_) => inputs[j],
+                FoldSwap(l) => {
+                    let table = swap_table(mut w, mut g, width)
+                    lane_binary(mut w, mut g, "pick_i8", data[l][i], table)
+                }
+                FoldOp(op, l, r) => fold_binary(mut w, mut g, op, node.ty, data[l][i], data[r][i]),
+                FoldSaturate(l, r) => {
+                    let name = if width == 1 {
+                        "sadds_i8"
+                    } else {
+                        "sadds_i16"
+                    }
+                    lane_binary(mut w, mut g, name, data[l][i], data[r][i])
+                }
+                FoldCompare(
+                    test,
+                    float,
+                    l,
+                    r,
+                ) => fold_test(mut w, mut g, test, node.ty, float, data[l][i], data[r][i]),
+                FoldCast(
+                    l,
+                    signed,
+                ) => fold_convert(
+                    mut w,
+                    mut g,
+                    data[l],
+                    rw_width(plan.nodes[l].ty) / 8,
+                    width,
+                    signed,
+                    i,
+                ),
+            }
+            ir.push(mut values, pair)
+        }
+        ir.push(mut data, take values)
+    }
+    take data
+}
+
+type FoldRule: plain {
+    input: FoldInput,
+    ty: ir.Int,
+    identity: u64,
+    lane: ir.BinaryOp,
+    horizontal: ir.BinaryOp
+}
+
+fn fold_rule(nodes: List[FoldNode], f: FoldTotal) -> FoldRule {
+    let input = fold_input(nodes, f)
+    let ty = if let ByteSum(_) = input {
+        ir.U64
+    } else {
+        f.ty
+    }
+    let identity = match f.op {
+        ir.Min => greatest(ty),
+        ir.Max => fuse_min(ty),
+        ir.Mul => 1u64,
+        ir.BitAnd => PK_ONES,
+        ir.Add | ir.Sub | ir.BitOr | ir.BitXor => 0u64,
+        ir.Shl | ir.Shr | ir.Div | ir.Rem => fail("invalid reduction"),
+    }
+    let horizontal = if f.op == ir.Sub {
+        ir.Add
+    } else {
+        f.op
+    }
+    let lane = if f.count && !f.checked {
+        ir.Sub
+    } else {
+        horizontal
+    }
+    FoldRule(input: input, ty: ty, identity: identity, lane: lane, horizontal: horizontal)
+}
+
+fn fold_scalar(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> u64 {
+    let result = fresh_value(mut w)
+    if op == ir.Min || op == ir.Max {
+        let cmp = if op == ir.Min {
+            ir.Lt
+        } else {
+            ir.Gt
+        }
+        let test = fresh_value(mut w)
+        ir.push(
+            mut g.insts,
+            ir.Compare(op: cmp, ty: ty, result: test, left: value_of(x), right: value_of(y)),
+        )
+        let name = intrinsic_name(mut w, machine.SELECT_WORD)
+        let pick = pk_call(mut w, name, [test, value_of(x), value_of(y)], result)
+        ir.push(mut g.insts, pick)
+        return ir.value_name(result)
+    }
+    ir.push(
+        mut g.insts,
+        ir.Binary(
+            op: op,
+            ty: ty,
+            result: result,
+            left: value_of(x),
+            right: value_of(y),
+            fail: None,
+        ),
+    )
+    ir.value_name(result)
+}
+
+fn fold_finish(
+    mut w: ir.Body,
+    mut g: Front,
+    f: FoldTotal,
+    rule: FoldRule,
+    seed: u64,
+    running: List[LanePair],
+) -> u64 {
+    let op = rule.horizontal
+    let ty = rule.ty
+    let mut a = running[0]
+    let mut d = running[1]
+    if list.len(running) == 4 {
+        a = fold_binary(mut w, mut g, op, ty, a, running[2])
+        d = fold_binary(mut w, mut g, op, ty, d, running[3])
+    }
+    let mut pair = fold_binary(mut w, mut g, op, ty, a, d)
+    let mut bits = rw_width(ty)
+    if bits == 8 && op == ir.Add {
+        let zero = lane_op2(mut w, mut g, "zero", [])
+        pair = lane_binary(mut w, mut g, "sad_i8", pair, zero)
+        bits = 64
+    }
+    let zero = front_constant(mut w, mut g, 0)
+    let extreme = op == ir.Min || op == ir.Max
+    let mut total = if extreme {
+        seed
+    } else {
+        front_constant(mut w, mut g, rule.identity)
+    }
+    for word in [ir.value_name(pair.lo), ir.value_name(pair.hi)] {
+        for i in 0u64 .. 64 / bits {
+            let shift = front_constant(mut w, mut g, i * bits)
+            let high = front_word(mut w, mut g, ir.Shr, word, shift)
+            if extreme {
+                let lane = fold_scalar(mut w, mut g, ir.Shl, ty, high, zero)
+                total = fold_scalar(mut w, mut g, op, ty, total, lane)
+            } else {
+                total = front_word(mut w, mut g, op, total, high)
+            }
+        }
+    }
+    if extreme {
+        return total
+    }
+    if f.scale != 1 {
+        let scale = front_constant(mut w, mut g, f.scale)
+        total = front_word(mut w, mut g, ir.Mul, total, scale)
+    }
+    let sum = front_word(mut w, mut g, f.op, seed, total)
+    if rw_width(f.ty) == 64 {
+        return sum
+    }
+    fold_scalar(mut w, mut g, ir.Shl, f.ty, sum, zero)
+}
+
+fn fold_limit(mut w: ir.Body, mut g: Front, f: FoldTotal, span: u64) -> LanePair {
+    let width = rw_width(f.ty) / 8
+    if f.op == ir.Mul {
+        return fold_splat(mut w, mut g, 1, width)
+    }
+    let seed = ir.value_name(g.params[f.at])
+    let max = front_constant(mut w, mut g, greatest(f.ty))
+    let up = front_word(mut w, mut g, ir.Sub, max, seed)
+    let room = if rw_signed(f.ty) {
+        let min = front_constant(mut w, mut g, fuse_min(f.ty))
+        let down = front_word(mut w, mut g, ir.Sub, seed, min)
+        fold_scalar(mut w, mut g, ir.Min, ir.U64, down, up)
+    } else if f.op == ir.Sub {
+        seed
+    } else {
+        up
+    }
+    let mut limit = front_word(mut w, mut g, ir.Div, room, span)
+    if f.scale != 1 {
+        let scale = front_constant(mut w, mut g, f.scale)
+        limit = front_word(mut w, mut g, ir.Div, limit, scale)
+    }
+    lane_broadcast(mut w, mut g, limit, width)
+}
+
+fn fold_exceeds(
+    mut w: ir.Body,
+    mut g: Front,
+    f: FoldTotal,
+    value: LanePair,
+    limit: LanePair,
+) -> LanePair {
+    let unsigned = fold_kind(rw_width(f.ty) / 8, false)
+    if rw_signed(f.ty) && f.op != ir.Mul {
+        let biased = fold_binary(mut w, mut g, ir.Add, unsigned, value, limit)
+        let range = fold_binary(mut w, mut g, ir.Add, unsigned, limit, limit)
+        return fold_test(mut w, mut g, ir.Gt, unsigned, false, biased, range)
+    }
+    fold_test(mut w, mut g, ir.Gt, unsigned, false, value, limit)
+}
+
+fn fold_mask_word(mut w: ir.Body, mut g: Front, mask: LanePair) -> u64 {
+    let name = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, "mask_i8"))
+    let word = fresh_value(mut w)
+    let call = pk_call(mut w, name, [mask.lo, mask.hi], word)
+    ir.push(mut g.insts, call)
+    ir.value_name(word)
+}
+
+fn fold_search(
+    mut w: ir.Body,
+    mut g: Front,
+    c: Counted,
+    plan: FoldPlan,
+    bases: List[u64],
+    inputs: List[LanePair],
+    used: List[bool],
+    count: u64,
+    size: u64,
+    last: u64,
+) {
+    let one = front_constant(mut w, mut g, 1)
+    let end = front_word(mut w, mut g, ir.Add, last, one)
+    let reverse = plan.totals[0].search == Some(true)
+    let stop = front_word(mut w, mut g, ir.Sub, end, size)
+    let start = if reverse {
+        stop
+    } else {
+        count
+    }
+    let turn = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, turn, [value_of(start)])
+    close_block(mut w, mut g, ir.Jump(into))
+    let at = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [at])
+    let k = ir.value_name(at)
+    let values = fold_values(mut w, mut g, plan, bases, inputs, used, k)
+    let masks = values[plan.totals[0].mask]
+    let mut some = masks[0]
+    for i in 1u64 .. list.len(masks) {
+        some = lane_binary(mut w, mut g, "or", some, masks[i])
+    }
+    let bits = fold_mask_word(mut w, mut g, some)
+    let mut args = clone(g.params)
+    args[c.at] = at
+    let hit = fresh_edge(mut w, g.home, args)
+    let miss = fresh_edge(mut w, turn + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(bits), yes: hit, no: miss))
+    if !reverse {
+        let next = front_word(mut w, mut g, ir.Add, k, size)
+        let mut more = PR_NONE
+        front_less(mut w, mut g, next, stop, mut more)
+        let back = fresh_edge(mut w, turn, [value_of(next)])
+        args[c.at] = value_of(next)
+        let done = fresh_edge(mut w, g.home, args)
+        close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: back, no: done))
+        return
+    }
+    let distance = front_word(mut w, mut g, ir.Sub, k, count)
+    let step = fold_scalar(mut w, mut g, ir.Min, ir.U64, distance, size)
+    let next = front_word(mut w, mut g, ir.Sub, k, step)
+    let back = fresh_edge(mut w, turn, [value_of(next)])
+    args[c.at] = value_of(end)
+    let done = fresh_edge(mut w, g.home, args)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(distance), yes: back, no: done))
+}
+
+type FoldInput: plain = EachTerm(u64) | ByteSum(u64) | PairProducts(u64, u64)
+
+fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
+    let plain = EachTerm(f.term)
+    if f.search != None || f.checked || f.op != ir.Add && f.op != ir.Sub || rw_width(f.ty) <= 8 {
+        return plain
+    }
+    let mut at = f.term
+    if let FoldCast(x, signed) = nodes[at].atom && !signed && rw_width(nodes[x].ty) == 8 {
+        return ByteSum(x)
+    }
+    if rw_width(f.ty) < 32 || f.mask != PR_NONE {
+        return plain
+    }
+    let mut narrow = ir.I32
+    if let FoldCast(x, signed) = nodes[at].atom {
+        narrow = fold_kind(rw_width(nodes[x].ty) / 8, signed)
+        if !signed && rw_width(f.ty) == 64 {
+            return plain
+        }
+        at = x
+        if let FoldCast(inner, _) = nodes[at].atom && rw_width(nodes[inner].ty) > rw_width(narrow) {
+            at = inner
+        }
+    }
+    let FoldOp(ir.Mul, l, r) = nodes[at].atom else {
+        return plain
+    }
+    let FoldCast(x, sx) = nodes[l].atom else {
+        return plain
+    }
+    let FoldCast(y, sy) = nodes[r].atom else {
+        return plain
+    }
+    let bits = rw_width(nodes[x].ty)
+    if bits != rw_width(nodes[y].ty)
+        || bits > 16
+        || rw_width(narrow) < bits * 2
+        || rw_width(nodes[at].ty) < bits * 2
+        || bits == 16 && (!sx || !sy)
+        || rw_width(narrow) == 16
+            && (rw_signed(narrow) && !sx && !sy || !rw_signed(narrow) && (sx || sy))
+        || sx != rw_signed(nodes[x].ty)
+        || sy != rw_signed(nodes[y].ty) {
+        return plain
+    }
+    PairProducts(x, y)
+}
+
+fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
+    if at == PR_NONE || used[at] {
+        return
+    }
+    used[at] = true
+    match nodes[at].atom {
+        FoldOp(_, l, r) | FoldCompare(_, _, l, r) | FoldSaturate(l, r) => {
+            fold_uses(nodes, l, mut used)
+            fold_uses(nodes, r, mut used)
+        }
+        FoldCast(x, _) | FoldSwap(x) => fold_uses(nodes, x, mut used),
+        FoldLoad(..) | FoldBits(..) | FoldWord(..) => {}
+    }
+}
+
+fn fold_pieces(
+    mut w: ir.Body,
+    mut g: Front,
+    plan: FoldPlan,
+    data: List[List[LanePair]],
+    f: FoldTotal,
+    rule: FoldRule,
+    identity: LanePair,
+) -> List[LanePair] {
+    let input = rule.input
+    let mut pieces: List[LanePair] = []
+    let root = match input {
+        EachTerm(x) | ByteSum(x) | PairProducts(x, _) => x
+    }
+    let width = rw_width(plan.nodes[root].ty) / 8
+    for i in 0u64 .. list.len(data[root]) {
+        let mut x = data[root][i]
+        if f.mask != PR_NONE {
+            let from = rw_width(plan.nodes[f.mask].ty) / 8
+            let mask = fold_convert(mut w, mut g, data[f.mask], from, width, true, i)
+            if rule.lane == ir.Sub {
+                x = mask
+            } else if rule.identity == 0 {
+                x = lane_binary(mut w, mut g, "and", mask, x)
+            } else {
+                x = fold_blend(mut w, mut g, mask, x, identity)
+            }
+        }
+        if let ByteSum(_) = input {
+            x = lane_binary(mut w, mut g, "sad_i8", x, identity)
+        } else if let PairProducts(l, r) = input {
+            let sx = rw_signed(plan.nodes[l].ty)
+            let sy = rw_signed(plan.nodes[r].ty)
+            let shift = front_constant(mut w, mut g, 8)
+            x = lane_products(mut w, mut g, x, data[r][i], sx, sy, width, shift)
+            if rw_width(f.ty) == 64 {
+                let bias = fold_splat(mut w, mut g, PRODUCT_BIAS, 4)
+                let biased = lane_binary(mut w, mut g, "add_i32", x, bias)
+                let lo = lane_binary(mut w, mut g, "low_i32", biased, identity)
+                let hi = lane_binary(mut w, mut g, "high_i32", biased, identity)
+                x = lane_binary(mut w, mut g, "add_i64", lo, hi)
+            }
+        }
+        ir.push(mut pieces, x)
+    }
+    take pieces
+}
+
+fn fold_prefix(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    plan: FoldPlan,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let count = ir.value_name(g.params[c.at])
+    let last = g.last
+    for length in plan.lengths {
+        let mut fits = PR_NONE
+        front_below(mut w, mut g, last, length, mut fits)
+        front_test(mut w, mut g, fits)
+    }
+    let size = front_constant(mut w, mut g, plan.turns)
+    let short = front_constant(mut w, mut g, plan.turns - 1)
+    let distance = front_word(mut w, mut g, ir.Sub, last, count)
+    front_require(mut w, mut g, short, distance)
+    let stop = front_word(mut w, mut g, ir.Sub, last, short)
+    let one = front_constant(mut w, mut g, 1)
+    let span = front_word(mut w, mut g, ir.Add, distance, one)
+    let mut bases: List[u64] = []
+    let mut inputs: List[LanePair] = []
+    let mut start: List[ir.ValueId] = [value_of(count)]
+    let mut params: List[ir.ValueId] = [fresh_value(mut w)]
+    let mut identities: List[LanePair] = []
+    let mut limits: List[LanePair] = []
+    let mut rules: List[FoldRule] = []
+    let mut used: List[bool] = []
+    ir.fill(mut used, list.len(plan.nodes), false)
+    let mut guarded = false
+    let mut biases: List[u64] = []
+    for f in plan.totals {
+        let rule = fold_rule(plan.nodes, f)
+        ir.push(mut rules, rule)
+        fold_uses(plan.nodes, f.mask, mut used)
+        if f.search != None {
+            continue
+        }
+        let offset = if f.bias == PR_NONE {
+            PR_NONE
+        } else {
+            carry(b, s, u, mut g, mut w, f.bias)
+        }
+        ir.push(mut biases, offset)
+        let ty = rule.ty
+        match rule.input {
+            EachTerm(x) | ByteSum(x) => fold_uses(plan.nodes, x, mut used),
+            PairProducts(l, r) => {
+                fold_uses(plan.nodes, l, mut used)
+                fold_uses(plan.nodes, r, mut used)
+            }
+        }
+        let identity = rule.identity
+        let id = if identity == 0 || identity == PK_ONES {
+            let word = value_of(front_constant(mut w, mut g, identity))
+            LanePair(lo: word, hi: word)
+        } else {
+            fold_splat(mut w, mut g, identity, rw_width(ty) / 8)
+        }
+        let mut limit = id
+        if f.checked {
+            guarded = true
+            limit = fold_limit(mut w, mut g, f, span)
+        }
+        ir.push(mut identities, id)
+        ir.push(mut limits, limit)
+        let n = if list.len(plan.totals) == 1 && plan.turns * rw_width(ty) >= 512 && !f.checked {
+            4u64
+        } else {
+            2u64
+        }
+        for _ in 0u64 .. n {
+            ir.push(mut start, id.lo)
+            ir.push(mut start, id.hi)
+            ir.push(mut params, fresh_value(mut w))
+            ir.push(mut params, fresh_value(mut w))
+        }
+    }
+    let slots = (list.len(params) - 1) / 2 / list.len(plan.totals)
+    if guarded {
+        let zero = front_constant(mut w, mut g, 0)
+        for _ in 0u64 .. 2 {
+            ir.push(mut start, value_of(zero))
+            ir.push(mut params, fresh_value(mut w))
+        }
+    }
+    for j in 0u64 .. list.len(plan.nodes) {
+        let node = plan.nodes[j]
+        let width = rw_width(node.ty) / 8
+        let mut base = PR_NONE
+        let mut input = LanePair(lo: value_of(count), hi: value_of(count))
+        if used[j] {
+            if let FoldLoad(src) = node.atom {
+                let stride = front_constant(mut w, mut g, width)
+                base = lane_base(b, s, u, src, stride, c.at, mut g, mut w)
+            } else if let FoldWord(v) = node.atom {
+                let word = carry(b, s, u, mut g, mut w, v)
+                input = lane_broadcast(mut w, mut g, word, width)
+            } else if let FoldBits(bits) = node.atom {
+                input = fold_splat(mut w, mut g, bits, width)
+            }
+        }
+        ir.push(mut inputs, input)
+        ir.push(mut bases, base)
+    }
+    if plan.totals[0].search != None {
+        fold_search(mut w, mut g, c, plan, bases, inputs, used, count, size, last)
+        return
+    }
+    let turn = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, turn, start)
+    close_block(mut w, mut g, ir.Jump(into))
+    g.opening = pk_pool(mut w, params)
+    let k = ir.value_name(params[0])
+    let data = fold_values(mut w, mut g, plan, bases, inputs, used, k)
+    let mut bad = LanePair(lo: params[list.len(params) - 2], hi: params[list.len(params) - 1])
+    let mut results: List[List[LanePair]] = []
+    let next = front_word(mut w, mut g, ir.Add, k, size)
+    let mut args: List[ir.ValueId] = [value_of(next)]
+    for j in 0u64 .. list.len(plan.totals) {
+        let f = plan.totals[j]
+        let mut running: List[LanePair] = []
+        for i in 0u64 .. slots {
+            let at = 1 + (j * slots + i) * 2
+            ir.push(mut running, LanePair(lo: params[at], hi: params[at + 1]))
+        }
+        let pieces = fold_pieces(mut w, mut g, plan, data, f, rules[j], identities[j])
+        for i in 0u64 .. list.len(pieces) {
+            let part = pieces[i]
+            if f.checked {
+                let raw = if f.scale == 1 {
+                    part
+                } else {
+                    data[f.term][i]
+                }
+                let excess = fold_exceeds(mut w, mut g, f, raw, limits[j])
+                bad = lane_binary(mut w, mut g, "or", bad, excess)
+            }
+            let op = rules[j].lane
+            let lane = i % slots
+            running[lane] = fold_binary(mut w, mut g, op, rules[j].ty, running[lane], part)
+        }
+        for pair in running {
+            ir.push(mut args, pair.lo)
+            ir.push(mut args, pair.hi)
+        }
+        ir.push(mut results, take running)
+    }
+    if guarded {
+        ir.push(mut args, bad.lo)
+        ir.push(mut args, bad.hi)
+    }
+    let mut more = PR_NONE
+    front_less(mut w, mut g, next, stop, mut more)
+    let again = fresh_edge(mut w, turn, args)
+    let done = fresh_edge(mut w, turn + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
+    if guarded {
+        let failures = fold_mask_word(mut w, mut g, bad)
+        let zero = front_constant(mut w, mut g, 0)
+        front_require(mut w, mut g, failures, zero)
+    }
+    let mut left = clone(g.params)
+    left[c.at] = value_of(next)
+    for j in 0u64 .. list.len(plan.totals) {
+        let f = plan.totals[j]
+        let mut seed = ir.value_name(left[f.at])
+        if biases[j] != PR_NONE {
+            let turns = front_word(mut w, mut g, ir.Sub, next, count)
+            let delta = front_word(mut w, mut g, ir.Mul, turns, biases[j])
+            seed = front_word(mut w, mut g, f.op, seed, delta)
+        }
+        if let PairProducts(x, _) = rules[j].input && rw_width(f.ty) == 64 {
+            let width = rw_width(plan.nodes[x].ty) / 8
+            let turns = front_word(mut w, mut g, ir.Sub, next, count)
+            let adjust = product_bias(mut w, mut g, turns, width)
+            seed = front_word(
+                mut w,
+                mut g,
+                if f.op == ir.Add {
+                    ir.Sub
+                } else {
+                    ir.Add
+                },
+                seed,
+                adjust,
+            )
+        }
+        left[f.at] = value_of(fold_finish(mut w, mut g, f, rules[j], seed, results[j]))
+    }
+    advance_rising(mut w, mut g, mut left, count, next)
+    let tail = fresh_edge(mut w, g.home, left)
+    if g.bound != PR_NONE {
+        let flush = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+        close_block(mut w, mut g, ir.Jump(flush))
+        settle_turns(mut w, next, count, FixedStep(1), g.origin, tail)
+    } else {
+        close_block(mut w, mut g, ir.Jump(tail))
+    }
+}

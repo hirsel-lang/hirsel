@@ -89,8 +89,9 @@ fn auto_body(raw: ir.Body) -> ir.Body {
 }
 
 fn lane_image(b: ir.Body) -> layout.Link {
-    let Ok((take p, _, take live)) = direct.native_selection(b) else {
-        fail("selection refused")
+    let (take p, _, take live) = match direct.native_selection(b) {
+        Ok(take x) => take x,
+        Error(e) => fail("\(direct_error.select_error_text(e, ir.names(b)))\n\(graph.print(b))"),
     }
     if let Error(f) = direct_check.native_plan(b, p) {
         fail("\(direct_error.plan_fault_text(f,b,p)) \(graph.print(b))")
@@ -210,7 +211,6 @@ fn threshold_counts_match_scalar_for_both_operands_and_arms() {
         ("if x == x { continue }\nn = \(inc)", 0, 0),
         ("if limit > x { n = \(inc) } else { n = 0 }", 0, 0),
         ("let next = \(inc)\nn = if x < limit { next } else { next }", 9, 0),
-        ("if limit <= x { continue }\nn = int.wrapping_add(n, 2u32)", 14, 0),
         ("if limit <= x { break }\nn = \(inc)", 1, 0),
         ("if limit / x > x { n = \(inc) }", 0, ZERO_DIV),
     ]
@@ -244,7 +244,7 @@ fn threshold_counts_match_scalar_for_both_operands_and_arms() {
         #|    n
         #|}
     let raw = cost_bodies(text)
-    let checked = scalar_threshold(raw[0])
+    let checked = lane_image(auto_body(raw[0]))
     assert(lane_result(checked, heap, [HEAP, 0]) == LOW32)
     let out = returned(execute_with(checked.image, heap, checked.starts[0], [HEAP, 1], 1000))
     assert(out[1] & 255 == OVER)
@@ -514,6 +514,27 @@ fn widening_products_match_scalar_sums_and_first_faults() {
             clone(two),
             "s = int.wrapping_add(s, int.widen(int.wrapping_mul(x, y)))",
         ),
+        (
+            "i8",
+            "u8",
+            "i32",
+            clone(two),
+            "let z: i16 = int.truncate(int.wrapping_mul(x, y))\ns = int.wrapping_add(s, int.widen(z))",
+        ),
+        (
+            "u8",
+            "u8",
+            "i32",
+            clone(two),
+            "let z: i16 = int.truncate(int.wrapping_mul(x, y))\ns = int.wrapping_add(s, int.widen(z))",
+        ),
+        (
+            "i8",
+            "u8",
+            "i32",
+            clone(two),
+            "if y >= 7 { s = int.wrapping_sub(s, int.wrapping_add(x, y)) }",
+        ),
         ("i16", "i16", "i32", two, "s += int.wrapping_mul(x, y)"),
     ] {
         let src = "fn sum(a: List[\(a)], b: List[\(b)], seed: \(wide), from: u64) -> \(wide) {\nlet mut s = seed\nfor i in from .. list.len(a) {\n\(reads)\n\(step)\n}\ns\n}\n"
@@ -589,8 +610,18 @@ fn unsupported_lane_widths_and_checked_maps_retain_scalar_faults() {
         #|    }
         #|}
     let raw = cost_bodies(text)
+    let placed = placed_loops(text)
     for i in 0u64 .. list.len(raw) {
         let b = auto_body(raw[i])
+        if i >= 3 && i <= 6 {
+            let scalar = lane_image(placed[i])
+            let fast = lane_image(auto_body(placed[i]))
+            for n in [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 65u64] {
+                let heap = packed_words(n)
+                assert(pair_result(fast, heap, [HEAP]) == pair_result(scalar, heap, [HEAP]))
+            }
+            continue
+        }
         assert(b.packed.len == 0)
         if i < 3 {
             let scalar = lane_image(raw[i])
@@ -3636,6 +3667,123 @@ fn byte_pair_bounds_and_induction_step_match_scalar() {
 
 @test
 fn branchy_folds_match_scalar_and_emit_packed_lanes() {
+    for body in [
+        "for i in 0u64 .. list.len(xs) { if xs[i] & 15 == 4 { return i } }\n9u64",
+        "for i in 0u64 .. list.len(xs) { if xs[i] > 51 { return i } }\n9u64",
+        "let mut n = 9u64\nfor i in 0u64 .. list.len(xs) { if xs[i] > 51 { n = i } }\nn",
+        "let mut n = 9u64\nlet mut m = 11u64\nfor x in xs { n = n ^ x\nm = int.wrapping_add(m, x) }\nn ^ m",
+        "let mut n = 9u64\nfor i in 0u64 .. list.len(xs) { if xs[i] > 51 { n = int.wrapping_add(n, ys[i]) } }\nn",
+        "let mut n = 9u64\nfor i in 0u64 .. list.len(xs) { let y = ys[i]\nif xs[i] > 51 { n = int.wrapping_mul(n, y) } }\nn",
+    ] {
+        let raw = placed_loops("fn run(xs: List[u64], ys: List[u64]) -> u64 {\n\(body)\n}\n")
+        let done = auto_body(raw[0])
+        assert(done.packed.len != 0, "\(body)\n\(graph.print(done))")
+        let fast = lane_image(done)
+        let slow = lane_image(raw[0])
+        for n in [0u64, 1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 65u64] {
+            for pos in [0u64, 7u64, 8u64, 31u64, 64u64, 65u64] {
+                for room in [0u64, n / 2, n] {
+                    let mut heap: List[u64] = [HEAP + 32, n, HEAP + 576, room]
+                    list.fill(mut heap, 136, 3)
+                    heap[4 + pos] = ALL
+                    heap[6 + pos] = 100
+                    let args: List[u64] = [HEAP, HEAP + 16]
+                    let want = pair_result(slow, heap, args)
+                    let got = pair_result(fast, heap, args)
+                    assert(want == got, "\(body) n \(n) pos \(pos) room \(room)")
+                }
+            }
+        }
+    }
+    for step in ["if x < 1.0 { n = i }", "if x < 1.0 { return i }"] {
+        let raw = placed_loops(
+            "fn pick(xs: List[f64]) -> u64 {\nlet mut n = 77u64\nfor i in 0u64 .. list.len(xs) { let x = xs[i]\n\(step) }\nn\n}\n",
+        )
+        let done = auto_body(raw[0])
+        assert(done.packed.len != 0, graph.print(done))
+        let fast = lane_image(done)
+        let slow = lane_image(raw[0])
+        for n in [0u64, 1u64, 7u64, 8u64, 9u64, 17u64, 35u64] {
+            for x in [0u64, MIN, 0x7ff0000000000000u64, 0x7ff8000000000000u64] {
+                let mut heap: List[u64] = [HEAP + 16, n]
+                list.fill(mut heap, 36, x)
+                heap[4] = MIN
+                assert(pair_result(fast, heap, [HEAP]) == pair_result(slow, heap, [HEAP]))
+            }
+        }
+    }
+    for (
+        ty,
+        wide,
+        change,
+    ) in [
+        ("u8", "u8", "n = int.wrapping_mul(n, x)"),
+        ("i8", "i8", "n = int.wrapping_add(n, x)"),
+        (
+            "i8",
+            "i8",
+            "let v = int.wrapping_add(int.widen::[i8, i32](x), 17i32)\nlet y = if v > 127 { 127i32 } else if v < -128 { -128i32 } else { v }\nn = int.wrapping_add(n, int.truncate(y))",
+        ),
+        ("i8", "i8", "n = if x < n { x } else { n }"),
+        ("i8", "i8", "if x != 0 { n = if x < n { x } else { n } }"),
+        ("i8", "i8", "n = int.wrapping_mul(n, x)"),
+        ("u16", "u16", "n = int.wrapping_sub(n, x)"),
+        ("u32", "u32", "n = if n < x { x } else { n }"),
+        ("i32", "i32", "n = if x < n { x } else { n }"),
+        ("u64", "u64", "n = if x < n { x } else { n }"),
+        ("i64", "i64", "n = if n >= x { n } else { x }"),
+        ("u8", "u32", "if x > 51 { n = int.wrapping_sub(n, int.widen(x)) }"),
+        ("u16", "u8", "n = n ^ (if x != 1 { 1u8 } else { 0u8 })"),
+        ("u32", "u32", "n = int.wrapping_add(n, x & 15)"),
+        ("u64", "u32", "n = int.wrapping_add(n, int.truncate(x))"),
+        ("u32", "u64", "n = int.wrapping_add(n, int.widen(x))"),
+        ("u8", "u8", "if x > 51 { n = x }"),
+        ("u32", "u64", "if x == 7 { n = i }"),
+        ("u64", "u64", "n -= x"),
+        ("i32", "i32", "n += x"),
+        ("i16", "i16", "n -= x"),
+        ("u32", "u32", "n *= x"),
+    ] {
+        let src = "fn sum(xs: List[\(ty)], seed: u64) -> \(wide) {\nlet mut n: \(wide) = int.truncate(seed)\nfor i in 0u64 .. list.len(xs) {\nlet x = xs[i]\n\(change)\n}\nn\n}\n"
+        let raw = placed_loops(src)
+        let done = auto_body(raw[0])
+        assert(done.packed.len != 0, "\(src)\n\(graph.print(done))")
+        let fast = lane_image(done)
+        let slow = lane_image(raw[0])
+        for n in [
+            0u64,
+            1u64,
+            7u64,
+            8u64,
+            9u64,
+            15u64,
+            16u64,
+            17u64,
+            31u64,
+            32u64,
+            33u64,
+            63u64,
+            64u64,
+            65u64,
+            131u64,
+        ] {
+            for fill in [0u64, 0x0101010101010101u64, 0x80000000ffffffffu64] {
+                let mut heap: List[u64] = [HEAP + 16, n]
+                list.fill(mut heap, n + 1, fill)
+                heap[2] = 7
+                heap[2 + n / 8] = 0xff807fff80010003
+                for seed in [3u64, 0x7fffffffu64, ALL] {
+                    let args: List[u64] = [HEAP, seed]
+                    let want = pair_result(slow, heap, args)
+                    let got = pair_result(fast, heap, args)
+                    assert(
+                        want
+                            == got, "\(src) n \(n) seed \(seed) fill \(fill) got \(got.0),\(got.1), expected \(want.0),\(want.1)",
+                    )
+                }
+            }
+        }
+    }
     let text =
         #|fn add_selected(xs: List[u32], limit: u32) -> u32 {
         #|    let mut n = 0u32
@@ -3711,53 +3859,36 @@ fn branchy_counts_match_scalar_values_traps_and_places() {
     for (
         head,
         step,
-        checked,
         why,
     ) in [
-        (FIRST_64, "if x < limit { n += 1 }", true, "comparison_count"),
-        (FIRST_64, "if x >= limit { continue }\nn += 1", true, "comparison_count"),
-        (FIRST_64, "if x < limit {} else { n += 1 }", true, "comparison_count"),
-        (FIRST_64, "if limit == x { n += 1 }", true, "comparison_count"),
-        (EACH, "if x < limit { n = int.wrapping_add(n, 1u32) }", false, "comparison_count"),
-        (EACH, "if x < limit { n += 1 }", true, "unproven_failure_check"),
-        (EACH, "if x < limit { n += 2 }", true, "unproven_failure_check"),
-        (EACH, "if x < limit { n += 1 }\nif x > 3 { n += 1 }", true, "unproven_failure_check"),
-        (FIRST_64, "if x == 7 { return 999 }\nif x < limit { n += 1 }", false, "early_exit"),
-        (FIRST_64, "if x < limit { n += 1 }\nif x == 7 { return n }", false, "early_exit"),
-        (FIRST_64, "if x == 7 { break }\nif x < limit { n += 1 }", false, "early_exit"),
-        (
-            FIRST_64,
-            "if x == 9 { continue }\nif x < limit { n += 1 }",
-            false,
-            "branch_arms_do_not_join",
-        ),
+        (FIRST_64, "if x < limit { n += 1 }", "comparison_count"),
+        (FIRST_64, "if x >= limit { continue }\nn += 1", "comparison_count"),
+        (FIRST_64, "if x < limit {} else { n += 1 }", "comparison_count"),
+        (FIRST_64, "if limit == x { n += 1 }", "comparison_count"),
+        (EACH, "if x < limit { n = int.wrapping_add(n, 1u32) }", "comparison_count"),
+        (EACH, "if x < limit { n += 1 }", "comparison_count"),
+        (EACH, "if x < limit { n += 2 }", "checked_unsigned_reduction"),
+        (EACH, "if x < limit { n += 1 }\nif x > 3 { n += 1 }", "unproven_failure_check"),
+        (FIRST_64, "if x == 7 { return 999 }\nif x < limit { n += 1 }", "early_exit"),
+        (FIRST_64, "if x < limit { n += 1 }\nif x == 7 { return n }", "early_exit"),
+        (FIRST_64, "if x == 7 { break }\nif x < limit { n += 1 }", "early_exit"),
+        (FIRST_64, "if x == 9 { continue }\nif x < limit { n += 1 }", "branch_arms_do_not_join"),
         (
             FIRST_64,
             "if x < limit { n += 1 }\nn = int.wrapping_add(n, 1u32)",
-            false,
             "total_changes_after_branch",
         ),
-        (FIRST_64, "if x < limit { n += 1 } else { n = 0 }", false, "branch_replaces_total"),
-        (FIRST_64, "if x < limit { n = 5 } else { n += 1 }", false, "branch_replaces_total"),
+        (FIRST_64, "if x < limit { n += 1 } else { n = 0 }", "branch_replaces_total"),
+        (FIRST_64, "if x < limit { n = 5 } else { n += 1 }", "branch_replaces_total"),
         (
             EACH,
             "if x < limit { n = int.wrapping_add(n, 1u32) } else { n = 0 }",
-            false,
             "branch_replaces_total",
         ),
-        (
-            EACH,
-            "if x < limit { n = int.wrapping_add(n, 2u32) }",
-            false,
-            "unsupported_branch_update",
-        ),
-        (EACH, "if x < limit { n = n ^ 1 }", false, "unsupported_branch_update"),
-        (
-            EACH,
-            "if x < n { n = int.wrapping_add(n, 1u32) }",
-            false,
-            "compared_value_changes_in_loop",
-        ),
+        (EACH, "if x < limit { n = int.wrapping_add(n, 2u32) }", "wrapping_reduction"),
+        (EACH, "if limit <= x { continue }\nn = int.wrapping_add(n, 2u32)", "wrapping_reduction"),
+        (EACH, "if x < limit { n = n ^ 1 }", "wrapping_reduction"),
+        (EACH, "if x < n { n = int.wrapping_add(n, 1u32) }", "compared_value_changes_in_loop"),
     ] {
         for ty in ["u32", "i32"] {
             // The total is a u32, so only that element type can be compared with it.
@@ -3769,14 +3900,11 @@ fn branchy_counts_match_scalar_values_traps_and_places() {
                 let raw = placed_loops(
                     "fn count(xs: List[\(ty)], limit: \(ty)) -> u32 {\nlet mut n = \(seed)u32\n\(head)\n\(step)\n}\nn\n}\n",
                 )
-                let packed = why == "comparison_count" && !(checked && seed > LOW32 - 64)
-                let reason = if why == "comparison_count" && !packed {
-                    "unproven_failure_check"
-                } else {
-                    why
-                }
+                let packed = why == "comparison_count"
+                    || why == "wrapping_reduction"
+                    || why == "checked_unsigned_reduction"
                 let slow = lane_image(raw[0])
-                let fast = lane_image(lane_decision(raw[0], reason, packed))
+                let fast = lane_image(lane_decision(raw[0], why, packed))
                 for n in [0u64, 1u64, 8u64, 15u64, 40u64, 64u64, 73u64] {
                     let heap = packed_words(n)
                     for limit in [0u64, 8u64, 0x7fffffffu64, LOW32] {
@@ -3811,11 +3939,11 @@ fn lane_refusals_name_what_stopped_them() {
     ) in [
         (
             "xs: Bytes) -> u64", "\(wide)\nfor x in xs { if x == 10 { n += 1 } }\nn",
-            "unsupported_compare_width",
+            "comparison_count",
         ),
         (
             "xs: List[u64], k: u64) -> u64", "\(wide)\nfor x in xs { if x < k { n = int.wrapping_add(n, 1u64) } }\nn",
-            "unsupported_compare_width",
+            "comparison_count",
         ),
         (
             "xs: Bytes) -> u64", "\(wide)\nfor x in xs { if x < 10 || x == 13 { n += 1 } }\nn",
@@ -3832,7 +3960,7 @@ fn lane_refusals_name_what_stopped_them() {
         ),
         (
             "xs: List[u64]) -> u64", "\(wide)\nlet mut m = 0u64\nfor x in xs {\nn = n ^ x\nm = m | x\n}\nn ^ m",
-            "unsupported_carried_values",
+            "wrapping_reduction",
         ),
         (
             "xs: List[u32], k: u32) -> u32", "\(narrow)\nlet mut m = 0u32\nlet mut i = 0u64\nwhile i < 64 {\nif xs[i] < k { n = int.wrapping_add(n, 1u32) } else { m = m ^ 1 }\ni += 1\n}\nn ^ m",
@@ -3848,7 +3976,7 @@ fn lane_refusals_name_what_stopped_them() {
         ),
         (
             "xs: List[u32]) -> u32", "\(narrow)\nfor x in xs { n = int.wrapping_mul(n, x) }\nn",
-            "unsupported_reduction",
+            "wrapping_reduction",
         ),
         (
             "xs: List[u32]) -> u32", "\(narrow)\nfor x in xs { n = x }\nn",
@@ -3856,7 +3984,7 @@ fn lane_refusals_name_what_stopped_them() {
         ),
         (
             "xs: List[u32]) -> u64", "\(wide)\nfor x in xs { n = int.wrapping_add(n, int.widen(x)) }\nn",
-            "reduction_width_mismatch",
+            "wrapping_reduction",
         ),
         ("mut xs: List[f64], k: f64)", "\(up) xs[i] = xs[i] * k }", "single_stream_f64_map"),
         (
@@ -3905,15 +4033,15 @@ fn lane_refusals_name_what_stopped_them() {
         (
             "xs: List[i8]) -> i8",
             "let mut n = 0i8\nfor x in xs { n = n ^ x }\nn",
-            "unsupported_element_type",
+            "wrapping_reduction",
         ),
         (
             "xs: List[u32], ys: List[u32]) -> u32", "\(narrow)\n\(some) n = n ^ (xs[i] & ys[i]) }\nn",
-            "too_many_memory_streams",
+            "wrapping_reduction",
         ),
         (
             "xs: List[u32], ys: List[u64]) -> u64", "\(wide)\n\(some) n = n ^ (int.widen(xs[i]) & ys[i]) }\nn",
-            "mixed_element_widths",
+            "wrapping_reduction",
         ),
         (
             "mut xs: List[u32], mut ys: List[u32])", "\(some)\nxs[i] = 1\nys[i] = 2\n}",
@@ -3942,7 +4070,7 @@ fn lane_refusals_name_what_stopped_them() {
         (
             "xs: List[u32], k: u32, start: u32) -> u32",
             "let mut n = start\nfor x in xs { if x < k { n = int.wrapping_add(n, 1u32) } }\nn",
-            "initial_total_too_wide",
+            "comparison_count",
         ),
         (
             "xs: List[u32]) -> u32", "\(narrow)\nfor x in xs { n = n ^ int.count_ones(x) }\nn",
@@ -3954,7 +4082,8 @@ fn lane_refusals_name_what_stopped_them() {
         ),
     ] {
         let raw = placed_loops("fn f(\(sig) {\n\(body)\n}\n")
-        let _ = lane_decision(raw[0], why, false)
+        let applied = why == "comparison_count" || why == "wrapping_reduction"
+        let _ = lane_decision(raw[0], why, applied)
     }
 }
 
