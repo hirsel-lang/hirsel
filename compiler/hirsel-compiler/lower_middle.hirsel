@@ -1,178 +1,456 @@
-fn series_word(
-    mut w: ir.Body,
-    origin: ir.Origin,
-    op: ir.BinaryOp,
-    x: ir.ValueId,
-    y: ir.ValueId,
+type WordSeries: plain {
+    entry: u64,
+    first: u64,
+    slot: u64,
+    head: u64,
+    done: ir.EdgeId,
+    count: ir.ValueId,
+    seed: ir.ValueId,
+    scale: Option[ir.ValueId],
+    powers: u64,
+    progression: bool,
     fault: Option[ir.BlockId],
-) -> ir.ValueId {
-    let v = fresh_value(mut w)
-    let ty = if fault == None && op != ir.Shr {
-        ir.I64
-    } else {
-        ir.U64
+    origin: ir.Origin,
+    descending: bool,
+    mask: u64,
+    guard: Option[(ir.ValueId, ir.ValueId, ir.ValueId)],
+}
+
+fn series_operand(
+    b: ir.Body,
+    at: List[u64],
+    v: ir.ValueId,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    x: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let ir.Binary(op: actual, ty: width, left: l, right: r, ..) = low_made(b, at, v)? else {
+        return None
     }
-    let inst = ir.Binary(op: op, ty: ty, result: v, left: x, right: y, fail: fault)
-    fuse_push_inst(mut w, inst, origin, true)
+    if op != actual || ty != width {
+        return None
+    }
+    if l == x {
+        return Some(r)
+    }
+    if r == x && op != ir.Sub && op != ir.Shl {
+        return Some(l)
+    }
+    None
+}
+
+fn series_mask(b: ir.Body, at: List[u64], v: ir.ValueId) -> (ir.ValueId, u64) {
+    if let Some(ir.Binary(op: ir.BitAnd, left: x, right: mask, ..)) = low_made(b, at, v) {
+        if let Some(bits) = word_const(b, at, mask) && bits & int.wrapping_add(bits, 1) == 0 {
+            return (x, bits)
+        }
+    }
+    (v, int.U64_MAX)
+}
+
+fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[WordSeries] {
+    let h = b.blocks[head]
+    if head == 0 || f.exc[head] || list.len(f.preds[head]) != 2 || !pure_choice_work(b, h) {
+        return None
+    }
+    let stacked = h.params.len == 3
+    if !stacked && h.params.len != 2 {
+        return None
+    }
+    let at = view sites.defs
+    let test = if stacked {
+        let ir.Branch(no: e, ..) = h.term else {
+            return None
+        }
+        let block: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+        if block == 0
+            || block == head
+            || f.exc[block]
+            || list.len(f.preds[block]) != 1
+            || b.blocks[block].params.len != 0
+            || !pure_choice_work(b, b.blocks[block]) {
+            return None
+        }
+        block
+    } else {
+        head
+    }
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[test].term else {
+        return None
+    }
+    let k = at[ir.value_name(c)]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: x, right: limit, ..) = b.insts[k] else {
+        return None
+    }
+    let slot = if x == ir.param(b, head, 0) {
+        0u64
+    } else {
+        1u64
+    }
+    let i = ir.param(b, head, slot)
+    let acc = ir.param(b, head, 1 - slot)
+    if rw_signed(ty) || x != i || stacked && slot != 0 {
+        return None
+    }
+    let down = op == ir.Eq || op == ir.Ne
+    if !down && op != ir.Lt || down && word_const(b, at, limit) != Some(0) {
+        return None
+    }
+    let (step, done) = if op == ir.Eq {
+        (n, y)
+    } else {
+        (y, n)
+    }
+    let mut back = step
+    let mut inside: List[u64] = [head, test]
+    let mut last = test
+    for _ in 0u64 .. list.len(b.blocks) {
+        let t: u64 = int.widen(b.edges[int.widen(back.id)].target.id)
+        if t == head {
+            break
+        }
+        if t == 0
+            || f.exc[t]
+            || list.len(f.preds[t]) != 1
+            || b.blocks[t].params.len != 0 {
+            return None
+        }
+        let ir.Jump(e) = b.blocks[t].term else {
+            return None
+        }
+        ir.push(mut inside, t)
+        last = t
+        back = e
+    }
+    let edge = b.edges[int.widen(back.id)]
+    if int.widen::[u32, u64](edge.target.id) != head {
+        return None
+    }
+    let entry = if f.preds[head][0] == last {
+        f.preds[head][1]
+    } else {
+        f.preds[head][0]
+    }
+    let mut edges: List[u64] = []
+    rw_term_edges(b, entry, mut edges)
+    let mut first = PR_NONE
+    for e in edges {
+        if int.widen::[u32, u64](b.edges[e].target.id) == head {
+            if first != PR_NONE {
+                return None
+            }
+            first = e
+        }
+    }
+    if first == PR_NONE || stacked && list.len(edges) != 1 {
+        return None
+    }
+    let begin: u64 = int.widen(b.edges[first].args.start)
+    let next: u64 = int.widen(edge.args.start)
+    let one = series_operand(
+        b,
+        at,
+        b.pool[next + slot],
+        if down {
+            ir.Sub
+        } else {
+            ir.Add
+        },
+        ir.I64,
+        i,
+    )?
+    if word_const(b, at, one) != Some(1) {
+        return None
+    }
+    let count = if down {
+        b.pool[begin + slot]
+    } else {
+        if word_const(b, at, b.pool[begin + slot]) != Some(0)
+            || list.contains(inside, sites.home[ir.value_name(limit)]) {
+            return None
+        }
+        limit
+    }
+    let (add, mask) = series_mask(b, at, b.pool[next + (1 - slot)])
+    let ir.Binary(op: ir.Add, ty: kind, left: a, right: z, fail: fault, ..) = crc_def(b, at, add)? else {
+        return None
+    }
+    let term = if a == acc {
+        z
+    } else if z == acc {
+        a
+    } else {
+        return None
+    }
+    let (base, cut) = series_mask(b, at, term)
+    if let Some(target) = fault {
+        let handler = b.blocks[int.widen(target.id)]
+        if stacked || kind != ir.U64 || mask != int.U64_MAX || cut != int.U64_MAX
+            || handler.term != ir.Propagate || handler.insts.len != 0 {
+            return None
+        }
+    } else if kind != ir.I64 {
+        return None
+    }
+    if cut < mask {
+        let mut s = LowBits(need: [], defs: made_at(b), enters: [], from: [], into: [], work: [])
+        ir.fill(mut s.need, ir.names(b), 0)
+        ir.fill(mut s.enters, ir.names(b), (PR_NONE, 0))
+        low_edges(b, mut s)
+        low_roots(b, mut s)
+        low_spread(b, mut s)
+        if s.need[ir.value_name(acc)] > int.widen::[u32, u64](int.trailing_zeros(~cut)) {
+            return None
+        }
+    }
+    let mut checked = 0u64
+    for t in inside {
+        if t == head || t == test {
+            continue
+        }
+        let range = b.blocks[t].insts
+        for j in int.widen(range.start) .. ir.end(range) {
+            if j == at[ir.value_name(add)] || guard_pure_head_inst(b.insts[j]) {
+                continue
+            }
+            let ir.Binary(op: ir.Mul, ty: ir.U64, fail: trap, ..) = b.insts[j] else {
+                return None
+            }
+            if trap != fault {
+                return None
+            }
+            checked += 1
+        }
+    }
+    let by = series_operand(b, at, base, ir.Mul, ir.I64, i)
+    let progression = base == i || option.is_some(by)
+    if progression && fault != None {
+        return None
+    }
+    let mut factor = option.unwrap_or(by, base)
+    let mut powers = 0u64
+    if base != i {
+        while list.contains(inside, sites.home[ir.value_name(factor)]) {
+            if option.is_some(word_const(b, at, factor)) {
+                break
+            }
+            let ir.Binary(op: ir.Mul, ty: k, left: left, right: right, fail: trap, ..) = crc_def(b, at, factor)? else {
+                return None
+            }
+            if k != kind || trap != fault || right != count {
+                return None
+            }
+            powers += 1
+            factor = left
+        }
+    }
+    if fault != None && powers != checked {
+        return None
+    }
+    let scale = if base == i || word_const(b, at, factor) == Some(1) {
+        None
+    } else {
+        Some(factor)
+    }
+    let guard = if stacked {
+        let ir.Branch(condition: cond, ..) = h.term else {
+            return None
+        }
+        let cmp = at[ir.value_name(cond)]
+        if cmp == PR_NONE || rw_width(ty) > 32 {
+            return None
+        }
+        let ir.Compare(op: ir.Lt, ty: ir.U64, left: depth, right: floor, ..) = b.insts[cmp] else {
+            return None
+        }
+        if depth != ir.param(b, head, 2)
+            || list.contains(inside, sites.home[ir.value_name(floor)]) {
+            return None
+        }
+        let cost = series_operand(b, at, b.pool[next + 2], ir.Sub, ir.I64, depth)?
+        if list.contains(inside, sites.home[ir.value_name(cost)])
+            || word_const(b, at, cost)? > 4294967295 {
+            return None
+        }
+        Some((b.pool[begin + 2], floor, cost))
+    } else {
+        None
+    }
+    Some(WordSeries(
+        entry,
+        first,
+        slot,
+        head,
+        done,
+        count,
+        seed: b.pool[begin + (1 - slot)],
+        scale,
+        powers,
+        progression,
+        fault,
+        origin: b.origins[at[ir.value_name(add)]],
+        descending: down,
+        mask,
+        guard,
+    ))
+}
+
+fn series_compare(mut w: ir.Body, l: ir.ValueId, r: ir.ValueId, origin: ir.Origin) -> ir.ValueId {
+    let v = fresh_value(mut w)
+    predicate_push(mut w, ir.Compare(op: ir.Ge, ty: ir.U64, result: v, left: l, right: r), origin)
     v
 }
 
-fn summed_turns(
-    b: ir.Body,
-    defs: List[u64],
-    uses: List[u64],
-    q: Turning,
-    rises: List[Rising],
-) -> Option[ir.Body] {
-    let head = b.blocks[q.head]
-    if list.len(b.origins) != list.len(b.insts)
-        || head.params.len != 2
-        || head.insts.len != 1
-        || list.len(q.into) != 1 {
-        return None
+fn series_op(mut w: ir.Body, s: WordSeries, op: ir.BinaryOp, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId {
+    if s.fault == None {
+        return predicate_binary(mut w, op, x, y, s.origin)
     }
-    let ir.Branch(condition: test, yes: stay, no: exit) = head.term else {
-        return None
-    }
-    let ir.Compare(
-        op: ir.Lt,
-        ty: ir.U32 | ir.U64,
-        left: i,
-        right: n,
-        result: cond,
-    ) = b.insts[int.widen(head.insts.start)] else {
-        return None
-    }
-    let at = unit_slot(rises, ir.value_name(i))?
-    let into = q.into[0]
-    let entry = b.edges[into].args
-    let acc = ir.param(b, q.head, 1 - at)
-    if test != cond
-        || uses[ir.value_name(test)] != 1
-        || n == acc
-        || n == i
-        || !q.inside[int.widen(b.edges[int.widen(stay.id)].target.id)]
-        || q.inside[int.widen(b.edges[int.widen(exit.id)].target.id)]
-        || entry.len != 2
-        || word_const(b, defs, b.pool[int.widen(entry.start) + at]) != Some(0) {
-        return None
-    }
-    let back = b.edges[q.back[0]].args
-    let sum = b.pool[int.widen(back.start) + (1 - at)]
-    let Some(
-        ir.Binary(op: ir.Add, ty: ty, left: l, right: r, fail: fault, ..),
-    ) = crc_def(b, defs, sum) else {
-        return None
-    }
-    if l != acc || fault == None && ty != ir.I64 {
-        return None
-    }
-    if let Some(target) = fault {
-        let handler = b.blocks[int.widen(target.id)]
-        if ty != ir.U64 || handler.term != ir.Propagate || handler.insts.len != 0 {
-            return None
+    let result = fresh_value(mut w)
+    let inst = ir.Binary(op, ty: ir.U64, result, left: x, right: y, fail: s.fault)
+    predicate_push(mut w, inst, s.origin)
+    result
+}
+
+fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: WordSeries) {
+    let start = list.len(w.insts)
+    if s.guard != None {
+        let range = b.blocks[s.entry].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            predicate_push(mut w, b.insts[k], b.origins[k])
         }
     }
-    let mut products = 0u64
-    for t in q.blocks {
-        if t == q.head {
-            continue
+    let origin = s.origin
+    let mut sum = s.count
+    if s.progression {
+        let one = predicate_const(mut w, 1, origin)
+        let half = predicate_binary(mut w, ir.Shr, s.count, one, origin)
+        let prev = predicate_binary(mut w, ir.Sub, s.count, one, origin)
+        let odd = predicate_binary(mut w, ir.BitOr, prev, one, origin)
+        sum = predicate_binary(mut w, ir.Mul, half, odd, origin)
+        if s.descending {
+            sum = predicate_binary(mut w, ir.Add, sum, s.count, origin)
         }
-        let block = b.blocks[t]
-        let ir.Jump(_) = block.term else {
-            return None
+    }
+    if let Some(by) = s.scale {
+        let factor = if let Some(value) = word_const(b, at, by) {
+            predicate_const(mut w, value, origin)
+        } else {
+            by
         }
-        if block.params.len != 0 {
-            return None
+        sum = series_op(mut w, s, ir.Mul, factor, sum)
+    }
+    for _ in 0u64 .. s.powers {
+        sum = series_op(mut w, s, ir.Mul, sum, s.count)
+    }
+    if word_const(b, at, s.seed) != Some(0) {
+        sum = series_op(mut w, s, ir.Add, s.seed, sum)
+    }
+    let mut final = s.count
+    if s.descending || s.mask != int.U64_MAX {
+        let zero = predicate_const(mut w, 0, origin)
+        if s.descending {
+            final = zero
         }
-        for j in int.widen(block.insts.start) .. ir.end(block.insts) {
-            if j == defs[ir.value_name(sum)] || guard_pure_head_inst(b.insts[j]) {
-                continue
+        if s.mask != int.U64_MAX {
+            let mask = predicate_const(mut w, s.mask, origin)
+            let low = predicate_binary(mut w, ir.BitAnd, sum, mask, origin)
+            let empty = series_compare(mut w, zero, s.count, origin)
+            sum = predicate_call(mut w, machine.SELECT_WORD, [empty, s.seed, low], origin)
+        }
+    }
+    if let Some((depth, floor, cost)) = s.guard {
+        let used = predicate_binary(mut w, ir.Mul, s.count, cost, origin)
+        let left = predicate_binary(mut w, ir.Sub, depth, used, origin)
+        let enough = series_compare(mut w, depth, used, origin)
+        let above = series_compare(mut w, left, floor, origin)
+        let safe = predicate_binary(mut w, ir.BitAnd, enough, above, origin)
+        let initial = if s.descending {
+            s.count
+        } else {
+            predicate_const(mut w, 0, origin)
+        }
+        let cursor = predicate_call(mut w, machine.SELECT_WORD, [safe, final, initial], origin)
+        let total = predicate_call(mut w, machine.SELECT_WORD, [safe, sum, s.seed], origin)
+        let room = predicate_call(mut w, machine.SELECT_WORD, [safe, left, depth], origin)
+        let go = fresh_edge(mut w, s.head, [cursor, total, room])
+        w.blocks[s.entry].term = ir.Jump(go)
+        w.blocks[s.entry].insts = pk_range(start, list.len(w.insts))
+    } else {
+        to[ir.value_name(ir.param(b, s.head, s.slot))] = ir.value_name(final)
+        to[ir.value_name(ir.param(b, s.head, 1 - s.slot))] = ir.value_name(sum)
+        w.blocks[s.head].term = ir.Jump(s.done)
+        w.blocks[s.head].params.len = 0
+        w.edges[s.first].args.len = 0
+        let range = b.blocks[s.head].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            predicate_push(mut w, b.insts[k], b.origins[k])
+        }
+        w.blocks[s.head].insts = pk_range(start, list.len(w.insts))
+    }
+}
+
+fn series_round(b: ir.Body, mut known: Known, initial: bool) -> Option[(ir.Body, bool)] {
+    if list.len(b.origins) != list.len(b.insts) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.is_empty(f.headers) {
+        return None
+    }
+    let sites = bound_sites(b, f)?
+    let mut plans: List[WordSeries] = []
+    let mut masks: List[MaskSeries] = []
+    for t in f.order {
+        if f.headers[t] && (initial || b.blocks[t].params.len == 2) {
+            if let Some(plan) = series_plan(b, f, sites, t) {
+                ir.push(mut plans, plan)
+            } else if let Some(mask) = mask_series(b, f, sites, t) {
+                ir.push(mut masks, mask)
             }
-            let ir.Binary(op: ir.Mul, ty: ir.U64, right: limit, fail: trap, ..) = b.insts[j] else {
-                return None
-            }
-            if limit != n || trap != fault {
-                return None
-            }
-            products += 1
         }
     }
-    let u = turn_defs(b, q, None)
-    let mut factor = r
-    let mut series = r == i
-    if fault == None {
-        if let Some((part, _)) = masked_word(b, defs, r) {
-            if let Some(
-                ir.Binary(op: ir.Mul, left: x, fail: None, ..),
-            ) = crc_def(b, defs, part) && x == i {
-                let mut known = nothing_known()
-                return unread_extensions(b, mut known)
-            }
-        }
-        if let Some(
-            ir.Binary(op: ir.Mul, ty: ir.I64, left: x, right: y, fail: None, ..),
-        ) = crc_def(b, defs, r) && x == i {
-            series = true
-            factor = y
-        }
-    }
-    if series && fault != None {
-        return None
-    }
-    let mut chain: List[u64] = []
-    let mut base = factor
-    while made_in(u, ir.value_name(base)) && !(series && r == i) {
-        let j = def_in(u, ir.value_name(base))
-        if j == PR_NONE {
-            return None
-        }
-        ir.push(mut chain, j)
-        if let ir.Const(..) = b.insts[j] {
-            break
-        }
-        let ir.Binary(op: ir.Mul, left: x, right: limit, fail: trap, ..) = b.insts[j] else {
-            return None
-        }
-        if limit != n {
-            return None
-        }
-        if trap != None {
-            products -= 1
-        }
-        base = x
-    }
-    if products != 0 {
+    if list.is_empty(plans) && list.is_empty(masks) {
         return None
     }
     let mut w = ir.dup(b)
-    let start = list.len(w.insts)
-    let origin = b.origins[defs[ir.value_name(sum)]]
-    let init = b.pool[int.widen(entry.start) + (1 - at)]
-    let mut delta = n
-    if series {
-        let one = fresh_value(mut w)
-        fuse_push_inst(mut w, ir.Const(result: one, bits: 1), origin, true)
-        let half = series_word(mut w, origin, ir.Shr, n, one, None)
-        let before = series_word(mut w, origin, ir.Sub, n, one, None)
-        let odd = series_word(mut w, origin, ir.BitOr, before, one, None)
-        delta = series_word(mut w, origin, ir.Mul, half, odd, None)
+    let mut to: List[u64] = []
+    pr_grow(mut to, int.widen(b.values))
+    let mut nested = false
+    for plan in plans {
+        nested = nested || plan.guard == None && plan.entry != 0
+        emit_series(b, sites.defs, mut w, mut to, plan)
     }
-    if !(series && r == i) && word_const(b, defs, factor) != Some(1) {
-        let mut left = list.len(chain)
-        while left > 0 {
-            left -= 1
-            let j = chain[left]
-            fuse_push_inst(mut w, b.insts[j], b.origins[j], true)
+    for mask in masks {
+        emit_mask_series(b, mut w, mask)
+    }
+    pr_grow(mut to, int.widen(w.values))
+    pr_rename_rows(mut w, to)
+    for i in 0u64 .. list.len(w.insts) {
+        pr_rename_uses(mut w.insts[i], to)
+    }
+    w = keep_reached(w, reached_blocks(w))
+    if !list.is_empty(masks) {
+        let flow = pr_flow(pr_exits(w))?
+        let _ = drop_unused(mut w, flow)
+    }
+    Some((take w, nested))
+}
+
+fn summed_series(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let (take first, more) = series_round(b, mut known, true)?
+    let mut body = take first
+    let mut nested = more
+    while nested {
+        let Some((take next, again)) = series_round(body, mut known, false) else {
+            break
         }
-        delta = series_word(mut w, origin, ir.Mul, factor, delta, fault)
+        body = take next
+        nested = again
     }
-    let result = ir.Binary(op: ir.Add, ty: ty, result: acc, left: init, right: delta, fail: fault)
-    fuse_push_inst(mut w, result, origin, true)
-    fuse_push_inst(mut w, word_op(ir.BitOr, i, n, n), origin, true)
-    w.blocks[q.head].insts = pk_range(start, list.len(w.insts))
-    w.blocks[q.head].term = ir.Jump(exit)
-    w.blocks[q.head].params.len = 0
-    w.edges[into].args.len = 0
-    Some(keep_reached(w, reached_blocks(w)))
+    Some(option.unwrap_or(reuse_words(body, mut known), body))
 }
