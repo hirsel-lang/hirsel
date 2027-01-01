@@ -20,7 +20,7 @@ make -C "$out" -f "$w/Makefile" check
 ## Source pins
 
 [Source digests](sources.sha256) cover both local archives.
-[Hirsel QUIC 4.0.0](https://github.com/hirsel-lang/quic/tree/50667d260e93c72520708312d94dc0f484a26ee2)
+[Hirsel QUIC 4.0.0](https://github.com/hirsel-lang/quic/tree/99974b15cc90d38b4f7319425b1a67061a172d1f)
 is the root package packed at that commit, including its dependency closure.
 The [lock](hirsel.lock) pins the package roots.
 [ngtcp2 v1.27.1](https://github.com/ngtcp2/ngtcp2/tree/5fcdec946ee8d1dcf1ebb55cb71ae6d228e28d5e)
