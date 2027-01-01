@@ -13,7 +13,7 @@ type WordSeries: plain {
     origin: ir.Origin,
     descending: bool,
     mask: u64,
-    guard: Option[(ir.ValueId, ir.ValueId, ir.ValueId)],
+    guard: Option[(ir.ValueId, ir.ValueId, ir.ValueId, u64)],
 }
 
 fn series_operand(
@@ -82,8 +82,13 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
     if k == PR_NONE {
         return None
     }
-    let ir.Compare(op: op, ty: ty, left: x, right: limit, ..) = b.insts[k] else {
+    let ir.Compare(op: test_op, ty: ty, left: left, right: right, ..) = b.insts[k] else {
         return None
+    }
+    let (op, x, limit) = if right == ir.param(b, head, 0) || right == ir.param(b, head, 1) {
+        (mirrored(test_op), right, left)
+    } else {
+        (test_op, left, right)
     }
     let slot = if x == ir.param(b, head, 0) {
         0u64
@@ -92,14 +97,14 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
     }
     let i = ir.param(b, head, slot)
     let acc = ir.param(b, head, 1 - slot)
-    if rw_signed(ty) || x != i || stacked && slot != 0 {
+    if rw_signed(ty) || x != i {
         return None
     }
-    let down = op == ir.Eq || op == ir.Ne
+    let down = op == ir.Eq || op == ir.Ne || op == ir.Gt || op == ir.Le
     if !down && op != ir.Lt || down && word_const(b, at, limit) != Some(0) {
         return None
     }
-    let (step, done) = if op == ir.Eq {
+    let (step, done) = if op == ir.Eq || op == ir.Le {
         (n, y)
     } else {
         (y, n)
@@ -267,7 +272,7 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
             return None
         }
         let cmp = at[ir.value_name(cond)]
-        if cmp == PR_NONE || rw_width(ty) > 32 {
+        if cmp == PR_NONE {
             return None
         }
         let ir.Compare(op: ir.Lt, ty: ir.U64, left: depth, right: floor, ..) = b.insts[cmp] else {
@@ -278,11 +283,13 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
             return None
         }
         let cost = series_operand(b, at, b.pool[next + 2], ir.Sub, ir.I64, depth)?
-        if list.contains(inside, sites.home[ir.value_name(cost)])
-            || word_const(b, at, cost)? > 4294967295 {
+        let debit = word_const(b, at, cost)?
+        if list.contains(inside, sites.home[ir.value_name(cost)]) || debit == 0 {
             return None
         }
-        Some((b.pool[begin + 2], floor, cost))
+        let cap = int.U64_MAX / debit
+        let bound = if greatest(ty) > cap { cap } else { int.U64_MAX }
+        Some((b.pool[begin + 2], floor, cost, bound))
     } else {
         None
     }
@@ -362,12 +369,17 @@ fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: 
         }
     }
     let origin = s.origin
-    let checked = if let Some((depth, floor, cost)) = s.guard {
+    let checked = if let Some((depth, floor, cost, bound)) = s.guard {
         let used = predicate_binary(mut w, ir.Mul, s.count, cost, origin)
         let left = predicate_binary(mut w, ir.Sub, depth, used, origin)
         let enough = series_compare(mut w, depth, used, origin)
         let above = series_compare(mut w, left, floor, origin)
-        let safe = predicate_binary(mut w, ir.BitAnd, enough, above, origin)
+        let mut safe = predicate_binary(mut w, ir.BitAnd, enough, above, origin)
+        if bound != int.U64_MAX {
+            let cap = predicate_const(mut w, bound, origin)
+            let fits = series_compare(mut w, cap, s.count, origin)
+            safe = predicate_binary(mut w, ir.BitAnd, fits, safe, origin)
+        }
         Some((depth, left, safe))
     } else {
         None
@@ -376,7 +388,7 @@ fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: 
     let mut sum = s.count
     if s.progression {
         let one = predicate_const(mut w, 1, origin)
-        if s.mask != int.U64_MAX || checked != None {
+        if s.mask != int.U64_MAX {
             let op = if s.descending { ir.Add } else { ir.Sub }
             let adjacent = predicate_binary(mut w, op, s.count, one, origin)
             let product = predicate_binary(mut w, ir.Mul, s.count, adjacent, origin)
@@ -407,8 +419,13 @@ fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: 
         if s.mask != int.U64_MAX {
             let mask = predicate_const(mut w, s.mask, origin)
             let low = predicate_binary(mut w, ir.BitAnd, sum, mask, origin)
-            let empty = series_compare(mut w, zero, s.count, origin)
-            sum = predicate_call(mut w, machine.SELECT_WORD, [empty, s.seed, low], origin)
+            let (_, cut) = series_mask(b, at, s.seed)
+            if cut <= s.mask || option.unwrap_or(word_const(b, at, s.seed), int.U64_MAX) <= s.mask {
+                sum = low
+            } else {
+                let empty = series_compare(mut w, zero, s.count, origin)
+                sum = predicate_call(mut w, machine.SELECT_WORD, [empty, s.seed, low], origin)
+            }
         }
     }
     if let Some((depth, left, safe)) = checked {
@@ -432,7 +449,8 @@ fn emit_series(b: ir.Body, at: List[u64], mut w: ir.Body, mut to: List[u64], s: 
         let cursor = predicate_call(mut w, machine.SELECT_WORD, [safe, final, initial], origin)
         let total = predicate_call(mut w, machine.SELECT_WORD, [safe, sum, s.seed], origin)
         let room = predicate_call(mut w, machine.SELECT_WORD, [safe, left, depth], origin)
-        let go = fresh_edge(mut w, s.head, [cursor, total, room])
+        let args: List[ir.ValueId] = if s.slot == 0 { [cursor, total, room] } else { [total, cursor, room] }
+        let go = fresh_edge(mut w, s.head, args)
         w.blocks[s.entry].term = ir.Jump(go)
         w.blocks[s.entry].insts = pk_range(start, list.len(w.insts))
     } else {
