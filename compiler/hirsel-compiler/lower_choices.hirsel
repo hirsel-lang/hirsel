@@ -1959,6 +1959,92 @@ fn mul_on_loop_recurrence(
     false
 }
 
+// The two overflow comparisons of wrapping addition form a carry. Use the
+// same flag input and OR as int.add_carry only if every edge into the loop
+// supplies a bit. A wider initial word must still be added in full.
+fn loop_carry(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    first: ir.ValueId,
+    a: ChoiceArm,
+    d: ChoiceArm,
+) -> Option[u64] {
+    if word_const(b, defs, a.value) != Some(1) {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        left: part,
+        right: word,
+        ..,
+    ) = mask_inst(b, defs, first)? else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        left: total,
+        right: low,
+        ..,
+    ) = mask_inst(b, defs, d.value)? else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64 | ir.U64,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = mask_inst(b, defs, part)? else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64 | ir.U64,
+        left: x,
+        right: carry,
+        fail: None,
+        ..,
+    ) = mask_inst(b, defs, total)? else {
+        return None
+    }
+    if word != l && word != r || x != low || part != low || defs[ir.value_name(carry)] != PR_NONE {
+        return None
+    }
+    let result = ir.param(b, a.join, 0)
+    for h in f.order {
+        if h == 0 || !f.headers[h] || f.exc[h] {
+            continue
+        }
+        let slot = pr_param_index(b, h, carry)
+        if slot == PR_NONE {
+            continue
+        }
+        let mut found = false
+        for edge in b.edges {
+            if int.widen::[u32, u64](edge.target.id) != h {
+                continue
+            }
+            if slot >= int.widen(edge.args.len) {
+                return None
+            }
+            let arg = b.pool[int.widen(edge.args.start) + slot]
+            if arg == result {
+                found = true
+            } else if !bool_word(b, defs, arg, 4) {
+                return None
+            }
+        }
+        if found {
+            return Some(defs[ir.value_name(total)])
+        }
+    }
+    None
+}
+
 fn value_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let Some(f) = view known.flow else {
         return None
@@ -2012,6 +2098,12 @@ fn value_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let start = list.len(w.insts)
         let mut origin = ir.origin(0, false, 0)
         let shift = shift_choice(b, def, a, d)
+        let carry_at = if list.is_empty(f.headers) || a.second != None {
+            None
+        } else {
+            choice_defs(b, mut def)
+            loop_carry(b, f, def, v, a, d)
+        }
         for block in [t, a.block, d.block] {
             if block == PR_NONE || block != t && option.is_some(shift) {
                 continue
@@ -2019,15 +2111,27 @@ fn value_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             let r = b.blocks[block].insts
             for k in int.widen(r.start) .. ir.end(r) {
                 origin = b.origins[k]
-                ir.push(mut w.insts, b.insts[k])
-                ir.push(mut w.origins, origin)
+                let mut inst = b.insts[k]
+                if let ir.Binary(result: sum, left: x, right: y, ..) = inst && carry_at == Some(k) {
+                    let zero = fresh_value(mut w)
+                    let bit = fresh_value(mut w)
+                    fuse_push_inst(mut w, ir.Const(result: zero, bits: 0), origin, true)
+                    let test = ir.Compare(op: ir.Ne, ty: ir.U64, result: bit, left: y, right: zero)
+                    fuse_push_inst(mut w, test, origin, true)
+                    inst = word_op(ir.Add, sum, x, bit)
+                }
+                fuse_push_inst(mut w, inst, origin, true)
             }
         }
         let result = ir.param(b, a.join, 0)
         if let Some(x) = shift {
             select_shift(mut w, x, callee, v, result, origin)
         } else {
-            let op = pk_call(mut w, callee, [v, a.value, d.value], result)
+            let op = if carry_at != None {
+                word_op(ir.BitOr, result, v, d.value)
+            } else {
+                pk_call(mut w, callee, [v, a.value, d.value], result)
+            }
             ir.push(mut w.insts, op)
             ir.push(mut w.origins, origin)
             if let (Some(x), Some(y)) = (a.second, d.second) {

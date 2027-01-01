@@ -4548,12 +4548,89 @@ fn no_later(b: ir.Body, f: PrFlow, q: RoomFacts, x: u64, base: u64, t: u64) -> b
         )
 }
 
+// Split two sums or products with a common operand. The larger one must
+// have checked unsigned arithmetic. A wrapping upper bound proves nothing.
+fn common_operand(
+    b: ir.Body,
+    q: RoomFacts,
+    op: ir.BinaryOp,
+    small: u64,
+    large: u64,
+) -> Option[(u64, u64, ir.ValueId)] {
+    let ir.Binary(
+        op: first,
+        ty: ir.U64 | ir.I64,
+        left: a,
+        right: c,
+        ..,
+    ) = mask_inst(b, q.defs, value_of(small))? else {
+        return None
+    }
+    let ir.Binary(
+        op: next,
+        ty: ir.U64,
+        left: x,
+        right: y,
+        fail: Some(_),
+        ..,
+    ) = mask_inst(b, q.defs, value_of(large))? else {
+        return None
+    }
+    if first != op || next != op {
+        return None
+    }
+    for (word, common) in [(a, c), (c, a)] {
+        if common == x || common == y {
+            let other = if common == x {
+                y
+            } else {
+                x
+            }
+            return Some((ir.value_name(word), ir.value_name(other), common))
+        }
+    }
+    None
+}
+
+// Once row * stride + column has passed, (row - 1) * stride + column
+// fits too and is just one stride earlier. Row zero needs its own check.
+fn previous_row(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    probe: u64,
+    end: u64,
+    t: u64,
+) -> Option[(u64, ir.ValueId)] {
+    let (a, c, _) = common_operand(b, q, ir.Add, probe, end)?
+    let (low, high, stride) = common_operand(b, q, ir.Mul, a, c)?
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.U64 | ir.I64,
+        left: x,
+        right: n,
+        ..,
+    ) = mask_inst(b, q.defs, value_of(low))? else {
+        return None
+    }
+    if ir.value_name(x) != high
+        || word_const(b, q.defs, n) != Some(1)
+        || !failed_below(b, q.defs[low]) && tested_floor(b, f, q, high, t) == 0 {
+        return None
+    }
+    Some((a, stride))
+}
+
 // How far a guarded end lies beyond a probe with no later base. A
 // wrapping sum is an end only on edges that also prove it did not wrap.
 fn before_end(b: ir.Body, f: PrFlow, q: RoomFacts, probe: u64, end: u64, t: u64) -> Option[u64] {
-    if probe == end {
+    if probe == end || previous_row(b, f, q, probe, end, t) != None {
         return Some(0)
     }
+    before_sum(b, f, q, probe, end, t)
+}
+
+fn before_sum(b: ir.Body, f: PrFlow, q: RoomFacts, probe: u64, end: u64, t: u64) -> Option[u64] {
     let ir.Binary(
         op: ir.Add,
         ty: ir.U64 | ir.I64,
@@ -4636,7 +4713,14 @@ fn checked_multiple(b: ir.Body, defs: List[u64], i: u64) -> Option[(u64, u64)] {
 
 // Only a comparison on the way into t can justify dropping an arithmetic
 // trap. A later check in t may rely on this operation having succeeded.
-fn earlier_room(b: ir.Body, f: PrFlow, q: RoomFacts, i: u64, t: u64) -> bool {
+fn earlier_room(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    i: u64,
+    t: u64,
+    mut edits: List[(u64, ir.Inst)],
+) -> bool {
     let ir.Binary(
         op: op,
         ty: ir.U64,
@@ -4654,8 +4738,19 @@ fn earlier_room(b: ir.Body, f: PrFlow, q: RoomFacts, i: u64, t: u64) -> bool {
     let mut d = t
     for _ in 0u64 .. ROOM_STEPS {
         if let Some(o) = entry_order(b, f, q.defs, d) {
-            if op == ir.Add && o.low != probe && before_end(b, f, q, probe, o.low, t) != None {
-                return true
+            if op == ir.Add && o.low != probe {
+                if let Some((product, stride)) = previous_row(b, f, q, probe, o.low, t) {
+                    // A multiply made earlier may have run before this guard.
+                    let at = q.defs[product]
+                    if q.home[product] == t && at < i && failed_below(b, at) {
+                        ir.push(mut edits, (at, unchecked(b.insts[at])))
+                    }
+                    ir.push(mut edits, (i, word_op(ir.Sub, v, value_of(o.low), stride)))
+                    return true
+                }
+                if before_sum(b, f, q, probe, o.low, t) != None {
+                    return true
+                }
             }
             if op == ir.Sub
                 && o.low == ir.value_name(r)
@@ -5375,11 +5470,12 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let slices = stride_slices(b, f, q)
     let mut exact: List[u64] = []
     let mut ways: List[(u64, bool)] = []
+    let mut edits: List[(u64, ir.Inst)] = []
     strided_slice_rewrites(b, f, q, mut exact, mut ways)
     for t in f.order {
         let range = b.blocks[t].insts
         for i in int.widen(range.start) .. ir.end(range) {
-            if earlier_multiple(b, q, i, t) || earlier_room(b, f, q, i, t) {
+            if earlier_multiple(b, q, i, t) || earlier_room(b, f, q, i, t, mut edits) {
                 ir.push(mut exact, i)
             }
         }
@@ -5416,6 +5512,9 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     for (t, way) in ways {
         rw_apply(mut w, Decide(block: t, taken: way))
+    }
+    for (i, op) in edits {
+        w.insts[i] = op
     }
     let mut moved: List[(u64, u64, u64)] = []
     for (row, block, inst) in places {
