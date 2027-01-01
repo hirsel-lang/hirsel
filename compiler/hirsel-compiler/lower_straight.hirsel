@@ -20,6 +20,7 @@ type StraightTree {
 }
 
 type StraightFacts {
+    call: Option[PolyCall],
     def: List[u64],
     order: List[u64],
     cursor: u64,
@@ -623,6 +624,7 @@ fn straight_fit(
             }
         }
     }
+    let mut matched: List[u64] = []
     let mut end = start
     let mut count = 0u64
     for i in start .. list.len(path) {
@@ -643,7 +645,10 @@ fn straight_fit(
             break
         }
         let mut tree = StraightTree(ops: [], reads: [])
-        if straight_node(b, f, first, ir.value_name(v), dst.width, TREE_DEPTH, mut tree) == None
+        if let Some(call) = f.call {
+            let at = poly_input(b, f, first, ir.value_name(v), dst.width, call, mut tree)?
+            list.push(mut matched, at)
+        } else if straight_node(b, f, first, ir.value_name(v), dst.width, TREE_DEPTH, mut tree) == None
             || list.is_empty(tree.reads)
             || list.len(tree.ops) < 2 {
             if p.count == 0 && straight_shuffle(b, f, path, start, mut p) {
@@ -670,12 +675,12 @@ fn straight_fit(
             }
         }
         p.count += 1
-        if p.count % lanes == 0 {
+        if p.count % lanes == 0 || f.call != None && p.count <= 2 {
             end = i + 1
             count = p.count
             p.tail = t
             p.last = at
-            if count == 64 {
+            if count == 64 || f.call != None && count == lanes {
                 break
             }
         }
@@ -719,6 +724,23 @@ fn straight_fit(
     }
     if cut < start && straight_closed(b, path, cut, end, mut f) {
         p.store = path[cut].1
+    } else {
+        cut = start
+    }
+    if let Some(call) = f.call {
+        let mut next = 0u64
+        for i in cut .. end {
+            let at = path[i].1
+            if poly_call(b, at, call) != None {
+                if next >= count || matched[next] != at {
+                    return None
+                }
+                next += 1
+            }
+        }
+        if next != count {
+            return None
+        }
     }
     Some(take p)
 }
@@ -758,8 +780,9 @@ fn straight_path(
         let span = b.blocks[t].insts
         for k in int.widen(span.start) .. ir.end(span) {
             f.cursor += 1
-            if !straight_pure(b, k) {
-                if stores >= 2 {
+            let direct = if let Some(call) = f.call { poly_call(b, k, call) != None } else { false }
+            if !direct && !straight_pure(b, k) {
+                if stores >= 2 || f.call != None && stores == 1 {
                     if let Some(take p) = straight_fit(b, path, first, start, mut f) {
                         return Some(take p)
                     }
@@ -800,7 +823,7 @@ fn straight_path(
         }
         t = next
     }
-    if stores >= 2 {
+    if stores >= 2 || f.call != None && stores == 1 {
         return straight_fit(b, path, first, start, mut f)
     }
     None
@@ -1301,11 +1324,15 @@ fn straight_limits(
     p: StraightGroup,
 ) -> Option[List[u64]] {
     let mut limits: List[u64] = []
+    let mut calls = 0u64
     let mut stores = 0u64
     for t in q.blocks {
         let span = b.blocks[t].insts
         for k in int.widen(span.start) .. ir.end(span) {
-            if !straight_pure(b, k) {
+            let direct = if let Some(call) = f.call { poly_call(b, k, call) != None } else { false }
+            if direct {
+                calls += 1
+            } else if !straight_pure(b, k) {
                 return None
             }
             if let ir.Store(..) = b.insts[k] {
@@ -1345,7 +1372,7 @@ fn straight_limits(
             }
         }
     }
-    if stores != p.count {
+    if stores != p.count || f.call != None && calls != p.count {
         return None
     }
     Some(take limits)
@@ -1358,6 +1385,7 @@ fn straight_batch(
     f: StraightFacts,
     q: Turning,
     group: StraightGroup,
+    poly: Option[Polynomial],
     mut w: ir.Body,
 ) -> Option[bool] {
     if !q.inside[group.head]
@@ -1381,7 +1409,8 @@ fn straight_batch(
         p.tree.reads[j].base = straight_stream(b, f.def, u, a, axis, group.count)?
     }
     let width = p.out.width
-    let batch = order.max(1u64, 64 / (width * group.count))
+    let space = if f.call == None { 64u64 } else { 16u64 }
+    let batch = order.max(1u64, space / (width * group.count))
     p.count *= batch
     let entry = list.len(w.blocks)
     let mut g = fresh_front(b, q)
@@ -1402,7 +1431,7 @@ fn straight_batch(
     let span = front_constant(mut w, mut g, width * p.count)
     for src in p.tree.reads {
         let base = straight_base(mut w, mut g, src)
-        if width == src.width && list.len(p.tree.ops) > 1 {
+        if width == src.width && (list.len(p.tree.ops) > 1 || f.call != None) {
             if dst != base {
                 let delta = front_word(mut w, mut g, ir.Sub, dst, base)
                 front_less(mut w, mut g, span, delta, mut safe)
@@ -1440,7 +1469,11 @@ fn straight_batch(
         }
         p.tree.reads[j].base = front_word(mut w, mut g, ir.Add, a.base, delta)
     }
-    straight_vectors(mut w, mut g, p, true)
+    if let Some(plan) = view poly {
+        poly_vectors(mut w, mut g, p, plan, q.head, [index])
+    } else {
+        straight_vectors(mut w, mut g, p, true)
+    }
     let next = front_word(mut w, mut g, ir.Add, count, size)
     let mut more = PR_NONE
     front_less(mut w, mut g, next, stop, mut more)
@@ -1653,13 +1686,7 @@ fn straight_narrow(mut w: ir.Body, mut g: Front, p: StraightGroup, fallback: u64
         fits = lane_binary(mut w, mut g, "and", fits, valid)
         list.push(mut results, whole)
     }
-    let mask = fold_mask_word(mut w, mut g, fits)
-    let all = front_constant(mut w, mut g, 65535)
-    let mut ok = PR_NONE
-    front_less(mut w, mut g, all, mask, mut ok)
-    let yes = fresh_edge(mut w, list.len(w.blocks) + 1, [])
-    let no = fresh_edge(mut w, fallback, [])
-    close_block(mut w, mut g, ir.Branch(condition: value_of(ok), yes: yes, no: no))
+    straight_require(mut w, mut g, fits, fallback, [])
     let mut unit = 4u64
     while unit > width {
         let name = if unit == 4 {
@@ -1689,7 +1716,17 @@ fn straight_narrow(mut w: ir.Body, mut g: Front, p: StraightGroup, fallback: u64
     }
 }
 
-fn straight_emit(b: ir.Body, def: List[u64], mut w: ir.Body, p: StraightGroup) {
+fn straight_require(mut w: ir.Body, mut g: Front, fits: LanePair, fallback: u64, args: List[ir.ValueId]) {
+    let mask = fold_mask_word(mut w, mut g, fits)
+    let all = front_constant(mut w, mut g, 65535)
+    let mut ok = PR_NONE
+    front_less(mut w, mut g, all, mask, mut ok)
+    let yes = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+    let no = fresh_edge(mut w, fallback, args)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(ok), yes: yes, no: no))
+}
+
+fn straight_emit(b: ir.Body, def: List[u64], mut w: ir.Body, p: StraightGroup, poly: Option[Polynomial]) {
     let entry = Turning(head: p.head, blocks: [], inside: [], into: [], back: [])
     let mut g = fresh_front(b, entry)
     g.origin = b.origins[p.store]
@@ -1730,7 +1767,9 @@ fn straight_emit(b: ir.Body, def: List[u64], mut w: ir.Body, p: StraightGroup) {
         let no = fresh_edge(mut w, start + 1, [])
         close_block(mut w, mut g, ir.Branch(condition: value_of(safe), yes: yes, no: no))
     }
-    if list.is_empty(p.tree.ops) {
+    if let Some(plan) = view poly {
+        poly_vectors(mut w, mut g, p, plan, start + 1, [])
+    } else if list.is_empty(p.tree.ops) {
         straight_narrow(mut w, mut g, p, start + 1)
     } else {
         straight_vectors(mut w, mut g, p, false)
@@ -1877,6 +1916,10 @@ fn straight_equal_call(b: ir.Body, def: List[u64], k: u64) -> Option[(u64, u64, 
 }
 
 fn straight_groups(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    straight_packets(b, mut known, None)
+}
+
+fn straight_packets(b: ir.Body, mut known: Known, poly: Option[Polynomial]) -> Option[ir.Body] {
     if b.packed.len != 0 || b.task_base != 0 {
         return None
     }
@@ -1901,21 +1944,25 @@ fn straight_groups(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
     }
-    if !equality && stores < 2 || !single_words(b) || !know_flow(b, mut known) {
+    if !equality && stores < 2 && option.is_none(view poly) || !single_words(b) || !know_flow(b, mut known) {
         return None
     }
-    let mut facts = StraightFacts(def: made_at(b), order: [], cursor: 0, uses: [])
+    let call = match view poly {
+        Some(plan) => Some(plan.call),
+        None => None,
+    }
+    let mut facts = StraightFacts(call: call, def: made_at(b), order: [], cursor: 0, uses: [])
     let mut groups: List[StraightGroup] = []
-    if stores >= 2 && !list.is_empty(b.blocks) {
+    if (stores >= 2 || call != None) && !list.is_empty(b.blocks) {
         let mut defs: List[u64] = []
         facts.uses = word_uses(b, mut defs)
         ir.fill(mut facts.order, list.len(b.insts), 0)
         let mut seen: List[bool] = []
         ir.fill(mut seen, list.len(b.blocks), false)
-        if let Some(flow) = view known.flow && converts {
+        if let Some(flow) = view known.flow && converts && call == None {
             if let Some(take p) = straight_checked(b, flow, mut facts) {
                 let mut w = ir.dup(b)
-                straight_emit(b, facts.def, mut w, p)
+                straight_emit(b, facts.def, mut w, p, None)
                 return Some(keep_reached(w, reached_blocks(w)))
             }
         }
@@ -1948,13 +1995,20 @@ fn straight_groups(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         for p in groups {
             let mut batched = false
             for q in loops {
-                if straight_batch(b, flow, s, facts, q, p, mut w) != None {
+                if straight_batch(b, flow, s, facts, q, p, poly, mut w) != None {
                     batched = true
                     break
                 }
             }
-            if !batched && straight_worthwhile(p) {
-                straight_emit(b, facts.def, mut w, p)
+            if batched {
+                continue
+            }
+            if call != None {
+                if p.count >= 2 {
+                    straight_emit(b, facts.def, mut w, p, poly)
+                }
+            } else if straight_worthwhile(p) {
+                straight_emit(b, facts.def, mut w, p, None)
             }
         }
         if list.len(b.blocks) == list.len(w.blocks) && list.is_empty(calls) {

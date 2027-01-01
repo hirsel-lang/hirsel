@@ -1,0 +1,484 @@
+type PolyCall: plain + key {
+    target: u32,
+    width: u64,
+    wrapped: bool
+}
+
+type Polynomial {
+    call: PolyCall,
+    nodes: List[LaneNode],
+    guards: List[(u64, bool)],
+    result: u64
+}
+
+fn poly_call(b: ir.Body, k: u64, call: PolyCall) -> Option[u64] {
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    if row.callee != ir.Direct(call.target) || row.args.len != 1 || row.results.len != 1 {
+        return None
+    }
+    let v = pk_arg(b, row, 0)
+    if v == PR_NONE { None } else { Some(v) }
+}
+
+fn poly_data(nodes: List[LaneNode], names: List[u64], v: u64) -> Option[u64] {
+    if v == PR_NONE || names[v] == PR_NONE {
+        return None
+    }
+    if let ComparedLane(..) = nodes[names[v]].made {
+        return None
+    }
+    Some(names[v])
+}
+
+fn poly_step(
+    b: ir.Body,
+    k: u64,
+    width: u64,
+    names: List[u64],
+    nodes: List[LaneNode],
+) -> Option[(u64, LaneNode)] {
+    let uint = if width == 8 { ir.U64 } else { ir.U32 }
+    let mut dst = 0u64
+    let made = match b.insts[k] {
+        ir.Const(result: v, bits: bits) => {
+            return Some((ir.value_name(v), LaneNode(value: bits, made: HeldLane)))
+        }
+        ir.Binary(op: op, result: v, ty: ty, left: x, right: y, fail: None) => {
+            dst = ir.value_name(v)
+            let l = poly_data(nodes, names, ir.value_name(x))?
+            let r = poly_data(nodes, names, ir.value_name(y))?
+            if op == ir.Shl || op == ir.Shr {
+                if ty != uint || nodes[r].made != HeldLane || nodes[r].value >= width * 8 {
+                    return None
+                }
+                ShiftedLane(op, ty, l, nodes[r].value)
+            } else {
+                if op != ir.BitAnd && op != ir.BitOr && op != ir.BitXor {
+                    return None
+                }
+                if rw_width(ty) != width * 8 && !(ty == ir.U32 && width == 8 && op == ir.BitAnd
+                    && nodes[r].made == HeldLane && nodes[r].value <= 0xffffffff) {
+                    return None
+                }
+                LaneMath(math: IntegerMap(op: op, ty: uint), left: l, right: r, checked: false)
+            }
+        }
+        ir.Compare(op: op, result: v, ty: ty, left: x, right: y) => {
+            dst = ir.value_name(v)
+            let l = poly_data(nodes, names, ir.value_name(x))?
+            let r = poly_data(nodes, names, ir.value_name(y))?
+            if ty != uint {
+                if ty != ir.U32 || width != 8 || nodes[r].made != HeldLane
+                    || nodes[r].value > 0xffffffff {
+                    return None
+                }
+                let LaneMath(math: IntegerMap(op: ir.BitAnd, ..), right: mask, ..) = nodes[l].made else {
+                    return None
+                }
+                if nodes[mask].made != HeldLane || nodes[mask].value > 0xffffffff {
+                    return None
+                }
+            }
+            ComparedLane(test: op, ty: uint, float: false, left: l, right: r)
+        }
+        ir.Call(call: id) => {
+            let row = b.calls[int.widen(id.id)]
+            if row.results.len != 1 || row.args.len == 0 {
+                return None
+            }
+            dst = ir.value_name(b.pool[int.widen(row.results.start)])
+            let l = poly_data(nodes, names, pk_arg(b, row, 0))?
+            if let Some(fma) = machine.lone_pack(b, k) {
+                if machine.fma_wide(fma) != (width == 8) {
+                    return None
+                }
+                let r = poly_data(nodes, names, pk_arg(b, row, 1))?
+                let z = poly_data(nodes, names, pk_arg(b, row, 2))?
+                FusedLane(l, r, z)
+            } else {
+                let (op, wide) = machine.inline_float(b, k)?
+                if wide != (width == 8) {
+                    return None
+                }
+                if op == machine.FSqrt || op == machine.FCanonical {
+                    UnaryLane(op, l)
+                } else {
+                    if row.args.len != 2 {
+                        return None
+                    }
+                    let r = poly_data(nodes, names, pk_arg(b, row, 1))?
+                    if op == machine.FEq || op == machine.FLt || op == machine.FLe {
+                        let test = if op == machine.FEq { ir.Eq } else if op == machine.FLt { ir.Lt } else { ir.Le }
+                        ComparedLane(test: test, ty: uint, float: true, left: l, right: r)
+                    } else {
+                        if op != machine.FAdd && op != machine.FSub && op != machine.FMul && op != machine.FDiv {
+                            return None
+                        }
+                        LaneMath(math: FloatMap(op: op, reverse: false), left: l, right: r, checked: false)
+                    }
+                }
+            }
+        }
+        ir.Binary(..) | ir.Read(..) | ir.Place(..) | ir.Store(..) | ir.Locate(..)
+            | ir.Literal(..) | ir.Drop(..) | ir.Tick(..) => return None,
+    }
+    Some((dst, LaneNode(value: 0, made: made)))
+}
+
+fn poly_arm(nodes: List[LaneNode], at: u64, width: u64) -> Option[bool] {
+    let ComparedLane(test: test, float: float, left: x, right: y, ..) = nodes[at].made else {
+        return None
+    }
+    if x == y {
+        return Some(test == ir.Le || test == ir.Eq || test == ir.Ge)
+    }
+    if test == ir.Eq || test == ir.Ne {
+        return Some(test == ir.Ne)
+    }
+    let reverse = nodes[x].made == HeldLane
+    let k = if reverse { x } else { y }
+    if nodes[k].made != HeldLane {
+        return None
+    }
+    let n = nodes[k].value
+    let middle = if width == 4 { 0x3e800000u64 } else if !float && n <= 0xffffffff {
+        0x3fd00000u64
+    } else {
+        0x3fd0000000000000u64
+    }
+    let less = test == ir.Lt || test == ir.Le
+    Some(((n > middle && n < (1u64 << (width * 8 - 1))) != reverse) == less)
+}
+
+fn poly_trace(b: ir.Body, call: PolyCall) -> Option[Polynomial] {
+    if list.is_empty(b.blocks) || b.blocks[0].params.len != 1 || b.task_base != 0 {
+        return None
+    }
+    let mut names: List[u64] = []
+    ir.fill(mut names, int.widen(b.values), PR_NONE)
+    names[ir.value_name(ir.param(b, 0, 0))] = 0
+    let mut nodes: List[LaneNode] = [LaneNode(value: 0, made: IndexLane)]
+    let mut guards: List[(u64, bool)] = []
+    let mut seen: List[u64] = []
+    let mut t = 0u64
+    let mut ops = 0u64
+    let mut inner = call
+    let mut narrowed = PR_NONE
+    for _ in 0u64 .. 24 {
+        if list.contains(seen, t) {
+            return None
+        }
+        list.push(mut seen, t)
+        let block = b.blocks[t]
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if narrowed != PR_NONE {
+                return None
+            }
+            if let ir.Call(call: id) = b.insts[k] {
+                let row = b.calls[int.widen(id.id)]
+                if machine.inline_float(b, k) == Some((machine.FWiden, false))
+                    && inner.width == 4 && list.len(nodes) == 1 && names[pk_arg(b, row, 0)] == 0 {
+                    names[pk_arg(b, row, 0)] = PR_NONE
+                    names[ir.value_name(b.pool[int.widen(row.results.start)])] = 0
+                    inner = PolyCall(target: call.target, width: 8, wrapped: true)
+                    continue
+                }
+                if inner.wrapped && machine.inline_float(b, k) == Some((machine.FNarrow, true)) {
+                    narrowed = poly_data(nodes, names, pk_arg(b, row, 0))?
+                    names[ir.value_name(b.pool[int.widen(row.results.start)])] = narrowed
+                    continue
+                }
+            }
+            let (dst, node) = poly_step(b, k, inner.width, names, nodes)?
+            if list.len(nodes) >= 96 {
+                return None
+            }
+            if let LaneMath(math: FloatMap(..), ..) | FusedLane(..) = node.made {
+                ops += 1
+            }
+            names[dst] = list.len(nodes)
+            list.push(mut nodes, node)
+        }
+        let edge = match block.term {
+            ir.Return(r) if r.len == 1 => {
+                let result = poly_data(nodes, names, ir.value_name(b.pool[int.widen(r.start)]))?
+                if ops < 3 || inner.wrapped && result != narrowed {
+                    return None
+                }
+                return Some(Polynomial(call: inner, nodes: take nodes, guards: take guards, result: result))
+            }
+            ir.Jump(e) => e,
+            ir.Branch(condition: v, yes: a, no: d) => {
+                let at = names[ir.value_name(v)]
+                if at == PR_NONE || list.len(guards) >= 6 {
+                    return None
+                }
+                if nodes[at].made == HeldLane {
+                    if nodes[at].value != 0 { a } else { d }
+                } else {
+                    let yes = poly_arm(nodes, at, inner.width)?
+                    list.push(mut guards, (at, yes))
+                    if yes { a } else { d }
+                }
+            }
+            ir.Return(..) | ir.Propagate | ir.Unreachable | ir.Raise(..) | ir.Switch(..) => return None,
+        }
+        t = lane_target(b, edge)
+        let args = b.edges[int.widen(edge.id)].args
+        for j in 0u64 .. int.widen(args.len) {
+            names[ir.value_name(ir.param(b, t, j))] = names[ir.value_name(b.pool[int.widen(args.start) + j])]
+        }
+    }
+    None
+}
+
+fn poly_input(
+    b: ir.Body,
+    f: StraightFacts,
+    first: u64,
+    v: u64,
+    width: u64,
+    call: PolyCall,
+    mut tree: StraightTree,
+) -> Option[u64] {
+    let mut at = f.def[v]
+    let widen = !call.wrapped && width == 4 && call.width == 8
+    if widen {
+        let ir.Call(call: narrow) = room_inst(b, f.def, value_of(v))? else {
+            return None
+        }
+        if machine.inline_float(b, at) != Some((machine.FNarrow, true)) {
+            return None
+        }
+        at = f.def[pk_arg(b, b.calls[int.widen(narrow.id)], 0)]
+    } else if width != (if call.wrapped { 4u64 } else { call.width }) {
+        return None
+    }
+    let mut x = poly_call(b, at, call)?
+    if widen {
+        let ir.Call(call: up) = room_inst(b, f.def, value_of(x))? else {
+            return None
+        }
+        if machine.inline_float(b, f.def[x]) != Some((machine.FWiden, false)) {
+            return None
+        }
+        x = pk_arg(b, b.calls[int.widen(up.id)], 0)
+    }
+    if straight_read(b, f, first, x, mut tree)?.width != width {
+        return None
+    }
+    Some(at)
+}
+
+fn poly_eval(
+    mut w: ir.Body,
+    mut g: Front,
+    poly: Polynomial,
+    args: List[LanePair],
+    mut fits: LanePair,
+) -> List[LanePair] {
+    let width = poly.call.width
+    let mut data = ir.dup(args)
+    let pairs = list.len(args)
+    for k in 1u64 .. list.len(poly.nodes) {
+        let node = poly.nodes[k]
+        if node.made == HeldLane {
+            let x = fold_splat(mut w, mut g, node.value, width)
+            for _ in 0u64 .. pairs {
+                list.push(mut data, x)
+            }
+            continue
+        }
+        for i in 0u64 .. pairs {
+            let pair = match node.made {
+                FusedLane(l, r, d) => lane_fused(
+                    mut w, mut g, width, data[l * pairs + i], data[r * pairs + i], data[d * pairs + i],
+                ),
+                ShiftedLane(op, ty, x, n) => {
+                    width_shifted(mut w, mut g, lane_name(op, ty), data[x * pairs + i], n)
+                }
+                UnaryLane(op, arg) => map_transform(mut w, mut g, op, width, data[arg * pairs + i]),
+                ComparedLane(test: test, ty: ty, float: float, left: l, right: r) => {
+                    fold_test(mut w, mut g, test, ty, float, data[l * pairs + i], data[r * pairs + i])
+                }
+                LaneMath(math: math, left: l, right: r, ..) => {
+                    lane_apply(mut w, mut g, math, width, data[l * pairs + i], data[r * pairs + i])
+                }
+                HeldLane | LoadedLane(..) | IndexLane | SwappedLane(..) | CheckedI32(..)
+                    | SaturatedLane(..) | ChosenLane(..) => fail("invalid polynomial step"),
+            }
+            list.push(mut data, pair)
+        }
+    }
+    let mut result: List[LanePair] = []
+    for i in 0u64 .. pairs {
+        for (guard, yes) in poly.guards {
+            let mut mask = data[guard * pairs + i]
+            if !yes {
+                let ones = lane_op2(mut w, mut g, "ones", [])
+                mask = lane_binary(mut w, mut g, "xor", mask, ones)
+            }
+            fits = lane_binary(mut w, mut g, "and", fits, mask)
+        }
+        list.push(mut result, data[poly.result * pairs + i])
+    }
+    take result
+}
+
+fn poly_vectors(mut w: ir.Body, mut g: Front, p: StraightGroup, poly: Polynomial, fallback: u64, resume: List[ir.ValueId]) {
+    let width = p.out.width
+    let x = straight_input(mut w, mut g, p.tree.reads[0], 16 / p.count, 0)
+    let mut args: List[LanePair] = []
+    if width == poly.call.width {
+        list.push(mut args, x)
+    } else {
+        list.push(mut args, lane_op2(mut w, mut g, "widen_low_f32", [x.lo, x.hi]))
+        if p.count == 4 {
+            list.push(mut args, lane_op2(mut w, mut g, "widen_high_f32", [x.lo, x.hi]))
+        }
+    }
+    let mut fits = straight_const(mut w, mut g, int.U64_MAX)
+    let data = poly_eval(mut w, mut g, poly, args, mut fits)
+    if !list.is_empty(poly.guards) {
+        straight_require(mut w, mut g, fits, fallback, resume)
+    }
+    let result = if width == poly.call.width {
+        data[0]
+    } else {
+        lane_binary(mut w, mut g, "narrow_f64", data[0], data[list.len(data) - 1])
+    }
+    let dst = straight_base(mut w, mut g, p.out)
+    if p.count * width == 16 {
+        lane_memory(mut w, mut g, dst, 0, result, true)
+    } else {
+        let a = lane_place(mut w, dst, 0, 8)
+        list.push(mut g.insts, ir.Place(address: a, fail: None))
+        list.push(mut g.insts, ir.Store(address: a, value: result.lo))
+    }
+}
+
+fn poly_simple(b: ir.Body) -> Option[ir.Body] {
+    let mut work = no_passes()
+    let mut known = nothing_known()
+    let Ok(Simplified(body: take opt, ..)) = simplify_counted(b, 0, mut work, no_clock, mut known, InitialBody) else {
+        return None
+    }
+    take opt
+}
+
+fn poly_body(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64, embed: bool) -> Result[Option[ir.Body], String] {
+    let before = p.source_base
+    let start = p.source_start
+    let end = p.source_end
+    let mut looped = false
+    let lowered = lower_one(m, c, f, false, [], mut p, embed, true, mut looped)
+    p.source_base = before
+    p.source_start = start
+    p.source_end = end
+    let raw = lowered?
+    if looped || list.len(raw.insts) > 1024 {
+        return Ok(None)
+    }
+    Ok(Some(take raw))
+}
+
+fn polynomial_calls(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    owner: u64,
+    b: ir.Body,
+) -> Result[Option[ir.Body], String] {
+    if let Some(take fast) = poly_pack(m, c, mut p, owner, b)? {
+        return Ok(Some(take fast))
+    }
+    if list.is_empty(b.inlined) || list.len(b.blocks) < 6 || !ordinary_helper(m, owner)
+        || on_cycle(mut p, owner) || !map.is_empty(c.coverage) {
+        return Ok(None)
+    }
+    let mut widen = false
+    let mut narrow = false
+    let mut writes = false
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Store(..) = b.insts[k] {
+            writes = true
+        }
+        if let Some((op, _)) = machine.inline_float(b, k) {
+            widen = widen || op == machine.FWiden
+            narrow = narrow || op == machine.FNarrow
+        }
+    }
+    if !writes || !widen || !narrow {
+        return Ok(None)
+    }
+    let Some(take draft) = poly_body(m, c, mut p, owner, false)? else {
+        return Ok(None)
+    }
+    poly_pack(m, c, mut p, owner, draft)
+}
+
+fn poly_pack(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    owner: u64,
+    b: ir.Body,
+) -> Result[Option[ir.Body], String] {
+    let mut target = check.NONE
+    let mut calls = 0u64
+    for row in b.calls {
+        if let ir.Direct(f) = row.callee && row.args.len == 1 && row.results.len == 1 {
+            if calls != 0 && target != f {
+                return Ok(None)
+            }
+            target = f
+            calls += 1
+        }
+    }
+    let f: u64 = int.widen(target)
+    if calls == 0 || calls > 16 || f == owner || f >= list.len(m.functions)
+        || b.task_base != 0 || !ordinary_helper(m, f) || !map.is_empty(c.coverage)
+        || check.inline_unread(m, c, f) || check.runs_check(c, f) || inline_pass_disabled(p) {
+        return Ok(None)
+    }
+    let sig = signature_of(c, mut p, f)
+    if list.len(sig.params) != 1 || sig.modes[0] != source.syntax.PLAIN || sig.params[0] != sig.result
+        || !types.is_float(sig.result) || !declared(m, mut p, f).noalloc
+        || declared(m, mut p, f).secret_fn || on_cycle(mut p, f) {
+        return Ok(None)
+    }
+    let mut stores = 0u64
+    for inst in view b.insts {
+        if let ir.Store(..) = inst {
+            stores += 1
+        }
+    }
+    if stores == 0 || source.syntax.expr_span(m, embedded_body(m, mut p, f)).len > 4096 {
+        return Ok(None)
+    }
+    let width = if sig.result == types.F64 { 8u64 } else { 4u64 }
+    let call = PolyCall(target: target, width: width, wrapped: false)
+    let Some(take raw) = poly_body(m, c, mut p, f, true)? else {
+        return Ok(None)
+    }
+    let small = poly_simple(raw)
+    let trace = match view small {
+        Some(w) => poly_trace(w, call),
+        None => poly_trace(raw, call),
+    }
+    let Some(take plan) = trace else {
+        return Ok(None)
+    }
+    let simple = poly_simple(b)
+    let mut known = nothing_known()
+    Ok(match view simple {
+        Some(w) => straight_packets(w, mut known, Some(take plan)),
+        None => straight_packets(b, mut known, Some(take plan)),
+    })
+}
