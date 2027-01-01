@@ -25,7 +25,8 @@ type FoldTree {
     proofs: List[u64],
     bound: Option[(u64, i64, i64)],
     aliases: List[(u64, u64)],
-    picks: List[(u64, u64)]
+    picks: List[(u64, u64)],
+    updates: List[(u64, u64)]
 }
 
 type FoldCheck: plain + key =
@@ -666,6 +667,10 @@ fn fold_choices(
         let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term else {
             return None
         }
+        if !q.inside[lane_target(b, no)] {
+            t = lane_target(b, yes)
+            continue
+        }
         if left == 0 {
             return None
         }
@@ -695,6 +700,21 @@ fn fold_choices(
             return None
         }
         let name = ir.value_name(ir.param(b, join, 0))
+        if miss == no && branches > 1 {
+            let mut update = false
+            for pos in 0u64 .. list.len(g.params) {
+                let carried = ir.value_name(ir.param(b, q.head, pos))
+                if (a == carried || d == carried)
+                    && word_before(tree.aliases, block_arg(b, q.back[0], pos)) == name {
+                    ir.push(mut tree.updates, (pos, t))
+                    update = true
+                }
+            }
+            if update {
+                t = join
+                continue
+            }
+        }
         if miss == no && (s.root[a] == PR_NONE || s.root[d] == PR_NONE) {
             select_defs(b, mut defs)
             if let Some(predicate) = implied_select(b, defs, words_of(s), ir.value_name(v), a, d) {
@@ -1149,6 +1169,22 @@ fn fold_step(
             return None
         }
         f.mask = fold_condition(b, s, u, c, g, test, taken, TREE_DEPTH, mut tree)?
+        if let Some(
+            ir.Binary(op: ir.Div | ir.Rem, ty: kind, left: l, right: r, fail: None, ..),
+        ) = lane_def(b, u, out) {
+            let _ = fold_expr(b, s, u, c, g, ir.value_name(l), kind, TREE_DEPTH, mut tree)?
+            let _ = fold_expr(b, s, u, c, g, ir.value_name(r), kind, TREE_DEPTH, mut tree)?
+            ir.push(mut tree.proofs, out)
+            if taken
+                && map_zero(b, s, u, value_of(test), out) == Some(kind)
+                && most_initial(b, bounds, q, pos) <= greatest(kind) {
+                f.ty = kind
+                f.op = ir.BitAnd
+                f.term = fold_node(mut tree, kind, FoldBits(0))
+            }
+            f.search = Some(true)
+            return Some(f)
+        }
         test = PR_NONE
         if out == c.count
             || !steady(b, s, u, g, out, LOOP_DEPTH)
@@ -1478,7 +1514,6 @@ fn fold_body(
     first: bool,
     take headers: List[HeldWord],
 ) -> Option[(LaneStream, LaneWork)] {
-    let mut divisions: List[u64] = []
     let mut branch = PR_NONE
     let mut branches = 0u64
     let mut lengths: List[u64] = []
@@ -1555,11 +1590,11 @@ fn fold_body(
                         ir.push(mut conditional, stream)
                     }
                 }
-                ir.Binary(op: ir.Div, result: x, ..) if !first => {
-                    ir.push(mut divisions, ir.value_name(x))
-                }
-                ir.Binary(op: ir.Div, ..) => return None,
-                ir.Binary(op: ir.Rem, result: x, ..) => ir.push(mut checks, ir.value_name(x)),
+                ir.Binary(
+                    op: ir.Div | ir.Rem,
+                    result: x,
+                    ..,
+                ) => ir.push(mut checks, ir.value_name(x)),
                 ir.Call(..) if lane_call(b, k) => {}
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
                 ir.Call(..)
@@ -1575,14 +1610,10 @@ fn fold_body(
         return None
     }
     for source in conditional {
-        if !list.is_empty(divisions) {
-            ir.push(mut reads, source)
-            continue
-        }
         if list.contains(reads, source) {
             continue
         }
-        if branches > 1 || source.shift != PR_NONE {
+        if source.shift != PR_NONE || source.other != PR_NONE {
             return None
         }
         let mut length = PR_NONE
@@ -1611,10 +1642,9 @@ fn fold_body(
         bound: None,
         aliases: lane_aliases(b, q, bounds.way),
         picks: [],
+        updates: [],
     )
-    if !list.is_empty(divisions) {
-        branch = PR_NONE
-    } else if branches > 1 {
+    if branches > 1 {
         if stopped == q.head
             || !fold_choices(b, s, q, u, c, g, settled, stopped, branches, mut tree)? {
             return None
@@ -1626,9 +1656,7 @@ fn fold_body(
     let mut totals: List[FoldTotal] = []
     let mut position: Option[(u64, ir.Int)] = None
     let mut same_arm = true
-    if !list.is_empty(divisions) {
-        map_resets(b, s, q, u, c, g, settled, divisions, list.len(reads), mut tree, mut totals)?
-    } else if first {
+    if first {
         if branch == PR_NONE || !list.is_empty(conditional) {
             return None
         }
@@ -1672,15 +1700,18 @@ fn fold_body(
         f.search = Some(false)
         ir.push(mut totals, f)
     }
-    let slots = if list.is_empty(divisions) { list.len(g.params) } else { 0u64 }
-    for pos in 0u64 .. slots {
+    for pos in 0u64 .. list.len(g.params) {
         let v = ir.value_name(ir.param(b, q.head, pos))
         if pos == c.at || g.moved[v] != PR_NONE || rises_with(g, v) != None {
             continue
         }
-        let choice = if let Some(
-            choice,
-        ) = fold_choice(b, u, q, pos, branch, settled, tree.aliases) {
+        let mut arm = branch
+        for (index, t) in tree.updates {
+            if index == pos {
+                arm = t
+            }
+        }
+        let choice = if let Some(choice) = fold_choice(b, u, q, pos, arm, settled, tree.aliases) {
             choice
         } else {
             if first
@@ -1715,7 +1746,7 @@ fn fold_body(
             mut tree,
         )?
         f.check = fold_check(tree, bounds, f, list.len(g.params) == fixed + 1)
-        if f.search != None && (fixed != 1 || list.len(g.params) != 2 || b.task_base != 0) {
+        if f.search != None && (fixed != 1 || b.task_base != 0) {
             return None
         }
         ir.push(mut totals, f)
@@ -1807,6 +1838,29 @@ fn fold_body(
             }
         }
     }
+    let mut resets = 0u64
+    for total in totals {
+        if total.search == Some(true) && total.op == ir.BitAnd {
+            resets += 1
+        }
+    }
+    if resets == list.len(totals) {
+        for i in 0u64 .. resets {
+            totals[i].search = None
+        }
+    }
+    let mut searches = 0u64
+    for total in totals {
+        if total.search == Some(true) {
+            searches += 1
+            if rw_width(tree.nodes[total.mask].ty) != 8 * width && list.len(totals) > 1 {
+                return None
+            }
+        }
+    }
+    if searches != 0 && searches != list.len(totals) {
+        return None
+    }
     let f = totals[0]
     let input = fold_input(tree.nodes, f)
     if let MaskBits(x) = input && list.len(totals) == 1 {
@@ -1838,7 +1892,7 @@ fn fold_body(
     } else {
         4u64
     }
-    let mut turns = if first {
+    let mut turns = if first || searches > 1 {
         16 / width
     } else {
         pairs * 16 / width
@@ -2483,6 +2537,34 @@ fn fold_mask_word(mut w: ir.Body, mut g: Front, mask: LanePair) -> u64 {
     ir.value_name(word)
 }
 
+fn fold_bit_index(
+    mut w: ir.Body,
+    mut g: Front,
+    hits: u64,
+    width: u64,
+    last_match: bool,
+    k: u64,
+) -> u64 {
+    let which = if last_match {
+        "u64_leading_zeros"
+    } else {
+        "u64_trailing_zeros"
+    }
+    let name = intrinsic_name(mut w, which)
+    let n = fresh_value(mut w)
+    let call = pk_call(mut w, name, [value_of(hits)], n)
+    ir.push(mut g.insts, call)
+    let bit = if last_match {
+        let last = front_constant(mut w, mut g, 63)
+        front_word(mut w, mut g, ir.Sub, last, ir.value_name(n))
+    } else {
+        ir.value_name(n)
+    }
+    let stride = front_constant(mut w, mut g, width)
+    let offset = front_word(mut w, mut g, ir.Div, bit, stride)
+    front_word(mut w, mut g, ir.Add, k, offset)
+}
+
 fn fold_search(
     mut w: ir.Body,
     mut g: Front,
@@ -2505,27 +2587,47 @@ fn fold_search(
         count
     }
     let turn = list.len(w.blocks) + 1
-    let into = fresh_edge(mut w, turn, [value_of(start)])
+    let multiple = list.len(plan.totals) > 1
+    let mut initial: List[ir.ValueId] = [value_of(start)]
+    let mut params: List[ir.ValueId] = [fresh_value(mut w)]
+    if multiple {
+        let zero = front_constant(mut w, mut g, 0)
+        for _ in plan.totals {
+            ir.push(mut initial, value_of(zero))
+            ir.push(mut params, fresh_value(mut w))
+        }
+    }
+    let into = fresh_edge(mut w, turn, initial)
     close_block(mut w, mut g, ir.Jump(into))
-    let at = fresh_value(mut w)
-    g.opening = pk_pool(mut w, [at])
+    let at = params[0]
+    g.opening = pk_pool(mut w, params)
     let k = ir.value_name(at)
     let values = fold_values(mut w, mut g, plan, bases, inputs, used, k)
-    let masks = values[plan.totals[0].mask]
-    let mut some = masks[0]
-    for i in 1u64 .. list.len(masks) {
-        some = lane_binary(mut w, mut g, "or", some, masks[i])
+    let mut bits = PR_NONE
+    let mut step_args: List[ir.ValueId] = [at]
+    for total in plan.totals {
+        let masks = values[total.mask]
+        let mut some = masks[0]
+        for i in 1u64 .. list.len(masks) {
+            some = lane_binary(mut w, mut g, "or", some, masks[i])
+        }
+        let mut hits = fold_mask_word(mut w, mut g, some)
+        if multiple {
+            let seen = ir.value_name(params[list.len(step_args)])
+            hits = front_word(mut w, mut g, ir.BitOr, hits, seen)
+            ir.push(mut step_args, value_of(hits))
+        }
+        bits = if bits == PR_NONE {
+            hits
+        } else {
+            fold_scalar(mut w, mut g, ir.Min, ir.U64, bits, hits)
+        }
     }
-    let bits = fold_mask_word(mut w, mut g, some)
     let mut args = clone(g.params)
-    if !reverse && list.len(masks) == 1 {
-        let name = intrinsic_name(mut w, "u64_trailing_zeros")
-        let first = fresh_value(mut w)
-        let call = pk_call(mut w, name, [value_of(bits)], first)
-        ir.push(mut g.insts, call)
-        let width = front_constant(mut w, mut g, rw_width(plan.nodes[plan.totals[0].mask].ty) / 8)
-        let offset = front_word(mut w, mut g, ir.Div, ir.value_name(first), width)
-        args[c.at] = value_of(front_word(mut w, mut g, ir.Add, k, offset))
+    if list.len(values[plan.totals[0].mask]) == 1 {
+        let width = rw_width(plan.nodes[plan.totals[0].mask].ty) / 8
+        let hit = fold_bit_index(mut w, mut g, bits, width, reverse, k)
+        args[c.at] = value_of(hit)
     } else {
         args[c.at] = at
     }
@@ -2545,8 +2647,15 @@ fn fold_search(
     let distance = front_word(mut w, mut g, ir.Sub, k, count)
     let step = fold_scalar(mut w, mut g, ir.Min, ir.U64, distance, size)
     let next = front_word(mut w, mut g, ir.Sub, k, step)
-    let back = fresh_edge(mut w, turn, [value_of(next)])
-    args[c.at] = value_of(end)
+    step_args[0] = value_of(next)
+    let back = fresh_edge(mut w, turn, step_args)
+    args[c.at] = value_of(
+        if multiple {
+            count
+        } else {
+            end
+        },
+    )
     let done = fresh_edge(mut w, g.home, args)
     close_block(mut w, mut g, ir.Branch(condition: value_of(distance), yes: back, no: done))
 }
@@ -2841,24 +2950,7 @@ fn fold_position(
     let back = fresh_edge(mut w, turn, [value_of(next)])
     let done = fresh_edge(mut w, turn + 1, [])
     close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: back, no: done))
-    let which = if f.last {
-        "u64_leading_zeros"
-    } else {
-        "u64_trailing_zeros"
-    }
-    let name = intrinsic_name(mut w, which)
-    let n = fresh_value(mut w)
-    let call = pk_call(mut w, name, [value_of(hits)], n)
-    ir.push(mut g.insts, call)
-    let bit = if f.last {
-        let last = front_constant(mut w, mut g, 63)
-        front_word(mut w, mut g, ir.Sub, last, ir.value_name(n))
-    } else {
-        ir.value_name(n)
-    }
-    let stride = front_constant(mut w, mut g, width)
-    let offset = front_word(mut w, mut g, ir.Div, bit, stride)
-    let index = front_word(mut w, mut g, ir.Add, k, offset)
+    let index = fold_bit_index(mut w, mut g, hits, width, f.last, k)
     let result = fold_scalar(mut w, mut g, ir.Shl, ty, index, zero)
     let mut update = PR_NONE
     front_ordered(mut w, mut g, ir.Ne, hits, zero, mut update)
