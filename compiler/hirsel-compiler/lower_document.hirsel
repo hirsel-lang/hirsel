@@ -545,20 +545,6 @@ fn stream_text_room(
     used
 }
 
-fn stream_free_offsets(mut l: Lower, frame: ir.ValueId) {
-    let offsets = read_word(mut l, frame, 3)
-    let zero = constant(mut l, 0)
-    let live = compare(mut l, ir.Ne, types.U64, offsets, zero)
-    let drop_blk = block(mut l, 0)
-    let done = block(mut l, 0)
-    branch(mut l, live, drop_blk, done)
-    l.cur = Some(drop_blk)
-    let _ = runtime1(mut l, "free_list", offsets, 0, false)
-    store_word(mut l, frame, 3, zero)
-    jump0(mut l, done)
-    l.cur = Some(done)
-}
-
 fn stream_open_frame(
     c: check.Checked,
     mut l: Lower,
@@ -568,22 +554,15 @@ fn stream_open_frame(
     overflow: u32,
 ) -> ir.ValueId {
     let zero = constant(mut l, 0)
-    let frame = scratch_words(mut l, 4)
+    let frame = scratch_words(mut l, 3)
     store_word(mut l, frame, 0, root)
     store_word(mut l, frame, 2, zero)
-    store_word(mut l, frame, 3, zero)
     if item == types.STRING {
         let prefix = constant(mut l, width)
         let start = stream_reserve(mut l, root, prefix, overflow)
         store_word(mut l, frame, 1, start)
         store_word(mut l, frame, 2, prefix)
-    } else if check.stream_is_indexed(c, item) {
-        let head = constant(mut l, 2 * width)
-        let start = stream_reserve(mut l, root, head, overflow)
-        let offsets = one(runtime0(mut l, "list_new", 1, true))
-        store_word(mut l, frame, 1, start)
-        store_word(mut l, frame, 3, offsets)
-    } else if check.stream_is_seq(c, item) {
+    } else if check.stream_is_indexed(c, item) || check.stream_is_seq(c, item) {
         let head = constant(mut l, 2 * width)
         let start = stream_reserve(mut l, root, head, overflow)
         store_word(mut l, frame, 1, start)
@@ -592,6 +571,52 @@ fn stream_open_frame(
         store_word(mut l, frame, 1, start)
     }
     frame
+}
+
+fn stream_index(
+    m: source.syntax.Module,
+    mut l: Lower,
+    root: ir.ValueId,
+    name: u32,
+    width: u64,
+    body: ir.ValueId,
+    payload: ir.ValueId,
+    count: ir.ValueId,
+    overflow: u32,
+) -> Result[(), String] {
+    let stride = constant(mut l, width)
+    let maximum = constant(mut l, least(check.stream_max(width), check.stream_max(8) / width))
+    let fits = compare(mut l, ir.Le, types.U64, count, maximum)
+    let reserve = block(mut l, 0)
+    branch(mut l, fits, reserve, overflow)
+    l.cur = Some(reserve)
+    let trailer = wrap(mut l, ir.Mul, count, stride)
+    let table = stream_reserve(mut l, root, trailer, overflow)
+    let first = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, count, first, done)
+    l.cur = Some(first)
+    let zero = constant(mut l, 0)
+    stream_store_le(mut l, root, table, zero, width)
+    let buf = read_word(mut l, root, 0)
+    let data = read_word(mut l, buf, 0)
+    let start = wrap(mut l, ir.Add, data, body)
+    let elements = local_slice(mut l, start, payload)
+    let end = wrap(mut l, ir.Add, table, trailer)
+    let head = block(mut l, 2)
+    let step = block(mut l, 0)
+    jump(mut l, head, [table, zero])
+    l.cur = Some(head)
+    let cursor = params_of(l, head)
+    let next = wrap(mut l, ir.Add, cursor[0], stride)
+    let more = compare(mut l, ir.Lt, types.U64, next, end)
+    branch(mut l, more, step, done)
+    l.cur = Some(step)
+    let offset = compact_end(m, mut l, name, elements, cursor[1])?
+    stream_store_le(mut l, root, next, offset, width)
+    jump(mut l, head, [next, offset])
+    l.cur = Some(done)
+    Ok(())
 }
 
 fn stream_write_text(mut l: Lower, root: ir.ValueId, text: ir.ValueId, width: u64, overflow: u32) {
@@ -1116,7 +1141,31 @@ fn compact_fields_end(
             }
             Some((name, None)) => compact_end(m, mut l, name, data, pos)?,
             Some((_, Some(_))) => indexed_end(mut l, data, pos, width),
-            None => return Error("unsupported variable compact field offset"),
+            None => {
+                let Named(name: n, args: a) = source.syntax.type_expr_of(m, field) else {
+                    return Error("unsupported variable compact field offset")
+                }
+                if a.len == 1 && check.spelled(m, n, "SeqSpan") {
+                    let second = compact_add(mut l, pos, width)
+                    let size = compact_word(mut l, data, second, width)
+                    let body = compact_add(mut l, second, width)
+                    wrap(mut l, ir.Add, body, size)
+                } else if a.len == 1 && check.spelled(m, n, "IndexedSpan") {
+                    indexed_end(mut l, data, pos, width)
+                } else if a.len == 1 && check.spelled(m, n, "FixedSpan") {
+                    let item = m.type_args[check.low(a)]
+                    let Some(sc) = check.compact_scalar_type(m, unit, item) else {
+                        return Error("unsupported fixed compact element")
+                    }
+                    let count = compact_word(mut l, data, pos, width)
+                    let stride = constant(mut l, check.compact_scalar_bytes(sc))
+                    let size = binary_op(mut l, ir.Mul, types.U64, count, stride)
+                    let body = compact_add(mut l, pos, width)
+                    binary_op(mut l, ir.Add, types.U64, body, size)
+                } else {
+                    return Error("unsupported variable compact field offset")
+                }
+            },
         }
     }
     Ok(pos)
