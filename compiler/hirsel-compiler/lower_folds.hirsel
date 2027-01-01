@@ -224,6 +224,16 @@ fn fold_wide(
         let y = fold_resize(mut tree, ids[r], ty)
         return Some(fold_node(mut tree, ty, FoldSaturate(x, y)))
     }
+    if let WidthBinary(
+        ir.Mul,
+        l,
+        r,
+    ) = nodes[root]
+        .op && rw_width(ty) == 16 && ranges[root].0 >= output.low && ranges[root].1 <= output.high {
+        let x = fold_resize(mut tree, ids[l], ty)
+        let y = fold_resize(mut tree, ids[r], ty)
+        return Some(fold_node(mut tree, ty, FoldOp(ir.Mul, x, y)))
+    }
     let mut value = ids[root]
     if ranges[root].0 < output.low {
         let lower = fold_node(mut tree, ir.I32, FoldBits(int.truncate(output.low)))
@@ -994,6 +1004,15 @@ fn fold_plan(
         let plan = FoldPlan(nodes: take nodes, totals: take totals, turns: 0, lengths: take lengths)
         return Some((stream, FoldLanes(take plan)))
     }
+    for total in totals {
+        if let EachTerm(
+            at,
+        ) = fold_input(tree.nodes, total) && at != PR_NONE && rw_width(tree.nodes[at].ty) == 64 {
+            if let FoldOp(ir.Mul, _, _) = tree.nodes[at].atom {
+                return None
+            }
+        }
+    }
     let f = totals[0]
     let input = fold_input(tree.nodes, f)
     let pairs = if f.check == CheckHigh && width == 8 {
@@ -1001,7 +1020,8 @@ fn fold_plan(
     } else if let PairProducts(
         l,
         r,
-    ) = input && list.len(totals) == 1 && rw_width(tree.nodes[l].ty) == rw_width(tree.nodes[r].ty) {
+    ) = input && list.len(totals) == 1
+        && (r == PR_NONE || rw_width(tree.nodes[l].ty) == rw_width(tree.nodes[r].ty)) {
         4u64
     } else if f.count
         || f.check != FoldSafe
@@ -1012,7 +1032,11 @@ fn fold_plan(
     } else {
         4u64
     }
-    let mut turns = pairs * 16 / width
+    let mut turns = if first {
+        16 / width
+    } else {
+        pairs * 16 / width
+    }
     if bounds.top[c.limit] < turns || short_range(b, s, q, c, turns) {
         turns = order.max(16 / width, 8)
         if bounds.top[c.limit] < turns || short_range(b, s, q, c, turns) {
@@ -1523,7 +1547,17 @@ fn fold_search(
     }
     let bits = fold_mask_word(mut w, mut g, some)
     let mut args = clone(g.params)
-    args[c.at] = at
+    if !reverse && list.len(masks) == 1 {
+        let name = intrinsic_name(mut w, "u64_trailing_zeros")
+        let first = fresh_value(mut w)
+        let call = pk_call(mut w, name, [value_of(bits)], first)
+        ir.push(mut g.insts, call)
+        let width = front_constant(mut w, mut g, rw_width(plan.nodes[plan.totals[0].mask].ty) / 8)
+        let offset = front_word(mut w, mut g, ir.Div, ir.value_name(first), width)
+        args[c.at] = value_of(front_word(mut w, mut g, ir.Add, k, offset))
+    } else {
+        args[c.at] = at
+    }
     let hit = fresh_edge(mut w, g.home, args)
     let miss = fresh_edge(mut w, turn + 1, [])
     close_block(mut w, mut g, ir.Branch(condition: value_of(bits), yes: hit, no: miss))
@@ -1546,10 +1580,14 @@ fn fold_search(
     close_block(mut w, mut g, ir.Branch(condition: value_of(distance), yes: back, no: done))
 }
 
-type FoldInput: plain = EachTerm(u64) | ByteSum(u64) | PairProducts(u64, u64)
+type FoldInput: plain =
+    EachTerm(u64)
+    | ByteSum(u64)
+    | PairProducts(u64, u64)
+    | WordProducts(u64, u64)
 
 fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
-    let plain = EachTerm(f.term)
+    let mut plain = EachTerm(f.term)
     if f.search != None
         || f.check == CheckTerms
         || f.check == CheckHigh
@@ -1561,12 +1599,15 @@ fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     if let FoldCast(x, signed) = nodes[at].atom && !signed && rw_width(nodes[x].ty) == 8 {
         return ByteSum(x)
     }
-    if rw_width(f.ty) < 32 || f.mask != PR_NONE {
+    if rw_width(f.ty) < 32 {
         return plain
     }
     let mut narrow = ir.I64
     if let FoldCast(x, signed) = nodes[at].atom {
         narrow = fold_kind(rw_width(nodes[x].ty) / 8, signed)
+        if rw_width(narrow) == 16 && narrow == nodes[x].ty {
+            plain = PairProducts(x, PR_NONE)
+        }
         at = x
         if let FoldCast(inner, _) = nodes[at].atom && rw_width(nodes[inner].ty) > rw_width(narrow) {
             at = inner
@@ -1583,6 +1624,9 @@ fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     }
     let a = rw_width(nodes[x].ty)
     let d = rw_width(nodes[y].ty)
+    if a == 32 && d == 32 && !sx && !sy && rw_width(nodes[at].ty) == 64 && at == f.term {
+        return WordProducts(x, y)
+    }
     if a > 16
         || d > 16
         || rw_width(narrow) < a + d
@@ -1661,7 +1705,7 @@ fn fold_pieces(
     let input = rule.input
     let mut pieces: List[LanePair] = []
     let root = match input {
-        EachTerm(x) | ByteSum(x) | PairProducts(x, _) => x
+        EachTerm(x) | ByteSum(x) | PairProducts(x, _) | WordProducts(x, _) => x
     }
     let width = rw_width(plan.nodes[root].ty) / 8
     for i in 0u64 .. list.len(data[root]) {
@@ -1679,11 +1723,23 @@ fn fold_pieces(
         }
         if let ByteSum(_) = input {
             x = lane_binary(mut w, mut g, "sad_i8", x, identity)
+        } else if let WordProducts(_, r) = input {
+            for name in ["low_i32", "high_i32"] {
+                let a = lane_binary(mut w, mut g, name, x, identity)
+                let d = lane_binary(mut w, mut g, name, data[r][i], identity)
+                let product = fold_binary(mut w, mut g, ir.Mul, ir.U64, a, d)
+                ir.push(mut pieces, product)
+            }
+            continue
         } else if let PairProducts(l, r) = input {
             let sx = rw_signed(plan.nodes[l].ty)
-            let sy = rw_signed(plan.nodes[r].ty)
-            let right = rw_width(plan.nodes[r].ty) / 8
-            let y = fold_convert(mut w, mut g, data[r], right, width, sy, i)
+            let sy = r == PR_NONE || rw_signed(plan.nodes[r].ty)
+            let y = if r == PR_NONE {
+                fold_splat(mut w, mut g, 1, 2)
+            } else {
+                let right = rw_width(plan.nodes[r].ty) / 8
+                fold_convert(mut w, mut g, data[r], right, width, sy, i)
+            }
             if width == 1 {
                 let (lo, hi) = fold_bytes(mut w, mut g, x, sx)
                 let (a, d) = fold_bytes(mut w, mut g, y, sy)
@@ -1789,7 +1845,7 @@ fn fold_prefix(
         let ty = rule.ty
         match rule.input {
             EachTerm(x) | ByteSum(x) => fold_uses(plan.nodes, x, mut used),
-            PairProducts(l, r) => {
+            PairProducts(l, r) | WordProducts(l, r) => {
                 fold_uses(plan.nodes, l, mut used)
                 fold_uses(plan.nodes, r, mut used)
             }
