@@ -806,94 +806,128 @@ fn width_address(mut w: ir.Body, mut g: Front, base: u64, index: u64, src: Width
     front_word(mut w, mut g, ir.Add, base, offset)
 }
 
-fn width_prefix(
-    b: ir.Body,
-    s: Sums,
-    u: Turned,
-    c: Counted,
-    plan: WidthPlan,
-    mut g: Front,
+fn width_halfword(plan: WidthPlan, at: u64, step: u64) -> Option[WidthAccess] {
+    let WidthRead(src, true) = plan.nodes[at].op else {
+        return None
+    }
+    if src.width == 2 && src.step == step {
+        Some(src)
+    } else {
+        None
+    }
+}
+
+fn width_scaled_channel(plan: WidthPlan, at: u64) -> Option[(u64, WidthAccess, u64)] {
+    let WidthBinary(ir.Mul, a, b) = plan.nodes[at].op else {
+        return None
+    }
+    for (x, y) in [(a, b), (b, a)] {
+        if let WidthInput = plan.nodes[y].op && within(plan.ranges[y], ir.I16) {
+            return Some((x, width_halfword(plan, x, 2)?, y))
+        }
+    }
+    None
+}
+
+fn width_madd(
     mut w: ir.Body,
-) {
-    let count = ir.value_name(g.params[c.at])
-    let size = front_constant(mut w, mut g, plan.turns)
-    let short = front_constant(mut w, mut g, plan.turns - 1)
-    let last = g.last
-    let room = front_word(mut w, mut g, ir.Sub, last, count)
-    front_require(mut w, mut g, short, room)
-    let stop = front_word(mut w, mut g, ir.Sub, last, short)
-    let dst = carry(b, s, u, mut g, mut w, plan.target.base)
-    let mut bases: List[u64] = []
-    let mut inputs: List[LanePair] = []
-    let mut sources: List[(u64, u64)] = []
-    let mut previous = plan.target.offset < 0
-    let written = plan.target.width * plan.target.step
-    let mut safe = PR_NONE
-    for node in plan.nodes {
-        let mut at = PR_NONE
-        let mut pair = LanePair(lo: value_of(count), hi: value_of(count))
-        if let WidthRead(src, _) = node.op {
-            at = carry(b, s, u, mut g, mut w, src.base)
-            let source = (at, src.width * src.step)
-            if !list.contains(sources, source) {
-                ir.push(mut sources, source)
-            }
-            previous = previous || src.offset < 0
-        } else if let WidthProduct(p) = node.op {
-            let word = carry(b, s, u, mut g, mut w, p.factor)
-            let bias = front_constant(mut w, mut g, 2147483648)
-            let cap = front_constant(mut w, mut g, 4294967295)
-            let shifted = front_word(mut w, mut g, ir.Add, word, bias)
-            front_less(mut w, mut g, shifted, cap, mut safe)
-            pair = lane_broadcast(mut w, mut g, word, 4)
-        } else if let WidthPower(by) | WidthShiftBy(_, by) = node.op {
-            at = carry(b, s, u, mut g, mut w, by)
-            let one = front_constant(mut w, mut g, 1)
-            let cap = front_constant(mut w, mut g, 30)
-            front_less(mut w, mut g, one, at, mut safe)
-            front_less(mut w, mut g, at, cap, mut safe)
-            if let WidthPower(_) = node.op {
-                front_test(mut w, mut g, safe)
-                safe = PR_NONE
-                let power = front_word(mut w, mut g, ir.Shl, one, at)
-                pair = lane_broadcast(mut w, mut g, power, 4)
-            }
-        } else if let WidthInput = node.op {
-            let word = carry(b, s, u, mut g, mut w, node.value)
-            if plan.radius != 0 && s.root[node.value] != PR_NONE {
-                let bias = front_constant(mut w, mut g, plan.radius)
-                let bound = front_constant(mut w, mut g, 2 * plan.radius)
-                let shifted = front_word(mut w, mut g, ir.Add, word, bias)
-                front_below(mut w, mut g, shifted, bound, mut safe)
-            }
-            pair = lane_broadcast(mut w, mut g, word, 4)
-        }
-        ir.push(mut inputs, pair)
-        ir.push(mut bases, at)
+    mut g: Front,
+    plan: WidthPlan,
+    op: WidthOp,
+    bases: List[u64],
+) -> Option[(WidthAccess, u64, LanePair)] {
+    let WidthBinary(ir.Add, a, b) = op else {
+        return None
     }
-    if previous {
-        let one = front_constant(mut w, mut g, 1)
-        front_less(mut w, mut g, one, count, mut safe)
+    if list.is_empty(plan.ranges) {
+        return None
     }
-    front_test(mut w, mut g, safe)
-    let zero = front_constant(mut w, mut g, 0)
-    for (src, read) in sources {
-        let (base, other) = if read < written {
-            (src, dst)
+    let (source, x, left) = width_scaled_channel(plan, a)?
+    let (_, y, right) = width_scaled_channel(plan, b)?
+    if x.base != y.base || x.offset == y.offset {
+        return None
+    }
+    let (lo, hi) = if x.offset == 0 {
+        (left, right)
+    } else {
+        (right, left)
+    }
+    let mask = front_constant(mut w, mut g, 65535)
+    let by = front_constant(mut w, mut g, 16)
+    let first = front_word(mut w, mut g, ir.BitAnd, bases[lo], mask)
+    let last = front_word(mut w, mut g, ir.Shl, bases[hi], by)
+    let both = front_word(mut w, mut g, ir.BitOr, first, last)
+    Some((x, bases[source], lane_broadcast(mut w, mut g, both, 4)))
+}
+
+fn width_high_product(plan: WidthPlan) -> Option[(u64, u64, u64)] {
+    if plan.target.width != 2
+        || option.is_some(plan.second)
+        || plan.output.low > -32767
+        || plan.output.high < 32767 {
+        return None
+    }
+    let WidthShift(ir.I32, p, bits) = plan.nodes[plan.output.root].op else {
+        return None
+    }
+    let WidthBinary(ir.Mul, a, b) = plan.nodes[p].op else {
+        return None
+    }
+    if bits < 15
+        || option.is_none(width_halfword(plan, a, 1))
+        || option.is_none(width_halfword(plan, b, 1)) {
+        return None
+    }
+    Some((a, b, bits))
+}
+
+fn width_half_products(
+    mut w: ir.Body,
+    mut g: Front,
+    plan: WidthPlan,
+    bases: List[u64],
+    k: u64,
+    product: (u64, u64, u64),
+) -> List[LanePair] {
+    let (a, b, bits) = product
+    let x = width_address(mut w, mut g, bases[a], k, option.unwrap(width_halfword(plan, a, 1)))
+    let y = width_address(mut w, mut g, bases[b], k, option.unwrap(width_halfword(plan, b, 1)))
+    let mut results: List[LanePair] = []
+    for pos in [0u32, 16u32] {
+        let l = lane_pair(mut w)
+        let r = lane_pair(mut w)
+        lane_memory(mut w, mut g, x, pos, l, false)
+        lane_memory(mut w, mut g, y, pos, r, false)
+        let high = lane_binary(mut w, mut g, "mulhi_i16", l, r)
+        let value = if bits == 15 {
+            let op = if plan.output.high == 32767 {
+                "sadds_i16"
+            } else {
+                "add_i16"
+            }
+            let twice = lane_binary(mut w, mut g, op, high, high)
+            let low = lane_binary(mut w, mut g, "mul_i16", l, r)
+            let bit = width_shifted(mut w, mut g, "shr_i16", low, 15)
+            lane_binary(mut w, mut g, "or", twice, bit)
+        } else if bits == 16 {
+            high
         } else {
-            (dst, src)
+            width_shifted(mut w, mut g, "sar_i16", high, bits - 16)
         }
-        let width = order.min(read, written)
-        let ratio = order.max(read, written) / width
-        let stride = front_constant(mut w, mut g, width)
-        lanes_apart(mut w, mut g, zero, stride, width, base, [other], ratio, None)
+        ir.push(mut results, value)
     }
-    let turn = list.len(w.blocks) + 1
-    let into = fresh_edge(mut w, turn, [value_of(count)])
-    close_block(mut w, mut g, ir.Jump(into))
-    let index = fresh_value(mut w)
-    g.opening = pk_pool(mut w, [index])
-    let k = ir.value_name(index)
+    take results
+}
+
+fn width_results(
+    mut w: ir.Body,
+    mut g: Front,
+    plan: WidthPlan,
+    bases: List[u64],
+    inputs: List[LanePair],
+    madd: List[Option[(WidthAccess, u64, LanePair)]],
+    k: u64,
+) -> List[LanePair] {
     let mut data: List[LanePair] = []
     let pairs = plan.turns / 4
     for j in 0u64 .. list.len(plan.nodes) {
@@ -940,8 +974,15 @@ fn width_prefix(
                     width_shifted(mut w, mut g, "shr_i32", test, 31)
                 }
                 WidthBinary(op, l, r) => {
-                    let name = lane_name(op, ir.I32)
-                    lane_binary(mut w, mut g, name, data[l * pairs + i], data[r * pairs + i])
+                    if let Some((src, base, gain)) = madd[j] {
+                        let addr = width_address(mut w, mut g, base, k, src)
+                        let x = lane_pair(mut w)
+                        lane_memory(mut w, mut g, addr, ir.narrow(i * 16), x, false)
+                        lane_binary(mut w, mut g, "madd_i16", x, gain)
+                    } else {
+                        let name = lane_name(op, ir.I32)
+                        lane_binary(mut w, mut g, name, data[l * pairs + i], data[r * pairs + i])
+                    }
                 }
                 WidthShift(ty, l, amount) => {
                     let x = data[l * pairs + i]
@@ -977,7 +1018,6 @@ fn width_prefix(
         }
         results = take zipped
     }
-    let out = width_address(mut w, mut g, dst, k, plan.target)
     let mut unit = 4u64
     while unit > width {
         let name = if unit == 2 {
@@ -995,6 +1035,113 @@ fn width_prefix(
         results = take next
         unit /= 2
     }
+    take results
+}
+
+fn width_prefix(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    plan: WidthPlan,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let count = ir.value_name(g.params[c.at])
+    let product = width_high_product(plan)
+    let turns = if option.is_some(product) {
+        16u64
+    } else {
+        plan.turns
+    }
+    let size = front_constant(mut w, mut g, turns)
+    let short = front_constant(mut w, mut g, turns - 1)
+    let last = g.last
+    let room = front_word(mut w, mut g, ir.Sub, last, count)
+    front_require(mut w, mut g, short, room)
+    let stop = front_word(mut w, mut g, ir.Sub, last, short)
+    let dst = carry(b, s, u, mut g, mut w, plan.target.base)
+    let mut bases: List[u64] = []
+    let mut madd: List[Option[(WidthAccess, u64, LanePair)]] = []
+    let mut inputs: List[LanePair] = []
+    let mut sources: List[(u64, u64)] = []
+    let mut previous = plan.target.offset < 0
+    let written = plan.target.width * plan.target.step
+    let mut safe = PR_NONE
+    for node in plan.nodes {
+        let fused = width_madd(mut w, mut g, plan, node.op, bases)
+        ir.push(mut madd, fused)
+        let mut at = PR_NONE
+        let mut pair = LanePair(lo: value_of(count), hi: value_of(count))
+        if let WidthRead(src, _) = node.op {
+            at = carry(b, s, u, mut g, mut w, src.base)
+            let source = (at, src.width * src.step)
+            if !list.contains(sources, source) {
+                ir.push(mut sources, source)
+            }
+            previous = previous || src.offset < 0
+        } else if let WidthProduct(p) = node.op {
+            let word = carry(b, s, u, mut g, mut w, p.factor)
+            let bias = front_constant(mut w, mut g, 2147483648)
+            let cap = front_constant(mut w, mut g, 4294967295)
+            let shifted = front_word(mut w, mut g, ir.Add, word, bias)
+            front_less(mut w, mut g, shifted, cap, mut safe)
+            pair = lane_broadcast(mut w, mut g, word, 4)
+        } else if let WidthPower(by) | WidthShiftBy(_, by) = node.op {
+            at = carry(b, s, u, mut g, mut w, by)
+            let one = front_constant(mut w, mut g, 1)
+            let cap = front_constant(mut w, mut g, 30)
+            front_less(mut w, mut g, one, at, mut safe)
+            front_less(mut w, mut g, at, cap, mut safe)
+            if let WidthPower(_) = node.op {
+                front_test(mut w, mut g, safe)
+                safe = PR_NONE
+                let power = front_word(mut w, mut g, ir.Shl, one, at)
+                pair = lane_broadcast(mut w, mut g, power, 4)
+            }
+        } else if let WidthInput = node.op {
+            let word = carry(b, s, u, mut g, mut w, node.value)
+            at = word
+            if plan.radius != 0 && s.root[node.value] != PR_NONE {
+                let bias = front_constant(mut w, mut g, plan.radius)
+                let bound = front_constant(mut w, mut g, 2 * plan.radius)
+                let shifted = front_word(mut w, mut g, ir.Add, word, bias)
+                front_below(mut w, mut g, shifted, bound, mut safe)
+            }
+            pair = lane_broadcast(mut w, mut g, word, 4)
+        }
+        ir.push(mut inputs, pair)
+        ir.push(mut bases, at)
+    }
+    if previous {
+        let one = front_constant(mut w, mut g, 1)
+        front_less(mut w, mut g, one, count, mut safe)
+    }
+    front_test(mut w, mut g, safe)
+    let zero = front_constant(mut w, mut g, 0)
+    for (src, read) in sources {
+        let (base, other) = if read < written {
+            (src, dst)
+        } else {
+            (dst, src)
+        }
+        let width = order.min(read, written)
+        let ratio = order.max(read, written) / width
+        let stride = front_constant(mut w, mut g, width)
+        lanes_apart(mut w, mut g, zero, stride, width, base, [other], ratio, None)
+    }
+    let turn = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, turn, [value_of(count)])
+    close_block(mut w, mut g, ir.Jump(into))
+    let index = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [index])
+    let k = ir.value_name(index)
+    let results = if let Some(p) = product {
+        width_half_products(mut w, mut g, plan, bases, k, p)
+    } else {
+        width_results(mut w, mut g, plan, bases, inputs, madd, k)
+    }
+    let out = width_address(mut w, mut g, dst, k, plan.target)
     for i in 0u64 .. list.len(results) {
         lane_memory(mut w, mut g, out, ir.narrow(16 * i), results[i], true)
     }
