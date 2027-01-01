@@ -1244,7 +1244,7 @@ fn stored_address(
     let mut block = i
     let mut at = j
     let mut changed = 0u64
-    for _ in 0u64 .. 16 {
+    for _ in 0u64 .. 64 {
         if let Some(k) = preceding_op(p.blocks[block].ops, at) {
             at = k
             let o = p.blocks[block].ops[k]
@@ -1257,6 +1257,17 @@ fn stored_address(
                 }
                 let ops = view p.blocks[block].ops
                 let shift = preceding_op(ops, k)?
+                if let machine.Address(dst: d, at: x) = ops[shift] && d == r {
+                    let blocked = changed
+                        | reg_bit(r)
+                        | reg_bit(machine.R10)
+                        | reg_bit(machine.RBP)
+                        | reg_bit(machine.RSP)
+                    if sum_regs(x) & blocked == 0 {
+                        return Some(x)
+                    }
+                    return None
+                }
                 let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) = ops[shift] else {
                     return None
                 }
@@ -1275,17 +1286,20 @@ fn stored_address(
             if let machine.Move(dst: machine.Slot(s), ..) = o && s != slot && s % 8 == 0 {
                 continue
             }
-            if let machine.Pack(
-                op: machine.PackOr | machine.PackAnd | machine.PackXor,
-                dst: d,
-                ..,
-            ) = o && d >= machine.XMM0 {
+            if let machine.Pack(dst: d, ..) = o && d >= machine.XMM0 {
                 continue
             }
             if let machine.MovePack(dst: machine.Reg(_), src: machine.Reg(_))
                 | machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
                 | machine.Move(dst: machine.Reg(_), src: machine.Slot(_))
                 | machine.ArithSlot(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..)
+                | machine.Load(..)
+                | machine.Store(..)
+                | machine.LoadNarrow(..)
+                | machine.StoreNarrow(..)
+                | machine.Field(..)
                 | machine.LoadAt(..)
                 | machine.StoreAt(..)
                 | machine.Select(..)
@@ -1328,6 +1342,52 @@ fn stored_address(
     None
 }
 
+fn drop_spill_writes(
+    mut p: machine.Plan,
+    private: u64,
+    mut before: List[u64],
+    remove: bool,
+) -> bool {
+    let mut changed = false
+    let mut dead = 0u64
+    let mut i = list.len(p.blocks)
+    while i != 0 {
+        i -= 1
+        let mut j = list.len(p.blocks[i].ops)
+        while j != 0 {
+            j -= 1
+            let o = p.blocks[i].ops[j]
+            if silent(o) {
+                continue
+            }
+            if let machine.Ret | machine.Trap = o {
+                dead = private
+            } else if let machine.Jump(to: t) = o {
+                dead = before[t]
+            } else if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = o {
+                dead = dead & before[t] & ~read_bits(o)
+            } else if let machine.Move(dst: machine.Slot(s), src: machine.Reg(_)) = o {
+                let bit = spill_bit(s) & private
+                if remove && dead & bit != 0 {
+                    p.blocks[i].ops[j] = machine.Term
+                }
+                dead = dead | bit
+            } else if let machine.MovePack(dst: machine.Slot(s), src: machine.Reg(_)) = o {
+                let bits = spill_bit(s) | spill_bit(s - 8)
+                if remove && s < 512 && dead & bits == bits {
+                    p.blocks[i].ops[j] = machine.Term
+                }
+                dead = dead | (bits & private)
+            } else {
+                dead = dead & ~read_bits(o)
+            }
+        }
+        changed = changed || before[i] != dead
+        before[i] = dead
+    }
+    changed
+}
+
 // Scan backwards after layout and spill promotion. A word is dead only
 // when every path overwrites it before a read or closes the private frame.
 // Even on back edges, a word with no remaining reads is dead.
@@ -1349,23 +1409,21 @@ pkg fn drop_spill_stores(mut p: machine.Plan, mut scratch: BackendScratch) {
             continue
         }
         let k = past(p.blocks[i].ops, j + 1)
-        if bare_scale(r) {
+        let address = r.index != machine.NO_REG || r.offset != 0
+        if address {
             p.blocks[i].ops[j] = machine.Address(dst: machine.R10, at: r)
-            if k < list.len(p.blocks[i].ops) {
-                let use = p.blocks[i].ops[k]
-                if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = use {
-                    if let Some(y) = guarded_sum(r, machine.R10, x) {
-                        p.blocks[i].ops[k] = long_moved(use, y)
-                    }
-                }
-            }
         } else {
             p.blocks[i].ops[j] = from_register(o, r.base)
         }
-        if k < list.len(p.blocks[i].ops) && !bare_scale(r) {
-            if let machine.Field(base: b, offset: off) = p.blocks[i].ops[k] && b == machine.R10 {
+        if k < list.len(p.blocks[i].ops) {
+            let use = p.blocks[i].ops[k]
+            if let machine.Field(base: b, offset: off) = use && b == machine.R10 && !address {
                 p.blocks[i].ops[k] = machine.Field(base: r.base, offset: off)
-            } else if let Some(access) = access_at(p.blocks[i].ops[k], r) {
+            } else if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = use {
+                if let Some(y) = guarded_sum(r, machine.R10, x) {
+                    p.blocks[i].ops[k] = long_moved(use, y)
+                }
+            } else if let Some(access) = access_at(use, r) {
                 p.blocks[i].ops[k] = access
             }
         }
@@ -1373,42 +1431,13 @@ pkg fn drop_spill_stores(mut p: machine.Plan, mut scratch: BackendScratch) {
             list.push(mut forwarded, i)
         }
     }
-    ir.fill(mut before, list.len(p.blocks), private & ~read)
-    let mut dead = 0u64
-    let mut i = list.len(p.blocks)
-    while i != 0 {
-        i -= 1
-        let mut j = list.len(p.blocks[i].ops)
-        while j != 0 {
-            j -= 1
-            let o = p.blocks[i].ops[j]
-            if silent(o) {
-                continue
-            }
-            if let machine.Ret | machine.Trap = o {
-                dead = private
-            } else if let machine.Jump(to: t) = o {
-                dead = before[t]
-            } else if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = o {
-                dead = dead & before[t] & ~read_bits(o)
-            } else if let machine.Move(dst: machine.Slot(s), src: machine.Reg(_)) = o {
-                let bit = spill_bit(s) & private
-                if dead & bit != 0 {
-                    p.blocks[i].ops[j] = machine.Term
-                }
-                dead = dead | bit
-            } else if let machine.MovePack(dst: machine.Slot(s), src: machine.Reg(_)) = o {
-                let bits = spill_bit(s) | spill_bit(s - 8)
-                if s < 512 && dead & bits == bits {
-                    p.blocks[i].ops[j] = machine.Term
-                }
-                dead = dead | (bits & private)
-            } else {
-                dead = dead & ~read_bits(o)
-            }
-        }
-        before[i] = dead
+    if !list.is_empty(forwarded) && private & read != 0 {
+        ir.fill(mut before, list.len(p.blocks), private)
+        while drop_spill_writes(mut p, private, mut before, false) {}
+    } else {
+        ir.fill(mut before, list.len(p.blocks), private & ~read)
     }
+    let _ = drop_spill_writes(mut p, private, mut before, true)
     if !list.is_empty(forwarded) {
         let mut ins: List[u64] = []
         find_live_ins(p, mut ins, mut scratch)
