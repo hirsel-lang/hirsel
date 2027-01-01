@@ -336,20 +336,34 @@ pkg fn forward_choices_groups(
             ir.validate(b, ir.After)?
         }
     }
+    // The two header searches only write on success. A changed body needs fresh slots and flow.
+    let mut flow: Option[PrFlow] = None
     for _ in 0u64 .. 4 {
-        let ptrs = forward_header_ptr_slots(mut b, out, mut slot_groups)
-        if ptrs {
-            ir.validate(b, ir.After)?
+        let Some(take slots) = forward_header_slots(b, slot_groups) else {
+            break
         }
-        let hdrs = forward_local_headers(mut b, out, mut slot_groups)
+        let ptrs = forward_header_ptr_slots(mut b, out, mut slot_groups, slots, mut flow)
+        let slots = if ptrs {
+            drop(take slots)
+            flow = None
+            ir.validate(b, ir.After)?
+            let Some(take next) = forward_header_slots(b, slot_groups) else {
+                break
+            }
+            take next
+        } else {
+            take slots
+        }
+        let hdrs = forward_local_headers(mut b, out, mut slot_groups, take slots, mut flow)
         if hdrs {
+            flow = None
             ir.validate(b, ir.After)?
         }
         if !ptrs && !hdrs {
             break
         }
     }
-    if forward_lanes(mut b) {
+    if forward_lanes(mut b, mut flow) {
         ir.validate(b, ir.After)?
     }
     notes = replace(mut log.notes, [])
@@ -437,11 +451,18 @@ fn lane_header(mut s: Sums, mut headers: List[HeldWord], at: HeldWord, v: u64) {
     hold(mut headers, at, v)
 }
 
-fn forward_lanes(mut b: ir.Body) -> bool {
-    if !lane_after_store(b) || !single_words(b) {
+fn prepare_forward_flow(b: ir.Body, mut ready: Option[PrFlow]) {
+    if option.is_none(view ready) {
+        ready = pr_flow(pr_exits(b))
+    }
+}
+
+fn forward_lanes(mut b: ir.Body, mut ready: Option[PrFlow]) -> bool {
+    if !lane_after_store(b) || option.is_none(view ready) && !single_words(b) {
         return false
     }
-    let Some(flow) = pr_flow(pr_exits(b)) else {
+    prepare_forward_flow(b, mut ready)
+    let Some(flow) = view ready else {
         return false
     }
     let mut sums = plain_sums(b)
@@ -1102,12 +1123,15 @@ fn hdr_sort_sink_plans(mut plans: List[LocalHeaderPlan]) {
     }
 }
 
-// Forward single-store private 1-word slots that hold the located pointer of a local multi-word
-// header (such as `let row = list.slice(xs, lo, hi)` before slot promotion). Exposes the direct
-// header pointer to `forward_local_headers` in the next step.
-fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)]) -> bool {
+type ForwardHeaderSlots {
+    low: List[u64],
+    owner: List[u64],
+    overlap: List[bool]
+}
+
+fn forward_header_slots(b: ir.Body, groups: List[(u32, u32)]) -> Option[ForwardHeaderSlots] {
     if list.is_empty(groups) || !list.is_empty(b.slot_words) || b.packed.len != 0 {
-        return false
+        return None
     }
     let mut has_locate = false
     for inst in view b.insts {
@@ -1117,36 +1141,61 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
         }
     }
     if !has_locate {
-        return false
+        return None
     }
     for row in view b.addresses {
         if let ir.StackBase = row.base {
-            return false
+            return None
         }
     }
     if !single_words(b) {
-        return false
+        return None
     }
     let nb = list.len(b.blocks)
     if nb == 0 {
-        return false
+        return None
     }
     let ns = pr_slots(b)
     if ns == 0 {
-        return false
+        return None
     }
     let mut low: List[u64] = ir.empty_list()
     ir.fill(mut low, ns, 0)
-    let mut group_hits: List[u64] = ir.empty_list()
-    ir.fill(mut group_hits, ns, 0)
-    for (start, width) in groups {
+    let mut owner: List[u64] = ir.empty_list()
+    ir.fill(mut owner, ns, NO_INDEX)
+    let mut overlap: List[bool] = ir.empty_list()
+    for gi in 0u64 .. list.len(groups) {
+        let (start, width) = groups[gi]
         let lo: u64 = int.widen(start)
         let end = least(ns, lo + int.widen(width))
         for i in lo .. end {
+            if owner[i] != NO_INDEX {
+                if list.is_empty(overlap) {
+                    ir.fill(mut overlap, ns, false)
+                }
+                overlap[i] = true
+            }
             low[i] = lo
-            group_hits[i] += 1
+            owner[i] = gi
         }
     }
+    Some(ForwardHeaderSlots(low: take low, owner: take owner, overlap: take overlap))
+}
+
+// Forward single-store private 1-word slots that hold the located pointer of a local multi-word
+// header (such as `let row = list.slice(xs, lo, hi)` before slot promotion). Exposes the direct
+// header pointer to `forward_local_headers` in the next step.
+fn forward_header_ptr_slots(
+    mut b: ir.Body,
+    out: u32,
+    mut groups: List[(u32, u32)],
+    slots: ForwardHeaderSlots,
+    mut flow: Option[PrFlow],
+) -> bool {
+    let low = view slots.low
+    let overlap = view slots.overlap
+    let ns = list.len(low)
+    let nb = list.len(b.blocks)
     let mut hdr_top: List[bool] = ir.empty_list()
     ir.fill(mut hdr_top, ns, false)
     let mut single_slot: List[bool] = ir.empty_list()
@@ -1156,23 +1205,17 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
     for (start, width) in groups {
         let lo: u64 = int.widen(start)
         let w: u64 = int.widen(width)
-        if w == 1 && lo < ns && group_hits[lo] == 1 {
-            single_slot[lo] = true
-            any_single = true
-            continue
-        }
-        if w < 2 || w > 4 || lo + w > ns {
+        if w == 0 || w > 4 || lo + w > ns {
             continue
         }
         let hi = lo + w - 1
-        let mut disjoint = true
-        for i in lo .. hi + 1 {
-            if group_hits[i] != 1 {
-                disjoint = false
-                break
-            }
+        if !forward_plain(overlap, hi, w) {
+            continue
         }
-        if disjoint {
+        if w == 1 {
+            single_slot[lo] = true
+            any_single = true
+        } else {
             hdr_top[hi] = true
             any_hdr_group = true
         }
@@ -1224,7 +1267,8 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
     if !any_cand_slot {
         return false
     }
-    let Some(f) = pr_flow(pr_exits(b)) else {
+    prepare_forward_flow(b, mut flow)
+    let Some(f) = view flow else {
         return false
     }
     let split_idom = split_idoms(f, nb)
@@ -1297,7 +1341,7 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
         let s: u64 = int.widen(start_u32)
         if s >= ns
             || !cand_slot[s]
-            || group_hits[s] != 1
+            || !forward_plain(overlap, s, 1)
             || exposed[s]
             || slot_aliased[s]
             || !forward_plain(info.blocked, s, 1) {
@@ -1581,52 +1625,16 @@ fn forward_header_ptr_slots(mut b: ir.Body, out: u32, mut groups: List[(u32, u32
 // stored SSA words on every path before any address escape. Delete the stack stores and slot
 // group when no address use remains, or sink them into the single-execution normal-CFG dominating
 // block of all remaining uses when every stored SSA word dominates that block entry.
-fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)]) -> bool {
-    if list.is_empty(groups) || !list.is_empty(b.slot_words) || b.packed.len != 0 {
-        return false
-    }
-    let mut has_locate = false
-    for inst in view b.insts {
-        if let ir.Locate(..) = inst {
-            has_locate = true
-            break
-        }
-    }
-    if !has_locate {
-        return false
-    }
-    for row in view b.addresses {
-        if let ir.StackBase = row.base {
-            return false
-        }
-    }
-    if !single_words(b) {
-        return false
-    }
+fn forward_local_headers(
+    mut b: ir.Body,
+    out: u32,
+    mut groups: List[(u32, u32)],
+    take slots: ForwardHeaderSlots,
+    mut flow: Option[PrFlow],
+) -> bool {
+    let ForwardHeaderSlots(low: take low, owner: take slot_grp, overlap: take overlap) = take slots
+    let ns = list.len(low)
     let nb = list.len(b.blocks)
-    if nb == 0 {
-        return false
-    }
-    let ns = pr_slots(b)
-    if ns == 0 {
-        return false
-    }
-    let mut low: List[u64] = ir.empty_list()
-    ir.fill(mut low, ns, 0)
-    let mut group_hits: List[u64] = ir.empty_list()
-    ir.fill(mut group_hits, ns, 0)
-    let mut slot_grp: List[u64] = ir.empty_list()
-    ir.fill(mut slot_grp, ns, NO_INDEX)
-    for gi in 0u64 .. list.len(groups) {
-        let (start, width) = groups[gi]
-        let lo: u64 = int.widen(start)
-        let end = least(ns, lo + int.widen(width))
-        for i in lo .. end {
-            low[i] = lo
-            group_hits[i] += 1
-            slot_grp[i] = gi
-        }
-    }
     let ng = list.len(groups)
     let mut grp_loc_k: List[u64] = ir.empty_list()
     ir.fill(mut grp_loc_k, ng, NO_INDEX)
@@ -1681,7 +1689,8 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
     if !any_cand_grp {
         return false
     }
-    let Some(f) = pr_flow(pr_exits(b)) else {
+    prepare_forward_flow(b, mut flow)
+    let Some(f) = view flow else {
         return false
     }
     let blocked = forward_blocked(b, groups)
@@ -1716,17 +1725,7 @@ fn forward_local_headers(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)])
             continue
         }
         let hi = lo + width - 1
-        if !forward_plain(blocked, hi, width) {
-            continue
-        }
-        let mut disjoint = true
-        for i in lo .. hi + 1 {
-            if group_hits[i] != 1 {
-                disjoint = false
-                break
-            }
-        }
-        if !disjoint {
+        if !forward_plain(blocked, hi, width) || !forward_plain(overlap, hi, width) {
             continue
         }
         // Reject if any other exposed slot can alias `[lo .. hi]`.
