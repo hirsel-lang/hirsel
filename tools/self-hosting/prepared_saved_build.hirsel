@@ -750,9 +750,9 @@ fn modified(dir: Dir, path: String) -> Option[i64] {
 
 /// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
 /// replaces an index it cannot open.
-pub const HISTORY: String = "history.v18"
+pub const HISTORY: String = "history.v20"
 
-// Two indexes, rewritten only under the cache lock, and 256 shards of files.
+// The history has its own lock. The parse index and its 256 shards use the store lock.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
     "\(cache.cache_rel)/packs/\(HISTORY)"
 }
@@ -866,7 +866,7 @@ fn clean_history(
 
 // A stopped save can leave a whole copy of the history behind.
 fn clean_temporaries(dir: Dir) {
-    let Some(now) = modified(dir, INDEX_NAME) else {
+    let Some(now) = modified(dir, HBIN) else {
         return
     }
     for entry in some_entries(dir, None, SHARDS * 2) {
@@ -881,7 +881,7 @@ fn clean_temporaries(dir: Dir) {
 
 // A stopped parse save can leave files behind. Visit one shard per commit.
 fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) {
-    let Some(now) = modified(dir, INDEX_NAME) else {
+    let Some(now) = modified(dir, HBIN) else {
         return
     }
     let at = shard_name(shard)
@@ -930,7 +930,7 @@ fn retirement_locks(
             return None
         }
         let here = result.ok(host.stat_file(mut file))?
-        if name == INDEX_NAME && here.modified_ns >= before {
+        if name == HBIN && here.modified_ns >= before {
             return None
         }
         list.push(mut held, (clone(name), here.inode, take file))
@@ -957,7 +957,7 @@ fn retire_history(
     let mut room = RETIRED_FILES
     for (name, _, _) in held {
         let _ = std.file.remove(root, "\(at)/\(name)")
-        if name != INDEX_NAME {
+        if name != HBIN {
             room -= 1
         }
     }
@@ -969,7 +969,7 @@ fn retire_history(
 // Empties the histories of kits with another format, a few files a save, once a day has passed
 // since their last save. A kit that still only read one checks afresh.
 fn clean_other_versions(store: self_host.BuildCache, dir: Dir) {
-    let Some(now) = modified(dir, INDEX_NAME) else {
+    let Some(now) = modified(dir, HBIN) else {
         return
     }
     let packs = "\(store.cache_rel)/packs"
@@ -982,7 +982,7 @@ fn clean_other_versions(store: self_host.BuildCache, dir: Dir) {
         }
         let at = "\(packs)/\(entry.name)"
         let mut used = false
-        for index in [INDEX_NAME, PARSE_INDEX] {
+        for index in [HBIN, PARSE_INDEX] {
             match host.stat(store.workspace, "\(at)/\(index)") {
                 Ok(stat) => {
                     used = used || stat.modified_ns >= before
@@ -996,7 +996,7 @@ fn clean_other_versions(store: self_host.BuildCache, dir: Dir) {
         if used {
             continue
         }
-        let mut names: List[String] = [INDEX_NAME, HBIN_COPY]
+        let mut names: List[String] = [HBIN, HBIN_COPY]
         for number in 0u64 .. PUBLICATION_SLOTS {
             list.push(mut names, "\(SLOT_NAME)\(number)")
         }
@@ -1044,14 +1044,14 @@ fn named_files(
 ) -> Option[(Map[String, bool], i64)] {
     let mut live: Map[String, bool] = map.new()
     let mut newest: Option[i64] = None
-    for (name, scope) in [(INDEX_NAME, clone(direct)), (PARSE_INDEX, clone(parses))] {
+    for (name, scope) in [(HBIN, clone(direct)), (PARSE_INDEX, clone(parses))] {
         let path = "\(at)/\(name)"
         let written = match host.stat(store.workspace, clone(path)) {
             Ok(stat) => stat.modified_ns,
             Error(NotFound) => continue,
             Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
         }
-        if sharded && name == INDEX_NAME {
+        if sharded && name == HBIN {
             newest = Some(order.max(option.unwrap_or(newest, written), written))
             continue
         }
@@ -1125,7 +1125,7 @@ pub fn trim_history(store: self_host.BuildCache, limit: u64) -> Result[(u64, u64
 }
 
 fn history_bytes(store: self_host.BuildCache) -> Result[u64, String] {
-    let path = "\(history_rel(store))/\(INDEX_NAME)"
+    let path = "\(history_rel(store))/\(HBIN)"
     match host.stat(store.workspace, clone(path)) {
         Ok(Stat(kind: File, size, ..)) => Ok(size),
         Error(NotFound) => Ok(0),
@@ -1160,10 +1160,9 @@ fn keep_newest(
         let mut added: List[Inline[u8, 32]] = []
         let cost = charge_added(mut live, row, mut added, true)
         index_len += std.codec.encoded_len(single, row) ?=> |_| "cannot measure native revision"
-        // `hbin_table` has at most three slots for an object, and at least four.
-        let table = (map.len(live) * 3 + 4) * HBIN_STRIDE
+        let table = map.len(live) * HBIN_STRIDE
         let index = option.unwrap_or(
-            pack.record_pack_bytes((index_len + 7) / 8 * 8, 1, 8388608),
+            pack.record_pack_bytes((index_len + 7) / 8 * 8, 1, HISTORY_LIMIT),
             int.U64_MAX,
         )
         let fixed = int.saturating_add(HBIN_START + table, index)
@@ -1182,7 +1181,17 @@ fn keep_newest(
         let index = (used, shard, take rows)
         std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
     }
-    hbin_commit(dir, store.master, mut arena, live, map.new(), [], [], encoded, mut timed)?
+    let _ = hbin_commit(
+        dir,
+        store.master,
+        mut arena,
+        mapped_pages(live),
+        map.new(),
+        [],
+        [],
+        encoded,
+        mut timed,
+    )?
     Ok(count - kept)
 }
 
@@ -1318,40 +1327,6 @@ fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
     )
 }
 
-fn charge_blobs(
-    mut live: HbinLive,
-    mut size: u64,
-    blobs: List[Blob],
-    mut added: List[Inline[u8, 32]],
-    track: bool,
-) {
-    charge_pages(
-        mut live, mut size, blobs, mut added, track, scoped fn(blob: Blob) -> Blob { blob },
-    )
-}
-
-fn charge_pages[T](
-    mut live: HbinLive,
-    mut size: u64,
-    pages: List[T],
-    mut added: List[Inline[u8, 32]],
-    track: bool,
-    address: scoped fn(T) -> Blob,
-) {
-    for page in pages {
-        let blob = address(page)
-        // Charge only the first reference, keeping its length even on a conflicting reference.
-        let before = map.len(live)
-        map.update_or_insert(mut live, blob.0, blob.1, scoped fn(mut _: u64) {})
-        if map.len(live) != before {
-            if track {
-                list.push(mut added, blob.0)
-            }
-            size = int.saturating_add(size, blob.1)
-        }
-    }
-}
-
 fn charge_revision(mut live: HbinLive, row: Revision) -> u64 {
     let mut unused: List[Inline[u8, 32]] = []
     charge_added(mut live, row, mut unused, false)
@@ -1364,38 +1339,61 @@ fn charge_added(
     track: bool,
 ) -> u64 {
     let mut size = 0u64
-    charge_blobs(mut live, mut size, row.component, mut added, track)
+    visit_pages(
+        row,
+        scoped fn(blob: Blob) {
+            let before = map.len(live)
+            map.update_or_insert(mut live, blob.0, blob.1, scoped fn(mut _: u64) {})
+            if map.len(live) != before {
+                if track {
+                    list.push(mut added, blob.0)
+                }
+                size = int.saturating_add(size, blob.1)
+            }
+        },
+    )
+    size
+}
+
+// First reference order decides both the charged length and the order on disk.
+fn visit_pages(row: Revision, visit: scoped fn(Blob)) {
+    for blob in row.component {
+        visit(blob)
+    }
     if let Some((_, _, _, _, _, image)) = view row.output {
-        charge_blobs(mut live, mut size, image.1, mut added, track)
+        for blob in image.1 {
+            visit(blob)
+        }
     }
     match view row.pages {
         NoPages => {},
         TestPrograms(programs) => {
             for program in programs {
-                charge_blobs(mut live, mut size, program.base, mut added, track)
-                if let Some((table, image, _)) = program.image {
-                    let one: Inline[Blob, 1] = [table]
-                    charge_blobs(mut live, mut size, inline.as_list(one), mut added, track)
-                    charge_blobs(mut live, mut size, image.1, mut added, track)
+                for blob in program.base {
+                    visit(blob)
                 }
-                charge_pages(
-                    mut live,
-                    mut size,
-                    program.pages,
-                    mut added,
-                    track,
-                    scoped fn(page: CodePage) -> Blob { page.0 },
-                )
+                if let Some((table, image, _)) = program.image {
+                    visit(table)
+                    for blob in image.1 {
+                        visit(blob)
+                    }
+                }
+                for page in program.pages {
+                    visit(page.0)
+                }
             }
         },
         RegionPages(pages) => {
             for table in view pages.tables {
-                charge_blobs(mut live, mut size, table, mut added, track)
+                for blob in table {
+                    visit(blob)
+                }
             }
         },
     }
-    charge_blobs(mut live, mut size, row.members, mut added, track)
-    size
+    for blob in row.members {
+        visit(blob)
+    }
 }
 
 // The pages the program `tag` reads: its own, then what others added since its last save. One
@@ -1622,6 +1620,7 @@ type PublishedRows {
     shard: u64,
     rows: List[Revision],
     spans: List[RevisionSpan],
+    pages: List[HbinPosition],
 }
 
 // The history while this command holds its lock.
@@ -1855,11 +1854,13 @@ fn prior_manifest(
     store: self_host.BuildCache,
     mut held: HeldHistory,
     mut timed: compile_stats.Sections,
-) -> (u64, List[Revision], List[RevisionSpan], Option[Arc[Bytes]]) {
+) -> (u64, List[Revision], List[RevisionSpan], Option[ManifestBody], List[HbinPosition]) {
     let previous = replace(mut held.published, None)
-    let Some(take raw) = hbin_unseal(store, held.arena.index) else {
-        return (0, [], [], None)
+    let Some(take body) = hbin_unseal(store, held.arena.index) else {
+        return (0, [], [], None, [])
     }
+    let mut pages: List[HbinPosition] = []
+    let raw = manifest_bytes(body)
     let (
         shard,
         take rows,
@@ -1867,21 +1868,28 @@ fn prior_manifest(
     ) = if let Some(
         take old,
     ) = take previous && held.arena.stamp != None && held.arena.index.slot == old.slot {
-        let PublishedRows(shard, rows: take rows, spans: take spans, ..) = take old
+        let PublishedRows(
+            shard,
+            rows: take rows,
+            spans: take spans,
+            pages: take saved,
+            ..,
+        ) = take old
+        pages = take saved
         (shard, take rows, take spans)
     } else {
         let Ok(take saved) = decode_manifest(raw) else {
-            return (0, [], [], None)
+            return (0, [], [], None, [])
         }
         take saved
     }
     for row in view rows {
         if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
-            return (0, [], [], None)
+            return (0, [], [], None, [])
         }
     }
     compile_stats.handled(mut timed, list.len(rows), list.len(raw))
-    (shard, take rows, take spans, Some(take raw))
+    (shard, take rows, take spans, Some(take body), take pages)
 }
 
 fn write_batch(
@@ -1907,7 +1915,9 @@ fn write_batch(
         take mut rows,
         take mut spans,
         take raw,
+        take pages,
     ) = prior_manifest(store, mut held, mut timed)
+    let old_count = list.len(rows)
     compile_stats.leave(mut timed, "history_read")
     let capacity = history_capacity(store)
     let parses = if let Some(seen) = view held.parses {
@@ -1949,7 +1959,7 @@ fn write_batch(
     }
     compile_stats.enter(mut timed)
     let (
-        live,
+        take live,
         kept,
         (size, take index),
     ) = fit_revisions(
@@ -1959,22 +1969,36 @@ fn write_batch(
         capacity,
         (shard + 1) % SHARDS,
         !list.is_empty(whole),
+        held.arena.index.table,
+        map.len(objects),
+        old_count,
+        take pages,
     )?
     let encoded = encode_history(index, size, mut spans, take raw)?
     compile_stats.handled(mut timed, kept.0, list.len(encoded))
     compile_stats.leave(mut timed, "history_write")
     compile_stats.enter(mut timed)
-    hbin_commit(
+    let (
+        sealed,
+        take ordered,
+    ) = hbin_commit(
         held.dir,
         store.master,
         mut held.arena,
-        live,
+        take live,
         objects,
         kept.1,
         whole,
         encoded,
         mut timed,
     )?
+    // Only the writer of this successful flip knows which bytes it sealed.
+    if let Some(bounds) = sealed {
+        if let Ok(home) = dir_identity(store.workspace, history_rel(store)) {
+            let scope = hbin_manifest_scope(held.arena.index.generation)
+            hbin_remember(mut held.arena.index, home, store.master, take scope, bounds)
+        }
+    }
     compile_stats.leave(mut timed, "object_write")
     held.stale = false
     let (_, next, take saved) = take index
@@ -1984,6 +2008,7 @@ fn write_batch(
         shard: next,
         rows: take saved,
         spans: take spans,
+        pages: take ordered,
     ))
     list.push(mut held.shards, shard % SHARDS)
     Ok(())
@@ -1992,7 +2017,7 @@ fn write_batch(
 // The size of a history whose index takes `n` bytes and whose files take `used`, if it is at most
 // `room`.
 fn history_size(n: u64, used: u64, room: u64) -> Option[u64] {
-    let size = int.saturating_add(used, pack.record_pack_bytes((n + 7) / 8 * 8, 1, 8388608)?)
+    let size = int.saturating_add(used, pack.record_pack_bytes((n + 7) / 8 * 8, 1, HISTORY_LIMIT)?)
     if size > room {
         return None
     }
@@ -2083,6 +2108,85 @@ fn stage_revision(
     RowAdded
 }
 
+const HISTORY_BUCKET_LIMIT: u64 = 8
+
+// Use a filled row of the previous table as an ordinal for its exact name.
+// Empty rows and misses go through the ordinary map. This decides membership
+// and keeps the probe result for this lock hold. Long buckets use the map
+// too, so repeated references never retrace an unbounded chain.
+fn first_history_page(
+    prior: Bytes,
+    mut seen: Bytes,
+    mut other: HbinLive,
+    hash: Inline[u8, 32],
+) -> Option[u64] {
+    if let Some(
+        at,
+    ) = hbin_search(prior, hash, HISTORY_BUCKET_LIMIT) && list.word_le(prior, at + 32) != 0u64 {
+        let i = at / HBIN_STRIDE
+        if seen[i] & 1 != 0 {
+            return None
+        }
+        seen[i] = 1
+        return Some(i + 1)
+    }
+    let before = map.len(other)
+    map.update_or_insert(mut other, hash, 0, scoped fn(mut _: u64) {})
+    if before != map.len(other) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+// Staging only prepends new rows and removes old ones. An intact old suffix
+// therefore has the same first references, in precisely the same order.
+// Ignore names already charged to the prefix. A long bucket may have sent a
+// prefix hit through the map instead, so let ordinary fitting handle it.
+fn append_published(
+    prior: Bytes,
+    mut seen: Bytes,
+    other: HbinLive,
+    pages: List[HbinPosition],
+    budget: u64,
+    mut live: List[HbinPosition],
+) -> Option[u64] {
+    let count = list.len(seen)
+    if count == 0 || count != list.len(pages) {
+        return None
+    }
+    for (hash, _) in other {
+        let (first, end) = hbin_bucket_rows(prior, hash, count)
+        if first > end || end > count || end - first > HISTORY_BUCKET_LIMIT {
+            return None
+        }
+    }
+    let mut cost = 0u64
+    for page in pages {
+        let position: u64 = int.widen(page.0)
+        if position == 0 || position > count {
+            return None
+        }
+        let row = position - 1
+        // The low bit records the prefix's exact full-name hits. The high
+        // bit checks the permutation without affecting a row-by-row retry.
+        if seen[row] >= 2 {
+            return None
+        }
+        let paid = seen[row] == 1
+        seen[row] += 2
+        if !paid {
+            let size: u64 = int.widen(page.1)
+            if size > budget - cost {
+                return None
+            }
+            list.push(mut live, page)
+            cost += size
+        }
+    }
+    Some(cost)
+}
+
 // Keep the newest revision and the prefix of older revisions that fits alongside it.
 fn fit_revisions(
     take rows: List[Revision],
@@ -2091,14 +2195,26 @@ fn fit_revisions(
     capacity: u64,
     shard: u64,
     whole: bool,
-) -> Result[(HbinLive, (u64, List[Blob]), (u64, HistoryIndex)), String] {
+    prior: Bytes,
+    fresh: u64,
+    old_count: u64,
+    take pages: List[HbinPosition],
+) -> Result[(HbinPlan, (u64, List[Blob]), (u64, HistoryIndex)), String] {
     let mut index_len = empty_index_len()?
     let mut rows = take rows
     let mut kept = 0u64
-    let mut live: HbinLive = map.new()
+    let count = list.len(prior) / HBIN_STRIDE
+    // The count is only a capacity hint. A whole image can add further chunks.
+    let estimate = int.saturating_add(count, fresh)
+    let mut live: List[
+        HbinPosition,
+    ] = list.with_capacity(order.min(estimate, HISTORY_LIMIT / HISTORY_PAIR))
+    let mut misses: List[Inline[u8, 32]] = []
+    let mut seen: Bytes = []
+    list.fill(mut seen, count, 0)
+    let mut other: HbinLive = map.new()
     let mut used = parses
     let mut total = 0u64
-    let mut added: List[Inline[u8, 32]] = []
     for i in 0u64 .. list.len(rows) {
         let next = index_len + spans[i].size
         let room = if i == 0 {
@@ -2109,13 +2225,45 @@ fn fit_revisions(
         let Some(base) = history_size(next, used, room) else {
             break
         }
-        list.clear(mut added)
-        let cost = charge_added(mut live, rows[i], mut added, i != 0)
+        let before = list.len(live)
+        if i != 0 && spans[i].start != 0 && list.len(rows) - i == old_count {
+            let mut all = index_len
+            for j in i .. list.len(rows) {
+                all += spans[j].size
+            }
+            // Every old row has the same room and only increases total cost.
+            if let Some(fixed) = history_size(all, used, room) {
+                if let Some(
+                    cost,
+                ) = append_published(prior, mut seen, other, pages, room - fixed, mut live) {
+                    index_len = all
+                    total = fixed + cost
+                    kept = list.len(rows)
+                    break
+                }
+            }
+            // The prefix and its membership bits are unchanged. Retry row by row.
+            list.truncate(mut live, before)
+        }
+        let missing = list.len(misses)
+        let mut cost = 0u64
+        visit_pages(
+            rows[i],
+            scoped fn(blob: Blob) {
+                if let Some(place) = first_history_page(prior, mut seen, mut other, blob.0) {
+                    if place == 0 {
+                        list.push(mut misses, blob.0)
+                    }
+                    list.push(mut live, (int.narrow(place), hbin_charge(blob.1)))
+                    cost = int.saturating_add(cost, blob.1)
+                }
+            },
+        )
         let size = int.saturating_add(base, cost)
         if size > room {
-            for hash in added {
-                let _ = map.remove(mut live, hash)
-            }
+            // No later row can be admitted. Discard just this row's new names.
+            list.truncate(mut live, before)
+            list.truncate(mut misses, missing)
             break
         }
         index_len = next
@@ -2128,7 +2276,8 @@ fn fit_revisions(
     }
     list.truncate(mut rows, kept)
     let chunks = saved_chunks(rows[0], whole)
-    Ok((take live, (kept, take chunks), (index_len, (total, shard, take rows))))
+    let plan = HbinPlan(order: take live, misses: take misses)
+    Ok((take plan, (kept, take chunks), (index_len, (total, shard, take rows))))
 }
 
 // A row is either freshly staged or unchanged. The latter still has the exact bytes that
@@ -2137,7 +2286,7 @@ fn encode_history(
     index: HistoryIndex,
     size: u64,
     mut spans: List[RevisionSpan],
-    take raw: Option[Arc[Bytes]],
+    take raw: Option[ManifestBody],
 ) -> Result[Bytes, String] {
     let count = list.len(index.2)
     list.truncate(mut spans, count)
@@ -2150,7 +2299,10 @@ fn encode_history(
         let start = list.len(encoded)
         let span = spans[i]
         if let Some(previous) = view raw && span.start != 0 {
-            list.append(mut encoded, list.slice(previous, span.start, span.start + span.size))
+            list.append(
+                mut encoded,
+                list.slice(manifest_bytes(previous), span.start, span.start + span.size),
+            )
         } else {
             std.codec.encode(single, mut encoded, index.2[i]) ?=> |_| "cannot encode native index"
         }
@@ -2296,6 +2448,8 @@ pub fn report_save(
 
 type RevisionPayload = (Objects, List[layout.Slot])
 
+const MAX_REVISION_PARTS: u64 = 1048576
+
 type RevisionParts = (List[Blob], u64)
 
 type GenerationHead = (GenerationWire, RevisionParts, RevisionParts)
@@ -2424,7 +2578,7 @@ fn receive_payload(
 ) -> Option[()] {
     if !map.is_empty(ready.objects)
         || !list.is_empty(ready.slots)
-        || list.len(parts.0) > HBIN_MAX_SLOTS {
+        || list.len(parts.0) > MAX_REVISION_PARTS {
         return None
     }
     for blob in parts.0 {
@@ -2971,9 +3125,10 @@ fn keep_dropped(
     }
 }
 
-/// One publisher serves a store, whichever directory its builds start in.
+/// One publisher serves a store's history format, wherever its builds start.
 pub fn publisher_key(store: self_host.BuildCache) -> String {
     let mut scope = clone(b"hirsel.build.publisher.v5")
+    list.append(mut scope, string.as_bytes(HISTORY))
     list.append(mut scope, writer_identity())
     list.append(mut scope, store.master)
     if let Ok(found) = host.stat(store.workspace, store.cache_rel) {

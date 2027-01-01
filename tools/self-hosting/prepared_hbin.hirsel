@@ -6,17 +6,39 @@ const HBIN_START: u64 = 8192
 
 const HBIN_STRIDE: u64 = 48
 
-const HBIN_MAX_SLOTS: u64 = 1048576
+// The same live object limit as a 1,048,576-slot table at two-thirds occupancy.
+const HBIN_MAX_OBJECTS: u64 = 699050
 
-const HBIN_VERSION: u64 = 2
+const HBIN_VERSION: u64 = 4
 
-type HbinManifestState = Empty | Sealed(Bytes) | HbinVerified(VerifiedManifest)
+type HbinManifestState = Empty | Sealed(Arc[Bytes]) | HbinVerified(VerifiedManifest)
 
-// The opened body belongs to this immutable sealed record, slot and store.
-// Publishing, replacing or rereading the index drops this result with its bytes.
+// A verified record owns its bytes once. Readers share the checked payload
+// range in that record, or all the bytes of a separately expanded manifest.
+type ManifestBody {
+    raw: Arc[Bytes],
+    start: u64,
+    end: u64,
+}
+
+fn manifest_bytes(body: ManifestBody) -> View[Bytes] in body noalloc {
+    list.slice(body.raw, body.start, body.end)
+}
+
+fn plain_manifest(take raw: Bytes) -> ManifestBody {
+    let end = list.len(raw)
+    ManifestBody(raw: arc.new(take raw), start: 0, end)
+}
+
+fn manifest_record(take body: ManifestBody) -> Arc[Bytes] {
+    let ManifestBody(raw: take raw, ..) = take body
+    take raw
+}
+
+// A successful local seal or a checked open supplies the range. A different
+// slot, generation, store or master still requires a checked open.
 type VerifiedManifest {
-    sealed: Bytes,
-    body: Arc[Bytes],
+    body: ManifestBody,
     slot: Bytes,
     home: (u64, u64),
     master: Bytes,
@@ -73,7 +95,7 @@ fn hbin_sealed(state: HbinManifestState) -> Option[View[Bytes]] in state {
     match view state {
         Empty => None,
         Sealed(data) => Some(view data),
-        HbinVerified(found) => Some(view found.sealed),
+        HbinVerified(found) => Some(view found.body.raw),
     }
 }
 
@@ -81,7 +103,7 @@ fn hbin_manifest_len(state: HbinManifestState) -> u64 {
     match view state {
         Empty => 0,
         Sealed(data) => list.len(data),
-        HbinVerified(found) => list.len(found.sealed),
+        HbinVerified(found) => list.len(found.body.raw),
     }
 }
 
@@ -162,7 +184,7 @@ fn hbin_candidate(
     let generation: u64 = list.word_le(slot, 16)
     let end: u64 = list.word_le(slot, 24)
     let off: u64 = list.word_le(slot, 32)
-    let cap: u64 = list.word_le(slot, 40)
+    let rows: u64 = list.word_le(slot, 40)
     let count: u64 = list.word_le(slot, 48)
     let live_bytes: u64 = list.word_le(slot, 56)
     let root: u64 = list.word_le(slot, 64)
@@ -171,11 +193,9 @@ fn hbin_candidate(
         || end > size
         || off < HBIN_START
         || off > end
-        || cap > HBIN_MAX_SLOTS
-        || cap > 0 && cap & (cap - 1) != 0
-        || end - off != cap * HBIN_STRIDE
-        || (count == 0) != (cap == 0)
-        || count > 0 && count >= cap
+        || rows != count
+        || count > HBIN_MAX_OBJECTS
+        || end - off != count * HBIN_STRIDE
         || count == 0 && live_bytes != 0
         || count == 0 && root == 0 && end != HBIN_START
         || root > cache_auth.MAX_PACK_BYTES
@@ -187,7 +207,8 @@ fn hbin_candidate(
     let manifest = if root == 0 {
         Empty
     } else {
-        Sealed(hbin_read_section(mut file, off - root, root, "history_manifest_read", mut timed)?)
+        let raw = hbin_read_section(mut file, off - root, root, "history_manifest_read", mut timed)?
+        Sealed(arc.new(take raw))
     }
     let digest = hbin_digest(slot, table, manifest)
     let intact = inline.as_list(digest) == list.slice(slot, HBIN_SLOT - 32, HBIN_SLOT)
@@ -374,14 +395,17 @@ fn hbin_reread(
     hbin_current(dir, prior, mut held, mut timed)
 }
 
-fn hbin_current(
+type HbinHead = SameHistory | ChangedHistory(HbinStamp, Bytes, u64)
+
+fn hbin_head(
     dir: Dir,
-    prior: HbinStamp,
-    mut held: Hbin,
-    mut timed: compile_stats.Sections,
-) -> Option[u64] {
+    stamp: Option[HbinStamp],
+    mut file: HostFile,
+    index: HbinIndex,
+) -> Option[HbinHead] {
+    let prior = stamp?
     let named = hbin_stamp(dir, HBIN)?
-    let here = result.ok(host.stat_file(mut held.file))?
+    let here = result.ok(host.stat_file(mut file))?
     if prior.device != named.device
         || prior.inode != named.inode
         || here.inode != named.inode
@@ -389,47 +413,113 @@ fn hbin_current(
         || here.size < HBIN_START {
         return None
     }
-    let slots = hbin_read(mut held.file, 0, HBIN_START)?
+    let slots = hbin_read(mut file, 0, HBIN_START)?
     let first = hbin_first(slots)
     if prior == named
-        && here.size == held.index.end
-        && map.is_empty(held.index.forgotten)
-        && list.slice(slots, first * HBIN_SLOT, (first + 1) * HBIN_SLOT) == held.index.slot {
+        && here.size == index.end
+        && map.is_empty(index.forgotten)
+        && list.slice(slots, first * HBIN_SLOT, (first + 1) * HBIN_SLOT) == index.slot {
+        return Some(SameHistory)
+    }
+    Some(ChangedHistory(named, take slots, first))
+}
+
+fn hbin_current(
+    dir: Dir,
+    prior: HbinStamp,
+    mut held: Hbin,
+    mut timed: compile_stats.Sections,
+) -> Option[u64] {
+    let ChangedHistory(
+        named,
+        take slots,
+        first,
+    ) = hbin_head(dir, Some(prior), mut held.file, held.index)? else {
         return Some(HBIN_START)
     }
-    held.index = hbin_from_slots(mut held.file, here.size, slots, first, mut timed)?
+    held.index = hbin_from_slots(mut held.file, named.size, slots, first, mut timed)?
     held.stamp = Some(named)
     Some(hbin_index_bytes(held.index))
 }
 
+// One row per live object. Its last word gives the exclusive end of the
+// bucket numbered by the row, independent of the object stored there.
+fn hbin_bucket(hash: Inline[u8, 32], count: u64) -> u64 {
+    hbin_bucket_word(inline.word_le(hash, 0), count)
+}
+
+fn hbin_bucket_word(first: u32, count: u64) -> u64 {
+    int.widen(first) * count >> 32
+}
+
+fn hbin_end(table: Bytes, bucket: u64) -> u64 {
+    let end: u32 = list.word_le(table, bucket * HBIN_STRIDE + 44)
+    int.widen(end)
+}
+
 fn hbin_probe(table: Bytes, hash: Inline[u8, 32]) -> Option[u64] {
-    let cap = list.len(table) / HBIN_STRIDE
-    if cap == 0 {
+    hbin_search(table, hash, int.U64_MAX)
+}
+
+fn hbin_bucket_rows(table: Bytes, hash: Inline[u8, 32], count: u64) -> (u64, u64) {
+    let bucket = hbin_bucket(hash, count)
+    let first = if bucket == 0 {
+        0u64
+    } else {
+        hbin_end(table, bucket - 1)
+    }
+    (first, hbin_end(table, bucket))
+}
+
+fn hbin_search(table: Bytes, hash: Inline[u8, 32], limit: u64) -> Option[u64] {
+    let count = list.len(table) / HBIN_STRIDE
+    if count == 0 {
         return None
     }
-    let start: u64 = inline.word_le(hash, 0)
-    let mut at = (start % cap) * HBIN_STRIDE
-    for _ in 0u64 .. cap {
+    let (first, end) = hbin_bucket_rows(table, hash, count)
+    if first >= end || end > count || end - first > limit {
+        return None
+    }
+    let word: u64 = inline.word_le(hash, 0)
+    let wanted: Simd[u8, 32] = inline.lanes(hash, 0)
+    for i in first .. end {
+        let at = i * HBIN_STRIDE
+        let actual: Simd[u8, 32] = list.lanes(table, at)
         if list.word_le(table, at + 32) == 0u64
-            || list.slice(table, at, at + 32) == inline.as_list(hash) {
+            || list.word_le(table, at) == word && !simd.any(wanted ^ actual) {
             return Some(at)
         }
-        at = (at + HBIN_STRIDE) % list.len(table)
     }
     None
 }
 
+fn hbin_length(table: Bytes, at: u64) -> u64 {
+    let size: u32 = list.word_le(table, at + 40)
+    int.widen(size)
+}
+
+// The table is a locator. Bounds are checked before either reading or copying,
+// and a consumer still checks the contents against the authenticated page name.
+fn hbin_extent(index: HbinIndex, at: u64) -> Option[(u64, u64)] {
+    let off: u64 = list.word_le(index.table, at + 32)
+    let len = hbin_length(index.table, at)
+    let end = index.end - list.len(index.table) - hbin_manifest_len(index.manifest)
+    if off < HBIN_START || off > end || len > HISTORY_OBJECT_BYTES || len > end - off {
+        return None
+    }
+    Some((off, len))
+}
+
 fn hbin_address(index: HbinIndex, blob: Blob) -> Option[u64] {
     let at = hbin_probe(index.table, blob.0)?
-    let off: u64 = list.word_le(index.table, at + 32)
-    let len: u64 = list.word_le(index.table, at + 40)
-    let end = index.end - list.len(index.table) - hbin_manifest_len(index.manifest)
-    if off < HBIN_START
-        || off > end
-        || len != blob.1
-        || len > HISTORY_OBJECT_BYTES
-        || len > end - off
-        || !map.is_empty(index.forgotten) && map.contains(index.forgotten, blob.0) {
+    hbin_located(index, blob, at)
+}
+
+// Both the immediate search and the locked writer must check the same extent,
+// length and revocation set, even when the name was found during fitting.
+fn hbin_located(index: HbinIndex, blob: Blob, at: u64) -> Option[u64] {
+    let (off, len) = hbin_extent(index, at)?
+    if len != blob.1 || !map.is_empty(index.forgotten) && map.contains(index.forgotten, blob.0) {
         return None
     }
     Some(off)
@@ -461,20 +551,109 @@ fn hbin_get(mut reader: Hbin, blob: Blob) -> Option[Bytes] {
     Some(take data)
 }
 
-fn hbin_table(count: u64) -> Result[Bytes, String] {
-    if count == 0 {
-        return Ok([])
+// A row number plus one in this slot's table, and the length charged on
+// first reference. An image may have placed the same name at another length.
+// Zero refers to the next name in the plan's misses, never to an old row.
+type HbinPosition = (u32, u32)
+
+type HbinPlan {
+    order: List[HbinPosition],
+    misses: List[Inline[u8, 32]],
+}
+
+// Valid lengths fit. Keep an invalid length invalid until placement so
+// fitting can still drop an oversized older revision at the ordinary cutoff.
+fn hbin_charge(size: u64) -> u32 {
+    int.narrow(order.min(size, HISTORY_OBJECT_BYTES + 1))
+}
+
+// Fitting and placement run under one lock with no change of input table.
+// Check the exact name before using a saved position. A missing or stale hint
+// takes the normal lookup. This is never an offset into the file.
+fn hbin_page_address(index: HbinIndex, blob: Blob, position: u64) -> Option[u64] {
+    if position != 0 {
+        let at = position - 1
+        if at < list.len(index.table)
+            && list.len(index.table) - at >= HBIN_STRIDE
+            && at % HBIN_STRIDE == 0 {
+            let actual: Simd[u8, 32] = list.lanes(index.table, at)
+            let expected: Simd[u8, 32] = inline.lanes(blob.0, 0)
+            if !simd.any(actual ^ expected) {
+                return hbin_located(index, blob, at)
+            }
+        }
     }
-    let mut cap = 4u64
-    while cap * 2 < count * 3 {
-        cap *= 2
+    hbin_address(index, blob)
+}
+
+// Trimming and damage recovery collect their live names in a map.
+fn mapped_pages(live: HbinLive) -> HbinPlan {
+    let mut pages: List[HbinPosition] = list.with_capacity(map.len(live))
+    let mut misses: List[Inline[u8, 32]] = list.with_capacity(map.len(live))
+    for (hash, size) in live {
+        list.push(mut pages, (0, hbin_charge(size)))
+        list.push(mut misses, hash)
     }
-    if cap > HBIN_MAX_SLOTS {
+    HbinPlan(order: take pages, misses: take misses)
+}
+
+// Count each name once. When every prior row is present, scan its table
+// sequentially. Otherwise use only the references surviving the cutoff.
+// Bucket counts are independent of placement order.
+fn hbin_table(plan: HbinPlan, prior: Bytes) -> Result[(Bytes, List[u32]), String] {
+    let count = list.len(plan.order)
+    if count > HBIN_MAX_OBJECTS {
         return Error("history index too large")
     }
-    let mut table: Bytes = list.with_capacity(cap * HBIN_STRIDE)
-    list.fill(mut table, cap * HBIN_STRIDE, 0)
-    Ok(take table)
+    let mut next: List[u32] = list.with_capacity(count)
+    list.fill(mut next, count, 0u32)
+    let rows = list.len(prior) / HBIN_STRIDE
+    if count == rows + list.len(plan.misses) {
+        for i in 0u64 .. rows {
+            let word: u32 = list.word_le(prior, i * HBIN_STRIDE)
+            next[hbin_bucket_word(word, count)] += 1
+        }
+        for hash in plan.misses {
+            next[hbin_bucket(hash, count)] += 1
+        }
+    } else {
+        let mut fresh = 0u64
+        for (row, _) in plan.order {
+            let bucket = if row == 0 {
+                let b = hbin_bucket(plan.misses[fresh], count)
+                fresh += 1
+                b
+            } else {
+                let at = (int.widen::[u32, u64](row) - 1) * HBIN_STRIDE
+                hbin_bucket_word(list.word_le(prior, at), count)
+            }
+            next[bucket] += 1
+        }
+    }
+    let mut table: Bytes = list.with_capacity(count * HBIN_STRIDE)
+    list.fill(mut table, count * HBIN_STRIDE, 0)
+    let mut end = 0u32
+    for i in 0u64 .. count {
+        let n = next[i]
+        next[i] = end
+        end += n
+        list.set_word_le(mut table, i * HBIN_STRIDE + 44, end)
+    }
+    Ok((take table, take next))
+}
+
+// The live list visits each name once. A bucket that starts with an image
+// chunk may already contain the name, so leave that cursor on the first
+// chunk and search just that bucket as usual.
+fn hbin_place(table: Bytes, mut next: List[u32], hash: Inline[u8, 32]) -> Option[u64] {
+    let bucket = hbin_bucket(hash, list.len(next))
+    let row = next[bucket]
+    let at = int.widen(row) * HBIN_STRIDE
+    if list.word_le(table, at + 32) != 0u64 {
+        return hbin_probe(table, hash)
+    }
+    next[bucket] = row + 1
+    Some(at)
 }
 
 // The size of the history that `file` is open as, or None once another file has its name.
@@ -553,6 +732,13 @@ fn hbin_lock(dir: Dir) -> Result[Hbin, String] {
 // false once the history is another file, or when its index cannot be read: to go on as if it were
 // empty would lose what it holds.
 fn hbin_refresh(dir: Dir, mut arena: Hbin) -> Result[bool, String] {
+    if let Some(prior) = arena.stamp {
+        let mut quiet = compile_stats.sections(false)
+        if option.is_some(hbin_current(dir, prior, mut arena, mut quiet)) {
+            return Ok(true)
+        }
+        arena.stamp = None
+    }
     let Some(size) = hbin_size(dir, mut arena.file)? else {
         return Ok(false)
     }
@@ -584,6 +770,81 @@ fn hbin_flip(mut file: HostFile, mut index: HbinIndex) -> Result[(), String] {
     Ok(())
 }
 
+// Even the largest dense table fits in u32 byte offsets. Reserve at most 768 KiB
+// of the 1 MiB transfer budget for them. The rest holds at least 256 KiB for
+// a large page. Nearby small pages share a read of at most 64 KiB.
+const HBIN_COPY_ROWS: u64 = 196608
+
+const HBIN_COPY_BLOCK: u64 = 65536
+
+fn hbin_copy_rows(
+    mut source: HostFile,
+    mut dest: HostFile,
+    mut table: Bytes,
+    mut rows: List[u32],
+    start: u64,
+) -> Result[u64, String] {
+    std.list.sort(
+        mut rows,
+        scoped fn(a: u32, b: u32) -> Order {
+            let left: u64 = list.word_le(table, int.widen(a) + 32)
+            let right: u64 = list.word_le(table, int.widen(b) + 32)
+            order.compare(left, right)
+        },
+    )
+    let chunk = 1048576 - 4 * list.capacity(rows)
+    let mut at = start
+    let mut i = 0u64
+    while i < list.len(rows) {
+        let row: u64 = int.widen(rows[i])
+        let mut off: u64 = list.word_le(table, row + 32)
+        let len = hbin_length(table, row)
+        list.set_word_le(mut table, row + 32, at)
+        i += 1
+        if len == 0 {
+            continue
+        }
+        // A single read can span gaps no longer than the pages that follow them.
+        let mut end = off + len
+        let mut through = i
+        while through < list.len(rows) {
+            let next: u64 = int.widen(rows[through])
+            let from: u64 = list.word_le(table, next + 32)
+            let n = hbin_length(table, next)
+            if from < end || from - end > n || from + n - off > HBIN_COPY_BLOCK {
+                break
+            }
+            end = from + n
+            through += 1
+        }
+        while off < end {
+            let n = order.min(chunk, end - off)
+            let Some(take mut block) = hbin_read(mut source, off, n) else {
+                return Error("cannot copy history page")
+            }
+            if i < through {
+                let mut used = len
+                while i < through {
+                    let next: u64 = int.widen(rows[i])
+                    let from: u64 = list.word_le(table, next + 32)
+                    let size = hbin_length(table, next)
+                    if used != from - off {
+                        list.copy_within(mut block, from - off, used, size)
+                    }
+                    list.set_word_le(mut table, next + 32, at + used)
+                    used += size
+                    i += 1
+                }
+                list.truncate(mut block, used)
+            }
+            hbin_write(mut dest, at, block)?
+            at += list.len(block)
+            off += n
+        }
+    }
+    Ok(at)
+}
+
 // Writes the pages of `index` to `dest`, from `start` on, and points `index` at the copies. A page
 // that lies before `seen` was copied already, to where `moved` says; a damaged one that was saved
 // again lies after it. Returns where the copies end.
@@ -595,35 +856,36 @@ fn hbin_copy(
     seen: u64,
     start: u64,
 ) -> Result[u64, String] {
+    let count = list.len(index.table) / HBIN_STRIDE
+    let mut rows: List[u32] = []
+    list.try_reserve(mut rows, order.min(HBIN_COPY_ROWS, count)) ?=> |_| "cannot copy history pages"
     let mut at = start
-    for i in 0u64 .. list.len(index.table) / HBIN_STRIDE {
+    for i in 0u64 .. count {
         let row = i * HBIN_STRIDE
-        let off: u64 = list.word_le(index.table, row + 32)
-        if off == 0 {
-            continue
+        let Some((off, len)) = hbin_extent(index, row) else {
+            return Error("cannot copy history page")
         }
-        let hash: Option[Inline[u8, 32]] = inline.from_bytes(list.slice(index.table, row, row + 32))
-        if let Some(found) = hbin_probe(moved, option.unwrap(hash)) && off < seen {
-            let at: u64 = list.word_le(moved, found + 32)
-            if at != 0 {
-                list.set_word_le(mut index.table, row + 32, at)
-                continue
+        if off < seen {
+            let name = list.slice(index.table, row, row + 32)
+            let hash: Inline[u8, 32] = option.unwrap(inline.from_bytes(name))
+            if let Some(found) = hbin_probe(moved, hash) {
+                let placed: u64 = list.word_le(moved, found + 32)
+                if placed >= HBIN_START
+                    && placed <= start
+                    && len <= start - placed
+                    && hbin_length(moved, found) == len {
+                    list.set_word_le(mut index.table, row + 32, placed)
+                    continue
+                }
             }
         }
-        let len: u64 = list.word_le(index.table, row + 40)
-        list.set_word_le(mut index.table, row + 32, at)
-        let mut copied = 0u64
-        while copied < len {
-            let n = order.min(1048576u64, len - copied)
-            let Some(take block) = hbin_read(mut source, off + copied, n) else {
-                return Error("cannot copy history page")
-            }
-            hbin_write(mut dest, at, block)?
-            at += n
-            copied += n
+        list.push(mut rows, int.narrow(row))
+        if list.len(rows) == HBIN_COPY_ROWS {
+            at = hbin_copy_rows(mut source, mut dest, mut index.table, mut rows, at)?
+            list.clear(mut rows)
         }
     }
-    Ok(at)
+    hbin_copy_rows(mut source, mut dest, mut index.table, mut rows, at)
 }
 
 // `cache clean` keeps a temporary of this name, which another command may be writing.
@@ -631,8 +893,8 @@ const HBIN_COPY: String = ".hirsel-tmp-history"
 
 type HbinStaged {
     file: HostFile,
-    table: Bytes,
-    seen: u64,
+    stamp: Option[HbinStamp],
+    index: HbinIndex,
     end: u64,
 }
 
@@ -653,8 +915,8 @@ fn hbin_next(dir: Dir) -> Option[HostFile] {
 }
 
 // Copies the live pages while other commands go on saving: a page that an index names is never
-// written again, and they append after it. `arena` is open without the lock, and its index has to
-// be read again after a copy was staged.
+// written again, and they append after it. The staged index carries its original slot and
+// stamp for the check under the source lock.
 fn hbin_stage(dir: Dir, mut arena: Hbin, limit: u64) -> Result[Option[HbinStaged], String] {
     if !hbin_crowded(arena.index, limit) {
         return Ok(None)
@@ -669,7 +931,13 @@ fn hbin_stage(dir: Dir, mut arena: Hbin, limit: u64) -> Result[Option[HbinStaged
         return Ok(None)
     }
     let mut index = replace(mut arena.index, hbin_empty(0))
-    let seen = index.end
+    let stamp = replace(mut arena.stamp, None)
+    let manifest = replace(mut index.manifest, Empty)
+    index.manifest = match take manifest {
+        HbinVerified(VerifiedManifest(body: take body, ..)) => Sealed(manifest_record(take body)),
+        Empty => Empty,
+        Sealed(take raw) => Sealed(take raw),
+    }
     let copied = hbin_copy(mut arena.file, mut file, mut index, [], 0, HBIN_START)
     // Most of the copy reaches the disk here, while no other command waits for the lock.
     if result.is_err(host.sync(mut file)) {
@@ -677,10 +945,7 @@ fn hbin_stage(dir: Dir, mut arena: Hbin, limit: u64) -> Result[Option[HbinStaged
         return Error("cannot sync the compacted history")
     }
     match copied {
-        Ok(end) => {
-            let table = replace(mut index.table, [])
-            Ok(Some(HbinStaged(file: take file, table: take table, seen, end)))
-        },
+        Ok(end) => Ok(Some(HbinStaged(file: take file, stamp, index: take index, end))),
         Error(take why) => {
             let _ = host.remove(dir, HBIN_COPY)
             Error(take why)
@@ -693,27 +958,35 @@ fn hbin_stage(dir: Dir, mut arena: Hbin, limit: u64) -> Result[Option[HbinStaged
 // command emptied or replaced meanwhile stays. `arena` holds the lock of the file that it has open
 // afterwards, which is the copy after a swap.
 fn hbin_swap(dir: Dir, mut arena: Hbin, take staged: HbinStaged) -> Result[(), String] {
-    let mut staged = take staged
+    let HbinStaged(file: take mut file, stamp: stamp, index: take moved, end: end) = take staged
     let locked = self_host.wait_lock(dir, mut arena.file, HBIN, true)
-    if result.is_err(locked) || hbin_refresh(dir, mut arena) != Ok(true) {
+    if result.is_err(locked) {
         let _ = host.remove(dir, HBIN_COPY)
         return locked
     }
-    let mut index = replace(mut arena.index, hbin_empty(0))
-    let copied = hbin_copy(
-        mut arena.file,
-        mut staged.file,
-        mut index,
-        staged.table,
-        staged.seen,
-        staged.end,
-    )
+    // Only the offsets in the staged index changed. Its original slot still identifies the
+    // snapshot that was moved. A different head needs the full locked refresh and catch-up.
+    let (
+        take mut index,
+        take copied,
+    ) = if let Some(SameHistory) = hbin_head(dir, stamp, mut arena.file, moved) {
+        let copied: Result[u64, String] = Ok(end)
+        (take moved, take copied)
+    } else {
+        let HbinIndex(table: take table, end: seen, ..) = take moved
+        if hbin_refresh(dir, mut arena) != Ok(true) {
+            let _ = host.remove(dir, HBIN_COPY)
+            return Ok(())
+        }
+        let mut current = replace(mut arena.index, hbin_empty(0))
+        let copied = hbin_copy(mut arena.file, mut file, mut current, table, seen, end)
+        (take current, take copied)
+    }
     if let Ok(end) = copied {
         index.end = end + hbin_manifest_len(index.manifest) + list.len(index.table)
-        if result.is_ok(hbin_flip(mut staged.file, mut index))
-            && result.is_ok(host.sync(mut staged.file))
+        if result.is_ok(hbin_flip(mut file, mut index))
+            && result.is_ok(host.sync(mut file))
             && result.is_ok(host.rename(dir, HBIN_COPY, HBIN)) {
-            let HbinStaged(file: take file, ..) = take staged
             arena = Hbin(
                 stamp: hbin_stamp(dir, HBIN),
                 file: take file,
@@ -754,7 +1027,8 @@ fn hbin_slot_at(mut table: Bytes, at: u64, hash: Inline[u8, 32], off: u64, n: u6
     list.set_lanes(mut table, at, lo)
     list.set_lanes(mut table, at + 16, hi)
     list.set_word_le(mut table, at + 32, off)
-    list.set_word_le(mut table, at + 40, n)
+    let size: u32 = int.narrow(n)
+    list.set_word_le(mut table, at + 40, size)
 }
 
 // Keep new chunks in image order. Only the locked index can decide which ones to reuse. Without the
@@ -771,12 +1045,14 @@ fn hbin_image(
     let mut tail = arena.index.end
     let mut pos = 0u64
     for blob in chunks {
-        if whole && blob.1 > list.len(image) - pos {
+        if blob.1 > HISTORY_OBJECT_BYTES || whole && blob.1 > list.len(image) - pos {
             return Error("invalid image chunk")
         }
         let start = pos
         pos += blob.1
-        let at = option.unwrap(hbin_probe(table, blob.0))
+        let Some(at) = hbin_probe(table, blob.0) else {
+            return Error("invalid image chunk")
+        }
         if list.word_le(table, at + 32) != 0u64 {
             continue
         }
@@ -805,58 +1081,95 @@ fn hbin_image(
     Ok(tail)
 }
 
+// The payload range, when present, belongs only to the manifest this call
+// sealed and published in arena.index. Failed writes never return a range.
 fn hbin_commit(
     dir: Dir,
     master: Bytes,
     mut arena: Hbin,
-    live: HbinLive,
+    take plan: HbinPlan,
     objects: Objects,
     chunks: List[Blob],
     image: Bytes,
     encoded: Bytes,
     mut timed: compile_stats.Sections,
-) -> Result[(), String] {
+) -> Result[(Option[(u64, u64)], List[HbinPosition]), String] {
+    let count = list.len(plan.order)
     if arena.index.generation == int.U64_MAX {
         return Error("history generation too large")
     }
     let next_generation = arena.index.generation + 1
-    if map.is_empty(live) && list.is_empty(encoded) {
+    if count == 0 && list.is_empty(encoded) {
         let mut raw: Bytes = []
         list.fill(mut raw, HBIN_START, 0)
         let slot = hbin_slot(hbin_empty(next_generation))
         list.copy_from_slice(mut raw, (next_generation - 1) % 2 * HBIN_SLOT, slot)
-        return publish_unsynced(dir, HBIN, raw)
+        publish_unsynced(dir, HBIN, raw)?
+        return Ok((None, []))
     }
-    let manifest = if list.is_empty(encoded) {
-        Empty
+    let (
+        take manifest,
+        bounds,
+    ): (HbinManifestState, Option[(u64, u64)]) = if list.is_empty(encoded) {
+        (Empty, None)
     } else {
         let scope = hbin_manifest_scope(next_generation)
-        let sealed = cache_auth.seal_record(
-            master,
-            scope,
-            scope,
-            encoded,
-            cache_auth.MAX_PACK_BYTES,
-        )?
-        Sealed(take sealed)
+        let compact = pack_history(encoded, count)
+        let body = if let Some(packed) = view compact {
+            view packed
+        } else {
+            view encoded
+        }
+        let sealed = cache_auth.seal_record(master, scope, scope, body, cache_auth.MAX_PACK_BYTES)?
+        (Sealed(arc.new(take sealed)), Some(pack.first_payload_range(list.len(body))))
     }
-    let mut table = hbin_table(map.len(live))?
+    let (take mut table, take mut next) = hbin_table(plan, arena.index.table)?
     let mut tail = if list.is_empty(chunks) {
         arena.index.end
     } else {
         hbin_image(mut arena, mut table, chunks, objects, image, mut timed)?
     }
     let mut live_bytes = 0u64
-    for (hash, n) in live {
+    let HbinPlan(order: take mut ordered, misses: take misses) = take plan
+    let mut fresh = 0u64
+    for i in 0u64 .. count {
+        // Old rows are read in first-reference order, scattered across the
+        // immutable table. Bring the next names and extents into cache.
+        if i + 12 < count {
+            let ahead = ordered[i + 12].0
+            if ahead != 0 {
+                let at = (int.widen::[u32, u64](ahead) - 1) * HBIN_STRIDE
+                list.prefetch(arena.index.table, at)
+                list.prefetch(arena.index.table, at + 40)
+            }
+        }
+        let (row, charged) = ordered[i]
+        let n: u64 = int.widen(charged)
         if n > HISTORY_OBJECT_BYTES {
             return Error("invalid history page")
         }
         live_bytes += n
-        let at = option.unwrap(hbin_probe(table, hash))
+        let mut prior = 0u64
+        let mut hash: Inline[u8, 32] = [0; 32]
+        if row == 0 {
+            hash = misses[fresh]
+            fresh += 1
+        } else {
+            // A full-name hit or a retained reference in this exact slot.
+            let at = (int.widen::[u32, u64](row) - 1) * HBIN_STRIDE
+            let name: Simd[u8, 32] = list.lanes(arena.index.table, at)
+            inline.set_lanes(mut hash, 0, name)
+            prior = at + 1
+        }
+        let Some(at) = hbin_place(table, mut next, hash) else {
+            return Error("invalid history page")
+        }
+        ordered[i].0 = int.narrow(at / HBIN_STRIDE + 1)
         if list.word_le(table, at + 32) != 0u64 {
             continue
         }
-        let off = if let Some(at) = hbin_address(arena.index, (hash, n)) {
+        let address = hbin_page_address(arena.index, (hash, n), prior)
+        let off = if let Some(at) = address {
             at
         } else {
             let Some(data) = map.get(objects, hash) else {
@@ -877,7 +1190,7 @@ fn hbin_commit(
         slot: [],
         generation: next_generation,
         end,
-        count: map.len(live),
+        count,
         live_bytes,
         table: take table,
         manifest: take manifest,
@@ -885,18 +1198,13 @@ fn hbin_commit(
     )
     hbin_flip(mut arena.file, mut index)?
     arena.index = take index
-    Ok(())
+    Ok((bounds, take ordered))
 }
 
 fn hbin_manifest_scope(generation: u64) -> Bytes {
     let mut raw = history_scope()
     list.put_word_le(mut raw, generation)
     cache_auth.inline32_to_bytes(std.sha256.hash(raw))
-}
-
-fn hbin_open_manifest(master: Bytes, scope: Bytes, raw: Bytes) -> Option[Arc[Bytes]] {
-    let opened = cache_auth.open_sealed_record(master, scope, scope, raw, cache_auth.MAX_PACK_BYTES)
-    Some(arc.new(result.ok(take opened)?))
 }
 
 fn hbin_verify_manifest(
@@ -912,29 +1220,48 @@ fn hbin_verify_manifest(
     }
     let scope = hbin_manifest_scope(index.generation)
     compile_stats.enter(mut timed)
-    let opened = hbin_open_manifest(store.master, scope, raw)
+    let opened = cache_auth.open_sealed_range(
+        store.master,
+        scope,
+        scope,
+        raw,
+        cache_auth.MAX_PACK_BYTES,
+    )
     if timed.enabled {
         compile_stats.handled(mut timed, 0, list.len(raw))
         compile_stats.advance(mut timed, "history_manifest_auth", 1)
     }
-    let Some(take body) = take opened else {
+    let Ok(bounds) = opened else {
         return
     }
-    let Sealed(take sealed) = replace(mut index.manifest, Empty) else {
+    hbin_remember(mut index, home, store.master, take scope, bounds)
+}
+
+fn hbin_remember(
+    mut index: HbinIndex,
+    home: (u64, u64),
+    master: Bytes,
+    take scope: Bytes,
+    bounds: (u64, u64),
+) {
+    let Sealed(sealed) = view index.manifest else {
         return
     }
     let proof = VerifiedManifest(
-        sealed: take sealed,
-        body: take body,
+        body: ManifestBody(raw: arc.share(sealed), start: bounds.0, end: bounds.1),
         slot: clone(index.slot),
         home,
-        master: clone(store.master),
+        master: clone(master),
         scope: take scope,
     )
     index.manifest = HbinVerified(take proof)
 }
 
-fn hbin_unseal(store: self_host.BuildCache, index: HbinIndex) -> Option[Arc[Bytes]] {
+fn hbin_unseal(store: self_host.BuildCache, index: HbinIndex) -> Option[ManifestBody] {
+    full_history(hbin_manifest_body(store, index)?)
+}
+
+fn hbin_manifest_body(store: self_host.BuildCache, index: HbinIndex) -> Option[ManifestBody] {
     let raw = hbin_sealed(index.manifest)?
     let scope = hbin_manifest_scope(index.generation)
     if let HbinVerified(
@@ -944,9 +1271,16 @@ fn hbin_unseal(store: self_host.BuildCache, index: HbinIndex) -> Option[Arc[Byte
         && found.scope == scope
         && cache_auth.constant_time_eq(found.master, store.master)
         && result.ok(dir_identity(store.workspace, history_rel(store))) == Some(found.home) {
-        return Some(arc.share(found.body))
+        return Some(clone(found.body))
     }
-    hbin_open_manifest(store.master, scope, raw)
+    let opened = cache_auth.open_sealed_record(
+        store.master,
+        scope,
+        scope,
+        raw,
+        cache_auth.MAX_PACK_BYTES,
+    )
+    Some(plain_manifest(result.ok(take opened)?))
 }
 
 fn loses(blobs: List[Blob], lost: Map[Inline[u8, 32], bool]) -> bool {
@@ -1085,11 +1419,22 @@ fn hbin_reject(store: self_host.BuildCache, mut snapshot: Hbin, bad: List[Blob])
             ] = inline.from_bytes(list.slice(writer.index.table, at, at + 32))
             let page = option.unwrap(hash)
             if !map.contains(lost, page) {
-                map.insert(mut live, page, list.word_le(writer.index.table, at + 40))
+                map.insert(mut live, page, hbin_length(writer.index.table, at))
             }
         }
     }
-    let _ = hbin_commit(dir, store.master, mut writer, live, map.new(), [], [], encoded, mut timed)
+    let pages = mapped_pages(live)
+    let _ = hbin_commit(
+        dir,
+        store.master,
+        mut writer,
+        take pages,
+        map.new(),
+        [],
+        [],
+        encoded,
+        mut timed,
+    )
 }
 
 type ImageSave {
