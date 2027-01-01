@@ -6458,501 +6458,2064 @@ fn harmonic_phase_3(a: &[f32], b: &[f32], c: &[f32], e: &[f32], d: &mut [f32]) {
     }
 }
 
+#[inline(never)]
+fn scaled_cosine(a: &[i16], b: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let w0: i32 = b[i * 8 + 0] as i32;
+        let w1: i32 = b[i * 8 + 1] as i32;
+        let w2: i32 = b[i * 8 + 2] as i32;
+        let w3: i32 = b[i * 8 + 3] as i32;
+        let w4: i32 = b[i * 8 + 4] as i32;
+        let w5: i32 = b[i * 8 + 5] as i32;
+        let w6: i32 = b[i * 8 + 6] as i32;
+        let w7: i32 = b[i * 8 + 7] as i32;
+        let row0 = ((64) * p0 * (w0 & 31)
+            + (89) * p1 * (w1 & 31)
+            + (84) * p2 * (w2 & 31)
+            + (75) * p3 * (w3 & 31)
+            + (64) * p4 * (w4 & 31)
+            + (50) * p5 * (w5 & 31)
+            + (35) * p6 * (w6 & 31)
+            + (18) * p7 * (w7 & 31)
+            + 1024)
+            >> 11;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((64) * p0 * (w0 & 31)
+            + (75) * p1 * (w1 & 31)
+            + (35) * p2 * (w2 & 31)
+            + (-18) * p3 * (w3 & 31)
+            + (-64) * p4 * (w4 & 31)
+            + (-89) * p5 * (w5 & 31)
+            + (-84) * p6 * (w6 & 31)
+            + (-50) * p7 * (w7 & 31)
+            + 1024)
+            >> 11;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((64) * p0 * (w0 & 31)
+            + (50) * p1 * (w1 & 31)
+            + (-35) * p2 * (w2 & 31)
+            + (-89) * p3 * (w3 & 31)
+            + (-64) * p4 * (w4 & 31)
+            + (18) * p5 * (w5 & 31)
+            + (84) * p6 * (w6 & 31)
+            + (75) * p7 * (w7 & 31)
+            + 1024)
+            >> 11;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((64) * p0 * (w0 & 31)
+            + (18) * p1 * (w1 & 31)
+            + (-84) * p2 * (w2 & 31)
+            + (-50) * p3 * (w3 & 31)
+            + (64) * p4 * (w4 & 31)
+            + (75) * p5 * (w5 & 31)
+            + (-35) * p6 * (w6 & 31)
+            + (-89) * p7 * (w7 & 31)
+            + 1024)
+            >> 11;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_residual(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let row0 = ((64) * p0
+            + (89) * p1
+            + (84) * p2
+            + (75) * p3
+            + (64) * p4
+            + (50) * p5
+            + (35) * p6
+            + (18) * p7
+            + 2048)
+            >> 12;
+        let pixel0: i32 = b[4 * i] as i32;
+        d[4 * i] = clip(pixel0 + row0);
+        let row1 = ((64) * p0
+            + (75) * p1
+            + (35) * p2
+            + (-18) * p3
+            + (-64) * p4
+            + (-89) * p5
+            + (-84) * p6
+            + (-50) * p7
+            + 2048)
+            >> 12;
+        let pixel1: i32 = b[4 * i + 1] as i32;
+        d[4 * i + 1] = clip(pixel1 + row1);
+        let row2 = ((64) * p0
+            + (50) * p1
+            + (-35) * p2
+            + (-89) * p3
+            + (-64) * p4
+            + (18) * p5
+            + (84) * p6
+            + (75) * p7
+            + 2048)
+            >> 12;
+        let pixel2: i32 = b[4 * i + 2] as i32;
+        d[4 * i + 2] = clip(pixel2 + row2);
+        let row3 = ((64) * p0
+            + (18) * p1
+            + (-84) * p2
+            + (-50) * p3
+            + (64) * p4
+            + (75) * p5
+            + (-35) * p6
+            + (-89) * p7
+            + 2048)
+            >> 12;
+        let pixel3: i32 = b[4 * i + 3] as i32;
+        d[4 * i + 3] = clip(pixel3 + row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_forward(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let row0 = ((64) * p0
+            + (64) * p1
+            + (64) * p2
+            + (64) * p3
+            + (64) * p4
+            + (64) * p5
+            + (64) * p6
+            + (64) * p7
+            + 32)
+            >> 6;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((89) * p0
+            + (75) * p1
+            + (50) * p2
+            + (18) * p3
+            + (-18) * p4
+            + (-50) * p5
+            + (-75) * p6
+            + (-89) * p7
+            + 32)
+            >> 6;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((84) * p0
+            + (35) * p1
+            + (-35) * p2
+            + (-84) * p3
+            + (-84) * p4
+            + (-35) * p5
+            + (35) * p6
+            + (84) * p7
+            + 32)
+            >> 6;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((75) * p0
+            + (-18) * p1
+            + (-89) * p2
+            + (-50) * p3
+            + (50) * p4
+            + (89) * p5
+            + (18) * p6
+            + (-75) * p7
+            + 32)
+            >> 6;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_column(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 64 + 0] as i32;
+        let p1: i32 = a[i * 64 + 8] as i32;
+        let p2: i32 = a[i * 64 + 16] as i32;
+        let p3: i32 = a[i * 64 + 24] as i32;
+        let p4: i32 = a[i * 64 + 32] as i32;
+        let p5: i32 = a[i * 64 + 40] as i32;
+        let p6: i32 = a[i * 64 + 48] as i32;
+        let p7: i32 = a[i * 64 + 56] as i32;
+        let row0 = ((64) * p0
+            + (89) * p1
+            + (84) * p2
+            + (75) * p3
+            + (64) * p4
+            + (50) * p5
+            + (35) * p6
+            + (18) * p7
+            + 64)
+            >> 7;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((64) * p0
+            + (75) * p1
+            + (35) * p2
+            + (-18) * p3
+            + (-64) * p4
+            + (-89) * p5
+            + (-84) * p6
+            + (-50) * p7
+            + 64)
+            >> 7;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((64) * p0
+            + (50) * p1
+            + (-35) * p2
+            + (-89) * p3
+            + (-64) * p4
+            + (18) * p5
+            + (84) * p6
+            + (75) * p7
+            + 64)
+            >> 7;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((64) * p0
+            + (18) * p1
+            + (-84) * p2
+            + (-50) * p3
+            + (64) * p4
+            + (75) * p5
+            + (-35) * p6
+            + (-89) * p7
+            + 64)
+            >> 7;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn sparse_column(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 8] as i32;
+        let row0 = ((64) * p0 + (89) * p1 + 64) >> 7;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((64) * p0 + (75) * p1 + 64) >> 7;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((64) * p0 + (50) * p1 + 64) >> 7;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((64) * p0 + (18) * p1 + 64) >> 7;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn sine_column(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 4] as i32;
+        let p2: i32 = a[i * 16 + 8] as i32;
+        let p3: i32 = a[i * 16 + 12] as i32;
+        let row0 = ((31) * p0 + (58) * p1 + (78) * p2 + (89) * p3 + 64) >> 7;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((78) * p0 + (78) * p1 + (-78) * p3 + 64) >> 7;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((89) * p0 + (-31) * p1 + (-78) * p2 + (58) * p3 + 64) >> 7;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((58) * p0 + (-89) * p1 + (78) * p2 + (-31) * p3 + 64) >> 7;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_deep(a: &[i16], d: &mut [u16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let row0 = ((64) * p0
+            + (89) * p1
+            + (84) * p2
+            + (75) * p3
+            + (64) * p4
+            + (50) * p5
+            + (35) * p6
+            + (18) * p7
+            + 1024)
+            >> 11;
+        d[4 * i] = (low(4091, high(4, 2048 + row0))) as u16;
+        let row1 = ((64) * p0
+            + (75) * p1
+            + (35) * p2
+            + (-18) * p3
+            + (-64) * p4
+            + (-89) * p5
+            + (-84) * p6
+            + (-50) * p7
+            + 1024)
+            >> 11;
+        d[4 * i + 1] = (low(4091, high(4, 2048 + row1))) as u16;
+        let row2 = ((64) * p0
+            + (50) * p1
+            + (-35) * p2
+            + (-89) * p3
+            + (-64) * p4
+            + (18) * p5
+            + (84) * p6
+            + (75) * p7
+            + 1024)
+            >> 11;
+        d[4 * i + 2] = (low(4091, high(4, 2048 + row2))) as u16;
+        let row3 = ((64) * p0
+            + (18) * p1
+            + (-84) * p2
+            + (-50) * p3
+            + (64) * p4
+            + (75) * p5
+            + (-35) * p6
+            + (-89) * p7
+            + 1024)
+            >> 11;
+        d[4 * i + 3] = (low(4091, high(4, 2048 + row3))) as u16;
+    }
+}
+
+#[inline(never)]
+fn cosine_put(a: &[i16], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 64 + 0] as i32;
+        let p1: i32 = a[i * 64 + 8] as i32;
+        let p2: i32 = a[i * 64 + 16] as i32;
+        let p3: i32 = a[i * 64 + 24] as i32;
+        let p4: i32 = a[i * 64 + 32] as i32;
+        let p5: i32 = a[i * 64 + 40] as i32;
+        let p6: i32 = a[i * 64 + 48] as i32;
+        let p7: i32 = a[i * 64 + 56] as i32;
+        let row0 = ((64) * p0
+            + (89) * p1
+            + (84) * p2
+            + (75) * p3
+            + (64) * p4
+            + (50) * p5
+            + (35) * p6
+            + (18) * p7
+            + 512)
+            >> 10;
+        d[4 * i] = clip(128 + row0);
+        let row1 = ((64) * p0
+            + (75) * p1
+            + (35) * p2
+            + (-18) * p3
+            + (-64) * p4
+            + (-89) * p5
+            + (-84) * p6
+            + (-50) * p7
+            + 512)
+            >> 10;
+        d[4 * i + 1] = clip(128 + row1);
+        let row2 = ((64) * p0
+            + (50) * p1
+            + (-35) * p2
+            + (-89) * p3
+            + (-64) * p4
+            + (18) * p5
+            + (84) * p6
+            + (75) * p7
+            + 512)
+            >> 10;
+        d[4 * i + 2] = clip(128 + row2);
+        let row3 = ((64) * p0
+            + (18) * p1
+            + (-84) * p2
+            + (-50) * p3
+            + (64) * p4
+            + (75) * p5
+            + (-35) * p6
+            + (-89) * p7
+            + 512)
+            >> 10;
+        d[4 * i + 3] = clip(128 + row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_add(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 64 + 0] as i32;
+        let p1: i32 = a[i * 64 + 8] as i32;
+        let p2: i32 = a[i * 64 + 16] as i32;
+        let p3: i32 = a[i * 64 + 24] as i32;
+        let p4: i32 = a[i * 64 + 32] as i32;
+        let p5: i32 = a[i * 64 + 40] as i32;
+        let p6: i32 = a[i * 64 + 48] as i32;
+        let p7: i32 = a[i * 64 + 56] as i32;
+        let row0 = ((64) * p0
+            + (89) * p1
+            + (84) * p2
+            + (75) * p3
+            + (64) * p4
+            + (50) * p5
+            + (35) * p6
+            + (18) * p7
+            + 512)
+            >> 10;
+        let pixel0: i32 = b[4 * i] as i32;
+        d[4 * i] = clip(pixel0 + row0);
+        let row1 = ((64) * p0
+            + (75) * p1
+            + (35) * p2
+            + (-18) * p3
+            + (-64) * p4
+            + (-89) * p5
+            + (-84) * p6
+            + (-50) * p7
+            + 512)
+            >> 10;
+        let pixel1: i32 = b[4 * i + 1] as i32;
+        d[4 * i + 1] = clip(pixel1 + row1);
+        let row2 = ((64) * p0
+            + (50) * p1
+            + (-35) * p2
+            + (-89) * p3
+            + (-64) * p4
+            + (18) * p5
+            + (84) * p6
+            + (75) * p7
+            + 512)
+            >> 10;
+        let pixel2: i32 = b[4 * i + 2] as i32;
+        d[4 * i + 2] = clip(pixel2 + row2);
+        let row3 = ((64) * p0
+            + (18) * p1
+            + (-84) * p2
+            + (-50) * p3
+            + (64) * p4
+            + (75) * p5
+            + (-35) * p6
+            + (-89) * p7
+            + 512)
+            >> 10;
+        let pixel3: i32 = b[4 * i + 3] as i32;
+        d[4 * i + 3] = clip(pixel3 + row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_restore(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let row0 = ((64) * p0
+            + (89) * p1
+            + (84) * p2
+            + (75) * p3
+            + (64) * p4
+            + (50) * p5
+            + (35) * p6
+            + (18) * p7
+            + 256)
+            >> 9;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((64) * p0
+            + (75) * p1
+            + (35) * p2
+            + (-18) * p3
+            + (-64) * p4
+            + (-89) * p5
+            + (-84) * p6
+            + (-50) * p7
+            + 256)
+            >> 9;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((64) * p0
+            + (50) * p1
+            + (-35) * p2
+            + (-89) * p3
+            + (-64) * p4
+            + (18) * p5
+            + (84) * p6
+            + (75) * p7
+            + 256)
+            >> 9;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((64) * p0
+            + (18) * p1
+            + (-84) * p2
+            + (-50) * p3
+            + (64) * p4
+            + (75) * p5
+            + (-35) * p6
+            + (-89) * p7
+            + 256)
+            >> 9;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_row(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let row0 = ((64) * p0
+            + (64) * p1
+            + (64) * p2
+            + (64) * p3
+            + (64) * p4
+            + (64) * p5
+            + (64) * p6
+            + (64) * p7
+            + 128)
+            >> 8;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((89) * p0
+            + (75) * p1
+            + (50) * p2
+            + (18) * p3
+            + (-18) * p4
+            + (-50) * p5
+            + (-75) * p6
+            + (-89) * p7
+            + 128)
+            >> 8;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((84) * p0
+            + (35) * p1
+            + (-35) * p2
+            + (-84) * p3
+            + (-84) * p4
+            + (-35) * p5
+            + (35) * p6
+            + (84) * p7
+            + 128)
+            >> 8;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((75) * p0
+            + (-18) * p1
+            + (-89) * p2
+            + (-50) * p3
+            + (50) * p4
+            + (89) * p5
+            + (18) * p6
+            + (-75) * p7
+            + 128)
+            >> 8;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_small(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 4 + 0] as i32;
+        let p1: i32 = a[i * 4 + 1] as i32;
+        let p2: i32 = a[i * 4 + 2] as i32;
+        let p3: i32 = a[i * 4 + 3] as i32;
+        let row0 = ((13) * p0 + (17) * p1 + (13) * p2 + (7) * p3 + 512) >> 10;
+        let pixel0: i32 = b[4 * i] as i32;
+        d[4 * i] = clip(pixel0 + row0);
+        let row1 = ((13) * p0 + (7) * p1 + (-13) * p2 + (-17) * p3 + 512) >> 10;
+        let pixel1: i32 = b[4 * i + 1] as i32;
+        d[4 * i + 1] = clip(pixel1 + row1);
+        let row2 = ((13) * p0 + (-7) * p1 + (-13) * p2 + (17) * p3 + 512) >> 10;
+        let pixel2: i32 = b[4 * i + 2] as i32;
+        d[4 * i + 2] = clip(pixel2 + row2);
+        let row3 = ((13) * p0 + (-17) * p1 + (13) * p2 + (-7) * p3 + 512) >> 10;
+        let pixel3: i32 = b[4 * i + 3] as i32;
+        d[4 * i + 3] = clip(pixel3 + row3);
+    }
+}
+
+#[inline(never)]
+fn cosine_wide(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 1] as i32;
+        let p2: i32 = a[i * 8 + 2] as i32;
+        let p3: i32 = a[i * 8 + 3] as i32;
+        let p4: i32 = a[i * 8 + 4] as i32;
+        let p5: i32 = a[i * 8 + 5] as i32;
+        let p6: i32 = a[i * 8 + 6] as i32;
+        let p7: i32 = a[i * 8 + 7] as i32;
+        let row0 = ((12) * p0
+            + (17) * p1
+            + (16) * p2
+            + (14) * p3
+            + (12) * p4
+            + (9) * p5
+            + (6) * p6
+            + (3) * p7
+            + 4)
+            >> 3;
+        d[4 * i] = clamp16(row0);
+        let row1 = ((12) * p0
+            + (14) * p1
+            + (6) * p2
+            + (-3) * p3
+            + (-12) * p4
+            + (-17) * p5
+            + (-16) * p6
+            + (-9) * p7
+            + 4)
+            >> 3;
+        d[4 * i + 1] = clamp16(row1);
+        let row2 = ((12) * p0
+            + (9) * p1
+            + (-6) * p2
+            + (-17) * p3
+            + (-12) * p4
+            + (3) * p5
+            + (16) * p6
+            + (14) * p7
+            + 4)
+            >> 3;
+        d[4 * i + 2] = clamp16(row2);
+        let row3 = ((12) * p0
+            + (3) * p1
+            + (-16) * p2
+            + (-9) * p3
+            + (12) * p4
+            + (14) * p5
+            + (-6) * p6
+            + (-17) * p7
+            + 4)
+            >> 3;
+        d[4 * i + 3] = clamp16(row3);
+    }
+}
+
+#[inline(never)]
+fn rectangle_8x4(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 32 + 0] as i32;
+        let p1: i32 = a[i * 32 + 8] as i32;
+        let p2: i32 = a[i * 32 + 16] as i32;
+        let p3: i32 = a[i * 32 + 24] as i32;
+        let row0 = ((17) * p0 + (22) * p1 + (17) * p2 + (9) * p3 + 64) >> 7;
+        let pixel0: i32 = b[4 * i] as i32;
+        d[4 * i] = clip(pixel0 + row0);
+        let row1 = ((17) * p0 + (9) * p1 + (-17) * p2 + (-22) * p3 + 64) >> 7;
+        let pixel1: i32 = b[4 * i + 1] as i32;
+        d[4 * i + 1] = clip(pixel1 + row1);
+        let row2 = ((17) * p0 + (-9) * p1 + (-17) * p2 + (22) * p3 + 64) >> 7;
+        let pixel2: i32 = b[4 * i + 2] as i32;
+        d[4 * i + 2] = clip(pixel2 + row2);
+        let row3 = ((17) * p0 + (-22) * p1 + (17) * p2 + (-9) * p3 + 64) >> 7;
+        let pixel3: i32 = b[4 * i + 3] as i32;
+        d[4 * i + 3] = clip(pixel3 + row3);
+    }
+}
+
+#[inline(never)]
+fn rectangle_4x8(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 32 + 0] as i32;
+        let p1: i32 = a[i * 32 + 4] as i32;
+        let p2: i32 = a[i * 32 + 8] as i32;
+        let p3: i32 = a[i * 32 + 12] as i32;
+        let p4: i32 = a[i * 32 + 16] as i32;
+        let p5: i32 = a[i * 32 + 20] as i32;
+        let p6: i32 = a[i * 32 + 24] as i32;
+        let p7: i32 = a[i * 32 + 28] as i32;
+        let row0 = ((12) * p0
+            + (17) * p1
+            + (16) * p2
+            + (14) * p3
+            + (12) * p4
+            + (9) * p5
+            + (6) * p6
+            + (3) * p7
+            + 64)
+            >> 7;
+        let pixel0: i32 = b[4 * i] as i32;
+        d[4 * i] = clip(pixel0 + row0);
+        let row1 = ((12) * p0
+            + (14) * p1
+            + (6) * p2
+            + (-3) * p3
+            + (-12) * p4
+            + (-17) * p5
+            + (-16) * p6
+            + (-9) * p7
+            + 64)
+            >> 7;
+        let pixel1: i32 = b[4 * i + 1] as i32;
+        d[4 * i + 1] = clip(pixel1 + row1);
+        let row2 = ((12) * p0
+            + (9) * p1
+            + (-6) * p2
+            + (-17) * p3
+            + (-12) * p4
+            + (3) * p5
+            + (16) * p6
+            + (14) * p7
+            + 64)
+            >> 7;
+        let pixel2: i32 = b[4 * i + 2] as i32;
+        d[4 * i + 2] = clip(pixel2 + row2);
+        let row3 = ((12) * p0
+            + (3) * p1
+            + (-16) * p2
+            + (-9) * p3
+            + (12) * p4
+            + (14) * p5
+            + (-6) * p6
+            + (-17) * p7
+            + 64)
+            >> 7;
+        let pixel3: i32 = b[4 * i + 3] as i32;
+        d[4 * i + 3] = clip(pixel3 + row3);
+    }
+}
+
+#[inline(never)]
+fn rectangle_4x4(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 4] as i32;
+        let p2: i32 = a[i * 16 + 8] as i32;
+        let p3: i32 = a[i * 16 + 12] as i32;
+        let row0 = ((17) * p0 + (22) * p1 + (17) * p2 + (9) * p3 + 64) >> 7;
+        let pixel0: i32 = b[4 * i] as i32;
+        d[4 * i] = clip(pixel0 + row0);
+        let row1 = ((17) * p0 + (9) * p1 + (-17) * p2 + (-22) * p3 + 64) >> 7;
+        let pixel1: i32 = b[4 * i + 1] as i32;
+        d[4 * i + 1] = clip(pixel1 + row1);
+        let row2 = ((17) * p0 + (-9) * p1 + (-17) * p2 + (22) * p3 + 64) >> 7;
+        let pixel2: i32 = b[4 * i + 2] as i32;
+        d[4 * i + 2] = clip(pixel2 + row2);
+        let row3 = ((17) * p0 + (-22) * p1 + (17) * p2 + (-9) * p3 + 64) >> 7;
+        let pixel3: i32 = b[4 * i + 3] as i32;
+        d[4 * i + 3] = clip(pixel3 + row3);
+    }
+}
+
+#[inline(never)]
+fn inverse_dct_dct(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 1] as i32;
+        let p2: i32 = a[i * 16 + 2] as i32;
+        let p3: i32 = a[i * 16 + 3] as i32;
+        let p4: i32 = a[i * 16 + 4] as i32;
+        let p5: i32 = a[i * 16 + 5] as i32;
+        let p6: i32 = a[i * 16 + 6] as i32;
+        let p7: i32 = a[i * 16 + 7] as i32;
+        let p8: i32 = a[i * 16 + 8] as i32;
+        let p9: i32 = a[i * 16 + 9] as i32;
+        let p10: i32 = a[i * 16 + 10] as i32;
+        let p11: i32 = a[i * 16 + 11] as i32;
+        let p12: i32 = a[i * 16 + 12] as i32;
+        let p13: i32 = a[i * 16 + 13] as i32;
+        let p14: i32 = a[i * 16 + 14] as i32;
+        let p15: i32 = a[i * 16 + 15] as i32;
+        let mid0 = ((64) * p0 + (84) * p1 + (64) * p2 + (35) * p3 + 32) >> 6;
+        let mid1 = ((64) * p4 + (84) * p5 + (64) * p6 + (35) * p7 + 32) >> 6;
+        let mid2 = ((64) * p8 + (84) * p9 + (64) * p10 + (35) * p11 + 32) >> 6;
+        let mid3 = ((64) * p12 + (84) * p13 + (64) * p14 + (35) * p15 + 32) >> 6;
+        let out0: i32 = b[i * 4 + 0] as i32;
+        d[i * 4 + 0] =
+            clip(out0 + ((((64) * mid0 + (84) * mid1 + (64) * mid2 + (35) * mid3) + 512) >> 10));
+        let out1: i32 = b[i * 4 + 1] as i32;
+        d[i * 4 + 1] =
+            clip(out1 + ((((64) * mid0 + (35) * mid1 + (-64) * mid2 + (-84) * mid3) + 512) >> 10));
+        let out2: i32 = b[i * 4 + 2] as i32;
+        d[i * 4 + 2] =
+            clip(out2 + ((((64) * mid0 + (-35) * mid1 + (-64) * mid2 + (84) * mid3) + 512) >> 10));
+        let out3: i32 = b[i * 4 + 3] as i32;
+        d[i * 4 + 3] =
+            clip(out3 + ((((64) * mid0 + (-84) * mid1 + (64) * mid2 + (-35) * mid3) + 512) >> 10));
+    }
+}
+
+#[inline(never)]
+fn inverse_adst_dct(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 1] as i32;
+        let p2: i32 = a[i * 16 + 2] as i32;
+        let p3: i32 = a[i * 16 + 3] as i32;
+        let p4: i32 = a[i * 16 + 4] as i32;
+        let p5: i32 = a[i * 16 + 5] as i32;
+        let p6: i32 = a[i * 16 + 6] as i32;
+        let p7: i32 = a[i * 16 + 7] as i32;
+        let p8: i32 = a[i * 16 + 8] as i32;
+        let p9: i32 = a[i * 16 + 9] as i32;
+        let p10: i32 = a[i * 16 + 10] as i32;
+        let p11: i32 = a[i * 16 + 11] as i32;
+        let p12: i32 = a[i * 16 + 12] as i32;
+        let p13: i32 = a[i * 16 + 13] as i32;
+        let p14: i32 = a[i * 16 + 14] as i32;
+        let p15: i32 = a[i * 16 + 15] as i32;
+        let mid0 = ((31) * p0 + (58) * p1 + (78) * p2 + (89) * p3 + 32) >> 6;
+        let mid1 = ((31) * p4 + (58) * p5 + (78) * p6 + (89) * p7 + 32) >> 6;
+        let mid2 = ((31) * p8 + (58) * p9 + (78) * p10 + (89) * p11 + 32) >> 6;
+        let mid3 = ((31) * p12 + (58) * p13 + (78) * p14 + (89) * p15 + 32) >> 6;
+        let out0: i32 = b[i * 4 + 0] as i32;
+        d[i * 4 + 0] =
+            clip(out0 + ((((64) * mid0 + (84) * mid1 + (64) * mid2 + (35) * mid3) + 512) >> 10));
+        let out1: i32 = b[i * 4 + 1] as i32;
+        d[i * 4 + 1] =
+            clip(out1 + ((((64) * mid0 + (35) * mid1 + (-64) * mid2 + (-84) * mid3) + 512) >> 10));
+        let out2: i32 = b[i * 4 + 2] as i32;
+        d[i * 4 + 2] =
+            clip(out2 + ((((64) * mid0 + (-35) * mid1 + (-64) * mid2 + (84) * mid3) + 512) >> 10));
+        let out3: i32 = b[i * 4 + 3] as i32;
+        d[i * 4 + 3] =
+            clip(out3 + ((((64) * mid0 + (-84) * mid1 + (64) * mid2 + (-35) * mid3) + 512) >> 10));
+    }
+}
+
+#[inline(never)]
+fn inverse_dct_adst(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 1] as i32;
+        let p2: i32 = a[i * 16 + 2] as i32;
+        let p3: i32 = a[i * 16 + 3] as i32;
+        let p4: i32 = a[i * 16 + 4] as i32;
+        let p5: i32 = a[i * 16 + 5] as i32;
+        let p6: i32 = a[i * 16 + 6] as i32;
+        let p7: i32 = a[i * 16 + 7] as i32;
+        let p8: i32 = a[i * 16 + 8] as i32;
+        let p9: i32 = a[i * 16 + 9] as i32;
+        let p10: i32 = a[i * 16 + 10] as i32;
+        let p11: i32 = a[i * 16 + 11] as i32;
+        let p12: i32 = a[i * 16 + 12] as i32;
+        let p13: i32 = a[i * 16 + 13] as i32;
+        let p14: i32 = a[i * 16 + 14] as i32;
+        let p15: i32 = a[i * 16 + 15] as i32;
+        let mid0 = ((64) * p0 + (84) * p1 + (64) * p2 + (35) * p3 + 32) >> 6;
+        let mid1 = ((64) * p4 + (84) * p5 + (64) * p6 + (35) * p7 + 32) >> 6;
+        let mid2 = ((64) * p8 + (84) * p9 + (64) * p10 + (35) * p11 + 32) >> 6;
+        let mid3 = ((64) * p12 + (84) * p13 + (64) * p14 + (35) * p15 + 32) >> 6;
+        let out0: i32 = b[i * 4 + 0] as i32;
+        d[i * 4 + 0] =
+            clip(out0 + ((((31) * mid0 + (58) * mid1 + (78) * mid2 + (89) * mid3) + 512) >> 10));
+        let out1: i32 = b[i * 4 + 1] as i32;
+        d[i * 4 + 1] =
+            clip(out1 + ((((78) * mid0 + (78) * mid1 + (0) * mid2 + (-78) * mid3) + 512) >> 10));
+        let out2: i32 = b[i * 4 + 2] as i32;
+        d[i * 4 + 2] =
+            clip(out2 + ((((89) * mid0 + (-31) * mid1 + (-78) * mid2 + (58) * mid3) + 512) >> 10));
+        let out3: i32 = b[i * 4 + 3] as i32;
+        d[i * 4 + 3] =
+            clip(out3 + ((((58) * mid0 + (-89) * mid1 + (78) * mid2 + (-31) * mid3) + 512) >> 10));
+    }
+}
+
+#[inline(never)]
+fn inverse_adst_adst(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 16 + 0] as i32;
+        let p1: i32 = a[i * 16 + 1] as i32;
+        let p2: i32 = a[i * 16 + 2] as i32;
+        let p3: i32 = a[i * 16 + 3] as i32;
+        let p4: i32 = a[i * 16 + 4] as i32;
+        let p5: i32 = a[i * 16 + 5] as i32;
+        let p6: i32 = a[i * 16 + 6] as i32;
+        let p7: i32 = a[i * 16 + 7] as i32;
+        let p8: i32 = a[i * 16 + 8] as i32;
+        let p9: i32 = a[i * 16 + 9] as i32;
+        let p10: i32 = a[i * 16 + 10] as i32;
+        let p11: i32 = a[i * 16 + 11] as i32;
+        let p12: i32 = a[i * 16 + 12] as i32;
+        let p13: i32 = a[i * 16 + 13] as i32;
+        let p14: i32 = a[i * 16 + 14] as i32;
+        let p15: i32 = a[i * 16 + 15] as i32;
+        let mid0 = ((31) * p0 + (58) * p1 + (78) * p2 + (89) * p3 + 32) >> 6;
+        let mid1 = ((31) * p4 + (58) * p5 + (78) * p6 + (89) * p7 + 32) >> 6;
+        let mid2 = ((31) * p8 + (58) * p9 + (78) * p10 + (89) * p11 + 32) >> 6;
+        let mid3 = ((31) * p12 + (58) * p13 + (78) * p14 + (89) * p15 + 32) >> 6;
+        let out0: i32 = b[i * 4 + 0] as i32;
+        d[i * 4 + 0] =
+            clip(out0 + ((((31) * mid0 + (58) * mid1 + (78) * mid2 + (89) * mid3) + 512) >> 10));
+        let out1: i32 = b[i * 4 + 1] as i32;
+        d[i * 4 + 1] =
+            clip(out1 + ((((78) * mid0 + (78) * mid1 + (0) * mid2 + (-78) * mid3) + 512) >> 10));
+        let out2: i32 = b[i * 4 + 2] as i32;
+        d[i * 4 + 2] =
+            clip(out2 + ((((89) * mid0 + (-31) * mid1 + (-78) * mid2 + (58) * mid3) + 512) >> 10));
+        let out3: i32 = b[i * 4 + 3] as i32;
+        d[i * 4 + 3] =
+            clip(out3 + ((((58) * mid0 + (-89) * mid1 + (78) * mid2 + (-31) * mid3) + 512) >> 10));
+    }
+}
+
+#[inline(never)]
+fn basis_dct2(a: &[i32], d: &mut [i32]) {
+    for i in 0usize..16384 {
+        let p0 = a[i * 4 + 0] >> 12;
+        let p1 = a[i * 4 + 1] >> 12;
+        let p2 = a[i * 4 + 2] >> 12;
+        let p3 = a[i * 4 + 3] >> 12;
+        d[i * 4 + 0] = (64) * p0 + (84) * p1 + (64) * p2 + (35) * p3;
+        d[i * 4 + 1] = (64) * p0 + (35) * p1 + (-64) * p2 + (-84) * p3;
+        d[i * 4 + 2] = (64) * p0 + (-35) * p1 + (-64) * p2 + (84) * p3;
+        d[i * 4 + 3] = (64) * p0 + (-84) * p1 + (64) * p2 + (-35) * p3;
+    }
+}
+
+#[inline(never)]
+fn basis_dst7(a: &[i32], d: &mut [i32]) {
+    for i in 0usize..16384 {
+        let p0 = a[i * 4 + 0] >> 12;
+        let p1 = a[i * 4 + 1] >> 12;
+        let p2 = a[i * 4 + 2] >> 12;
+        let p3 = a[i * 4 + 3] >> 12;
+        d[i * 4 + 0] = (31) * p0 + (58) * p1 + (78) * p2 + (89) * p3;
+        d[i * 4 + 1] = (78) * p0 + (78) * p1 + (0) * p2 + (-78) * p3;
+        d[i * 4 + 2] = (89) * p0 + (-31) * p1 + (-78) * p2 + (58) * p3;
+        d[i * 4 + 3] = (58) * p0 + (-89) * p1 + (78) * p2 + (-31) * p3;
+    }
+}
+
+#[inline(never)]
+fn basis_dct8(a: &[i32], d: &mut [i32]) {
+    for i in 0usize..16384 {
+        let p0 = a[i * 4 + 0] >> 12;
+        let p1 = a[i * 4 + 1] >> 12;
+        let p2 = a[i * 4 + 2] >> 12;
+        let p3 = a[i * 4 + 3] >> 12;
+        d[i * 4 + 0] = (89) * p0 + (78) * p1 + (58) * p2 + (31) * p3;
+        d[i * 4 + 1] = (78) * p0 + (0) * p1 + (-78) * p2 + (-78) * p3;
+        d[i * 4 + 2] = (58) * p0 + (-78) * p1 + (-31) * p2 + (89) * p3;
+        d[i * 4 + 3] = (31) * p0 + (-78) * p1 + (89) * p2 + (-58) * p3;
+    }
+}
+
+#[inline(never)]
+fn integer_inverse(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 4 + 0] as i32;
+        let p1: i32 = a[i * 4 + 1] as i32;
+        let p2: i32 = a[i * 4 + 2] as i32;
+        let p3: i32 = a[i * 4 + 3] as i32;
+        let even = p0 + p2;
+        let odd = p0 - p2;
+        let left = (p1 >> 1) - p3;
+        let right = p1 + (p3 >> 1);
+        let dst0: i32 = b[i * 4 + 0] as i32;
+        d[i * 4 + 0] = clip(dst0 + ((even + right + 32) >> 6));
+        let dst1: i32 = b[i * 4 + 1] as i32;
+        d[i * 4 + 1] = clip(dst1 + ((odd + left + 32) >> 6));
+        let dst2: i32 = b[i * 4 + 2] as i32;
+        d[i * 4 + 2] = clip(dst2 + ((odd - left + 32) >> 6));
+        let dst3: i32 = b[i * 4 + 3] as i32;
+        d[i * 4 + 3] = clip(dst3 + ((even - right + 32) >> 6));
+    }
+}
+
+#[inline(never)]
+fn integer_inverse_eight(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 8 + 0] as i32;
+        let p1: i32 = a[i * 8 + 2] as i32;
+        let p2: i32 = a[i * 8 + 4] as i32;
+        let p3: i32 = a[i * 8 + 6] as i32;
+        let mid = p0 + p2;
+        let diff = p0 - p2;
+        let lo = (p1 >> 1) - p3;
+        let hi = p1 + (p3 >> 1);
+        d[4 * i] = (mid + hi) as i16;
+        d[4 * i + 1] = (diff + lo) as i16;
+        d[4 * i + 2] = (diff - lo) as i16;
+        d[4 * i + 3] = (mid - hi) as i16;
+    }
+}
+
+#[inline(never)]
+fn add_clear_4(a: &[i16], b: &[u8], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        for j in 0usize..4 {
+            let k = i * 4 + j;
+            let value: i32 = a[k] as i32;
+            let dst: i32 = b[k] as i32;
+            let pixel: i32 = (clip(value + dst)) as i32;
+            d[k] = (pixel) as i16;
+            d[k + 65536] = 0i16;
+        }
+    }
+}
+
+#[inline(never)]
+fn add_clear_8(a: &[i16], b: &[u8], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        for j in 0usize..8 {
+            let k = i * 8 + j;
+            let value: i32 = a[k] as i32;
+            let dst: i32 = b[k] as i32;
+            let pixel: i32 = (clip(value + dst)) as i32;
+            d[k] = (pixel) as i16;
+            d[k + 131072] = 0i16;
+        }
+    }
+}
+
+#[inline(never)]
+fn dc_row_4(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let dc = (x + 32) >> 6;
+        for j in 0usize..4 {
+            let v: i32 = b[i * 4 + j] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn dc_row_8(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let dc = (x + 32) >> 6;
+        for j in 0usize..8 {
+            let v: i32 = b[i * 8 + j] as i32;
+            d[i * 8 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn restore_luma_sparse(a: &[i16], b: &[u8], c: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let coeff: i32 = a[i * 16] as i32;
+        let dc = if (b[i] & 3) != 0 {
+            (coeff + 32) >> 6
+        } else {
+            0i32
+        };
+        for j in 0usize..4 {
+            let v: i32 = c[i * 64 + j * 16] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn restore_luma_intra(a: &[i16], b: &[u8], c: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let coeff: i32 = a[i * 16] as i32;
+        let dc = if (b[i] & 3) != 0 || coeff != 0 {
+            (coeff + 32) >> 6
+        } else {
+            0i32
+        };
+        for j in 0usize..4 {
+            let v: i32 = c[i * 64 + j * 16] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn restore_luma_large(a: &[i16], b: &[u8], c: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let coeff: i32 = a[i * 64] as i32;
+        let dc = if (b[i] & 3) != 0 {
+            (coeff + 32) >> 6
+        } else {
+            0i32
+        };
+        for j in 0usize..4 {
+            let v: i32 = c[i * 64 + j * 16] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn restore_chroma_sparse(a: &[i16], b: &[u8], c: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let coeff: i32 = a[(i / 4) * 128 + (i & 3) * 16] as i32;
+        let dc = if (b[i] & 3) != 0 || coeff != 0 {
+            (coeff + 32) >> 6
+        } else {
+            0i32
+        };
+        for j in 0usize..4 {
+            let v: i32 = c[i * 64 + j * 8] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn restore_chroma_tall(a: &[i16], b: &[u8], c: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        let coeff: i32 = a[(i / 8) * 256 + (i & 7) * 16] as i32;
+        let dc = if (b[i] & 3) != 0 || coeff != 0 {
+            (coeff + 32) >> 6
+        } else {
+            0i32
+        };
+        for j in 0usize..4 {
+            let v: i32 = c[i * 64 + j * 8] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn dequant_dc(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 4 + 0] as i32;
+        let p1: i32 = a[i * 4 + 1] as i32;
+        let p2: i32 = a[i * 4 + 2] as i32;
+        let p3: i32 = a[i * 4 + 3] as i32;
+        let mid = p0 + p1;
+        let diff = p0 - p1;
+        let hi = p2 + p3;
+        let lo = p2 - p3;
+        d[i * 4 + 0] = clamp16(((mid + hi) * 91 + 128) >> 8);
+        d[i * 4 + 1] = clamp16(((diff + lo) * 91 + 128) >> 8);
+        d[i * 4 + 2] = clamp16(((mid - hi) * 91 + 128) >> 8);
+        d[i * 4 + 3] = clamp16(((diff - lo) * 91 + 128) >> 8);
+    }
+}
+
+#[inline(never)]
+fn walsh_dc(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 4 + 0] as i32;
+        let p1: i32 = a[i * 4 + 1] as i32;
+        let p2: i32 = a[i * 4 + 2] as i32;
+        let p3: i32 = a[i * 4 + 3] as i32;
+        let mid = p0 + p1;
+        let diff = p0 - p1;
+        let hi = p2 + p3;
+        let lo = p2 - p3;
+        d[i * 4 + 0] = (((mid + hi) + 3) >> 3) as i16;
+        d[i * 4 + 1] = (((diff + lo) + 3) >> 3) as i16;
+        d[i * 4 + 2] = (((mid - hi) + 3) >> 3) as i16;
+        d[i * 4 + 3] = (((diff - lo) + 3) >> 3) as i16;
+    }
+}
+
+#[inline(never)]
+fn walsh_lossless(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 4 + 0] as i32;
+        let p1: i32 = a[i * 4 + 1] as i32;
+        let p2: i32 = a[i * 4 + 2] as i32;
+        let p3: i32 = a[i * 4 + 3] as i32;
+        let mid = p0 + p1;
+        let diff = p0 - p1;
+        let hi = p2 + p3;
+        let lo = p2 - p3;
+        d[i * 4 + 0] = ((mid + hi) >> 1) as i16;
+        d[i * 4 + 1] = ((diff + lo) >> 1) as i16;
+        d[i * 4 + 2] = ((mid - hi) >> 1) as i16;
+        d[i * 4 + 3] = ((diff - lo) >> 1) as i16;
+    }
+}
+
+#[inline(never)]
+fn walsh_sad(a: &[u8], b: &[u8]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..16384 {
+        let a0: i32 = a[i * 8 + 0] as i32;
+        let b0: i32 = b[i * 8 + 0] as i32;
+        let p0 = a0 - b0;
+        let a1: i32 = a[i * 8 + 1] as i32;
+        let b1: i32 = b[i * 8 + 1] as i32;
+        let p1 = a1 - b1;
+        let a2: i32 = a[i * 8 + 2] as i32;
+        let b2: i32 = b[i * 8 + 2] as i32;
+        let p2 = a2 - b2;
+        let a3: i32 = a[i * 8 + 3] as i32;
+        let b3: i32 = b[i * 8 + 3] as i32;
+        let p3 = a3 - b3;
+        let a4: i32 = a[i * 8 + 4] as i32;
+        let b4: i32 = b[i * 8 + 4] as i32;
+        let p4 = a4 - b4;
+        let a5: i32 = a[i * 8 + 5] as i32;
+        let b5: i32 = b[i * 8 + 5] as i32;
+        let p5 = a5 - b5;
+        let a6: i32 = a[i * 8 + 6] as i32;
+        let b6: i32 = b[i * 8 + 6] as i32;
+        let p6 = a6 - b6;
+        let a7: i32 = a[i * 8 + 7] as i32;
+        let b7: i32 = b[i * 8 + 7] as i32;
+        let p7 = a7 - b7;
+        let term: i32 = mag(p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7)
+            + mag(p0 - p1 + p2 - p3 + p4 - p5 + p6 - p7)
+            + mag(p0 + p1 - p2 - p3 + p4 + p5 - p6 - p7)
+            + mag(p0 - p1 - p2 + p3 + p4 - p5 - p6 + p7)
+            + mag(p0 + p1 + p2 + p3 - p4 - p5 - p6 - p7)
+            + mag(p0 - p1 + p2 - p3 - p4 + p5 - p6 + p7)
+            + mag(p0 + p1 - p2 - p3 - p4 - p5 + p6 + p7)
+            + mag(p0 - p1 - p2 + p3 - p4 + p5 + p6 - p7);
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn dc_scaling(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = ((((x + 1) >> 1) + 32) >> 6) as i16;
+    }
+}
+
+#[inline(never)]
+fn dc_constant(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = ((x * 169 + 512) >> 10) as i16;
+    }
+}
+
+#[inline(never)]
+fn dc_compensate(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = clip(y + ((169 * x + 512) >> 10));
+    }
+}
+
+#[inline(never)]
+fn dc_rectangle_8x8(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let row = (12 * x + 4) >> 3;
+        let dc = (12 * row + 64) >> 7;
+        for j in 0usize..8 {
+            let v: i32 = b[i * 8 + j] as i32;
+            d[i * 8 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn dc_rectangle_8x4(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let row = (12 * x + 4) >> 3;
+        let dc = (17 * row + 64) >> 7;
+        for j in 0usize..8 {
+            let v: i32 = b[i * 8 + j] as i32;
+            d[i * 8 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn dc_rectangle_4x8(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let row = (17 * x + 4) >> 3;
+        let dc = (12 * row + 64) >> 7;
+        for j in 0usize..4 {
+            let v: i32 = b[i * 4 + j] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn dc_rectangle_4x4(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let row = (17 * x + 4) >> 3;
+        let dc = (17 * row + 64) >> 7;
+        for j in 0usize..4 {
+            let v: i32 = b[i * 4 + j] as i32;
+            d[i * 4 + j] = clip(v + dc);
+        }
+    }
+}
+
+#[inline(never)]
+fn store_dither(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let bias: i32 = b[i & 63] as i32;
+        d[i] = clip((x + (bias & 31)) >> 5);
+    }
+}
+
+#[inline(never)]
+fn store_combined(a: &[i16], b: &[u8], c: &[i16], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let z: i32 = c[i] as i32;
+        let bias: i32 = b[i & 63] as i32;
+        d[i] = clip((x + z + (bias & 31)) >> 5);
+    }
+}
+
+#[inline(never)]
+fn threshold_matrix(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = (x * 11) as i16;
+    }
+}
+
+#[inline(never)]
+fn band_gate(a: &[i16], b: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let next: i32 = a[i + 8] as i32;
+        let dc = x + next;
+        let delta = x - next;
+        let ac = if mag(delta) > mag(y) { delta } else { 0i32 };
+        d[i * 2] = ((dc + ac) >> 1) as i16;
+        d[i * 2 + 1] = ((dc - ac) >> 1) as i16;
+    }
+}
+
+#[inline(never)]
+fn seven_point(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 28 + 0] as i32;
+        let p1: i32 = a[i * 28 + 4] as i32;
+        let p2: i32 = a[i * 28 + 8] as i32;
+        let p3: i32 = a[i * 28 + 12] as i32;
+        let p4: i32 = a[i * 28 + 16] as i32;
+        let p5: i32 = a[i * 28 + 20] as i32;
+        let p6: i32 = a[i * 28 + 24] as i32;
+        let left = p0 + p6;
+        let mid = p1 + p5;
+        let right = p2 + p4;
+        d[i * 4] = (left + mid + right + p3) as i16;
+        d[i * 4 + 1] = (p0 - p6 + p1 - p5) as i16;
+        d[i * 4 + 2] = (left - right) as i16;
+        d[i * 4 + 3] = (mid - 2 * p3) as i16;
+    }
+}
+
+#[inline(never)]
+fn dc_round_five(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = clip(y + ((x + 15) >> 5));
+    }
+}
+
+#[inline(never)]
+fn inverse_rotate(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..16384 {
+        let p0: i32 = a[i * 4 + 0] as i32;
+        let p1: i32 = a[i * 4 + 1] as i32;
+        let p2: i32 = a[i * 4 + 2] as i32;
+        let p3: i32 = a[i * 4 + 3] as i32;
+        let sum = p0 + p2;
+        let diff = p0 - p2;
+        let left = ((p1 * 35468) >> 16) - p3 - ((p3 * 20091) >> 16);
+        let right = p1 + ((p1 * 20091) >> 16) + ((p3 * 35468) >> 16);
+        d[4 * i] = (sum + right) as i16;
+        d[4 * i + 1] = (diff + left) as i16;
+        d[4 * i + 2] = (diff - left) as i16;
+        d[4 * i + 3] = (sum - right) as i16;
+    }
+}
+
+#[inline(never)]
+fn dc_round_three(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        d[i] = clip(y + ((x + 4) >> 3));
+    }
+}
+
+#[inline(never)]
+fn dc_four_luma(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        for j in 0usize..4 {
+            let v: i32 = a[64 * i + j * 16] as i32;
+            let dst: i32 = b[i * 64 + j * 16] as i32;
+            d[i * 4 + j] = clip(dst + ((v + 4) >> 3));
+        }
+    }
+}
+
+#[inline(never)]
+fn dc_four_chroma(a: &[i16], b: &[u8], d: &mut [u8]) {
+    for i in 0usize..16384 {
+        for j in 0usize..4 {
+            let v: i32 = a[64 * i + j * 16] as i32;
+            let dst: i32 = b[i * 64 + j * 8] as i32;
+            d[i * 4 + j] = clip(dst + ((v + 4) >> 3));
+        }
+    }
+}
+
+#[inline(never)]
+fn walsh_constant(a: &[i16], d: &mut [i16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = ((x + 3) >> 3) as i16;
+    }
+}
+
+#[inline(never)]
+fn swapped_sad(a: &[u16], b: &[u16]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let term: i32 = mag(((x >> 8) | ((x & 255) << 8)) - ((y >> 8) | ((y & 255) << 8)));
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn reverse_words(a: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        d[i] = a[16383 - i];
+    }
+}
+
+#[inline(never)]
+fn wide_limits(a: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        let x: i32 = a[i] as i32;
+        d[i] = (high(4096, low(60160, x))) as u16;
+    }
+}
+
+#[inline(never)]
+fn choose_wide(a: &[u16], b: &[u16], c: &[u16], e: &[u16], d: &mut [u16]) {
+    for i in 0usize..d.len() {
+        d[i] = if a[i] <= b[i] { c[i] } else { e[i] };
+    }
+}
+
+#[inline(never)]
+fn dark_words(a: &[u16]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let term: i32 = if x <= 4096 { 1i32 } else { 0i32 };
+        acc += (term) as i64;
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn wide_range(a: &[u16]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let v = if i < 16352 { 4096 + (x % 56064) } else { x };
+        if v < 4096 || v > 60160 {
+            acc = 1;
+            break;
+        }
+    }
+    (acc) as u64
+}
+
+#[inline(never)]
+fn wide_alpha(a: &[u16], b: &[u16]) -> u64 {
+    let mut acc = 0i64;
+    for i in 0usize..a.len() {
+        let x: i32 = a[i] as i32;
+        let y: i32 = b[i] as i32;
+        let alpha = if i < 16352 { 65535i32 } else { y };
+        if x > alpha {
+            acc = 2;
+            break;
+        }
+        if alpha != 65535 {
+            acc = 1;
+        }
+    }
+    (acc) as u64
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("list") {
         for (name, count) in [
-            ("avg_up", 1615),
-            ("blend_q6", 1156),
-            ("alpha_over", 806),
-            ("screen", 929),
-            ("rgb_luma", 806),
-            ("high_depth", 1577),
-            ("sat_add", 1785),
-            ("sat_sub", 1515),
-            ("clamp_band", 989),
-            ("abs_diff", 1347),
-            ("threshold_planes", 145),
-            ("median3", 876),
-            ("residual_add", 173),
-            ("q15_abs", 1154),
-            ("q15_add", 997),
-            ("q15_halfdiff", 1884),
-            ("q15_round_mac", 676),
-            ("q15_leaky", 1201),
-            ("dequant_band", 191),
-            ("level_shift", 2762),
-            ("uv_split", 1011),
-            ("uv_zip", 1511),
-            ("rgb_flip", 1088),
-            ("rgba_drop", 1190),
-            ("alpha_channel", 2543),
-            ("mirror_uv", 967),
-            ("transpose128", 957),
-            ("transpose4", 516),
-            ("q15_iq_power", 1213),
-            ("haar_pair", 866),
-            ("hadamard4", 478),
-            ("complex_mul", 242),
-            ("mid_side", 851),
-            ("rotate_q14", 606),
-            ("fir4", 566),
-            ("fir6", 377),
-            ("q15_decimate", 773),
-            ("box_2x2", 403),
-            ("maxpool_2x2", 310),
-            ("sobel_x", 364),
-            ("laplace", 298),
-            ("gaussian3", 240),
-            ("unsharp", 305),
-            ("edge_vote", 248),
-            ("vertical_interp", 472),
-            ("sad", 1307),
-            ("ssd", 1541),
-            ("sad_i16", 1199),
-            ("motion_sad", 785),
-            ("masked_sad", 184),
-            ("q15_energy", 1944),
-            ("q15_lag", 1522),
-            ("black_count", 1619),
-            ("band_count", 1619),
-            ("q4_dot", 747),
-            ("bit_intersection", 1485),
-            ("q4_unpack", 1139),
-            ("pack_nibbles", 1211),
-            ("unpack_10x3", 906),
-            ("pack_10x3", 902),
-            ("rgb565", 966),
-            ("rgb565_red", 1204),
-            ("byte_lut", 1623),
-            ("nibble_class", 966),
-            ("q4_codebook", 806),
-            ("mask_merge", 4042),
-            ("compare_mask", 1304),
-            ("movemask8", 346),
-            ("compress_bytes", 216),
-            ("mask_indices", 754),
-            ("prefix_i16", 1216),
-            ("iir_q15", 348),
-            ("biquad", 312),
-            ("lpc_residual", 1238),
-            ("delta_reconstruct", 2375),
-            ("sliding_sum", 1156),
-            ("weighted_prefix", 1040),
-            ("mask_parity", 2112),
-            ("histogram", 1645),
-            ("blend_grainmerge", 536),
-            ("blend_and", 25431),
-            ("blend_average", 1982),
-            ("blend_darken", 1764),
-            ("blend_grainextract", 540),
-            ("blend_hardmix", 1384),
-            ("blend_lighten", 1811),
-            ("blend_multiply", 1233),
-            ("blend_or", 24414),
-            ("blend_phoenix", 1102),
-            ("blend_xor", 24414),
-            ("blend_extremity", 1204),
-            ("blend_negation", 957),
-            ("sat_add_wide", 1806),
-            ("blend_grainmerge_wide", 1045),
-            ("blend_and_wide", 10345),
-            ("blend_average_wide", 1744),
-            ("blend_darken_wide", 1774),
-            ("blend_grainextract_wide", 1016),
-            ("abs_diff_wide", 1378),
-            ("blend_extremity_wide", 1209),
-            ("blend_negation_wide", 951),
-            ("blend_lighten_wide", 1774),
-            ("blend_or_wide", 10006),
-            ("blend_phoenix_wide", 1080),
-            ("sat_sub_wide", 1515),
+            ("avg_up", 1192),
+            ("blend_q6", 952),
+            ("alpha_over", 631),
+            ("screen", 745),
+            ("rgb_luma", 644),
+            ("high_depth", 1290),
+            ("sat_add", 1433),
+            ("sat_sub", 1211),
+            ("clamp_band", 798),
+            ("abs_diff", 1022),
+            ("threshold_planes", 129),
+            ("median3", 770),
+            ("residual_add", 146),
+            ("q15_abs", 1049),
+            ("q15_add", 770),
+            ("q15_halfdiff", 1598),
+            ("q15_round_mac", 519),
+            ("q15_leaky", 970),
+            ("dequant_band", 164),
+            ("level_shift", 2211),
+            ("uv_split", 820),
+            ("uv_zip", 1009),
+            ("rgb_flip", 895),
+            ("rgba_drop", 999),
+            ("alpha_channel", 1995),
+            ("mirror_uv", 727),
+            ("transpose128", 771),
+            ("transpose4", 430),
+            ("q15_iq_power", 960),
+            ("haar_pair", 805),
+            ("hadamard4", 392),
+            ("complex_mul", 194),
+            ("mid_side", 787),
+            ("rotate_q14", 484),
+            ("fir4", 452),
+            ("fir6", 301),
+            ("q15_decimate", 623),
+            ("box_2x2", 322),
+            ("maxpool_2x2", 250),
+            ("sobel_x", 283),
+            ("laplace", 244),
+            ("gaussian3", 196),
+            ("unsharp", 245),
+            ("edge_vote", 193),
+            ("vertical_interp", 369),
+            ("sad", 1009),
+            ("ssd", 1187),
+            ("sad_i16", 933),
+            ("motion_sad", 604),
+            ("masked_sad", 141),
+            ("q15_energy", 1433),
+            ("q15_lag", 1199),
+            ("black_count", 1236),
+            ("band_count", 1243),
+            ("q4_dot", 565),
+            ("bit_intersection", 1158),
+            ("q4_unpack", 1007),
+            ("pack_nibbles", 932),
+            ("unpack_10x3", 712),
+            ("pack_10x3", 684),
+            ("rgb565", 727),
+            ("rgb565_red", 932),
+            ("byte_lut", 1256),
+            ("nibble_class", 750),
+            ("q4_codebook", 625),
+            ("mask_merge", 3247),
+            ("compare_mask", 1024),
+            ("movemask8", 261),
+            ("compress_bytes", 155),
+            ("mask_indices", 676),
+            ("prefix_i16", 970),
+            ("iir_q15", 274),
+            ("biquad", 243),
+            ("lpc_residual", 964),
+            ("delta_reconstruct", 1907),
+            ("sliding_sum", 915),
+            ("weighted_prefix", 832),
+            ("mask_parity", 1569),
+            ("histogram", 1006),
+            ("blend_grainmerge", 422),
+            ("blend_and", 19689),
+            ("blend_average", 1623),
+            ("blend_darken", 1436),
+            ("blend_grainextract", 431),
+            ("blend_hardmix", 1058),
+            ("blend_lighten", 1433),
+            ("blend_multiply", 964),
+            ("blend_or", 19074),
+            ("blend_phoenix", 873),
+            ("blend_xor", 15259),
+            ("blend_extremity", 999),
+            ("blend_negation", 770),
+            ("sat_add_wide", 1443),
+            ("blend_grainmerge_wide", 868),
+            ("blend_and_wide", 8138),
+            ("blend_average_wide", 1553),
+            ("blend_darken_wide", 1467),
+            ("blend_grainextract_wide", 850),
+            ("abs_diff_wide", 1076),
+            ("blend_extremity_wide", 961),
+            ("blend_negation_wide", 770),
+            ("blend_lighten_wide", 1443),
+            ("blend_or_wide", 8361),
+            ("blend_phoenix_wide", 886),
+            ("sat_sub_wide", 1246),
             ("clear_coefficients", 30000),
-            ("fill_plane", 2512),
-            ("swap_words", 808),
-            ("swap_halves", 2422),
-            ("round_dequant", 1598),
-            ("clip_signed", 205),
-            ("bias_signed", 181),
-            ("unpack_pixels", 3612),
-            ("pixel_delta", 2471),
-            ("add_bytes", 25431),
-            ("subtract_bytes", 22606),
-            ("add_ten_bit", 8976),
-            ("basis_add", 1282),
-            ("overlap_weight", 1381),
-            ("shrink_coefficients", 606),
-            ("pixel_sum", 2422),
-            ("pixel_norm", 1795),
-            ("sad_unsigned16", 1204),
-            ("field_curvature", 984),
-            ("comb_metric", 539),
-            ("field_variation", 1086),
-            ("mixed_ssd", 1589),
-            ("band_offset", 811),
-            ("edge_offset", 186),
-            ("reverse_bytes", 1729),
-            ("contrast", 563),
-            ("out_of_range", 802),
-            ("alpha_kind", 949),
-            ("pad_edges", 753),
-            ("emulate_edge", 524),
-            ("encode_median_256", 660),
-            ("decode_median_256", 256),
-            ("encode_median_1024", 606),
-            ("decode_median_1024", 250),
-            ("left_ten_bit", 1176),
-            ("restore_gradient", 788),
-            ("left_delta", 30000),
-            ("zip_halves", 1811),
-            ("biased_prefix", 1209),
-            ("paeth", 138),
-            ("four_prefixes", 1160),
-            ("restore_green_8", 727),
-            ("restore_green_10", 694),
+            ("fill_plane", 2800),
+            ("swap_words", 728),
+            ("swap_halves", 1995),
+            ("round_dequant", 1333),
+            ("clip_signed", 149),
+            ("bias_signed", 151),
+            ("unpack_pixels", 2188),
+            ("pixel_delta", 1944),
+            ("add_bytes", 20345),
+            ("subtract_bytes", 19689),
+            ("add_ten_bit", 7266),
+            ("basis_add", 1118),
+            ("overlap_weight", 1139),
+            ("shrink_coefficients", 400),
+            ("pixel_sum", 2001),
+            ("pixel_norm", 1485),
+            ("sad_unsigned16", 1001),
+            ("field_curvature", 792),
+            ("comb_metric", 426),
+            ("field_variation", 939),
+            ("mixed_ssd", 1082),
+            ("band_offset", 665),
+            ("edge_offset", 153),
+            ("reverse_bytes", 1147),
+            ("contrast", 492),
+            ("out_of_range", 764),
+            ("alpha_kind", 826),
+            ("pad_edges", 655),
+            ("emulate_edge", 449),
+            ("encode_median_256", 550),
+            ("decode_median_256", 222),
+            ("encode_median_1024", 535),
+            ("decode_median_1024", 225),
+            ("left_ten_bit", 1054),
+            ("restore_gradient", 706),
+            ("left_delta", 26537),
+            ("zip_halves", 1565),
+            ("biased_prefix", 1063),
+            ("paeth", 120),
+            ("four_prefixes", 1141),
+            ("restore_green_8", 634),
+            ("restore_green_10", 604),
             ("copy_plane", 30000),
-            ("load_quads", 537),
-            ("store_quads", 980),
-            ("unpack_flags", 441),
-            ("pack_flags", 440),
-            ("replicate_bit", 1619),
+            ("load_quads", 471),
+            ("store_quads", 833),
+            ("unpack_flags", 377),
+            ("pack_flags", 386),
+            ("replicate_bit", 1413),
             ("replicate_pair", 18496),
-            ("replicate_quad", 21798),
-            ("narrow_byte", 3448),
-            ("widen_half", 3612),
-            ("widen_word", 3281),
-            ("byte_to_float", 1209),
-            ("float_scale", 7181),
-            ("float_offset", 7266),
-            ("left_align", 2422),
-            ("right_align", 13872),
-            ("tile_dither", 771),
-            ("colour_cube", 608),
-            ("horizontal_fir", 988),
-            ("vertical_fir", 1213),
-            ("permute_2103", 843),
-            ("permute_0321", 847),
-            ("permute_1230", 847),
-            ("permute_3012", 841),
-            ("permute_3210", 841),
-            ("permute_3102", 769),
-            ("permute_2013", 847),
-            ("permute_1203", 845),
-            ("permute_2130", 848),
-            ("drop_and_swap", 1299),
-            ("expand_and_swap", 1009),
-            ("product_f32", 4329),
-            ("gain_f32", 7181),
-            ("gain_add_f32", 4922),
+            ("replicate_quad", 18496),
+            ("narrow_byte", 3146),
+            ("widen_half", 2839),
+            ("widen_word", 2866),
+            ("byte_to_float", 1001),
+            ("float_scale", 5354),
+            ("float_offset", 6165),
+            ("left_align", 2172),
+            ("right_align", 12456),
+            ("tile_dither", 692),
+            ("colour_cube", 546),
+            ("horizontal_fir", 986),
+            ("vertical_fir", 1108),
+            ("permute_2103", 779),
+            ("permute_0321", 779),
+            ("permute_1230", 781),
+            ("permute_3012", 740),
+            ("permute_3210", 795),
+            ("permute_3102", 803),
+            ("permute_2013", 801),
+            ("permute_1203", 799),
+            ("permute_2130", 823),
+            ("drop_and_swap", 1258),
+            ("expand_and_swap", 986),
+            ("product_f32", 4922),
+            ("gain_f32", 7016),
+            ("gain_add_f32", 4883),
             ("dot_f32", 1211),
-            ("complex_accumulate_f32", 439),
-            ("fft_stage_f32", 303),
+            ("complex_accumulate_f32", 433),
+            ("fft_stage_f32", 297),
             ("product_f64", 2701),
-            ("gain_f64", 2366),
-            ("gain_add_f64", 2554),
-            ("dot_f64", 1216),
-            ("complex_accumulate_f64", 422),
-            ("fft_stage_f64", 349),
-            ("mul_add_f32", 5262),
-            ("reverse_product", 892),
+            ("gain_f64", 2375),
+            ("gain_add_f64", 2543),
+            ("dot_f64", 1218),
+            ("complex_accumulate_f64", 434),
+            ("fft_stage_f64", 344),
+            ("mul_add_f32", 5217),
+            ("reverse_product", 824),
             ("fold_window", 485),
-            ("float_butterfly", 1341),
-            ("cosine_rotation", 431),
-            ("clip_word", 1347),
-            ("clip_float", 258),
-            ("power_three_quarters", 345),
-            ("signed_bands", 69),
-            ("fixed24", 518),
-            ("float_to_pcm", 449),
-            ("exponent_min", 208),
-            ("exponent_count", 1216),
-            ("mantissa_bits", 116),
-            ("stereo_energy_i32", 97),
-            ("stereo_energy_f32", 120),
-            ("uncouple", 79),
-            ("deemphasis", 337),
-            ("comb_delay_15", 228),
-            ("comb_delay_512", 265),
-            ("comb_delay_1022", 275),
-            ("welch_window", 698),
-            ("autocorrelation", 1213),
-            ("outer_triangle", 614),
-            ("predict_linear", 167),
-            ("inverse_colour_float", 397),
-            ("inverse_colour_int", 390),
-            ("multiply_q31", 1714),
-            ("mul_add_q31", 1299),
-            ("reverse_q31", 868),
-            ("window_q31", 390),
-            ("scaled_window_q31", 109),
-            ("wrapping_butterfly", 825),
-            ("dot_q31", 1216),
-            ("dot_pcm", 2348),
-            ("decode_left_side", 1218),
-            ("decode_right_side", 1251),
-            ("decode_mid_side", 1209),
-            ("zip_pcm", 1266),
-            ("restore_bits", 7097),
-            ("restore_wide_bits", 2357),
-            ("weighted_stereo", 843),
-            ("append_bits", 1827),
-            ("restore_sum", 4659),
-            ("restore_difference", 4806),
-            ("planar_side", 836),
-            ("restore_weighted", 1209),
-            ("predict_i16", 486),
-            ("predict_i32", 486),
-            ("predict_i64", 730),
-            ("stereo_interpolate", 460),
-            ("add_energy", 960),
-            ("scale_pair", 580),
-            ("hybrid_band", 58),
-            ("zip_bands", 509),
-            ("split_bands", 193),
-            ("polyphase_float", 107),
-            ("polyphase_fixed", 64),
-            ("two_phase", 573),
-            ("even_odd_fir", 45),
-            ("analyse_bands_4", 33),
+            ("float_butterfly", 1369),
+            ("cosine_rotation", 440),
+            ("clip_word", 1378),
+            ("clip_float", 229),
+            ("power_three_quarters", 338),
+            ("signed_bands", 67),
+            ("fixed24", 507),
+            ("float_to_pcm", 441),
+            ("exponent_min", 211),
+            ("exponent_count", 1172),
+            ("mantissa_bits", 109),
+            ("stereo_energy_i32", 93),
+            ("stereo_energy_f32", 117),
+            ("uncouple", 78),
+            ("deemphasis", 343),
+            ("comb_delay_15", 238),
+            ("comb_delay_512", 260),
+            ("comb_delay_1022", 254),
+            ("welch_window", 598),
+            ("autocorrelation", 1029),
+            ("outer_triangle", 534),
+            ("predict_linear", 135),
+            ("inverse_colour_float", 333),
+            ("inverse_colour_int", 310),
+            ("multiply_q31", 1341),
+            ("mul_add_q31", 988),
+            ("reverse_q31", 727),
+            ("window_q31", 311),
+            ("scaled_window_q31", 87),
+            ("wrapping_butterfly", 665),
+            ("dot_q31", 1002),
+            ("dot_pcm", 1878),
+            ("decode_left_side", 967),
+            ("decode_right_side", 1014),
+            ("decode_mid_side", 969),
+            ("zip_pcm", 1029),
+            ("restore_bits", 5813),
+            ("restore_wide_bits", 1896),
+            ("weighted_stereo", 642),
+            ("append_bits", 1443),
+            ("restore_sum", 3528),
+            ("restore_difference", 3768),
+            ("planar_side", 668),
+            ("restore_weighted", 969),
+            ("predict_i16", 388),
+            ("predict_i32", 389),
+            ("predict_i64", 549),
+            ("stereo_interpolate", 395),
+            ("add_energy", 763),
+            ("scale_pair", 483),
+            ("hybrid_band", 46),
+            ("zip_bands", 414),
+            ("split_bands", 156),
+            ("polyphase_float", 88),
+            ("polyphase_fixed", 54),
+            ("two_phase", 479),
+            ("even_odd_fir", 37),
+            ("analyse_bands_4", 28),
             ("analyse_bands_8", 25),
-            ("block_scale", 147),
-            ("sum_five", 450),
-            ("complex_energy", 1092),
-            ("negate_odd", 1577),
-            ("pre_shuffle", 400),
-            ("post_shuffle", 591),
-            ("split_negative", 475),
-            ("mirror_butterfly", 575),
-            ("complex_lag", 449),
-            ("complex_two_lag", 301),
-            ("strided_gain", 425),
-            ("harmonic_noise", 133),
-            ("synthesis_window", 59),
-            ("dot_update_i16", 651),
-            ("dot_update_i32", 793),
-            ("encode_adaptive", 57),
-            ("decode_adaptive", 78),
-            ("repack_15_16", 1024),
-            ("repack_16_15", 1236),
-            ("pack_32_16", 806),
-            ("pack_32_16_swap", 806),
-            ("pack_32_15", 809),
-            ("pack_32_15_swap", 805),
-            ("pack_24_16_swap", 805),
-            ("pack_24_16", 725),
-            ("pack_24_15_swap", 806),
-            ("pack_24_15", 725),
-            ("expand_15_24", 806),
-            ("expand_16_24", 807),
-            ("expand_15_32", 806),
-            ("expand_16_32", 811),
-            ("split_uyvy_420", 324),
-            ("join_uyvy_420", 593),
-            ("split_uyvy_422", 650),
-            ("join_uyvy_422", 632),
-            ("split_yuyv_420", 323),
-            ("join_yuyv_420", 524),
-            ("split_yuyv_422", 650),
-            ("join_yuyv_422", 622),
-            ("unpack_be10", 437),
-            ("split_ten_bit", 160),
-            ("join_ten_bit_from_8", 81),
-            ("join_ten_bit_from_10", 101),
-            ("compress_luma", 1181),
-            ("expand_luma", 523),
-            ("compress_chroma", 603),
-            ("expand_chroma", 249),
-            ("double_row", 865),
-            ("packed_luma", 806),
-            ("packed_chroma", 351),
-            ("rgb_subsample", 80),
-            ("planar_luma", 887),
-            ("planar_chroma", 317),
-            ("alpha_scale", 2422),
+            ("block_scale", 116),
+            ("sum_five", 336),
+            ("complex_energy", 869),
+            ("negate_odd", 1211),
+            ("pre_shuffle", 370),
+            ("post_shuffle", 465),
+            ("split_negative", 395),
+            ("mirror_butterfly", 468),
+            ("complex_lag", 366),
+            ("complex_two_lag", 240),
+            ("strided_gain", 342),
+            ("harmonic_noise", 106),
+            ("synthesis_window", 48),
+            ("dot_update_i16", 527),
+            ("dot_update_i32", 662),
+            ("encode_adaptive", 46),
+            ("decode_adaptive", 63),
+            ("repack_15_16", 801),
+            ("repack_16_15", 1149),
+            ("pack_32_16", 647),
+            ("pack_32_16_swap", 664),
+            ("pack_32_15", 664),
+            ("pack_32_15_swap", 659),
+            ("pack_24_16_swap", 666),
+            ("pack_24_16", 599),
+            ("pack_24_15_swap", 666),
+            ("pack_24_15", 599),
+            ("expand_15_24", 640),
+            ("expand_16_24", 666),
+            ("expand_15_32", 683),
+            ("expand_16_32", 686),
+            ("split_uyvy_420", 275),
+            ("join_uyvy_420", 479),
+            ("split_uyvy_422", 566),
+            ("join_uyvy_422", 587),
+            ("split_yuyv_420", 283),
+            ("join_yuyv_420", 470),
+            ("split_yuyv_422", 584),
+            ("join_yuyv_422", 587),
+            ("unpack_be10", 395),
+            ("split_ten_bit", 145),
+            ("join_ten_bit_from_8", 77),
+            ("join_ten_bit_from_10", 94),
+            ("compress_luma", 1124),
+            ("expand_luma", 506),
+            ("compress_chroma", 560),
+            ("expand_chroma", 240),
+            ("double_row", 772),
+            ("packed_luma", 765),
+            ("packed_chroma", 326),
+            ("rgb_subsample", 77),
+            ("planar_luma", 857),
+            ("planar_chroma", 308),
+            ("alpha_scale", 2357),
             ("subsampled_rgb", 93),
-            ("planar_rgb_signed", 201),
-            ("planar_rgb", 117),
-            ("packed_rgb", 103),
-            ("filtered_rgb_2", 96),
-            ("filtered_rgb_4", 123),
-            ("signed_to_yuv", 63),
-            ("yuv_matrix", 247),
+            ("planar_rgb_signed", 196),
+            ("planar_rgb", 113),
+            ("packed_rgb", 101),
+            ("filtered_rgb_2", 92),
+            ("filtered_rgb_4", 119),
+            ("signed_to_yuv", 61),
+            ("yuv_matrix", 241),
             ("matrix_fixed", 179),
-            ("matrix_float", 279),
-            ("gamma_matrix", 157),
+            ("matrix_float", 288),
+            ("gamma_matrix", 160),
             ("dither_row", 160),
-            ("vertical_scale", 123),
-            ("paired_scale", 59),
-            ("horizontal_scale", 323),
-            ("bilinear_1", 710),
-            ("bilinear_2", 404),
-            ("sobel_magnitude", 65),
-            ("blur_scale", 247),
-            ("blur_step_1", 155),
-            ("blur_step_128", 799),
-            ("ssd_integral", 539),
-            ("patch_weight", 181),
-            ("encode_triples", 283),
-            ("byte_remainder", 297),
-            ("table_round_forward", 104),
-            ("table_round_inverse", 100),
-            ("remove_escape", 588),
-            ("inverse_quant_mpeg1_intra", 156),
-            ("inverse_quant_mpeg1_inter", 137),
-            ("inverse_quant_mpeg2_intra", 151),
-            ("inverse_quant_mpeg2_inter", 142),
+            ("vertical_scale", 128),
+            ("paired_scale", 60),
+            ("horizontal_scale", 324),
+            ("bilinear_1", 623),
+            ("bilinear_2", 402),
+            ("sobel_magnitude", 67),
+            ("blur_scale", 237),
+            ("blur_step_1", 153),
+            ("blur_step_128", 798),
+            ("ssd_integral", 528),
+            ("patch_weight", 176),
+            ("encode_triples", 286),
+            ("byte_remainder", 300),
+            ("table_round_forward", 101),
+            ("table_round_inverse", 104),
+            ("remove_escape", 510),
+            ("inverse_quant_mpeg1_intra", 152),
+            ("inverse_quant_mpeg1_inter", 139),
+            ("inverse_quant_mpeg2_intra", 155),
+            ("inverse_quant_mpeg2_inter", 149),
             ("inverse_quant_h263_intra", 662),
-            ("inverse_quant_h263_inter", 785),
-            ("block_prefix", 338),
-            ("joint_chroma", 1872),
-            ("residual_colour", 256),
-            ("wavelet_lift", 1301),
-            ("overlap_add", 127),
-            ("luma_internal", 263),
-            ("luma_uni", 227),
-            ("luma_weighted", 187),
-            ("luma_pair", 111),
+            ("inverse_quant_h263_inter", 784),
+            ("block_prefix", 344),
+            ("joint_chroma", 1956),
+            ("residual_colour", 254),
+            ("wavelet_lift", 1333),
+            ("overlap_add", 130),
+            ("luma_internal", 261),
+            ("luma_uni", 234),
+            ("luma_weighted", 186),
+            ("luma_pair", 109),
             ("luma_pair_weighted", 84),
-            ("chroma_internal", 892),
-            ("chroma_uni", 516),
-            ("chroma_weighted", 443),
-            ("chroma_pair", 129),
-            ("chroma_pair_weighted", 113),
-            ("put_half_up", 1413),
-            ("put_sinc_up", 247),
-            ("put_half_down", 1764),
-            ("put_sinc_down", 244),
+            ("chroma_internal", 939),
+            ("chroma_uni", 527),
+            ("chroma_weighted", 436),
+            ("chroma_pair", 134),
+            ("chroma_pair_weighted", 114),
+            ("put_half_up", 1450),
+            ("put_sinc_up", 245),
+            ("put_half_down", 1800),
+            ("put_sinc_down", 247),
             ("put_quarter_six", 352),
-            ("put_quarter_cubic", 492),
-            ("put_bilinear_32", 708),
-            ("put_bilinear_28", 730),
-            ("put_eight_smooth", 196),
-            ("put_eight_regular", 228),
-            ("put_eight_sharp", 194),
-            ("put_linear_eighth", 1264),
-            ("avg_half_up", 966),
-            ("avg_sinc_up", 226),
-            ("avg_half_down", 1204),
-            ("avg_quarter_six", 319),
-            ("avg_quarter_cubic", 410),
-            ("avg_bilinear_32", 593),
-            ("avg_bilinear_28", 606),
-            ("avg_eight_smooth", 192),
-            ("avg_eight_regular", 203),
-            ("avg_eight_sharp", 182),
-            ("avg_linear_eighth", 949),
-            ("avg_six", 318),
-            ("eighth_four", 508),
-            ("eighth_six", 317),
-            ("diagonal_cubic", 590),
-            ("single_weight", 1124),
-            ("dual_weight", 935),
-            ("internal_mean", 166),
-            ("internal_mix", 156),
-            ("refine_motion", 1209),
-            ("optical_fusion", 127),
-            ("vertical_abs", 768),
-            ("vertical_square", 904),
-            ("median_error", 155),
-            ("noise_energy", 827),
-            ("warp_inside", 265),
-            ("warp_border", 246),
+            ("put_quarter_cubic", 478),
+            ("put_bilinear_32", 679),
+            ("put_bilinear_28", 683),
+            ("put_eight_smooth", 177),
+            ("put_eight_regular", 197),
+            ("put_eight_sharp", 165),
+            ("put_linear_eighth", 1029),
+            ("avg_half_up", 820),
+            ("avg_sinc_up", 188),
+            ("avg_half_down", 989),
+            ("avg_quarter_six", 258),
+            ("avg_quarter_cubic", 336),
+            ("avg_bilinear_32", 495),
+            ("avg_bilinear_28", 477),
+            ("avg_eight_smooth", 150),
+            ("avg_eight_regular", 163),
+            ("avg_eight_sharp", 146),
+            ("avg_linear_eighth", 742),
+            ("avg_six", 252),
+            ("eighth_four", 392),
+            ("eighth_six", 247),
+            ("diagonal_cubic", 440),
+            ("single_weight", 940),
+            ("dual_weight", 724),
+            ("internal_mean", 118),
+            ("internal_mix", 116),
+            ("refine_motion", 960),
+            ("optical_fusion", 93),
+            ("vertical_abs", 613),
+            ("vertical_square", 687),
+            ("median_error", 120),
+            ("noise_energy", 622),
+            ("warp_inside", 208),
+            ("warp_border", 191),
             ("boundary_127", 30000),
             ("boundary_128", 30000),
             ("boundary_129", 30000),
-            ("boundary_mean_8_both", 693),
-            ("boundary_mean_4_row", 1075),
-            ("boundary_mean_4_column", 763),
-            ("boundary_mean_16_both", 233),
-            ("boundary_mean_8_row", 519),
-            ("boundary_mean_8_column", 311),
-            ("boundary_mean_32_both", 52),
-            ("boundary_mean_16_row", 40),
-            ("boundary_mean_16_column", 94),
-            ("quadrant_lower_only", 1416),
-            ("quadrant_upper_only", 1485),
-            ("quadrant_lower_top", 594),
-            ("quadrant_upper_top", 708),
-            ("from_top", 967),
-            ("from_left", 1209),
-            ("edge_plane", 807),
-            ("smooth_top", 1206),
-            ("smooth_left", 1213),
-            ("project_down_left", 446),
-            ("project_down_right", 450),
-            ("project_vertical_left", 412),
-            ("project_vertical_right", 411),
-            ("project_horizontal_down", 341),
-            ("project_horizontal_up", 346),
-            ("cross_down_left", 1078),
-            ("cross_down_left_extend", 597),
-            ("cross_vertical_left", 961),
-            ("cross_vertical_left_extend", 661),
-            ("cross_horizontal_up", 958),
-            ("cross_horizontal_up_extend", 581),
-            ("cross_average", 1907),
-            ("ramp_5", 126),
-            ("ramp_1", 133),
-            ("ramp_3", 123),
-            ("planar_blend", 468),
-            ("smooth_reference", 996),
-            ("angular_top", 452),
-            ("angular_left", 464),
-            ("matrix_predict", 135),
-            ("triangular_h", 218),
-            ("limit_lookup_h", 120),
-            ("smooth_if_flat_h", 118),
-            ("weak_luma_h", 97),
-            ("weak_luma_field", 103),
-            ("strong_luma_h", 120),
-            ("strong_luma_field", 117),
-            ("deblock_luma_h", 129),
-            ("deblock_luma_h_masked", 142),
-            ("weak_chroma_h", 118),
-            ("weak_chroma_field", 119),
-            ("strong_chroma_h", 131),
-            ("strong_chroma_field", 131),
-            ("deblock_chroma_h", 364),
-            ("deblock_chroma_h_masked", 400),
-            ("simple_pair_h", 201),
-            ("boundary_inner_h", 160),
-            ("boundary_outer_h", 144),
-            ("adaptive_4_h", 159),
-            ("adaptive_8_h", 117),
-            ("adaptive_16_h", 120),
-            ("adaptive_mix_h", 122),
-            ("triangular_v", 220),
-            ("limit_lookup_v", 121),
-            ("smooth_if_flat_v", 116),
-            ("weak_luma_v", 96),
-            ("strong_luma_v", 119),
-            ("deblock_luma_v", 107),
-            ("deblock_luma_v_masked", 118),
-            ("weak_chroma_v", 110),
-            ("strong_chroma_v", 139),
-            ("deblock_chroma_v", 376),
-            ("deblock_chroma_v_masked", 345),
-            ("simple_pair_v", 200),
-            ("boundary_inner_v", 163),
-            ("boundary_outer_v", 145),
-            ("adaptive_4_v", 134),
-            ("adaptive_8_v", 109),
-            ("adaptive_16_v", 122),
-            ("adaptive_mix_v", 112),
-            ("field_byte", 82),
-            ("field_deep", 75),
-            ("field_three", 84),
-            ("field_edge", 83),
-            ("field_intra", 591),
-            ("diamond_luma", 40),
-            ("diamond_chroma", 73),
-            ("direction_class", 326),
-            ("split_pcm", 204),
-            ("merge_pcm", 176),
-            ("complex_interpolate", 341),
-            ("harmonic_phase_1", 126),
-            ("harmonic_phase_2", 116),
-            ("harmonic_phase_3", 124),
+            ("boundary_mean_8_both", 535),
+            ("boundary_mean_4_row", 885),
+            ("boundary_mean_4_column", 366),
+            ("boundary_mean_16_both", 199),
+            ("boundary_mean_8_row", 396),
+            ("boundary_mean_8_column", 222),
+            ("boundary_mean_32_both", 42),
+            ("boundary_mean_16_row", 32),
+            ("boundary_mean_16_column", 72),
+            ("quadrant_lower_only", 1181),
+            ("quadrant_upper_only", 1264),
+            ("quadrant_lower_top", 489),
+            ("quadrant_upper_top", 549),
+            ("from_top", 773),
+            ("from_left", 967),
+            ("edge_plane", 689),
+            ("smooth_top", 964),
+            ("smooth_left", 969),
+            ("project_down_left", 370),
+            ("project_down_right", 372),
+            ("project_vertical_left", 328),
+            ("project_vertical_right", 327),
+            ("project_horizontal_down", 266),
+            ("project_horizontal_up", 277),
+            ("cross_down_left", 854),
+            ("cross_down_left_extend", 484),
+            ("cross_vertical_left", 765),
+            ("cross_vertical_left_extend", 526),
+            ("cross_horizontal_up", 760),
+            ("cross_horizontal_up_extend", 480),
+            ("cross_average", 1573),
+            ("ramp_5", 99),
+            ("ramp_1", 107),
+            ("ramp_3", 96),
+            ("planar_blend", 376),
+            ("smooth_reference", 778),
+            ("angular_top", 349),
+            ("angular_left", 343),
+            ("matrix_predict", 102),
+            ("triangular_h", 157),
+            ("limit_lookup_h", 91),
+            ("smooth_if_flat_h", 87),
+            ("weak_luma_h", 72),
+            ("weak_luma_field", 75),
+            ("strong_luma_h", 88),
+            ("strong_luma_field", 95),
+            ("deblock_luma_h", 96),
+            ("deblock_luma_h_masked", 104),
+            ("weak_chroma_h", 88),
+            ("weak_chroma_field", 88),
+            ("strong_chroma_h", 96),
+            ("strong_chroma_field", 89),
+            ("deblock_chroma_h", 284),
+            ("deblock_chroma_h_masked", 300),
+            ("simple_pair_h", 154),
+            ("boundary_inner_h", 124),
+            ("boundary_outer_h", 112),
+            ("adaptive_4_h", 120),
+            ("adaptive_8_h", 102),
+            ("adaptive_16_h", 93),
+            ("adaptive_mix_h", 92),
+            ("triangular_v", 168),
+            ("limit_lookup_v", 90),
+            ("smooth_if_flat_v", 89),
+            ("weak_luma_v", 76),
+            ("strong_luma_v", 93),
+            ("deblock_luma_v", 86),
+            ("deblock_luma_v_masked", 94),
+            ("weak_chroma_v", 87),
+            ("strong_chroma_v", 103),
+            ("deblock_chroma_v", 300),
+            ("deblock_chroma_v_masked", 261),
+            ("simple_pair_v", 165),
+            ("boundary_inner_v", 128),
+            ("boundary_outer_v", 117),
+            ("adaptive_4_v", 104),
+            ("adaptive_8_v", 81),
+            ("adaptive_16_v", 96),
+            ("adaptive_mix_v", 94),
+            ("field_byte", 64),
+            ("field_deep", 61),
+            ("field_three", 68),
+            ("field_edge", 65),
+            ("field_intra", 528),
+            ("diamond_luma", 32),
+            ("diamond_chroma", 59),
+            ("direction_class", 267),
+            ("split_pcm", 165),
+            ("merge_pcm", 144),
+            ("complex_interpolate", 289),
+            ("harmonic_phase_1", 103),
+            ("harmonic_phase_2", 98),
+            ("harmonic_phase_3", 102),
+            ("scaled_cosine", 25),
+            ("cosine_residual", 25),
+            ("cosine_forward", 26),
+            ("cosine_column", 42),
+            ("sparse_column", 148),
+            ("sine_column", 86),
+            ("cosine_deep", 50),
+            ("cosine_put", 25),
+            ("cosine_add", 25),
+            ("cosine_restore", 56),
+            ("cosine_row", 52),
+            ("cosine_small", 29),
+            ("cosine_wide", 25),
+            ("rectangle_8x4", 27),
+            ("rectangle_4x8", 25),
+            ("rectangle_4x4", 27),
+            ("inverse_dct_dct", 25),
+            ("inverse_adst_dct", 25),
+            ("inverse_dct_adst", 25),
+            ("inverse_adst_adst", 25),
+            ("basis_dct2", 132),
+            ("basis_dst7", 133),
+            ("basis_dct8", 126),
+            ("integer_inverse", 31),
+            ("integer_inverse_eight", 381),
+            ("add_clear_4", 31),
+            ("add_clear_8", 25),
+            ("dc_row_4", 82),
+            ("dc_row_8", 51),
+            ("restore_luma_sparse", 95),
+            ("restore_luma_intra", 66),
+            ("restore_luma_large", 81),
+            ("restore_chroma_sparse", 62),
+            ("restore_chroma_tall", 64),
+            ("dequant_dc", 98),
+            ("walsh_dc", 391),
+            ("walsh_lossless", 387),
+            ("walsh_sad", 36),
+            ("dc_scaling", 795),
+            ("dc_constant", 1330),
+            ("dc_compensate", 125),
+            ("dc_rectangle_8x8", 54),
+            ("dc_rectangle_8x4", 52),
+            ("dc_rectangle_4x8", 63),
+            ("dc_rectangle_4x4", 66),
+            ("store_dither", 115),
+            ("store_combined", 106),
+            ("threshold_matrix", 9248),
+            ("band_gate", 411),
+            ("seven_point", 199),
+            ("dc_round_five", 132),
+            ("inverse_rotate", 205),
+            ("dc_round_three", 130),
+            ("dc_four_luma", 29),
+            ("dc_four_chroma", 32),
+            ("walsh_constant", 1453),
+            ("swapped_sad", 552),
+            ("reverse_words", 1681),
+            ("wide_limits", 1118),
+            ("choose_wide", 146),
+            ("dark_words", 1534),
+            ("wide_range", 734),
+            ("wide_alpha", 943),
         ] {
             println!("{name}\t{count}");
         }
@@ -11979,6 +13542,646 @@ fn main() {
                 |x| x.to_bits() as u64,
                 |a, d| harmonic_phase_3(a, &b, &c, &e, d),
             );
+        }
+        "scaled_cosine" => {
+            let b = shorts_of(n * 8, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| scaled_cosine(a, &b, d),
+            );
+        }
+        "cosine_residual" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| cosine_residual(a, &b, d),
+            );
+        }
+        "cosine_forward" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| cosine_forward(a, d),
+            );
+        }
+        "cosine_column" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 64, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| cosine_column(a, d),
+            );
+        }
+        "sparse_column" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 16, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| sparse_column(a, d),
+            );
+        }
+        "sine_column" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 16, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| sine_column(a, d),
+            );
+        }
+        "cosine_deep" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0u16; n * 4],
+                |x| *x as u64,
+                |a, d| cosine_deep(a, d),
+            );
+        }
+        "cosine_put" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 64, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| cosine_put(a, d),
+            );
+        }
+        "cosine_add" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 64, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| cosine_add(a, &b, d),
+            );
+        }
+        "cosine_restore" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| cosine_restore(a, d),
+            );
+        }
+        "cosine_row" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| cosine_row(a, d),
+            );
+        }
+        "cosine_small" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 4, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| cosine_small(a, &b, d),
+            );
+        }
+        "cosine_wide" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| cosine_wide(a, d),
+            );
+        }
+        "rectangle_8x4" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 32, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| rectangle_8x4(a, &b, d),
+            );
+        }
+        "rectangle_4x8" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 32, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| rectangle_4x8(a, &b, d),
+            );
+        }
+        "rectangle_4x4" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 16, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| rectangle_4x4(a, &b, d),
+            );
+        }
+        "inverse_dct_dct" => {
+            let b = bytes_of(4 * n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(16 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| inverse_dct_dct(a, &b, d),
+            );
+        }
+        "inverse_adst_dct" => {
+            let b = bytes_of(4 * n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(16 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| inverse_adst_dct(a, &b, d),
+            );
+        }
+        "inverse_dct_adst" => {
+            let b = bytes_of(4 * n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(16 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| inverse_dct_adst(a, &b, d),
+            );
+        }
+        "inverse_adst_adst" => {
+            let b = bytes_of(4 * n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(16 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| inverse_adst_adst(a, &b, d),
+            );
+        }
+        "basis_dct2" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(4 * n, 71),
+                vec![0i32; n * 4],
+                |x| *x as u32 as u64,
+                |a, d| basis_dct2(a, d),
+            );
+        }
+        "basis_dst7" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(4 * n, 71),
+                vec![0i32; n * 4],
+                |x| *x as u32 as u64,
+                |a, d| basis_dst7(a, d),
+            );
+        }
+        "basis_dct8" => {
+            measure(
+                only,
+                reps,
+                signed_words_of(4 * n, 71),
+                vec![0i32; n * 4],
+                |x| *x as u32 as u64,
+                |a, d| basis_dct8(a, d),
+            );
+        }
+        "integer_inverse" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 4, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| integer_inverse(a, &b, d),
+            );
+        }
+        "integer_inverse_eight" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| integer_inverse_eight(a, d),
+            );
+        }
+        "add_clear_4" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 4, 71),
+                vec![0i16; n * 8],
+                |x| *x as u16 as u64,
+                |a, d| add_clear_4(a, &b, d),
+            );
+        }
+        "add_clear_8" => {
+            let b = bytes_of(n * 8, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 8, 71),
+                vec![0i16; n * 16],
+                |x| *x as u16 as u64,
+                |a, d| add_clear_8(a, &b, d),
+            );
+        }
+        "dc_row_4" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| dc_row_4(a, &b, d),
+            );
+        }
+        "dc_row_8" => {
+            let b = bytes_of(n * 8, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n * 8],
+                |x| *x as u64,
+                |a, d| dc_row_8(a, &b, d),
+            );
+        }
+        "restore_luma_sparse" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n * 64, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 16, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| restore_luma_sparse(a, &b, &c, d),
+            );
+        }
+        "restore_luma_intra" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n * 64, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 16, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| restore_luma_intra(a, &b, &c, d),
+            );
+        }
+        "restore_luma_large" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n * 64, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 64, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| restore_luma_large(a, &b, &c, d),
+            );
+        }
+        "restore_chroma_sparse" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n * 64, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 32, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| restore_chroma_sparse(a, &b, &c, d),
+            );
+        }
+        "restore_chroma_tall" => {
+            let b = bytes_of(n, 168);
+            let c = bytes_of(n * 64, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n * 32, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| restore_chroma_tall(a, &b, &c, d),
+            );
+        }
+        "dequant_dc" => {
+            measure(
+                only,
+                reps,
+                shorts_of(4 * n, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| dequant_dc(a, d),
+            );
+        }
+        "walsh_dc" => {
+            measure(
+                only,
+                reps,
+                shorts_of(4 * n, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| walsh_dc(a, d),
+            );
+        }
+        "walsh_lossless" => {
+            measure(
+                only,
+                reps,
+                shorts_of(4 * n, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| walsh_lossless(a, d),
+            );
+        }
+        "walsh_sad" => {
+            let b = bytes_of(8 * n, 168);
+            fold(only, reps, bytes_of(8 * n, 71), |a| walsh_sad(a, &b));
+        }
+        "dc_scaling" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| dc_scaling(a, d),
+            );
+        }
+        "dc_constant" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| dc_constant(a, d),
+            );
+        }
+        "dc_compensate" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| dc_compensate(a, &b, d),
+            );
+        }
+        "dc_rectangle_8x8" => {
+            let b = bytes_of(n * 8, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n * 8],
+                |x| *x as u64,
+                |a, d| dc_rectangle_8x8(a, &b, d),
+            );
+        }
+        "dc_rectangle_8x4" => {
+            let b = bytes_of(n * 8, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n * 8],
+                |x| *x as u64,
+                |a, d| dc_rectangle_8x4(a, &b, d),
+            );
+        }
+        "dc_rectangle_4x8" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| dc_rectangle_4x8(a, &b, d),
+            );
+        }
+        "dc_rectangle_4x4" => {
+            let b = bytes_of(n * 4, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| dc_rectangle_4x4(a, &b, d),
+            );
+        }
+        "store_dither" => {
+            let b = bytes_of(64, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| store_dither(a, &b, d),
+            );
+        }
+        "store_combined" => {
+            let b = bytes_of(64, 168);
+            let c = shorts_of(n, 265);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| store_combined(a, &b, &c, d),
+            );
+        }
+        "threshold_matrix" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| threshold_matrix(a, d),
+            );
+        }
+        "band_gate" => {
+            let b = shorts_of(n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n + 8, 71),
+                vec![0i16; n * 2],
+                |x| *x as u16 as u64,
+                |a, d| band_gate(a, &b, d),
+            );
+        }
+        "seven_point" => {
+            measure(
+                only,
+                reps,
+                shorts_of(28 * n, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| seven_point(a, d),
+            );
+        }
+        "dc_round_five" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| dc_round_five(a, &b, d),
+            );
+        }
+        "inverse_rotate" => {
+            measure(
+                only,
+                reps,
+                shorts_of(4 * n, 71),
+                vec![0i16; n * 4],
+                |x| *x as u16 as u64,
+                |a, d| inverse_rotate(a, d),
+            );
+        }
+        "dc_round_three" => {
+            let b = bytes_of(n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0u8; n],
+                |x| *x as u64,
+                |a, d| dc_round_three(a, &b, d),
+            );
+        }
+        "dc_four_luma" => {
+            let b = bytes_of(64 * n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(64 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| dc_four_luma(a, &b, d),
+            );
+        }
+        "dc_four_chroma" => {
+            let b = bytes_of(64 * n, 168);
+            measure(
+                only,
+                reps,
+                shorts_of(64 * n, 71),
+                vec![0u8; n * 4],
+                |x| *x as u64,
+                |a, d| dc_four_chroma(a, &b, d),
+            );
+        }
+        "walsh_constant" => {
+            measure(
+                only,
+                reps,
+                shorts_of(n, 71),
+                vec![0i16; n],
+                |x| *x as u16 as u64,
+                |a, d| walsh_constant(a, d),
+            );
+        }
+        "swapped_sad" => {
+            let b = halves_of(n, 168);
+            fold(only, reps, halves_of(n, 71), |a| swapped_sad(a, &b));
+        }
+        "reverse_words" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| reverse_words(a, d),
+            );
+        }
+        "wide_limits" => {
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| wide_limits(a, d),
+            );
+        }
+        "choose_wide" => {
+            let b = halves_of(n, 168);
+            let c = halves_of(n, 265);
+            let e = halves_of(n, 362);
+            measure(
+                only,
+                reps,
+                halves_of(n, 71),
+                vec![0u16; n],
+                |x| *x as u64,
+                |a, d| choose_wide(a, &b, &c, &e, d),
+            );
+        }
+        "dark_words" => {
+            fold(only, reps, halves_of(n, 71), |a| dark_words(a));
+        }
+        "wide_range" => {
+            fold(only, reps, halves_of(n, 71), |a| wide_range(a));
+        }
+        "wide_alpha" => {
+            let b = halves_of(n, 168);
+            fold(only, reps, halves_of(n, 71), |a| wide_alpha(a, &b));
         }
         _ => std::process::exit(2),
     }
