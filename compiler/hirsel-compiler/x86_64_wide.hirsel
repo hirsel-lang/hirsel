@@ -166,6 +166,8 @@ type WideLoop {
     adjacent: bool,
     // Shuffle tables held in registers, by the constant each stands for.
     tables: List[(u64, u8)],
+    preload: List[(u8, u64)],
+    parked: Option[(u8, u8)],
     save_rax: bool,
     pinned: u64,
     // Registers that hold the canonical NaN of f32 and of f64, and the byte lookup's bias.
@@ -624,7 +626,7 @@ fn wide_spill_source(
 ) -> Option[machine.Op] {
     let mut k = e
     let mut written = 0u64
-    while k > 0 && e - k < 64 {
+    while k > 0 && e - k < 160 {
         k -= 1
         let (at, WideRun(o)) = w.events[k] else {
             return None
@@ -634,18 +636,34 @@ fn wide_spill_source(
                 return None
             }
             if k != 0 && shift_gp(dst) {
-                if let WideRun(
-                    machine.Address(dst: t, at: x),
-                ) = w.events[k - 1].1 && t == r && sum_regs(x) & (written | reg_bit(r)) == 0 {
-                    return Some(machine.Address(dst: dst, at: x))
+                if let WideRun(machine.Address(dst: t, at: x)) = w.events[k - 1].1 && t == r {
+                    let blocked = written | reg_bit(r)
+                    if sum_regs(x) & blocked == 0 {
+                        return Some(machine.Address(dst: dst, at: x))
+                    }
+                    if k >= 2 {
+                        if let WideRun(
+                            machine.Move(dst: machine.Reg(d), src: machine.Reg(a)),
+                        ) = w.events[k - 2].1 && shift_gp(a) {
+                            let y = machine.Sum(
+                                base: other_register(x.base, d, a),
+                                index: other_register(x.index, d, a),
+                                shift: x.shift,
+                                offset: x.offset,
+                            )
+                            if sum_regs(y) & blocked == 0 {
+                                return Some(machine.Address(dst: dst, at: y))
+                            }
+                        }
+                    }
                 }
             }
-            if e - k <= WIDE_NEAR && written & reg_bit(r) == 0 {
+            if written & reg_bit(r) == 0 {
                 return Some(machine.Move(dst: machine.Reg(dst), src: machine.Reg(r)))
             }
             return None
         }
-        if let machine.MovePack(dst: machine.Slot(_), ..) = o {
+        if let machine.MovePack(dst: machine.Slot(t), ..) = o && (t == slot || t == slot + 8) {
             return None
         }
         if let machine.StoreAt(at: x, ..) = o {
@@ -665,10 +683,141 @@ fn wide_spill_source(
     None
 }
 
-fn wide_spills(p: machine.Plan, mut w: WideLoop, reach: u64) {
+fn wide_kept_words(
+    p: machine.Plan,
+    mut w: WideLoop,
+    ins: List[u64],
+    reach: u64,
+    mut frames: Option[List[u64]],
+) -> bool {
+    if !list.is_empty(w.refills) || !list.is_empty(w.rejoins) || list.len(w.events) > 160 {
+        return false
+    }
+    let mut idle = spill_bank() & ~(reg_bit(machine.RAX) | reg_bit(machine.R10))
+    let mut live = ins[w.entry]
+    let mut slots: List[u64] = []
+    for (_, event) in view w.events {
+        match event {
+            WidePay(..) => return false,
+            WideLeave(_, to, tail) => {
+                if !list.is_empty(tail) || wide_back(w, to) != None {
+                    return false
+                }
+                live = live | ins[to]
+            }
+            WideRun(o) => {
+                let (uses, defs) = op_effect(p.status, [o], 0)
+                idle = idle & ~(uses | defs)
+                if let Some(
+                    s,
+                ) = spill_read(p, o) && s >= reach && s >= 8 && !list.contains(slots, s) {
+                    list.push(mut slots, s)
+                }
+            }
+        }
+        if idle == 0 {
+            return false
+        }
+    }
+    if list.is_empty(slots) {
+        return false
+    }
+    for (at, event) in view w.events {
+        let WideRun(machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..)) = event else {
+            continue
+        }
+        if option.is_none(view frames) {
+            frames = wide_frame_ptrs(p)
+        }
+        let Some(mask) = view frames else {
+            return false
+        }
+        let Some(derived) = wide_frame_ptrs_at(p, mask, at) else {
+            return false
+        }
+        if derived & sum_regs(x) != 0 {
+            return false
+        }
+    }
+    let mut free = idle & ~live
+    let spare = 0xfffcu64 & ~(live >> 16)
+    let mut changed = false
+    for s in slots {
+        let mut bad = false
+        let mut reads = 0u64
+        let mut written = false
+        let mut needs = false
+        for (_, event) in view w.events {
+            let WideRun(o) = event else {
+                continue
+            }
+            if let machine.Move(dst: machine.Slot(t), src: machine.Reg(r)) = o && t == s {
+                bad = bad || r >= 16
+                written = true
+            } else if spill_read(p, o) == Some(s) {
+                needs = needs || !written
+                reads += 1
+            } else if let machine.MovePack(dst: machine.Slot(t), ..) = o && (t == s || t == s + 8) {
+                bad = true
+            } else if op_reads_slot(o, s) {
+                bad = true
+            }
+        }
+        if bad || !written && reads < 2 {
+            continue
+        }
+        let reg: u8 = if free != 0 {
+            ir.narrow(int.trailing_zeros(free))
+        } else if needs && written && reads >= 3 && spare != 0 {
+            let g: u8 = ir.narrow(int.trailing_zeros(idle))
+            let x: u8 = ir.narrow(63 - int.leading_zeros(spare))
+            w.parked = Some((g, x))
+            w.pinned = w.pinned | reg_bit(x)
+            g
+        } else {
+            continue
+        }
+        if needs {
+            list.push(mut w.preload, (reg, s))
+        }
+        let mut events: List[(At, WideEvent)] = []
+        for (at, event) in view w.events {
+            if let WideRun(o) = event {
+                if spill_read(p, o) == Some(s) {
+                    list.push(mut events, (at, WideRun(from_register(o, reg))))
+                    continue
+                }
+                if let machine.Move(dst: machine.Slot(t), src: src) = o && t == s {
+                    list.push(
+                        mut events,
+                        (at, WideRun(machine.Move(dst: machine.Reg(reg), src: src))),
+                    )
+                }
+            }
+            list.push(mut events, (at, clone(event)))
+        }
+        w.events = take events
+        changed = true
+        free = free & ~reg_bit(reg)
+        if free == 0 {
+            break
+        }
+    }
+    changed
+}
+
+fn wide_entry_words(w: WideLoop, ins: List[u64]) -> u64 {
+    let mut live = ins[w.entry]
+    for (r, _) in view w.preload {
+        live = live | reg_bit(r)
+    }
+    live
+}
+
+fn wide_spills(p: machine.Plan, mut w: WideLoop, reach: u64, ins: List[u64]) {
     let mut frames: Option[List[u64]] = None
     let mut events: List[(At, WideEvent)] = []
-    let mut changed = false
+    let mut changed = wide_kept_words(p, mut w, ins, reach, mut frames)
     for e in 0u64 .. list.len(w.events) {
         let WideRun(machine.Move(dst: machine.Reg(d), src: machine.Slot(s))) = w.events[e].1 else {
             continue
@@ -717,7 +866,7 @@ fn wide_unused_spill(p: machine.Plan, w: WideLoop, s: u64) -> bool {
 // Drop scalar work that only a decided branch or an address with a known word read.
 fn wide_prune(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
     let mut events: List[(At, WideEvent)] = []
-    let mut live = ins[w.entry]
+    let mut live = wide_entry_words(w, ins)
     let mut flags = false
     let mut e = list.len(w.events)
     while e != 0 {
@@ -794,7 +943,7 @@ fn wide_counter(mut w: WideLoop, ins: List[u64]) {
         || cur == next
         || !list.is_empty(tail)
         || ins[to] & reg_bit(cur) != 0
-        || ins[w.entry] & reg_bit(next) != 0 {
+        || wide_entry_words(w, ins) & reg_bit(next) != 0 {
         return
     }
     let WideRun(machine.Address(dst: d, at: x)) = w.events[n - 4].1 else {
@@ -871,6 +1020,8 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
         single: false,
         adjacent: false,
         tables: [],
+        preload: [],
+        parked: None,
         save_rax: true,
         pinned: 0,
         fixed: [machine.NO_REG; 3],
@@ -5656,6 +5807,9 @@ fn wide_leave(
     heads: u64,
     ready: u64,
 ) -> Result[Option[u64], EncodeFault] {
+    if let Some((g, x)) = w.parked {
+        xmm_move(mut a, 0x7E, true, x, g)?
+    }
     let (at, WideLeave(_, to, tail)) = view w.events[w.exits[exit].at] else {
         return Ok(None)
     }
@@ -6317,6 +6471,12 @@ fn wide_body(
     let heads = list.len(a.bytes)
     let home = At(block: w.entry, op: 0)
     let size = wide_size(w)
+    if let Some((g, x)) = w.parked {
+        xmm_move(mut a, 0x6E, true, x, g)?
+    }
+    for (r, s) in view w.preload {
+        op(mut a, p, home, machine.Move(dst: machine.Reg(r), src: machine.Slot(s)))?
+    }
     if !wide_heads(mut a, home, w)? {
         return Ok(None)
     }
@@ -6927,7 +7087,7 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
             WideKeep(..) | WideMask(..) | WideAny(..) | WideWord(..) => {}
         }
     }
-    let entry_live = ins[w.entry] & 0xFFFFu64
+    let entry_live = wide_entry_words(w, ins) & 0xFFFFu64
     let mut live = entry_live
     for pass in 0u64 .. 2 {
         if pass == 1 {
@@ -7216,7 +7376,7 @@ fn wide_fold_adds(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                 }
             }
         }
-        if !ok || indexed && !stored || !overwritten && ins[w.entry] & reg_bit(d) != 0 {
+        if !ok || indexed && !stored || !overwritten && wide_entry_words(w, ins) & reg_bit(d) != 0 {
             continue
         }
         for i in 0u64 .. list.len(w.steps) {
@@ -7591,7 +7751,7 @@ fn wide_loops(
                 if !wide_lift(p, mut w, ins) {
                     continue
                 }
-                wide_spills(p, mut w, reach)
+                wide_spills(p, mut w, reach, ins)
                 wide_prune(p, mut w, ins)
                 wide_counter(mut w, ins)
                 wide_bottom(mut w)
