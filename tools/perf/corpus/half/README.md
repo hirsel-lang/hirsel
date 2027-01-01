@@ -20,11 +20,11 @@ such as one filter stage or the scale calculation of a block quantizer.
 
 | Corpus | Represented | Other portable arithmetic | Other requirements |
 | --- | ---: | ---: | ---: |
-| DSP | 16 | 259 | 45 |
+| DSP | 16 | 304 | 0 |
 | LLVM | 6 | 124 | 13 |
 | GCC | 1 | 13 | 0 |
 
 Portable means the scalar width is available. These rows still need their own
-ports and checks. The DSP exceptions require bfloat16. The LLVM exceptions
+ports and checks. The DSP count includes 45 shapes that use `bf16`. The LLVM exceptions
 need external functions, target-specific execution or special memory semantics.
 LLVM target hints and relaxed arithmetic flags are outside the comparison.
