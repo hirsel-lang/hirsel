@@ -314,6 +314,21 @@ fn fold_expr(
     if let Some(inner) = lane_narrowing(b, s, u, v, width) {
         return fold_expr(b, s, u, c, g, inner, ty, depth - 1, mut tree)
     }
+    if let ir.Binary(
+        op: ir.BitAnd,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = inst && s.root[ir.value_name(r)] == PR_NONE {
+        for size in [1u64, 2u64, 4u64] {
+            let small = fold_kind(size, false)
+            if size < width && s.offset[ir.value_name(r)] == greatest(small) {
+                let x = fold_expr(b, s, u, c, g, ir.value_name(l), small, depth - 1, mut tree)?
+                return Some(fold_node(mut tree, ty, FoldCast(x, false)))
+            }
+        }
+    }
     let mut nodes: List[LaneNode] = []
     if let Some(
         root,
@@ -372,6 +387,22 @@ fn fold_expr(
     }
     let x = fold_expr(b, s, u, c, g, a, inner, depth - 1, mut tree)?
     let y = fold_expr(b, s, u, c, g, d, inner, depth - 1, mut tree)?
+    if let (
+        FoldCast(l, false),
+        FoldCast(r, false),
+    ) = (
+        tree.nodes[x].atom,
+        tree.nodes[y].atom,
+    ) && op == ir.Mul
+        && rw_width(inner) == 64
+        && !rw_signed(tree.nodes[l].ty)
+        && !rw_signed(tree.nodes[r].ty)
+        && rw_width(tree.nodes[l].ty) + rw_width(tree.nodes[r].ty) <= 32 {
+        let a = fold_resize(mut tree, l, ir.U32)
+        let d = fold_resize(mut tree, r, ir.U32)
+        let term = fold_node(mut tree, ir.U32, FoldOp(op, a, d))
+        return Some(fold_resize(mut tree, term, ty))
+    }
     let term = fold_node(mut tree, inner, FoldOp(op, x, y))
     Some(fold_resize(mut tree, term, ty))
 }
@@ -889,7 +920,13 @@ fn fold_plan(
         return Some((stream, FoldLanes(take plan)))
     }
     let f = totals[0]
-    let pairs = if f.count
+    let input = fold_input(tree.nodes, f)
+    let pairs = if let PairProducts(
+        l,
+        r,
+    ) = input && list.len(totals) == 1 && rw_width(tree.nodes[l].ty) == rw_width(tree.nodes[r].ty) {
+        4u64
+    } else if f.count
         || f.checked
         || list.len(totals) > 1
         || list.len(tree.nodes) > 4
@@ -1039,14 +1076,40 @@ fn fold_convert(
     if from == to {
         return data[at]
     }
+    if from == 4 && to == 8 {
+        let x = data[at / 2]
+        let top = if signed {
+            width_shifted(mut w, mut g, "sar_i32", x, 31)
+        } else {
+            lane_op2(mut w, mut g, "zero", [])
+        }
+        let name = if at % 2 == 0 {
+            "low_i32"
+        } else {
+            "high_i32"
+        }
+        return lane_binary(mut w, mut g, name, x, top)
+    }
+    if from == 8 && to == 4 {
+        return lane_binary(mut w, mut g, "even_i32", data[at * 2], data[at * 2 + 1])
+    }
+    let shift = signed && from < to && to <= 4
     let mut result = lane_op2(mut w, mut g, "zero", [])
     let start = at * from / to
     let end = (at + 1) * from / to
     for part in start .. order.max(end, start + 1) {
         let mut pick = [0u64, 0u64]
         for j in 0u64 .. 16 {
-            let offset = (at * 16 + j) / to * from + j % to
-            let src = if j % to < from && offset / 16 == part {
+            let offset = (at * 16 + j) / to * from
+                + j
+                    % (
+                        if shift {
+                            from
+                        } else {
+                            to
+                        }
+                    )
+            let src = if (shift || j % to < from) && offset / 16 == part {
                 offset % 16
             } else {
                 128u64
@@ -1060,6 +1123,14 @@ fn fold_convert(
         } else {
             lane_binary(mut w, mut g, "or", result, moved)
         }
+    }
+    if shift {
+        let name = if to == 2 {
+            "sar_i16"
+        } else {
+            "sar_i32"
+        }
+        return width_shifted(mut w, mut g, name, result, (to - from) * 8)
     }
     if signed && to > from {
         let bias = fold_splat(mut w, mut g, 1u64 << (from * 8 - 1), to)
@@ -1387,12 +1458,9 @@ fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     if rw_width(f.ty) < 32 || f.mask != PR_NONE {
         return plain
     }
-    let mut narrow = ir.I32
+    let mut narrow = ir.I64
     if let FoldCast(x, signed) = nodes[at].atom {
         narrow = fold_kind(rw_width(nodes[x].ty) / 8, signed)
-        if !signed && rw_width(f.ty) == 64 {
-            return plain
-        }
         at = x
         if let FoldCast(inner, _) = nodes[at].atom && rw_width(nodes[inner].ty) > rw_width(narrow) {
             at = inner
@@ -1407,19 +1475,24 @@ fn fold_input(nodes: List[FoldNode], f: FoldTotal) -> FoldInput {
     let FoldCast(y, sy) = nodes[r].atom else {
         return plain
     }
-    let bits = rw_width(nodes[x].ty)
-    if bits != rw_width(nodes[y].ty)
-        || bits > 16
-        || rw_width(narrow) < bits * 2
-        || rw_width(nodes[at].ty) < bits * 2
-        || bits == 16 && (!sx || !sy)
-        || rw_width(narrow) == 16
-            && (rw_signed(narrow) && !sx && !sy || !rw_signed(narrow) && (sx || sy))
+    let a = rw_width(nodes[x].ty)
+    let d = rw_width(nodes[y].ty)
+    if a > 16
+        || d > 16
+        || rw_width(narrow) < a + d
+        || rw_width(nodes[at].ty) < a + d
+        || a == 16 && d == 16 && (!sx || !sy)
+        || rw_width(narrow) == a + d && rw_signed(narrow) && !sx && !sy
+        || rw_width(narrow) < rw_width(f.ty) && !rw_signed(narrow) && (sx || sy)
         || sx != rw_signed(nodes[x].ty)
         || sy != rw_signed(nodes[y].ty) {
         return plain
     }
-    PairProducts(x, y)
+    if a >= d {
+        PairProducts(x, y)
+    } else {
+        PairProducts(y, x)
+    }
 }
 
 fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
@@ -1438,6 +1511,36 @@ fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
             | FoldUnary(_, x) => fold_uses(nodes, x, mut used),
         FoldLoad(..) | FoldBits(..) | FoldWord(..) => {}
     }
+}
+
+const PRODUCT_BIAS: u64 = 0x7fffffff
+
+fn product_bias(mut w: ir.Body, mut g: Front, count: u64, width: u64) -> u64 {
+    let shift = front_constant(
+        mut w,
+        mut g,
+        if width == 1 {
+            2
+        } else {
+            1
+        },
+    )
+    let lanes = front_word(mut w, mut g, ir.Shr, count, shift)
+    let bias = front_constant(mut w, mut g, PRODUCT_BIAS)
+    front_word(mut w, mut g, ir.Mul, lanes, bias)
+}
+
+fn fold_bytes(mut w: ir.Body, mut g: Front, x: LanePair, signed: bool) -> (LanePair, LanePair) {
+    if signed {
+        let upper = width_shifted(mut w, mut g, "shl_i16", x, 8)
+        let lo = width_shifted(mut w, mut g, "sar_i16", upper, 8)
+        let hi = width_shifted(mut w, mut g, "sar_i16", x, 8)
+        return (lo, hi)
+    }
+    let mask = fold_splat(mut w, mut g, 255, 2)
+    let lo = lane_binary(mut w, mut g, "and", x, mask)
+    let hi = width_shifted(mut w, mut g, "shr_i16", x, 8)
+    (lo, hi)
 }
 
 fn fold_pieces(
@@ -1473,8 +1576,23 @@ fn fold_pieces(
         } else if let PairProducts(l, r) = input {
             let sx = rw_signed(plan.nodes[l].ty)
             let sy = rw_signed(plan.nodes[r].ty)
-            let shift = front_constant(mut w, mut g, 8)
-            x = lane_products(mut w, mut g, x, data[r][i], sx, sy, width, shift)
+            let right = rw_width(plan.nodes[r].ty) / 8
+            let y = fold_convert(mut w, mut g, data[r], right, width, sy, i)
+            if width == 1 {
+                let (lo, hi) = fold_bytes(mut w, mut g, x, sx)
+                let (a, d) = fold_bytes(mut w, mut g, y, sy)
+                let low = lane_binary(mut w, mut g, "madd_i16", lo, a)
+                let high = lane_binary(mut w, mut g, "madd_i16", hi, d)
+                x = lane_binary(mut w, mut g, "add_i32", low, high)
+            } else if !sx {
+                let sign = fold_splat(mut w, mut g, 32768, 2)
+                let signed = lane_binary(mut w, mut g, "xor", x, sign)
+                let term = lane_binary(mut w, mut g, "madd_i16", signed, y)
+                let extra = lane_binary(mut w, mut g, "madd_i16", sign, y)
+                x = lane_binary(mut w, mut g, "sub_i32", term, extra)
+            } else {
+                x = lane_binary(mut w, mut g, "madd_i16", x, y)
+            }
             if rw_width(f.ty) == 64 {
                 let bias = fold_splat(mut w, mut g, PRODUCT_BIAS, 4)
                 let biased = lane_binary(mut w, mut g, "add_i32", x, bias)
