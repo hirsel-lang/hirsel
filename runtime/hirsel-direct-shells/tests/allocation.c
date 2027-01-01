@@ -1666,6 +1666,32 @@ static void verify_large_block_bounds(void) {
     for (size_t f = 0; f < frees; ++f) assert(!block_held(freed[f].p));
 }
 
+// A limit large enough to keep more blocks than the table has rows. A full table gives up
+// its oldest mapping, also for a block that is too big to keep itself.
+static void verify_full_block_table(void) {
+    enum { ROWS = 64, MORE = 70 };
+    const size_t mib = 1 << 20, small = 2 * mib + 2 * EXTENT_PAGE;
+    Context *ctx = block_context(4096 * mib);
+    hirsel_core_task_bind(ctx);
+    unsigned char *p[MORE];
+    for (int round = 0; round < 2; ++round) {
+        for (size_t i = 0; i < MORE; ++i) p[i] = map_block(ctx, small);
+        if (!round) for (size_t i = 0; i < MORE; ++i) hirsel_core_free(p[i], 0);
+    }
+    hirsel_core_free(map_block(ctx, 200 * mib), 0);
+    unsigned char *wide = map_block(ctx, 200 * mib);
+    hirsel_core_free(wide, 0);
+    assert(block_held(wide));
+    for (size_t i = 0; i < MORE; ++i) hirsel_core_free(p[i], 0);
+    size_t kept = 0;
+    for (size_t i = 0; i < MORE; ++i) kept += block_held(p[i]);
+    assert(kept == ROWS && !block_held(wide) && block_held(p[MORE - 1]));
+    hirsel_core_free(map_block(ctx, 400 * mib), 0);
+    assert(!block_held(p[MORE - ROWS]) && block_held(p[MORE - 1]));
+    hirsel_core_context_free(ctx);
+    for (size_t i = 0; i < MORE; ++i) assert(!block_held(p[i]));
+}
+
 // Four threads free each other's blocks through one run's cache. No two hold one block.
 enum { MAPPED = 30, ROOT = 344 };
 static Context *swap_run, *swappers[WORKERS];
@@ -1748,6 +1774,7 @@ static void verify_blocks(void) {
 #endif
 #if defined __x86_64__ && !defined NO_EMITTERS
     verify_large_block_bounds();
+    verify_full_block_table();
     verify_large_blocks_across_threads();
     verify_refused_mapping_is_retried();
 #endif

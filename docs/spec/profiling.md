@@ -1142,7 +1142,7 @@ peak says how much of the root limit was taken. For the memory that blocks used,
 read `peak_live_bytes`.
 
 The `free_pages` cache includes freed blocks over 2 MiB. A run keeps no more bytes of
-them than it has freed and then asked for again, and at most 96 MiB or an eighth of
+them than it has freed and then asked for again, and at most 64 blocks or an eighth of
 its root limit, whichever is less. So a block that is used once is not kept. After a
 second in which the run kept no further block, a worker with nothing to do unmaps
 them all.
