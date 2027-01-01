@@ -1,6 +1,6 @@
 # `List` and `Bytes` Collections (`collections`)
 
-Original Hirsel microbenchmarks and held-out multi-operation consumer for `List` and `Bytes`.
+Each row compares Hirsel `List` or `Bytes` with safe Rust `Vec` on a single core. Both engines start with the same capacity and inputs, perform the same updates, and feed the same data into the next pass. The runner records the Rust compiler version. Both builds target `x86-64-v3`.
 
 ## Rows
 
@@ -19,14 +19,15 @@ Original Hirsel microbenchmarks and held-out multi-operation consumer for `List`
 ## Full-Output Oracle
 
 - Outside the timed loop (`kernel_ns`), each run hashes the entire final `List`/`Bytes` state with SHA-256 and checks `/ops`, `/final_len`, and `/sha256` against pinned expectations in `workload.json`.
-- `setup` additionally dumps the raw full output of every row to disk and verifies every byte independently with `sha256sum`.
+- `make check` compares the two dumps byte for byte, verifies both digests with `sha256sum`, and repeats the comparison for seven additional cases covering tails, small sizes and non-unit strides.
+- The Rust peer uses the same local digest helper as `std_http_date_codec/peer.rs`, isolated in `sha256.rs` to keep this workload self-contained.
 
 ## Measurement & Manual Invocation
 
-Measured through `tools/perf/portable` with `perf stat --no-big-num -x ';'` (`LC_ALL=C`, 100% active, `setarch -R`, P-core pinning). `instructions:u` decides regressions; noisy wall/cycle drift is reported as `inconclusive` and never dropped.
+The portable runner alternates engines after one warmup. Each engine runs five measured samples on the first CPU in the caller's affinity mask. Use an idle performance core on hybrid hosts. The user instruction and cycle counts include process startup, final serialization and hashing. `kernel_ns` covers the collection work alone. Use the row's `/ops` check as the denominator for per-operation costs. For append rows, each appended byte counts as one operation.
 
 ```sh
-export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
+export HIRSEL="$HOME/.cache/hirsel/live/hirsel"
 "$HIRSEL" run tools/perf/portable --frozen --release --dir / \
   --grant Tasks --grant Clock --grant Stdout --grant Stderr \
   --grant 'Exec=tools/perf/portable/exec.policy shell' -- \
