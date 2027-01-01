@@ -1091,6 +1091,8 @@ fn space_flip(form_space: bool) -> u8 noalloc {
     }
 }
 
+const DECODE_BLOCK_LIMIT: u64 = 256 - 16
+
 // Decodes data from i into buf from `from`, until end, a malformed escape or too little room
 // for another 16 bytes. Returns the end of the bytes in buf, and false at a malformed escape.
 fn decode_run(
@@ -1104,7 +1106,7 @@ fn decode_run(
     let limit = list.len(data)
     let plus = space_flip(form_space)
     let mut dst = from
-    while i < end && dst <= 240 {
+    while i < end && dst <= DECODE_BLOCK_LIMIT {
         if limit - i >= 16 {
             let block: Simd[u8, 16] = list.lanes(data, i)
             let stops = simd.bitmask(simd.eq(block, simd.splat(b'%'))) | 0x10000
@@ -1174,15 +1176,47 @@ fn append_decoded(data: Bytes, s: http1.Span, mut out: Bytes, form_space: bool) 
     }
 }
 
+fn decode_bytes(
+    data: Bytes,
+    s: http1.Span,
+    mut out: Bytes,
+    form_space: bool,
+) -> Result[(), Error] {
+    let input = list.slice(data, s.start, s.end)
+    if list.len(input) < 16 {
+        let mut buf: Inline[u8, 16] = [0; 16]
+        let mut i = s.start
+        let mut n = 0u64
+        while i < s.end {
+            let (byte, next) = percent_or_plain(data, i, s.end, form_space)?
+            buf[n] = byte
+            i = next
+            n += 1
+        }
+        list.append(mut out, bytebuf.view_inline(buf, 0, n))
+        return Ok(())
+    }
+    if list.len(input) <= DECODE_BLOCK_LIMIT {
+        let mut buf: Inline[u8, 256] = [0; 256]
+        let mut i = s.start
+        let (n, ok) = decode_run(mut buf, 0, data, mut i, s.end, form_space)
+        if !ok {
+            return Error(Invalid(i))
+        }
+        list.append(mut out, bytebuf.view_inline(buf, 0, n))
+    } else {
+        list.reserve(mut out, decoded_size(data, s)?)
+        append_decoded(data, s, mut out, form_space)
+    }
+    Ok(())
+}
+
 /// Appends the bytes of text[s], replacing each %HH by its byte and keeping
 /// all other bytes, including '+'. Fails: Invalid(i) for malformed escapes,
 /// atomically. Raises Capacity. Alloc: GROWTH of out. Cost: O(span length).
 /// Ex: `std.uri.decode(text, s, mut bytes)?`.
 pub fn decode(text: String, s: http1.Span, mut out: Bytes) -> Result[(), Error] {
-    let data = string.as_bytes(text)
-    list.reserve(mut out, decoded_size(data, s)?)
-    append_decoded(data, s, mut out, false)
-    Ok(())
+    decode_bytes(string.as_bytes(text), s, mut out, false)
 }
 
 fn decoded_scalar_bytes(
@@ -1417,39 +1451,42 @@ pub fn next_pair(data: Bytes, at: u64) -> Option[(http1.Span, http1.Span, u64)] 
     if start >= limit {
         return None
     }
-    let (end, equals) = if limit - start < 16 {
+    let (end, key) = if limit - start >= 16 {
+        let block: Simd[u8, 16] = list.lanes(data, start)
+        let stops = simd.bitmask(simd.eq(block, simd.splat(b'&')))
+        let equals = simd.bitmask(simd.eq(block, simd.splat(b'=')))
+        if stops != 0 {
+            let end = start + int.widen(int.trailing_zeros(stops))
+            let key = start + int.widen(int.trailing_zeros(stops | equals))
+            (end, key)
+        } else {
+            let after = start + 16
+            let key = if equals != 0 {
+                start + int.widen(int.trailing_zeros(equals))
+            } else {
+                option.unwrap_or(list.find_byte2(data, after, limit, b'&', b'='), limit)
+            }
+            let end = if key == limit || data[key] == b'&' {
+                key
+            } else {
+                option.unwrap_or(list.find_byte(data, order.max(after, key + 1), limit, b'&'), limit)
+            }
+            (end, key)
+        }
+    } else {
         let mut end = start
-        let mut equals: Option[u64] = None
+        let mut key = limit
         while end < limit && data[end] != b'&' {
-            if equals == None && data[end] == b'=' {
-                equals = Some(end)
+            if key == limit && data[end] == b'=' {
+                key = end
             }
             end += 1
         }
-        (end, equals)
-    } else {
-        match list.find_byte2(data, start, limit, b'&', b'=') {
-            None => (limit, None),
-            Some(at) if data[at] == b'=' => {
-                let end = match list.find_byte(data, at + 1, limit, b'&') {
-                    Some(end) => end,
-                    None => limit,
-                }
-                (end, Some(at))
-            },
-            Some(end) => (end, None),
-        }
+        (end, order.min(key, end))
     }
-    let (key_end, value_start) = match equals {
-        Some(i) => (i, i + 1),
-        None => (end, end)
-    }
-    let next = if end < limit {
-        end + 1
-    } else {
-        end
-    }
-    Some((span(start, key_end), span(value_start, end), next))
+    let value = order.min(key + 1, end)
+    let next = order.min(end + 1, limit)
+    Some((span(start, key), span(value, end), next))
 }
 
 /// Checks RFC 9112 origin-form, including paths beginning with two slashes.
@@ -1600,9 +1637,7 @@ pub fn form_encode(mut out: Bytes, raw: Bytes) {
 /// decode, this is the application/x-www-form-urlencoded interpretation.
 /// The same malformed-% and UTF-8 Error values are used. Raises Capacity atomically.
 pub fn form_decode(data: Bytes, s: http1.Span, mut out: Bytes) -> Result[(), Error] {
-    list.reserve(mut out, decoded_size(data, s)?)
-    append_decoded(data, s, mut out, true)
-    Ok(())
+    decode_bytes(data, s, mut out, true)
 }
 
 /// Decodes one form span as UTF-8 text, converting '+' to space.
