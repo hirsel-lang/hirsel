@@ -21,6 +21,21 @@ fn shl(x: usize, n: usize) -> usize {
 fn shr(x: usize, n: usize) -> usize {
     x >> n
 }
+fn single(x: usize) -> f32 {
+    x as f32
+}
+fn widen(x: f32) -> f64 {
+    x as f64
+}
+fn single_bits(x: f32) -> usize {
+    x.to_bits() as usize
+}
+fn absolute(x: f64) -> f64 {
+    x.abs()
+}
+fn narrow(x: f64) -> f32 {
+    x as f32
+}
 fn fold(xs: &[usize]) -> usize {
     let mut h = 0usize;
     for i in 0..xs.len() {
@@ -361,6 +376,134 @@ fn lower(c: usize) -> usize {
     } else {
         c
     }
+}
+fn smooth(t: f64) -> f64 {
+    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+}
+fn lerp(x: f64, y: f64, t: f64) -> f64 {
+    x + t * (y - x)
+}
+fn gradient(k: usize, x: f64, y: f64) -> f64 {
+    let dx = if k & 1 == 0 { x } else { -x };
+    if k & 2 == 0 {
+        dx + y
+    } else {
+        dx - y
+    }
+}
+fn sine_poly(x: f64) -> f64 {
+    let w = x * x;
+    x * (1.0
+        - w * (1.0 / 6.0
+            - w * (1.0 / 120.0
+                - w * (1.0 / 5040.0
+                    - w * (1.0 / 362880.0 - w * (1.0 / 39916800.0 - w / 6227020800.0))))))
+}
+fn cosine_poly(x: f64) -> f64 {
+    let w = x * x;
+    1.0 - w
+        * (0.5
+            - w * (1.0 / 24.0
+                - w * (1.0 / 720.0
+                    - w * (1.0 / 40320.0 - w * (1.0 / 3628800.0 - w / 479001600.0)))))
+}
+fn spectral_entry(i: usize, j: usize) -> f64 {
+    let k = i + j;
+    1.0 / real(k * (k + 1) / 2 + i + 1)
+}
+fn key_order(x: &mut [f64], lo: usize, hi: usize) {
+    if hi <= lo + 1 {
+        return;
+    }
+    let pivot = x[(lo + hi) / 2];
+    let mut l = lo;
+    let mut r = hi;
+    while l < r {
+        while x[l] < pivot {
+            l += 1;
+        }
+        while x[r - 1] > pivot {
+            r -= 1;
+        }
+        if l < r {
+            x.swap(l, r - 1);
+            l += 1;
+            r -= 1;
+        }
+    }
+    if lo < r {
+        key_order(x, lo, r);
+    }
+    if l < hi {
+        key_order(x, l, hi);
+    }
+}
+fn parse_group(a: &[usize], i: usize, depth: usize) -> usize {
+    let kind = a[i] & 3;
+    if depth == 0 || kind == 0 {
+        return a[i] & 255;
+    }
+    let inner = parse_group(a, i + 1, depth - 1);
+    if kind == 1 {
+        return mix(42, inner);
+    }
+    if kind == 2 {
+        return mix(inner, a[i + 1] & 31);
+    }
+    mix(40, inner)
+}
+fn rotate32(x: usize, n: usize) -> usize {
+    let w = x & 4294967295;
+    (shl(w, n) & 4294967295) | shr(w, 32 - n)
+}
+fn round_word(x: usize) -> usize {
+    ((x + 71) * 257 + 11) & 4294967295
+}
+fn clamp_sample(x: usize) -> usize {
+    if x > 65535 {
+        65535
+    } else {
+        x
+    }
+}
+fn adjust_step(step: usize, level: usize) -> usize {
+    let value = if level < 4 {
+        step * 10 / 11
+    } else {
+        step * (12 + 2 * (level - 4)) / 10
+    };
+    if value < 7 {
+        7
+    } else if value > 32767 {
+        32767
+    } else {
+        value
+    }
+}
+fn predict(x: usize, step: usize, code: usize) -> usize {
+    let delta = ((2 * (code & 7) + 1) * step) / 8;
+    if code & 8 == 0 {
+        clamp_sample(x + delta)
+    } else if x < delta {
+        0
+    } else {
+        x - delta
+    }
+}
+fn signed_cosine(angle: usize) -> f64 {
+    let t = angle % 144;
+    let v = if t > 72 { 144 - t } else { t };
+    if v <= 36 {
+        cosine_poly(real(v) * 0.04363323129985824)
+    } else {
+        -cosine_poly(real(72 - v) * 0.04363323129985824)
+    }
+}
+fn butterfly(x: &mut [usize], i: usize, j: usize, k: usize, l: usize) {
+    x[j] = x[j] ^ rotate32(x[i] + x[l], 7);
+    x[k] = x[k] ^ rotate32(x[j] + x[i], 9);
+    x[l] = x[l] ^ rotate32(x[k] + x[j], 13);
+    x[i] = x[i] ^ rotate32(x[l] + x[k], 18);
 }
 
 fn binary_sum(a: &[usize], s: usize) -> usize {
@@ -1171,10 +1314,1571 @@ fn reflected_crc(a: &[usize], s: usize) -> usize {
     crc ^ 4294967295
 }
 
+fn pivot_lu(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f32; 1024];
+    for i in 0..1024 {
+        x[i] = single(a[s + i] & 255);
+        if (i / 32 + 1) % 32 == i % 32 {
+            x[i] += 8192.0;
+        }
+    }
+    for k in 0..32 {
+        let mut p = k;
+        for i in k + 1..32 {
+            if absolute(widen(x[i * 32 + k])) > absolute(widen(x[p * 32 + k])) {
+                p = i;
+            }
+        }
+        for j in 0..32 {
+            x.swap(k * 32 + j, p * 32 + j);
+        }
+        for i in k + 1..32 {
+            let f = x[i * 32 + k] / x[k * 32 + k];
+            x[i * 32 + k] = f;
+            for j in k + 1..32 {
+                let v = f * x[k * 32 + j];
+                x[i * 32 + j] -= v;
+            }
+        }
+    }
+    let mut h = 0usize;
+    for i in 0..1024 {
+        h = mix(h, single_bits(x[i]));
+    }
+    h
+}
+
+fn stencil_product(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for z in 0..12 {
+        for y in 0..12 {
+            for x in 0..12 {
+                let i = s + x + 14 * y + 196 * z;
+                let mut v = 0.0f64;
+                for dz in 0..3 {
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            v += real(a[i + dx + 14 * dy + 196 * dz])
+                                * real(a[dx + 3 * dy + 9 * dz] & 255);
+                        }
+                    }
+                }
+                h = mix(h, bits(v));
+            }
+        }
+    }
+    h
+}
+
+fn neighbor_average(a: &[usize], s: usize) -> usize {
+    let mut out = vec![0.0f64; 4096];
+    for z in 1..17 {
+        for y in 1..17 {
+            for x in 1..17 {
+                let i = s + x + 18 * y + 324 * z;
+                out[x - 1 + 16 * (y - 1) + 256 * (z - 1)] = real(
+                    a[i] + a[i - 1] + a[i + 1] + a[i - 18] + a[i + 18] + a[i - 324] + a[i + 324],
+                ) / 7.0;
+            }
+        }
+    }
+    fold_real(&out)
+}
+
+fn red_black(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f64; 5832];
+    for i in 0..5832 {
+        x[i] = real(a[s + i]);
+    }
+    for color in 0..2 {
+        for z in 1..17 {
+            for y in 1..17 {
+                for k in 0..8 {
+                    let i = 1 + 2 * k + ((color + z + y) & 1) + 18 * y + 324 * z;
+                    x[i] = (x[i - 1] + x[i + 1] + x[i - 18] + x[i + 18] + x[i - 324] + x[i + 324]
+                        - real(a[i]))
+                        / 6.0;
+                }
+            }
+        }
+    }
+    fold_real(&x)
+}
+
+fn pressure_step(a: &[usize], s: usize) -> usize {
+    let mut error = 0.0f64;
+    for z in 1..17 {
+        for y in 1..17 {
+            for x in 1..17 {
+                let i = s + x + 18 * y + 324 * z;
+                let axial =
+                    real(a[i - 1] + a[i + 1] + a[i - 18] + a[i + 18] + a[i - 324] + a[i + 324]);
+                let cross = real(a[i + 19] + a[i - 19]) - real(a[i + 17] + a[i - 17]);
+                let r = (axial + 0.125 * cross) / 6.0 - real(a[i]);
+                error += r * r;
+            }
+        }
+    }
+    bits(error)
+}
+
+fn flux_sweep(a: &[usize], s: usize) -> usize {
+    let mut flux = vec![0.0f32; 128];
+    for i in 0..64 {
+        for j in 0..128 {
+            let k = s + 128 * i + j;
+            let source =
+                single(a[k] & 255) + 0.25 * (single(a[k + 2] & 255) - single(a[k + 1] & 255));
+            let t = single(a[k] >> 24) / 256.0;
+            flux[j] += (source - flux[j]) * t;
+        }
+    }
+    let mut h = 0usize;
+    for i in 0..128 {
+        h = mix(h, single_bits(flux[i]));
+    }
+    h
+}
+
+fn homogeneous_points(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..2048 {
+        for j in 0..4 {
+            let mut v = real(a[4 * j + 3]);
+            for k in 0..3 {
+                v += real(a[4 * j + k]) * real(a[s + 3 * i + k]);
+            }
+            h = mix(h, bits(v));
+        }
+    }
+    h
+}
+
+fn edge_gradient(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for y in 1..65 {
+        for x in 1..65 {
+            let i = s + y * 66 + x;
+            let dx = real(a[i + 1]) - real(a[i - 1]);
+            let dy = real(a[i + 66]) - real(a[i - 66]);
+            h = mix(h, bits(root(dx * dx + dy * dy)));
+        }
+    }
+    h
+}
+
+fn similar_area(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for y in 3usize..67 {
+        for x in 3usize..67 {
+            let i = s + 70 * y + x;
+            let mut count = 0usize;
+            for r in 0..7 {
+                for c in 0..7 {
+                    if r * r + c * c + 18 <= 10 + 6 * (r + c) {
+                        let v = a[i + 70 * r + c - 213] & 255;
+                        let center = a[i] & 255;
+                        if v + 20 > center && center + 20 > v {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            h = mix(h, count);
+        }
+    }
+    h
+}
+
+fn integer_root(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let mut v = a[s + i];
+        let mut r = 0usize;
+        let mut b = 1073741824usize;
+        while b > 0 {
+            let trial = r + b;
+            r /= 2;
+            if v >= trial {
+                v -= trial;
+                r += b;
+            }
+            b /= 4;
+        }
+        h = mix(h, r);
+    }
+    h
+}
+
+fn sphere_hits(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..1024 {
+        let mut nearest = 2048.0f64;
+        let x = real(a[s + i] & 255);
+        let y = real((a[s + i] >> 8) & 255);
+        for j in 0..32 {
+            let dx = x - real(a[j] & 255);
+            let dy = y - real(a[j + 32] & 255);
+            let d = 1024.0 - dx * dx - dy * dy;
+            if d > 0.0 {
+                let t = 64.0 + real(a[64 + j] & 255) - root(d);
+                if t < nearest {
+                    nearest = t;
+                }
+            }
+        }
+        h = mix(h, bits(nearest));
+    }
+    h
+}
+
+fn circumcenter(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let j = a[s + i] & 4095;
+        let x = real(a[j] & 255);
+        let y = real(a[j + 1] & 255);
+        let u = real(a[j + 2] & 255);
+        let v = real(a[j + 3] & 255);
+        let det = 2.0 * (x * v - y * u);
+        if absolute(det) > 0.0 {
+            let l = x * x + y * y;
+            let r = u * u + v * v;
+            h = mix(h, bits((v * l - y * r) / det));
+            h = mix(h, bits((x * r - u * l) / det));
+        }
+    }
+    h
+}
+
+fn constrained_load(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..1024 {
+        let price = real(a[s + i] & 255) / 256.0;
+        let mut p = 0.5f64;
+        let mut q = 0.25f64;
+        for _ in 0..12 {
+            p += 0.1 * (1.0 / (1.0 + p) - price);
+            q += 0.1 * (1.0 / (1.0 + q) - 0.75 * price);
+            let scale = root(p * p + q * q);
+            if scale > 1.0 {
+                p /= scale;
+                q /= scale;
+            }
+        }
+        h = mix(h, mix(bits(p), bits(q)));
+    }
+    h
+}
+
+fn blocked_product(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f32; 1024];
+    for bi in 0..4 {
+        for bj in 0..4 {
+            for bk in 0..4 {
+                for ii in 0..8 {
+                    let i = bi * 8 + ii;
+                    for jj in 0..8 {
+                        let j = bj * 8 + jj;
+                        let mut t = 0.0f32;
+                        for kk in 0..8 {
+                            let k = bk * 8 + kk;
+                            t += single(a[s + 32 * i + k]) * single(a[32 * k + j]);
+                        }
+                        x[32 * i + j] += t;
+                    }
+                }
+            }
+        }
+    }
+    let mut h = 0usize;
+    for i in 0..1024 {
+        h = mix(h, single_bits(x[i]));
+    }
+    h
+}
+
+fn integer_product(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..32 {
+        for j in 0..32 {
+            let mut v = 0usize;
+            for k in 0..32 {
+                v += (a[s + 32 * i + k] & 255) * (a[32 * k + j] & 255);
+            }
+            h = mix(h, v);
+        }
+    }
+    h
+}
+
+fn single_product(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..32 {
+        for j in 0..32 {
+            let mut v = 0.0f32;
+            for k in 0..32 {
+                v += single(a[s + 32 * i + k]) * single(a[32 * k + j]);
+            }
+            h = mix(h, single_bits(v));
+        }
+    }
+    h
+}
+
+fn matrix_four(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for t in 0..256 {
+        for i in 0..4 {
+            for j in 0..4 {
+                let mut v = 0.0f64;
+                for k in 0..4 {
+                    v += real(a[s + t * 16 + 4 * i + k]) * real(a[t * 16 + 4 * k + j]);
+                }
+                h = mix(h, bits(v));
+            }
+        }
+    }
+    h
+}
+
+fn spectral_power(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f64; 96];
+    let mut y = vec![0.0f64; 96];
+    for i in 0..96 {
+        x[i] = real(a[s + i]);
+    }
+    for _ in 0..3 {
+        for i in 0..96 {
+            let mut sum = 0.0f64;
+            for j in 0..96 {
+                sum += spectral_entry(i, j) * x[j];
+            }
+            y[i] = sum;
+        }
+        for i in 0..96 {
+            let mut sum = 0.0f64;
+            for j in 0..96 {
+                sum += spectral_entry(j, i) * y[j];
+            }
+            x[i] = sum;
+        }
+    }
+    fold_real(&x)
+}
+
+fn repeated_divide(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f64; 2048];
+    let mut y = vec![0.0f64; 2048];
+    for i in 0..2048 {
+        x[i] = real(a[s + i]);
+        y[i] = 1.0 + real(a[i] & 255) / 4096.0;
+    }
+    for _ in 0..16 {
+        for i in 0..2048 {
+            x[i] /= y[i];
+        }
+    }
+    fold_real(&x)
+}
+
+fn widened_dot(a: &[usize], s: usize) -> usize {
+    let mut total = 0.0f64;
+    for i in 0..4096 {
+        total += widen(single(a[s + i])) * widen(single(a[i]));
+    }
+    bits(total)
+}
+
+fn gradient_noise(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let p = a[s + i];
+        let x = real(p & 255) / 256.0;
+        let y = real((p >> 8) & 255) / 256.0;
+        let j = (p >> 16) & 4095;
+        let u = smooth(x);
+        let lo = lerp(gradient(a[j], x, y), gradient(a[j + 1], x - 1.0, y), u);
+        let hi = lerp(
+            gradient(a[j + 64], x, y - 1.0),
+            gradient(a[j + 65], x - 1.0, y - 1.0),
+            u,
+        );
+        h = mix(h, bits(lerp(lo, hi, smooth(y))));
+    }
+    h
+}
+
+fn circle_fraction(a: &[usize], s: usize) -> usize {
+    let mut hits = 0usize;
+    for i in 0..8192 {
+        let x = single(a[s + i] & 65535) / 65536.0;
+        let y = single(a[s + i] >> 16) / 65536.0;
+        if x * x + y * y <= 1.0 {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+fn partial_series(_a: &[usize], s: usize) -> usize {
+    let mut h = 0.0f64;
+    let mut sq = 0.0f64;
+    let mut alt = 0.0f64;
+    let mut inv = 0.0f64;
+    let mut sign = 1.0f64;
+    for i in 1..8193 {
+        let x = real(s + i);
+        h += 1.0 / x;
+        sq += 1.0 / (x * x);
+        alt += sign / x;
+        sign = -sign;
+        inv += 1.0 / root(x);
+    }
+    mix(mix(bits(h), bits(sq)), mix(bits(alt), bits(inv)))
+}
+
+fn orbit_anomaly(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..1024 {
+        let mean = real(a[s + i] & 255) / 256.0;
+        let e = real(a[i] & 255) / 1024.0;
+        let mut v = mean;
+        for _ in 0..5 {
+            v -= (v - e * sine_poly(v) - mean) / (1.0 - e * cosine_poly(v));
+        }
+        h = mix(h, bits(v));
+    }
+    h
+}
+
+fn lens_trace(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..1024 {
+        let mut y = real(a[s + i] & 255) / 256.0;
+        let mut slope = 0.0f64;
+        let mut index = 1.0f64;
+        for j in 0..12 {
+            let next = 1.0 + real(a[j] & 255) / 512.0;
+            let radius = 10.0 + real(a[j + 12] & 255);
+            slope = (index * slope - y * (next - index) / radius) / next;
+            y += slope * 0.25;
+            index = next;
+        }
+        h = mix(h, bits(y));
+    }
+    h
+}
+
+fn rational_integral(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += (1.0 + x * (2.0 + 3.0 * x)) / (1.0 + x * (1.0 + x * (2.0 + x)));
+    }
+    bits(sum)
+}
+
+fn alternating_integral(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        sum += (if i & 1 == 0 { 1.0 } else { -1.0 }) / (2.0 * real(i) + 1.0 + real(s));
+    }
+    bits(sum)
+}
+
+fn sine_integral(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += sine_poly(x);
+    }
+    bits(sum)
+}
+
+fn cosine_integral(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += cosine_poly(x);
+    }
+    bits(sum)
+}
+
+fn tangent_integral(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += sine_poly(x) / cosine_poly(x);
+    }
+    bits(sum)
+}
+
+fn sine_cosine(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += sine_poly(x) * cosine_poly(x);
+    }
+    bits(sum)
+}
+
+fn reciprocal_integral(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += 1.0 / (x + 1.0) + x / (x * x + 1.0) + x * x / (x * x * x + 1.0);
+    }
+    bits(sum)
+}
+
+fn weighted_sine(_a: &[usize], s: usize) -> usize {
+    let mut sum = 0.0f64;
+    for i in 0..4096 {
+        let x = real(s + i) / 8192.0;
+        sum += cosine_poly(x) * cosine_poly(x) * sine_poly(x);
+    }
+    bits(sum)
+}
+
+fn instruction_search(a: &[usize], s: usize) -> usize {
+    let mut accepted = 0usize;
+    for code in 0..4096 {
+        let mut valid = true;
+        for j in 0..16 {
+            let x = a[s + j] & 255;
+            let mut v = x;
+            for p in 0..4 {
+                let op = shr(code, 3 * p) & 7;
+                v = if op == 0 {
+                    v >> 1
+                } else if op == 1 {
+                    (v * 2) & 255
+                } else if op == 2 {
+                    v ^ x
+                } else if op == 3 {
+                    v & 3
+                } else if op == 4 {
+                    v | x
+                } else if op == 5 {
+                    v & 252
+                } else if op == 6 {
+                    v ^ 1
+                } else {
+                    v
+                };
+            }
+            if v != ((x & 3) ^ 1) {
+                valid = false;
+                break;
+            }
+        }
+        if valid {
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+fn jump_moves(a: &[usize], s: usize) -> usize {
+    let mut score = 0usize;
+    let mut cells = vec![0usize; 169];
+    for b in 0..64 {
+        for y in 2usize..11 {
+            for x in 2usize..11 {
+                if x + y >= 8 && x + y <= 16 {
+                    cells[y * 13 + x] = 1 + a[s + 169 * b + y * 13 + x] % 3;
+                }
+            }
+        }
+        for y in 2usize..11 {
+            for x in 2usize..11 {
+                let i = y * 13 + x;
+                if cells[i] != 2 {
+                    continue;
+                }
+                for dy in 0..5 {
+                    for dx in 0..5 {
+                        if dx + dy < 2 || dx + dy > 6 {
+                            continue;
+                        }
+                        let j = i + 13 * dy + dx - 28;
+                        if cells[j] != 1 {
+                            continue;
+                        }
+                        if dx >= 1 && dx <= 3 && dy >= 1 && dy <= 3 && dx + dy >= 3 && dx + dy <= 5
+                        {
+                            score += 1;
+                        }
+                        for d in 0..6 {
+                            let step = if d == 0 {
+                                0usize
+                            } else if d == 1 {
+                                1usize
+                            } else if d == 2 {
+                                12usize
+                            } else if d == 3 {
+                                14usize
+                            } else if d == 4 {
+                                25usize
+                            } else {
+                                26usize
+                            };
+                            if cells[j + step - 13] == 3 {
+                                score += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    score
+}
+
+fn stream_stats(a: &[usize], s: usize) -> usize {
+    let mut low = 255usize;
+    let mut high = 0usize;
+    let mut sum = 0usize;
+    let mut product = 1usize;
+    for i in 0..16384 {
+        let v = a[(i + s) & 16383] & 255;
+        if v < low {
+            low = v;
+        }
+        if v > high {
+            high = v;
+        }
+        sum += v;
+        product = product * (v + 1) % 65521;
+    }
+    mix(mix(low, high), mix(sum, product))
+}
+
+fn placement_cost(a: &[usize], s: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0..4096 {
+        for axis in 0..2 {
+            let mut lo = 65535usize;
+            let mut hi = 0usize;
+            for j in 0..6 {
+                let pin = a[s + 6 * i + j] & 4095;
+                let v = a[2 * pin + axis] & 65535;
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+            total += hi - lo;
+        }
+    }
+    total
+}
+
+fn symbol_addresses(a: &[usize], s: usize) -> usize {
+    let mut keys = vec![0usize; 8192];
+    let mut address = vec![0usize; 8192];
+    let mut pc = 0usize;
+    for i in 0..4096 {
+        let k = a[s + i] + 1;
+        let j = slot(&keys, k);
+        keys[j] = k;
+        address[j] = pc;
+        pc += 1 + (k & 3);
+    }
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let k = a[s + (a[i] & 4095)] + 1;
+        h = mix(h, address[slot(&keys, k)]);
+    }
+    h
+}
+
+fn grammar_closure(a: &[usize], s: usize) -> usize {
+    let mut reach = vec![0usize; 64];
+    for i in 0..64 {
+        reach[i] = shl(1, a[s + i] & 63) | shl(1, a[s + i + 64] & 63);
+    }
+    for k in 0..64 {
+        let mask = shl(1, k);
+        let more = reach[k];
+        for i in 0..64 {
+            if reach[i] & mask != 0 {
+                reach[i] = reach[i] | more;
+            }
+        }
+    }
+    fold(&reach)
+}
+
+fn declarators(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..4096 {
+        h = mix(h, parse_group(a, s + i, 16));
+    }
+    h
+}
+
+fn lexical_tokens(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    let mut i = 0usize;
+    while i < 16384 {
+        let c = a[s + i] & 63;
+        i += 1;
+        let mut value = c;
+        while i < 16384 && c < 36 {
+            let t = a[s + i] & 63;
+            if t >= 36 || (c < 10 && t >= 10) {
+                break;
+            }
+            value = (value * 37 + t) & 4294967295;
+            i += 1;
+        }
+        h = mix(h, value);
+    }
+    h
+}
+
+fn token_classes(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..8192 {
+        let v = a[s + i];
+        let kind = v & 7;
+        let op = (v >> 3) & 7;
+        let t = if kind == 0 {
+            43 + op % 3
+        } else if kind == 1 {
+            42 + op % 5
+        } else if kind == 2 {
+            60 + op % 6
+        } else {
+            v >> 8
+        };
+        h = mix(h, t);
+    }
+    h
+}
+
+fn common_opponents(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..32 {
+        for j in 0..32 {
+            let mask = a[s + i] & a[s + j];
+            let mut score = 0usize;
+            for team in 0..32 {
+                if shr(mask, team) & 1 != 0 {
+                    score += a[32 * i + team] & 63;
+                }
+            }
+            h = mix(h, score);
+        }
+    }
+    h
+}
+
+fn group_liberties(a: &[usize], s: usize) -> usize {
+    let mut mark = vec![0usize; 441];
+    let mut stack = vec![0usize; 441];
+    let mut h = 0usize;
+    for row in 1..20 {
+        for col in 1..20 {
+            let start = row * 21 + col;
+            let stone = a[s + start] % 3;
+            if stone == 0 {
+                continue;
+            }
+            let mut count = 0usize;
+            let mut n = 1usize;
+            stack[0] = start;
+            mark[start] = start;
+            while n > 0 {
+                n -= 1;
+                let i = stack[n];
+                for k in 0..4 {
+                    let j = if k == 0 {
+                        i - 1
+                    } else if k == 1 {
+                        i + 1
+                    } else if k == 2 {
+                        i - 21
+                    } else {
+                        i + 21
+                    };
+                    if j < 21 || j >= 420 || j % 21 == 0 || j % 21 == 20 || mark[j] == start {
+                        continue;
+                    }
+                    mark[j] = start;
+                    let c = a[s + j] % 3;
+                    if c == 0 {
+                        count += 1;
+                    } else if c == stone {
+                        stack[n] = j;
+                        n += 1;
+                    }
+                }
+            }
+            h = mix(h, count);
+        }
+    }
+    h
+}
+
+fn relocations(a: &[usize], s: usize) -> usize {
+    let mut data = vec![0usize; 4096];
+    for i in 0..4096 {
+        let j = a[s + i] & 4095;
+        let addr = a[a[i] & 255] & 16777215;
+        data[j] = (data[j] + addr) & 16777215;
+    }
+    fold(&data)
+}
+
+fn plot_transform(a: &[usize], s: usize) -> usize {
+    let mut last = 0usize;
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let x = (a[s + i] & 65535) * 1200 / 65536;
+        let y = 1200 - (a[s + i] >> 16) * 1200 / 65536;
+        let p = x * 1201 + y;
+        if p != last {
+            h = mix(h, p);
+            last = p;
+        }
+    }
+    h
+}
+
+fn register_machine(a: &[usize], s: usize) -> usize {
+    let mut regs = vec![0usize; 16];
+    let mut mem = vec![0usize; 1024];
+    for i in 0..8192 {
+        let inst = a[s + i];
+        let r = inst & 15;
+        let v = regs[(inst >> 4) & 15];
+        let op = (inst >> 8) & 3;
+        let addr = (inst >> 10) & 1023;
+        if op == 0 {
+            regs[r] = (regs[r] + v) & 16777215;
+        } else if op == 1 {
+            regs[r] = v ^ addr;
+        } else if op == 2 {
+            regs[r] = mem[addr];
+        } else {
+            mem[addr] = v;
+        }
+    }
+    mix(fold(&regs), fold(&mem))
+}
+
+fn alias_expand(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let mut j = i;
+        for _ in 0..16 {
+            let v = a[s + j];
+            if v & 7 == 0 {
+                break;
+            }
+            j = v & 4095;
+        }
+        h = mix(h, j);
+    }
+    h
+}
+
+fn column_widths(a: &[usize], s: usize) -> usize {
+    let mut widths = vec![0usize; 32];
+    for i in 0..256 {
+        for j in 0..32 {
+            let width = a[s + 32 * i + j] & 255;
+            if width > widths[j] {
+                widths[j] = width;
+            }
+        }
+    }
+    fold(&widths)
+}
+
+fn decimal_multiply(a: &[usize], s: usize) -> usize {
+    let mut digits = vec![0usize; 256];
+    for i in 0..128 {
+        let mut carry = 0usize;
+        for j in 0..128 {
+            let value = digits[i + j] + a[s + i] % 10 * (a[j] % 10) + carry;
+            digits[i + j] = value % 10;
+            carry = value / 10;
+        }
+        digits[i + 128] = carry;
+    }
+    fold(&digits)
+}
+
+fn sparse_prim(a: &[usize], s: usize) -> usize {
+    let mut best = vec![65536usize; 512];
+    best[0] = 0;
+    let mut h = 0usize;
+    for _ in 0..512 {
+        let mut cost = 65537usize;
+        let mut v = 0usize;
+        for i in 0..512 {
+            if best[i] < cost {
+                cost = best[i];
+                v = i;
+            }
+        }
+        best[v] = 65537;
+        h += cost;
+        for j in 0..8 {
+            let edge = a[s + 8 * v + j];
+            let w = if j == 0 { (v + 1) & 511 } else { edge & 511 };
+            let c = edge >> 16;
+            if best[w] != 65537 && c < best[w] {
+                best[w] = c;
+            }
+        }
+    }
+    h
+}
+
+fn partition_gains(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..4096 {
+        let mut outside = 0usize;
+        for j in 0..6 {
+            let dst = a[s + i * 6 + j] & 4095;
+            if (a[i] ^ a[dst]) & 1 != 0 {
+                outside += 1;
+            }
+        }
+        h = mix(h, 2 * outside);
+    }
+    h
+}
+
+fn maze_wave(a: &[usize], s: usize) -> usize {
+    let mut q = vec![0usize; 4096];
+    let mut dist = vec![0usize; 4096];
+    dist[0] = 1;
+    let mut read = 0usize;
+    let mut end = 1usize;
+    while read < end {
+        let v = q[read];
+        read += 1;
+        for k in 0..4 {
+            if (k == 0 && v % 64 == 63)
+                || (k == 1 && v % 64 == 0)
+                || (k == 2 && v >= 4032)
+                || (k == 3 && v < 64)
+            {
+                continue;
+            }
+            let j = if k == 0 {
+                v + 1
+            } else if k == 1 {
+                v - 1
+            } else if k == 2 {
+                v + 64
+            } else {
+                v - 64
+            };
+            if dist[j] == 0 && a[s + j] & 7 != 0 {
+                dist[j] = dist[v] + 1;
+                q[end] = j;
+                end += 1;
+            }
+        }
+    }
+    fold(&dist)
+}
+
+fn float_sort(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f64; 2048];
+    for i in 0..2048 {
+        x[i] = real(a[s + i]);
+    }
+    key_order(&mut x, 0, 2048);
+    fold_real(&x)
+}
+
+fn unrolled_hash(a: &[usize], s: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0..8192 {
+        total += round_word(round_word(round_word(a[s + i])));
+    }
+    total
+}
+
+fn constant_sum(a: &[usize], s: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0..8192 {
+        total += a[s + i] * (9 + 5 * 3 - 7);
+    }
+    total
+}
+
+fn invariant_sum(a: &[usize], s: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0..8192 {
+        total += a[i] * (3 + s * 5);
+    }
+    total
+}
+
+fn float_sum(a: &[usize], s: usize) -> usize {
+    let mut total = 0.0f64;
+    for i in 0..8192 {
+        total += real(a[s + i]);
+    }
+    bits(total)
+}
+
+fn weighted_bases(a: &[usize], s: usize) -> usize {
+    let mut x = s;
+    let mut h = 0usize;
+    for _ in 0..8192 {
+        x = (x * 3877 + 29573) % 139968;
+        let mut k = 0usize;
+        let mut p = 0usize;
+        while k < 3 {
+            p += 25000 + a[k] % 20000;
+            if x < p {
+                break;
+            }
+            k += 1;
+        }
+        h = mix(h, k);
+    }
+    h
+}
+
+fn prefix_code(a: &[usize], s: usize) -> usize {
+    let mut count = vec![0usize; 511];
+    let mut parent = vec![0usize; 511];
+    for i in 0..8192 {
+        let j = a[s + i] & 255;
+        count[j] += 1;
+    }
+    for node in 256usize..511 {
+        for _ in 0..2 {
+            let mut best = 8193usize;
+            let mut pos = 0usize;
+            for j in 0..node {
+                if parent[j] == 0 && count[j] < best {
+                    best = count[j];
+                    pos = j;
+                }
+            }
+            parent[pos] = node;
+            count[node] += best;
+        }
+    }
+    fold(&parent)
+}
+
+fn record_update(a: &[usize], s: usize) -> usize {
+    let mut fields = vec![0usize; 256];
+    let mut p = s & 255;
+    for i in 0..8192 {
+        let q = a[i] & 255;
+        fields[q] = fields[p] + 1;
+        if q & 3 == 0 {
+            fields[q] = a[s + i] & 31;
+        } else {
+            fields[q] += 5;
+        }
+        p = q;
+    }
+    fold(&fields)
+}
+
+fn floating_records(a: &[usize], s: usize) -> usize {
+    let mut fields = vec![0.0f64; 256];
+    let mut p = s & 255;
+    for i in 0..8192 {
+        let q = a[i] & 255;
+        fields[q] = fields[p] + 1.0;
+        if q & 3 == 0 {
+            fields[q] = real(a[s + i] & 31);
+        } else {
+            fields[q] = fields[q] * 0.75 + 5.0;
+        }
+        p = q;
+    }
+    fold_real(&fields)
+}
+
+fn poisoned_board(_a: &[usize], s: usize) -> usize {
+    let mut win = vec![0usize; 4096];
+    let n = 13 + s % 4;
+    for x in 1..n {
+        for y in 0..x + 1 {
+            for z in 0..y + 1 {
+                let i = x * 256 + y * 16 + z;
+                for k in 0..x {
+                    let b = if k < y { k } else { y };
+                    let c = if k < z { k } else { z };
+                    if (k > 0 && win[k * 256 + b * 16 + c] == 0)
+                        || (k < y && win[x * 256 + k * 16 + c] == 0)
+                        || (k < z && win[x * 256 + y * 16 + k] == 0)
+                    {
+                        win[i] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    fold(&win)
+}
+
+fn maximum(a: &[usize], s: usize) -> usize {
+    let mut m = 0.0f64;
+    for i in 0..8192 {
+        let v = real(a[s + i]);
+        if v > m {
+            m = v;
+        }
+    }
+    bits(m)
+}
+
+fn sort_unique(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0usize; 2048];
+    for i in 0..2048 {
+        x[i] = a[s + i] & 1023;
+    }
+    partitions(&mut x, 0, 2048);
+    let mut h = 0usize;
+    for i in 0..2048 {
+        if i == 0 || x[i] != x[i - 1] {
+            h = mix(h, x[i]);
+        }
+    }
+    h
+}
+
+fn opcode_dispatch(a: &[usize], s: usize) -> usize {
+    let mut sum = 0usize;
+    for i in 0..16384 {
+        let op = a[s + i] & 7;
+        sum += match op {
+            0 => 3,
+            1 => 7,
+            2 => 2,
+            3 => 6,
+            4 => 1,
+            5 => 5,
+            6 => 4,
+            _ => 0,
+        };
+    }
+    sum
+}
+
+fn parameter_update(a: &[usize], s: usize) -> usize {
+    let mut x = real(a[s]);
+    let mut y = real(a[s + 1]);
+    let mut z = real(a[s + 2]);
+    let mut t = real(a[s + 3]);
+    for _ in 0..8192 {
+        x = (x + y + z - t) * 0.5;
+        y = (x + y - z + t) * 0.5;
+        z = (x - y + z + t) * 0.5;
+        t = (-x + y + z + t) * 0.5;
+    }
+    mix(mix(bits(x), bits(y)), mix(bits(z), bits(t)))
+}
+
+fn audio_transform(a: &[usize], s: usize) -> usize {
+    let mut weights = vec![0.0f64; 648];
+    for k in 0..18 {
+        for j in 0..36 {
+            weights[36 * k + j] = signed_cosine((2 * j + 19) * (2 * k + 1));
+        }
+    }
+    let mut h = 0usize;
+    for frame in 0..128 {
+        for k in 0..18 {
+            let mut sum = 0.0f64;
+            for j in 0..36 {
+                sum += weights[36 * k + j] * real(a[s + 18 * frame + j]);
+            }
+            h = mix(h, bits(sum));
+        }
+    }
+    h
+}
+
+fn line_breaks(a: &[usize], s: usize) -> usize {
+    let mut cost = vec![0usize; 2049];
+    for i in 1..2049 {
+        let mut width = 0usize;
+        let mut best = 999999999usize;
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            width += 1 + (a[s + j] & 15);
+            if width > 80 {
+                break;
+            }
+            let penalty = cost[j] + (80 - width) * (80 - width);
+            if penalty < best {
+                best = penalty;
+            }
+        }
+        cost[i] = best;
+    }
+    cost[2048]
+}
+
+fn complex_fft(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0.0f32; 1024];
+    let mut y = vec![0.0f32; 1024];
+    for i in 0..1024 {
+        x[i] = single(a[s + i]);
+        y[i] = single(a[i]);
+    }
+    let mut twiddle_re = vec![0.0f32; 512];
+    let mut twiddle_im = vec![0.0f32; 512];
+    for i in 0..512 {
+        let angle = real(i) * 3.141592653589793 / 512.0;
+        twiddle_re[i] = narrow(cosine_poly(angle));
+        twiddle_im[i] = narrow(sine_poly(angle));
+    }
+    let mut width = 1usize;
+    while width < 1024 {
+        let mut base = 0usize;
+        while base < 1024 {
+            for j in 0..width {
+                let twiddle = j * 512 / width;
+                let c = twiddle_re[twiddle];
+                let d = twiddle_im[twiddle];
+                let i = base + j;
+                let k = i + width;
+                let u = x[k] * c + y[k] * d;
+                let v = y[k] * c - x[k] * d;
+                x[k] = x[i] - u;
+                y[k] = y[i] - v;
+                x[i] += u;
+                y[i] += v;
+            }
+            base += 2 * width;
+        }
+        width *= 2;
+    }
+    let mut h = 0usize;
+    for i in 0..1024 {
+        h = mix(h, mix(single_bits(x[i]), single_bits(y[i])));
+    }
+    h
+}
+
+fn adaptive_decode(a: &[usize], s: usize) -> usize {
+    let mut x = 32768usize;
+    let mut step = 7usize;
+    let mut h = 0usize;
+    for i in 0..8192 {
+        let code = a[s + i] & 15;
+        x = predict(x, step, code);
+        step = adjust_step(step, code & 7);
+        h = mix(h, x);
+    }
+    h
+}
+
+fn adaptive_encode(a: &[usize], s: usize) -> usize {
+    let mut x = 32768usize;
+    let mut step = 7usize;
+    let mut h = 0usize;
+    for i in 0..8192 {
+        let sample = a[s + i] & 65535;
+        let delta = if sample >= x { sample - x } else { x - sample };
+        let ratio = delta * 4 / step;
+        let level = if ratio > 7 { 7usize } else { ratio };
+        let code = if x > sample { level + 8 } else { level };
+        x = predict(x, step, code);
+        step = adjust_step(step, level);
+        h = mix(h, code);
+    }
+    h
+}
+
+fn predictor_taps(a: &[usize], s: usize) -> usize {
+    let mut weights = vec![32768usize; 6];
+    let mut h = 0usize;
+    for i in 6usize..8198 {
+        let mut value = 0usize;
+        for j in 0..6 {
+            let v = a[s + i - j - 1] & 65535;
+            value += v * weights[j];
+            let agreement = if (a[s + i] ^ v) & 32768 == 0 {
+                256usize
+            } else {
+                0usize
+            };
+            weights[j] = clamp_sample(weights[j] * 255 / 256 + agreement);
+        }
+        h = mix(h, value);
+    }
+    h
+}
+
+fn pitch_lag(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for frame in 0..64 {
+        let start = s + 120 + 40 * frame;
+        let mut best = 0usize;
+        let mut pick = 0usize;
+        for lag in 40..121 {
+            let mut dot = 0usize;
+            for i in 0..40 {
+                dot += (a[start + i] & 32767) * (a[start + i - lag] & 32767);
+            }
+            if dot > best {
+                best = dot;
+                pick = lag;
+            }
+        }
+        h = mix(h, pick);
+    }
+    h
+}
+
+fn beam_sum(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..1024 {
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        for j in 0..12 {
+            let k = s + 24 * i + 2 * j;
+            let re = single(a[k]);
+            let im = single(a[k + 1]);
+            let w = single(a[j]);
+            let v = single(a[j + 12]);
+            x += re * w - im * v;
+            y += re * v + im * w;
+        }
+        h = mix(h, mix(single_bits(x), single_bits(y)));
+    }
+    h
+}
+
+fn inverse_blocks(a: &[usize], s: usize) -> usize {
+    let mut basis = vec![0.0f64; 64];
+    for j in 0..8 {
+        for k in 0..8 {
+            let angle = ((2 * j + 1) * k) % 32;
+            let t = if angle > 16 { 32 - angle } else { angle };
+            basis[8 * j + k] = if k == 0 {
+                0.3535533905932738
+            } else {
+                0.5 * cosine_poly(real(t) * 0.19634954084936207)
+            };
+        }
+    }
+    let mut h = 0usize;
+    let mut tmp = vec![0.0f64; 64];
+    for b in 0..64 {
+        for i in 0..8 {
+            for j in 0..8 {
+                let mut v = 0.0f64;
+                for k in 0..8 {
+                    v += real(a[s + 64 * b + 8 * i + k] & 255) * basis[8 * j + k];
+                }
+                tmp[8 * i + j] = v;
+            }
+        }
+        for i in 0..8 {
+            for j in 0..8 {
+                let mut v = 0.0f64;
+                for k in 0..8 {
+                    v += tmp[8 * k + j] * basis[8 * i + k];
+                }
+                h = mix(h, bits(v));
+            }
+        }
+    }
+    h
+}
+
+fn disparity_codes(a: &[usize], s: usize) -> usize {
+    let mut codes = vec![0usize; 512];
+    for i in 0..256 {
+        let mut value = i;
+        let mut ones = 0usize;
+        for _ in 0..8 {
+            ones += value & 1;
+            value /= 2;
+        }
+        let w = if ones > 4 { 1023 - i } else { i };
+        codes[i] = w;
+        codes[i + 256] = 1023 - w;
+    }
+    let mut disparity = 0usize;
+    let mut h = 0usize;
+    for i in 0..16384 {
+        let code = codes[disparity + (a[s + i] & 255)];
+        disparity = if code < 512 { 256 } else { 0 };
+        h = mix(h, code);
+    }
+    h
+}
+
+fn stream_permutation(a: &[usize], s: usize) -> usize {
+    let mut state = vec![0usize; 256];
+    for i in 0..256 {
+        state[i] = (i + s) & 255;
+    }
+    let mut h = 0usize;
+    let mut j = 0usize;
+    for k in 1..8193 {
+        let i = k & 255;
+        j = (j + state[i]) & 255;
+        state.swap(i, j);
+        let v = state[(state[i] + state[j]) & 255];
+        h = mix(h, (a[k] & 255) ^ v);
+    }
+    h
+}
+
+fn word_feedback(a: &[usize], s: usize) -> usize {
+    let mut state = s;
+    let mut h = 0usize;
+    let mut key = vec![0usize; 16];
+    for j in 0..16 {
+        key[j] = a[j] & 65535;
+    }
+    for i in 0..2048 {
+        let b = a[s + i] & 255;
+        let mut mask = 0usize;
+        for j in 0..16 {
+            let x = state ^ key[j];
+            state = (x * 20021 + state * 346 + j + 1) & 65535;
+            mask = mask ^ state;
+            key[j] = key[j] ^ (b * 257);
+        }
+        h = mix(h, (mask ^ (mask >> 8) ^ b) & 255);
+    }
+    h
+}
+
+fn feistel_boxes(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..512 {
+        let mut l = a[s + i];
+        let mut r = a[s + 512 + i];
+        for round in 0..16 {
+            let mut f = 0usize;
+            for j in 0..8 {
+                let index = (rotate32(r, 4 * j + 1) ^ a[512 + 8 * round + j]) & 63;
+                f = f ^ a[64 * j + index];
+            }
+            let next = l ^ f;
+            l = r;
+            r = next;
+        }
+        h = mix(h, mix(l, r));
+    }
+    h
+}
+
+fn feistel_words(a: &[usize], s: usize) -> usize {
+    let mut h = 0usize;
+    for i in 0..512 {
+        let mut l = a[s + i];
+        let mut r = a[s + i + 512];
+        for round in 0..16 {
+            let w = l ^ a[1024 + round];
+            let t = a[w >> 24] + a[256 + ((w >> 16) & 255)];
+            let f = ((t ^ a[512 + ((w >> 8) & 255)]) + a[768 + (w & 255)]) & 4294967295;
+            l = r ^ f;
+            r = w;
+        }
+        h = mix(h, mix(l, r));
+    }
+    h
+}
+
+fn message_schedule(a: &[usize], s: usize) -> usize {
+    let mut words = vec![0usize; 80];
+    let mut h = 0usize;
+    for i in 0..512 {
+        for j in 0..16 {
+            words[j] = a[s + 16 * i + j];
+        }
+        for j in 16usize..80 {
+            words[j] = words[j - 3] ^ words[j - 8] ^ words[j - 14] ^ words[j - 16];
+        }
+        h = mix(h, fold(&words));
+    }
+    h
+}
+
+fn rotating_add(a: &[usize], s: usize) -> usize {
+    let mut x = a[s];
+    let mut y = a[s + 1];
+    let mut z = a[s + 2];
+    let mut w = a[s + 3];
+    for i in 0..512 {
+        for j in 0..16 {
+            let f = (y & z) | ((y ^ 4294967295) & w);
+            let n = if j % 4 == 0 {
+                7usize
+            } else if j % 4 == 1 {
+                12usize
+            } else if j % 4 == 2 {
+                17usize
+            } else {
+                22usize
+            };
+            let v = rotate32(x + f + a[j] + a[s + 16 * i + j], n);
+            x = w;
+            w = z;
+            z = y;
+            y = (y + v) & 4294967295;
+        }
+    }
+    mix(mix(x, y), mix(z, w))
+}
+
+fn column_rounds(a: &[usize], s: usize) -> usize {
+    let mut x = vec![0usize; 16];
+    let mut h = 0usize;
+    for i in 0..128 {
+        for j in 0..16 {
+            x[j] = a[s + i * 16 + j];
+        }
+        for _ in 0..10 {
+            for j in 0..4 {
+                butterfly(
+                    &mut x,
+                    5 * j,
+                    (5 * j + 4) % 16,
+                    (5 * j + 8) % 16,
+                    (5 * j + 12) % 16,
+                );
+            }
+            for j in 0..4 {
+                butterfly(
+                    &mut x,
+                    5 * j,
+                    4 * j + (j + 1) % 4,
+                    4 * j + (j + 2) % 4,
+                    4 * j + (j + 3) % 4,
+                );
+            }
+        }
+        h = mix(h, fold(&x));
+    }
+    h
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args[0] == "list" {
-        print!("binary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\n");
+        print!("binary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\n");
         return;
     }
     let reps: usize = args[0].parse().unwrap();
@@ -1239,6 +2943,90 @@ fn main() {
         "bit_reverse" => (8192, bit_reverse),
         "feedback_register" => (4096, feedback_register),
         "reflected_crc" => (16384, reflected_crc),
+        "pivot_lu" => (32, pivot_lu),
+        "stencil_product" => (1728, stencil_product),
+        "neighbor_average" => (4096, neighbor_average),
+        "red_black" => (4096, red_black),
+        "pressure_step" => (4096, pressure_step),
+        "flux_sweep" => (8192, flux_sweep),
+        "homogeneous_points" => (2048, homogeneous_points),
+        "edge_gradient" => (4096, edge_gradient),
+        "similar_area" => (4096, similar_area),
+        "integer_root" => (4096, integer_root),
+        "sphere_hits" => (1024, sphere_hits),
+        "circumcenter" => (4096, circumcenter),
+        "constrained_load" => (1024, constrained_load),
+        "blocked_product" => (1024, blocked_product),
+        "integer_product" => (1024, integer_product),
+        "single_product" => (1024, single_product),
+        "matrix_four" => (256, matrix_four),
+        "spectral_power" => (96, spectral_power),
+        "repeated_divide" => (32768, repeated_divide),
+        "widened_dot" => (4096, widened_dot),
+        "gradient_noise" => (4096, gradient_noise),
+        "circle_fraction" => (8192, circle_fraction),
+        "partial_series" => (8192, partial_series),
+        "orbit_anomaly" => (1024, orbit_anomaly),
+        "lens_trace" => (1024, lens_trace),
+        "rational_integral" => (4096, rational_integral),
+        "alternating_integral" => (4096, alternating_integral),
+        "sine_integral" => (4096, sine_integral),
+        "cosine_integral" => (4096, cosine_integral),
+        "tangent_integral" => (4096, tangent_integral),
+        "sine_cosine" => (4096, sine_cosine),
+        "reciprocal_integral" => (4096, reciprocal_integral),
+        "weighted_sine" => (4096, weighted_sine),
+        "instruction_search" => (4096, instruction_search),
+        "jump_moves" => (64, jump_moves),
+        "stream_stats" => (16384, stream_stats),
+        "placement_cost" => (4096, placement_cost),
+        "symbol_addresses" => (4096, symbol_addresses),
+        "grammar_closure" => (64, grammar_closure),
+        "declarators" => (4096, declarators),
+        "lexical_tokens" => (16384, lexical_tokens),
+        "token_classes" => (8192, token_classes),
+        "common_opponents" => (1024, common_opponents),
+        "group_liberties" => (361, group_liberties),
+        "relocations" => (4096, relocations),
+        "plot_transform" => (4096, plot_transform),
+        "register_machine" => (8192, register_machine),
+        "alias_expand" => (4096, alias_expand),
+        "column_widths" => (8192, column_widths),
+        "decimal_multiply" => (128, decimal_multiply),
+        "sparse_prim" => (512, sparse_prim),
+        "partition_gains" => (4096, partition_gains),
+        "maze_wave" => (4096, maze_wave),
+        "float_sort" => (2048, float_sort),
+        "unrolled_hash" => (8192, unrolled_hash),
+        "constant_sum" => (8192, constant_sum),
+        "invariant_sum" => (8192, invariant_sum),
+        "float_sum" => (8192, float_sum),
+        "weighted_bases" => (8192, weighted_bases),
+        "prefix_code" => (256, prefix_code),
+        "record_update" => (8192, record_update),
+        "floating_records" => (8192, floating_records),
+        "poisoned_board" => (4096, poisoned_board),
+        "maximum" => (8192, maximum),
+        "sort_unique" => (2048, sort_unique),
+        "opcode_dispatch" => (16384, opcode_dispatch),
+        "parameter_update" => (8192, parameter_update),
+        "audio_transform" => (128, audio_transform),
+        "line_breaks" => (2048, line_breaks),
+        "complex_fft" => (1024, complex_fft),
+        "adaptive_decode" => (8192, adaptive_decode),
+        "adaptive_encode" => (8192, adaptive_encode),
+        "predictor_taps" => (8192, predictor_taps),
+        "pitch_lag" => (64, pitch_lag),
+        "beam_sum" => (1024, beam_sum),
+        "inverse_blocks" => (64, inverse_blocks),
+        "disparity_codes" => (16384, disparity_codes),
+        "stream_permutation" => (8192, stream_permutation),
+        "word_feedback" => (2048, word_feedback),
+        "feistel_boxes" => (512, feistel_boxes),
+        "feistel_words" => (512, feistel_words),
+        "message_schedule" => (512, message_schedule),
+        "rotating_add" => (512, rotating_add),
+        "column_rounds" => (128, column_rounds),
         _ => std::process::exit(2),
     };
     let mut state = 594143usize;
