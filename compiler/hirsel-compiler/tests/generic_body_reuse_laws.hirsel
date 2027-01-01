@@ -1029,3 +1029,128 @@ fn a_constant_callback_replays_its_copy_across_worker_bindings() {
         "a `nowait` function reaches a waiting operation",
     )
 }
+
+// Adding only a trailing comment moves discovery below the sparse threshold.
+// New copies extend the suffix. An inferred wait can still reopen an early caller.
+@test
+fn round_scope_reopens_pending_bodies_in_order() {
+    let source =
+        #|fn leaf(c: Clock, x: u64) { host.sleep_until(c, x) }
+        #|fn invoke(c: Clock, x: u64) { dispatch(c, outer(x), leaf) }
+        #|fn outer[T: plain](x: T) -> T { middle(x) }
+        #|fn quiet(c: Clock, x: u64) nowait { dispatch(c, x, fn(_c: Clock, _x: u64) {}) }
+        #|fn dispatch[T](c: Clock, x: T, f: scoped fn(Clock, T)) { f(c, x) }
+        #|fn middle[T: plain](x: T) -> T { inner(x) }
+        #|fn inner[T: plain](x: T) -> T { x }
+        #|fn after(c: Clock, x: u64) { invoke(c, x) }
+        #|
+    let plain = swap(source, "host.sleep_until(c, x)", "let _ = c")
+    let replaced = swap(source, "invoke(c, x) }", "let _ = outer(true); invoke(c, x) }")
+    let refused = swap(
+        source,
+        "fn after(c: Clock, x: u64) {",
+        "fn after(c: Clock, x: u64) nowait {",
+    )
+    let mut dense: List[List[check.BodyDiagnosis]] = []
+    for padding in [0u64, 2048u64] {
+        let mut tail = "//"
+        for _ in 0u64 .. padding {
+            string.push(mut tail, "                                ")
+        }
+        let mut session = check.session()
+        let mut accepted = 0u64
+        for body in [
+            clone(source),
+            clone(source),
+            clone(plain),
+            clone(replaced),
+            clone(source),
+            clone(refused),
+            clone(source),
+        ] {
+            let mut m = inc_read_units([("main", "\(body)\(tail)\n")])
+            let mut fresh = clone(m)
+            let expected = check.check(mut fresh)
+            let mut entered = 0u64
+            let result = check.check_session_entry_counted(mut session, mut m, None, mut entered)
+            match (view expected, view result) {
+                (Ok(want), Ok((got, diag))) => {
+                    assert(body != refused && diag.rounds > 2)
+                    assert(wait_effects(m) == wait_effects(fresh))
+                    assert(got.target == want.target && got.kind == want.kind)
+                    assert(got.tys == want.tys && got.types == want.types)
+                    assert(got.local_ty == want.local_ty && got.called == want.called)
+                    assert(diag.retained == check.retained(session))
+                    assert(list.len(diag.bodies) + 4 == list.len(fresh.functions))
+                    assert(entered >= diag.checked)
+                    if accepted == 1 {
+                        assert(
+                            entered == 0
+                                && diag.checked == 0
+                                && diag.reused == list.len(diag.bodies),
+                        )
+                    }
+                    if padding == 0 {
+                        list.push(mut dense, clone(diag.bodies))
+                    } else {
+                        assert(diag.bodies == dense[accepted])
+                    }
+                    accepted += 1
+                }
+                (Error(want), Error(got)) => {
+                    assert(body == refused)
+                    assert(string.contains(
+                        want.message,
+                        "a `nowait` function reaches a waiting operation",
+                    ))
+                    assert(got.message == want.message && got.span == want.span)
+                }
+                _ => fail("resident and fresh discovery disagree"),
+            }
+            check.undo(mut session, mut m)
+        }
+        assert(accepted == 6)
+
+        // A refused replacement requests another copy. Withholding that body
+        // and checking a stub must leave the author's accepted rows alone.
+        let broken = swap(replaced, "invoke(c, x) }", "missing() }")
+        let m = inc_read_units([("main", "\(broken)\(tail)\n")])
+        let mut written = clone(m)
+        let Ok(report) = driver.inspect(mut session, mut written) else {
+            fail("refused replacement lost its observation")
+        }
+        let row = wf_fn_index(m, "after")
+        assert(list.len(report.refusals) == 1 && report.refusals[0].0 == check.FunctionItem(row))
+        assert(!report.emits[row])
+        let revision = session.revision
+        let kept = check.retained(session)
+        let (mut aside, take stubs) = without_bodies(m, [row], false)
+        let mut other = clone(aside)
+        let mut fresh = check.session()
+        let Ok(
+            (seen, Some(got)),
+        ) = driver.inspect_aside(mut session, mut aside, clone(stubs)) else {
+            fail("resident stub inspection refused")
+        }
+        let Ok((want, Some(done))) = driver.inspect_aside(mut fresh, mut other, take stubs) else {
+            fail("fresh stub inspection refused")
+        }
+        assert(seen.emits == want.emits && got.target == done.target && got.tys == done.tys)
+        assert(session.revision == revision && check.retained(session) == kept)
+        let mut repaired = inc_read_units([("main", "\(replaced)\(tail)\n")])
+        let Ok(recovered) = driver.inspect(mut session, mut repaired) else {
+            fail("repaired replacement refused")
+        }
+        assert(list.is_empty(recovered.refusals) && recovered.emits[row])
+    }
+
+    // Removing the sole caller of one copy makes the saved schedule unusable.
+    // The paged reader stops, restores its proofs and retries against a cold build.
+    let before = shared_copies()
+    let mut saved = whole_build(before)
+    let changed = with_caller(before, 3, "held(take h)")
+    let retry = paged_turn(mut saved, changed)
+    assert(retry.loads && retry.rechecked == 1 && retry.refusal == None)
+    let bad = paged_turn(mut saved, with_caller(changed, 5, "missing()"))
+    assert(option.is_some(bad.refusal))
+}

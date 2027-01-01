@@ -6,7 +6,8 @@ pub type ProofRow: codec + key {
     key: Digest,
     asks: bool,
     min_durability: u8,
-    constants: List[u32],
+    // Canonical names of constant reads and the records and sums constructed here.
+    references: List[u32],
     // What the ownership pass, which runs once the proof is written, says of the body: its tuples
     // of views, and its locals that only read what another place owns.
     views: List[u32],
@@ -1703,7 +1704,7 @@ fn replay_columns(
 // body was captured, so those marks are added here.
 fn finish_proofs(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
     idx: RevIndex,
     local_base: List[u32],
     mut r: Recording,
@@ -1813,6 +1814,8 @@ fn finish_proofs(
         ir.fill(mut empty, nf, NONE)
         take empty
     }
+    let mut valid = true
+    let mut resolved: List[u32] = []
     let prepared = prepare_fresh_rows(m, c, local_base, r.fresh, found)
     let prep_workers = match view prepared {
         Some(bufs) => list.len(bufs),
@@ -1973,16 +1976,18 @@ fn finish_proofs(
         if !patch {
             slots[i] = ir.narrow(list.len(rows) - 1)
         }
-        if !check_digest(m, c, idx, pool.names, rows[int.widen(slots[i])], i, mut said) {
-            if patch {
-                r.previous.patched = Some((old_count, take patched))
-            }
-            if stays {
-                rollback_proofs(mut r, held)
-            }
-            stop_recording(mut r)
-            r.reads = StartOver
-            return false
+        if !check_digest(
+            m,
+            mut c,
+            idx,
+            pool.names,
+            rows[int.widen(slots[i])],
+            i,
+            mut resolved,
+            mut said,
+        ) {
+            valid = false
+            break
         }
     }
     let whole = list.len(blob)
@@ -1992,15 +1997,20 @@ fn finish_proofs(
     r.next.proofs = take rows
     r.next.strings = replace(mut pool.names, [])
     r.next.blob = take blob
-    if list.is_empty(r.next.proofs) || whole >= PROOF_STRIDE {
-        if !list.is_empty(r.next.proofs) {
+    // Rollback restores patched rows and the held blob from next. Even a
+    // stale name in the middle of the walk must return both before retry.
+    if !valid || list.is_empty(r.next.proofs) || whole >= PROOF_STRIDE {
+        if valid && !list.is_empty(r.next.proofs) {
             stats.unsaved = Some(whole)
         }
         if stays {
             rollback_proofs(mut r, held)
         }
         stop_recording(mut r)
-        return true
+        if !valid {
+            r.reads = StartOver
+        }
+        return valid
     }
     if saves_proofs(r) {
         seal_checked_pages(c, idx, slots, mut r, mut stats.sections)
@@ -2020,25 +2030,58 @@ fn finish_proofs(
 // The front is sealed before evaluation. Lowering also reads the values the tail placed.
 fn check_digest(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
     idx: RevIndex,
     strings: List[(u64, String)],
     row: ProofRow,
     i: u64,
+    mut resolved: List[u32],
     mut said: List[Digest],
 ) -> bool {
     let mut answer = row.digest
-    for id in row.constants {
+    let start = list.len(c.unread.demands)
+    let deferred = !list.is_empty(row.references)
+        && !list.is_empty(said)
+        && ir.map_contains(c.unread.rows, m.functions[i].body.index)
+    for id in row.references {
         let at: u64 = int.widen(id)
         if at >= list.len(strings) {
             return false
         }
-        let Some(k) = name_index(idx.const_by_name, strings[at].1) else {
+        let (kind, name) = view strings[at]
+        if kind != DECL_CONSTANT && kind != DECL_RECORD && kind != DECL_SUM {
             return false
         }
-        if !list.is_empty(said) {
-            answer = with_const_words(m, c, int.widen(k), answer)
+        if at >= list.len(resolved) {
+            let more = list.len(strings) - list.len(resolved)
+            ir.fill(mut resolved, more, NONE)
         }
+        if resolved[at] == NONE {
+            let Some(slot) = read_index(idx, kind, name) else {
+                return false
+            }
+            resolved[at] = slot
+        }
+        let slot = resolved[at]
+        if kind == DECL_CONSTANT && !list.is_empty(said) {
+            answer = with_const_words(m, c, int.widen(slot), answer)
+        }
+        if deferred {
+            let target = if kind == DECL_CONSTANT {
+                CONSTANT
+            } else if kind == DECL_RECORD {
+                RECORD
+            } else {
+                VARIANT
+            }
+            reach_row(mut c.unread.demands, target, slot)
+        }
+    }
+    if deferred {
+        if list.is_empty(c.unread.ranges) {
+            ir.fill(mut c.unread.ranges, list.len(m.functions), (0u64, 0u64))
+        }
+        c.unread.ranges[i] = (start, list.len(c.unread.demands))
     }
     if !list.is_empty(said) {
         said[i] = take answer
@@ -2200,11 +2243,32 @@ fn prepare_fresh_rows(
                 put_rows(mut out, views)
                 put_rows(mut out, lent)
                 put_rows(mut out, quiet)
+                put_rows(mut out, h.constructed)
             }
             native.par_leave(take wc)
             take out
         },
     )
+}
+
+// Only typed constructor sites name their owners here. Signature and inferred
+// types in the proof front alone are not evidence of a constructor.
+fn add_constructors(
+    idx: RevIndex,
+    pairs: List[u32],
+    mut pool: NamePool,
+    mut references: List[u32],
+) {
+    for j in 0u64 .. list.len(pairs) / 2 {
+        let kind: u64 = int.widen(pairs[2 * j])
+        let slot: u64 = int.widen(pairs[2 * j + 1])
+        let id = if kind == DECL_RECORD {
+            pool_id(mut pool, kind, idx.rec_names[slot])
+        } else {
+            pool_id(mut pool, kind, idx.sum_names[slot])
+        }
+        ir.push(mut references, id)
+    }
 }
 
 fn fresh_row_prepared(
@@ -2226,17 +2290,19 @@ fn fresh_row_prepared(
     let views = rd_rows(prep, mut prep_pos, mut ok)
     let lent = rd_rows(prep, mut prep_pos, mut ok)
     let quiet = rd_rows(prep, mut prep_pos, mut ok)
+    let constructed = rd_rows(prep, mut prep_pos, mut ok)
     if !ok {
         fail("prepared proof decode")
     }
     let at = list.len(blob)
-    let constants = share_front(data, body_start, body_end, [], false, mut pool, mut blob)
+    let mut references = share_front(data, body_start, body_end, [], false, mut pool, mut blob)
+    add_constructors(idx, constructed, mut pool, mut references)
     ProofRow(
         name: ir.dup(idx.fn_names[i]),
         key: key,
         asks: flags & 1 != 0,
         min_durability: flags >> 3,
-        constants: take constants,
+        references: take references,
         views: take views,
         lent: take lent,
         start: held + at,
@@ -2283,7 +2349,7 @@ fn fresh_row(
     let lent = lent_locals(c, int.widen(local_base[i]), locals)
     let digest = said_digest_slice(data, body_start, body_end, key, views, lent)
     let at = list.len(blob)
-    let constants = share_front(data, body_start, body_end, [], false, mut pool, mut blob)
+    let mut references = share_front(data, body_start, body_end, [], false, mut pool, mut blob)
     let mut quiet: List[u32] = []
     if !asks || flags & ir.narrow::[u32, u8](LOCAL_COLUMNS) != 0 {
         quiet = note_calls(
@@ -2309,12 +2375,13 @@ fn fresh_row(
     if list.is_empty(quiet) {
         ir.push(mut quiet, ir.narrow(i))
     }
+    add_constructors(idx, h.constructed, mut pool, mut references)
     ProofRow(
         name: ir.dup(idx.fn_names[i]),
         key: key,
         asks: asks,
         min_durability: flags >> 3,
-        constants: take constants,
+        references: take references,
         views: take views,
         lent: take lent,
         start: held + at,
@@ -2336,6 +2403,7 @@ fn note_calls(
     numbers: (u32, u64, u64),
     selection: bool,
 ) -> List[u32] {
+    ir.clear(mut h.constructed)
     let (locals, encoded, count) = numbers
     let first: u64 = int.widen(local_base[i])
     let mut out: List[u32] = list.with_capacity(UNREAD_CALLS + 2)
@@ -2355,6 +2423,7 @@ fn note_calls(
         h = harmless(m, c)
     }
     if !only_calls(m, c, i, nodes, (first, first + int.widen(locals)), mut h, selection, mut out) {
+        ir.clear(mut h.constructed)
         ir.clear(mut out)
         return take out
     }
@@ -2378,7 +2447,16 @@ fn compact_proof_row(
 ) {
     let start = row.start
     row.start = list.len(blob)
-    row.constants = share_front(old, start, start + row.len, strings, true, mut pool, mut blob)
+    let _ = share_front(old, start, start + row.len, strings, true, mut pool, mut blob)
+    for j in 0u64 .. list.len(row.references) {
+        let at: u64 = int.widen(row.references[j])
+        if at >= list.len(strings) {
+            row.references[j] = NONE
+            continue
+        }
+        let (kind, name) = view strings[at]
+        row.references[j] = pool_id(mut pool, kind, name)
+    }
     row.len = list.len(blob) - row.start
 }
 
@@ -2756,7 +2834,7 @@ pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
         if !list.is_empty(row.lent) {
             put_rows(mut data, row.lent)
         }
-        put_rows(mut data, row.constants)
+        put_rows(mut data, row.references)
         for v in row.quiet {
             put_u32(mut data, v)
         }
@@ -2806,7 +2884,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
         } else {
             []
         }
-        let constants = rd_rows(data, mut pos, mut ok)
+        let references = rd_rows(data, mut pos, mut ok)
         let external = start >= PROOF_STRIDE
         if !ok
             || tier > HIGH
@@ -2832,7 +2910,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
                 key: key,
                 asks: flags & 128 != 0,
                 min_durability: tier,
-                constants: take constants,
+                references: take references,
                 views: take views,
                 lent: take lent,
                 start: start,

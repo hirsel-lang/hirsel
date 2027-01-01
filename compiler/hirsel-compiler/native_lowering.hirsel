@@ -1341,6 +1341,28 @@ fn placed_read(entry: FactRead, slot: u64) -> FactRead {
     FactRead(kind: entry.kind, name: entry.name, slot: ir.narrow(slot))
 }
 
+fn changed_function_read(kind: u8, take target_name: String) -> ReuseReason {
+    if kind == lower.RECURSION {
+        return GroupChanged(target_name)
+    }
+    let prefix = if kind == lower.SIGNATURE {
+        "signature:"
+    } else if kind == lower.EMBEDDED {
+        "inline:"
+    } else if kind == lower.CONVENTION {
+        "convention:"
+    } else if kind == lower.RESULT_WORDS {
+        "result_words:"
+    } else if kind == lower.LEAF {
+        "leaf:"
+    } else if kind == lower.NAMED_VALUE {
+        "named_value:"
+    } else {
+        "fact:"
+    }
+    ReadChanged(ir.cat2(prefix, target_name))
+}
+
 fn validate_outside(
     saved: SavedFacts,
     prev_bodies: check.BodyRows,
@@ -1433,26 +1455,7 @@ fn validate_outside(
                 false
             }
             if !ok {
-                let target_name = fn_label(m, c, new_f)
-                if kind == lower.RECURSION {
-                    return Error(GroupChanged(target_name))
-                }
-                let prefix = if kind == lower.SIGNATURE {
-                    "signature:"
-                } else if kind == lower.EMBEDDED {
-                    "inline:"
-                } else if kind == lower.CONVENTION {
-                    "convention:"
-                } else if kind == lower.RESULT_WORDS {
-                    "result_words:"
-                } else if kind == lower.LEAF {
-                    "leaf:"
-                } else if kind == lower.NAMED_VALUE {
-                    "named_value:"
-                } else {
-                    "fact:"
-                }
-                return Error(ReadChanged(ir.cat2(prefix, target_name)))
+                return Error(changed_function_read(kind, fn_label(m, c, new_f)))
             }
             new_f
         }
@@ -2707,7 +2710,10 @@ type DeltaProof =
     | VariantProof((u8, u32), Digest, FnDiscovery)
     | Unproven
 
+type DeltaHeader: plain + key = OwnEdit | PoolEdit | CheckReads
+
 type DeltaBody {
+    header: DeltaHeader,
     body: ir.Body,
     callees: List[u32],
     fingerprint: Digest,
@@ -2965,11 +2971,19 @@ fn prepare_delta_body(
     proof.callees = save_refs(m, c, p, mut idx, callees)?
     proof.fingerprint = fingerprint
     let (mode, key) = compute_own_key(m, c, p, mut idx, owner)?
-    proof.own_mode = mode
-    proof.own_key = key
-    if proof.pool_digest != None {
+    let prior_pool = proof.pool_digest
+    if prior_pool != None {
         proof.pool_digest = Some(check.statics_pool_digest(c, mut idx))
     }
+    let header = if mode != proof.own_mode || key != proof.own_key {
+        OwnEdit
+    } else if prior_pool != proof.pool_digest {
+        PoolEdit
+    } else {
+        CheckReads
+    }
+    proof.own_mode = mode
+    proof.own_key = key
     proof.pinned_slot = pinned_slot(core.indexed, id)
     let asked = list.len(core.helpers)
     let lower.Core(
@@ -2980,6 +2994,7 @@ fn prepare_delta_body(
     ) = take core
     proof.queries = take queries
     Some(DeltaBody(
+        header: header,
         body: take body,
         callees: take callees,
         fingerprint: fingerprint,
@@ -3042,6 +3057,7 @@ fn prepare_delta_helper(
     let asked = list.len(core.helpers)
     let lower.Core(body: take body, functions: take functions, ..) = take core
     Some(DeltaBody(
+        header: CheckReads,
         body: take body,
         callees: take callees,
         fingerprint: fingerprint,
@@ -4226,6 +4242,46 @@ fn place_plan(mut batch: Batch, mut members: List[member.Member], first: u64, mu
     }
 }
 
+// same_outside kept these reads in the saved proof's order. Only on a
+// member miss, name the first one whose digest the delta will replace.
+fn delta_reason(
+    m: source.syntax.Module,
+    c: check.Checked,
+    facts: SavedFacts,
+    proof: DeltaProof,
+    header: DeltaHeader,
+    embeds: List[(u64, u8, Digest)],
+    updated: Option[(u64, Digest, lower.ProbeChanges)],
+) -> ReuseReason {
+    let WrittenProof(row) | VariantProof(_, _, row) = view proof else {
+        return New
+    }
+    if header == OwnEdit {
+        return OwnInputChanged
+    }
+    if header == PoolEdit {
+        return ReadChanged("statics_pool")
+    }
+    for read in row.outside {
+        let i: u64 = int.widen(read.slot)
+        if read.kind == lower.EMBEDDED {
+            for (slot, mode, key) in embeds {
+                if i == slot
+                    && (mode != saved_byte(facts, i, 0) || saved_digest(facts, i, 2) != Some(key)) {
+                    return changed_function_read(read.kind, fn_label(m, c, i))
+                }
+            }
+        } else if read.kind == lower.RESULT_WORDS {
+            if let Some(
+                (slot, key, _),
+            ) = view updated && i == slot && saved_digest(facts, i, 8) != Some(key) {
+                return changed_function_read(read.kind, fn_label(m, c, i))
+            }
+        }
+    }
+    PageMissing(digest_prefix(row.fingerprint))
+}
+
 fn compile_delta(
     mut s: Session,
     mut batch: Batch,
@@ -4317,6 +4373,7 @@ fn compile_delta(
         if slot == breaks[run] {
             let changed = option.unwrap(map.remove(mut dirty, id))
             let DeltaBody(
+                header: header,
                 body: take body,
                 callees: take callees,
                 fingerprint: fingerprint,
@@ -4341,12 +4398,7 @@ fn compile_delta(
                 }
                 take found
             } else {
-                let why = if int.widen::[u32, u64](id) < n
-                    || lower.is_callback_variant(p.helpers[int.widen(id) - n].0) {
-                    OwnInputChanged
-                } else {
-                    New
-                }
+                let why = delta_reason(m, c, s.inputs.facts, proof, header, embeds, updated)
                 record_recomputed(mut batch, m, n, p, id, why)
                 lap(mut at, mut batch.spans.facts)
                 stage_lap(timed, mut st_at, mut batch.marks.stages.facts_ns)

@@ -2831,7 +2831,7 @@ fn unsolved_bodies(m: source.syntax.Module, skip_moves: List[bool]) -> u64 {
 
 fn pack_proofs(
     m: source.syntax.Module,
-    c: Ctx,
+    mut c: Ctx,
     idx: RevIndex,
     local_base: List[u32],
     mut s: Session,
@@ -2841,7 +2841,7 @@ fn pack_proofs(
     let packing = compile_stats.open(mut s.stats.sections)
     let packed = finish_proofs(
         m,
-        c,
+        mut c,
         idx,
         local_base,
         mut s.recording,
@@ -2948,13 +2948,24 @@ fn follow_proofs(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Reco
     compared
 }
 
-// The declarations whose headers the next pass checks, without those it copies or replays.
-fn walked_headers(m: source.syntax.Module, headers: HeaderPass) -> u64 {
-    let all = list.len(m.records) + list.len(m.sums) + list.len(m.functions)
-    if headers.settled && option.is_none(headers.again) {
-        return all - headers.records - headers.sums - headers.functions
+// Account for the next header pass before it consumes the repeat masks.
+// A true bit is a repeated declaration. New rows past the mask also count.
+fn walked_headers(
+    m: source.syntax.Module,
+    headers: HeaderPass,
+    stats: compile_stats.CheckStats,
+) -> u64 {
+    if !stats.enabled {
+        return 0
     }
-    let mut left = 0u64
+    let all = list.len(m.records) + list.len(m.sums) + list.len(m.functions)
+    let Some(again) = view headers.again else {
+        if headers.settled {
+            return all - headers.records - headers.sums - headers.functions
+        }
+        return all
+    }
+    let mut skipped = 0u64
     for (
         kind,
         n,
@@ -2963,13 +2974,11 @@ fn walked_headers(m: source.syntax.Module, headers: HeaderPass) -> u64 {
         (READ_SUM, list.len(m.sums)),
         (READ_FUNCTION, list.len(m.functions)),
     ] {
-        for i in 0u64 .. n {
-            if closed(headers.again, kind, i) {
-                left += 1
-            }
-        }
+        let mask = view again.rows[int.widen(kind)]
+        let held = order.min(list.len(mask), n)
+        skipped += held - entered_count(ir.slice_list(mask, 0, held))
     }
-    all - left
+    all - skipped
 }
 
 // The read owns its syntax IDs across discovery rounds. Only a matching
@@ -3005,7 +3014,7 @@ fn session_headers(
         let copies = compile_stats.open(mut s.stats.sections)
         compile_stats.close(mut s.stats.sections, copies, "header_copies", replayed)
     }
-    let walked = walked_headers(m, r.headers)
+    let walked = walked_headers(m, r.headers, s.stats)
     compile_stats.enter(mut s.stats.sections)
     let ends = round_headers(
         m,
@@ -3222,19 +3231,23 @@ fn visit_resident(
         0,
     )
     compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, asked, 0)
-    let label = fn_canonical_name(m, c, bodies.prefixes, ir.narrow(i))
     if did_reuse {
         compile_stats.replayed(mut s.stats, i)
     } else if s.stats.enabled && !was_revisited(r.work, i) {
         let (why, path) = recheck_cause(cause)
         note_recheck(m, i, why, take path, mut s.stats)
     }
-    ir.push(
-        mut updates.diagnoses,
-        BodyDiagnosis(name: take label, checked: !did_reuse, cause: take cause),
-    )
-    ir.push(mut skip_moves, did_reuse)
+    // Discovery still records causes and visits, but only a complete pass
+    // returns body diagnoses in declaration order.
+    if !c.waits.discovery {
+        let label = fn_canonical_name(m, c, bodies.prefixes, ir.narrow(i))
+        ir.push(
+            mut updates.diagnoses,
+            BodyDiagnosis(name: take label, checked: !did_reuse, cause: take cause),
+        )
+    }
     if did_reuse {
+        ir.push(mut skip_moves, true)
         bodies.current[i] = Some(take nodes)
         r.settled[i] = !c.generic.pending
         return Ok(true)
@@ -3245,9 +3258,9 @@ fn visit_resident(
     end_visit(mut c, mut r.work, i)
     mark_revisited(mut r.work, i)
     r.settled[i] = !c.generic.pending
+    ir.push(mut skip_moves, !good)
     if !good {
         ir.map_insert(mut updates.withheld, ir.dup(key.name), true)
-        skip_moves[i] = true
         return Ok(false)
     }
     ir.push(
@@ -3561,7 +3574,7 @@ fn write_round(
         }
         compile_stats.leave(mut s.stats.sections, "authority")
         compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
-        if !pack_proofs(m, c, idx, local_base, mut s, mut walk, !inspect) {
+        if !pack_proofs(m, mut c, idx, local_base, mut s, mut walk, !inspect) {
             return Ok(false)
         }
         compile_stats.lap(mut s.stats, compile_stats.PROOF_WRITE, 0)
@@ -3601,7 +3614,7 @@ fn write_round(
     compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, 0)
     if selected == None {
         let mut walk = no_walk()
-        if !pack_proofs(m, c, idx, local_base, mut s, mut walk, !inspect) {
+        if !pack_proofs(m, mut c, idx, local_base, mut s, mut walk, !inspect) {
             return Ok(false)
         }
     }
@@ -3638,7 +3651,7 @@ fn round_with_session(
     purpose: CheckPurpose,
     mut single: Option[source.syntax.Bases],
     collecting: bool,
-) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
+) -> Result[(Option[u32], List[u32], RoundDiagnosis), Refusal] {
     let inspect = purpose != FailFast && purpose != OneShotFailFast
     let one_shot = purpose == RefusalCase || purpose == OneShotFailFast
     c.item.inspection.enabled = inspect
@@ -3647,7 +3660,7 @@ fn round_with_session(
         begin_templates(m, c, mut s.recording)
     }
     let Some((entry, constant_end)) = session_headers(m, mut c, mut s, mut r, selected)? else {
-        return Ok((None, ir.empty_list(), unread_round(s, r.work)))
+        return Ok((None, ir.empty_list(), unread_round(r.work)))
     }
     let settled_args = !list.is_empty(r.work.unsettled) || list.is_empty(c.generic.instances.args)
     let indexing = compile_stats.open(mut s.stats.sections)
@@ -3658,7 +3671,7 @@ fn round_with_session(
     let complete = list.is_empty(r.settled)
     let stable = !requested(c)
     let dirty = if stable {
-        start_discovery(m, mut r.settled)
+        start_discovery(m, mut r.settled, replace(mut r.discovery, None))
     } else {
         None
     }
@@ -3684,7 +3697,7 @@ fn round_with_session(
                 stable_names,
                 settled_args,
             ) {
-            return Ok((entry, [], unread_round(s, r.work)))
+            return Ok((entry, [], unread_round(r.work)))
         }
     }
     compile_stats.lap(mut s.stats, compile_stats.KEYS, list.len(r.idx.fn_names))
@@ -3698,8 +3711,25 @@ fn round_with_session(
         captures: [],
         withheld: map.new(),
     )
-    let mut local_base: List[u32] = list.with_capacity(list.len(m.functions))
-    let mut skip_moves: List[bool] = list.with_capacity(list.len(m.functions))
+    // Only a complete pass consumes move flags and local offsets. Keep the
+    // body and key slots indexed by function even when discovery skips rows.
+    // The first stable round can start a callback batch and must scan in order.
+    let narrow = !one_shot && option.is_none(single) && (!stable || r.work.rounds > 1)
+    let span = if narrow && !stable {
+        0u64
+    } else if let Some(rows) = view dirty && narrow {
+        list.len(rows)
+    } else {
+        list.len(m.functions)
+    }
+    if span < list.len(m.functions) {
+        while list.len(bodies.current) < list.len(m.functions) {
+            ir.push(mut bodies.current, None)
+            ir.push(mut r.work.keys, None)
+        }
+    }
+    let mut local_base: List[u32] = list.with_capacity(span)
+    let mut skip_moves: List[bool] = list.with_capacity(span)
     let before = if s.stats.enabled {
         compile_stats.attempts(s.stats)
     } else {
@@ -3719,7 +3749,6 @@ fn round_with_session(
             m,
             mut c,
             can_judge,
-            mut r.idx,
             mut s.recording,
             r.work,
             mut r.settled,
@@ -3730,7 +3759,7 @@ fn round_with_session(
         open_bodies(m, mut c, mut r.work.opened)?
         if !complete && option.is_some(single) {
             finish_discovery(m, mut c, mut r.headers, false, None)
-            return Ok((entry, [], unread_round(s, r.work)))
+            return Ok((entry, [], unread_round(r.work)))
         }
         c.waits.collect = complete || !one_shot || collecting
         c.waits.discovery = !complete
@@ -3768,7 +3797,12 @@ fn round_with_session(
     let serial = option.is_none(parallel)
     let counter = native.thread_counter(s.stats.enabled && serial)
     if serial {
-        for i in 0u64 .. list.len(m.functions) {
+        for ordinal in 0u64 .. span {
+            let i = if let Some(rows) = view dirty && narrow {
+                rows[ordinal]
+            } else {
+                ordinal
+            }
             if i > 0 && c.generic.pending && pause_discovery(m, c, tentative, mut single) {
                 break
             }
@@ -3780,8 +3814,7 @@ fn round_with_session(
                 ir.push(mut r.work.keys, None)
             }
             ir.push(mut local_base, ir.narrow(list.len(c.item.local_ty)))
-            // Discovery scans every row on each pass. Passing the whole
-            // function to has_body expands even rows we immediately skip.
+            // Passing the whole function to has_body expands even skipped rows.
             let f = m.functions[i]
             if f.generics.len > 0 && !f.codec_value || signature_only(f) {
                 ir.push(mut skip_moves, false);
@@ -3794,7 +3827,7 @@ fn round_with_session(
             if number_unread(m, mut c, s.recording, i) {
                 if numbered && !number_unread_inputs(m, mut c, r.idx, s.recording, i) {
                     retry_read(mut s, "unread_inputs")
-                    return Ok((entry, ir.empty_list(), unread_round(s, r.work)))
+                    return Ok((entry, ir.empty_list(), unread_round(r.work)))
                 }
                 ir.push(mut skip_moves, true);
                 continue
@@ -3865,7 +3898,7 @@ fn round_with_session(
         compile_stats.lap_alone(mut s.stats, compile_stats.BODIES, checked_count + reused_count)
     }
     if option.is_some(single) && retry_batch(c, false) {
-        return Ok((entry, [], unread_round(s, r.work)))
+        return Ok((entry, [], unread_round(r.work)))
     }
     if !one_shot
         && option.is_none(single)
@@ -3878,13 +3911,18 @@ fn round_with_session(
         single = None
         round_waits(mut m, mut c, mut s, r.work.opened, mut skip_moves)?
         if c.waits.again {
-            return Ok((entry, [], unread_round(s, r.work)))
+            return Ok((entry, [], unread_round(r.work)))
         }
     }
     let (
         take kept,
         take earlier,
     ) = round_demand(m, mut c, mut s, mut r, selected, local_base, complete, dirty)?
+    if !one_shot && requested(c) {
+        if let Some(take rows) = take dirty {
+            r.discovery = Some((list.len(m.functions), take rows))
+        }
+    }
     if complete && !requested(c) && s.recording.reads != StartOver {
         session_moves(m, mut c, local_base, take skip_moves, parallel == Some(true), mut s.stats)?
         // Move checking can add refusals after demand was settled.
@@ -3920,7 +3958,7 @@ fn round_with_session(
                     take earlier,
                     recorded,
                 )? {
-                    return Ok((entry, [], unread_round(s, r.work)))
+                    return Ok((entry, [], unread_round(r.work)))
                 }
             } else if !one_shot {
                 if accepted {
@@ -3962,29 +4000,47 @@ fn round_with_session(
         bodies.current[i] = Some(take nodes)
     }
     let BodyUpdates(diagnoses: take body_diags, ..) = take updates
-    let diag = RevisionDiagnosis(
+    let diag = RoundDiagnosis(
         checked: checked_count,
         rounds: r.work.rounds,
-        bodies_resolved: r.work.resolved,
-        keys_built: r.work.built,
-        keys_reused: r.work.reused,
         reused: reused_count,
         bodies: take body_diags,
-        retained: retained(s),
     )
     Ok((entry, take local_base, take diag))
 }
 
+type RoundDiagnosis {
+    checked: u64,
+    reused: u64,
+    rounds: u64,
+    bodies: List[BodyDiagnosis]
+}
+
 // The diagnosis of a round that a refused declaration ended before any body.
-fn unread_round(s: Session, work: LookupWork) -> RevisionDiagnosis {
+fn unread_round(work: LookupWork) -> RoundDiagnosis {
+    RoundDiagnosis(checked: 0, reused: 0, rounds: work.rounds + 1, bodies: ir.empty_list())
+}
+
+// Count retained data only for the round that the caller will see.
+fn revision_diagnosis(
+    s: Session,
+    work: LookupWork,
+    take report: RoundDiagnosis,
+) -> RevisionDiagnosis {
+    let RoundDiagnosis(
+        checked: checked,
+        reused: reused,
+        rounds: rounds,
+        bodies: take bodies,
+    ) = take report
     RevisionDiagnosis(
-        checked: 0,
-        reused: 0,
-        rounds: work.rounds + 1,
+        checked: checked,
+        reused: reused,
+        rounds: rounds,
         bodies_resolved: work.resolved,
         keys_built: work.built,
         keys_reused: work.reused,
-        bodies: ir.empty_list(),
+        bodies: take bodies,
         retained: retained(s),
     )
 }
@@ -4372,6 +4428,8 @@ fn check_session_product(
         // Both the full pass and discovery now supply the effects for
         // the next visit. Check its callback types against that solution.
         if c.waits.again || explore {
+            // Callback propagation can reopen a caller anywhere in the prefix.
+            r.discovery = None
             partial = false
         }
         if c.waits.again
@@ -4397,9 +4455,14 @@ fn check_session_product(
         if s.recording.paging == Stopped {
             keep_rechecks(m, c, r.idx.fn_names, mut s.stats)
             let none = Rejected(refusals: [], kind: [], target: [], formats: map.new(), bodies: [])
-            return Ok((take none, unread_round(s, r.work)))
+            return Ok((take none, revision_diagnosis(s, r.work, unread_round(r.work))))
         }
-        rechecked = entered_count(c.entered)
+        // Paging can stop before the next count. Other checks only expose
+        // their final count, including when instantiation fails.
+        let paging = s.recording.paging == MayStop
+        if paging {
+            rechecked = entered_count(c.entered)
+        }
         if c.waits.preliminary && c.waits.again && r.work.rounds == 1 {
             // With no new copies and no inferred change, a fresh check would
             // keep the original header type numbers. Start from those same
@@ -4423,8 +4486,12 @@ fn check_session_product(
             || c.waits.again && result.is_ok(outcome)
             || !requested(c) && !complete && !refused && !explore
         if settle {
+            r.discovery = None
             ir.clear(mut r.settled)
         } else if !requested(c) && !explore {
+            if !paging {
+                rechecked = entered_count(c.entered)
+            }
             let SessionBodies(texts: take texts, current: take current, ..) = take bodies
             let mut bodies = take current
             let departed = if named || !list.is_empty(s.stats.earlier) {
@@ -4432,17 +4499,18 @@ fn check_session_product(
             } else {
                 0
             }
-            let read: (Option[u32], List[u32], RevisionDiagnosis) = if c.item.inspection.declined {
+            let read: (Option[u32], List[u32], RoundDiagnosis) = if c.item.inspection.declined {
                 // No body was read, so none is offered for reuse.
                 ir.clear(mut bodies)
                 for _ in m.functions {
                     ir.push(mut bodies, None)
                 }
-                (None, ir.empty_list(), unread_round(s, r.work))
+                (None, ir.empty_list(), unread_round(r.work))
             } else {
                 outcome?
             }
-            let (entry, take local_base, take diag) = take read
+            let (entry, take local_base, take report) = take read
+            let diag = revision_diagnosis(s, r.work, take report)
             s.stats.met = Some(diag.checked + diag.reused + departed)
             if option.is_some(view query) {
                 replay_ownership(m, mut c, bodies, local_base, mut query)
@@ -4581,8 +4649,13 @@ fn check_session_product(
                 keep_rechecks(m, c, r.idx.fn_names, mut s.stats)
                 continue
             }
-            if result.is_err(made) && (named || !list.is_empty(s.stats.earlier)) {
-                let _ = name_bodies(m, c, r.idx.fn_names, mut s.stats, mut rechecked)
+            if result.is_err(made) {
+                if !paging {
+                    rechecked = entered_count(c.entered)
+                }
+                if named || !list.is_empty(s.stats.earlier) {
+                    let _ = name_bodies(m, c, r.idx.fn_names, mut s.stats, mut rechecked)
+                }
             }
             made?
             compile_stats.lap(mut s.stats, compile_stats.GENERICS, 1)

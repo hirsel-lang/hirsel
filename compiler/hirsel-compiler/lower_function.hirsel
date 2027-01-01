@@ -1534,11 +1534,18 @@ fn observe(
     // Each probe starts with only the callbacks a component's host supplies, whose numbers are
     // final. The numbers of the helpers it adds never enter the work queue.
     let first = list.len(p.helpers)
-    // Only same_result can hand its inputs on to replayed members.
+    // A resumed plan starts sharing here. An ordinary queue already chose its input table.
     if p.bodies == Reached && body == None && option.is_none(view p.replay_inputs) {
         p.replay_inputs = Some(ReplayInputs(phase: ObservedInputs, rows: map.new()))
     }
+    // Recheck the same calls the result queue observed. A reached member
+    // can replace a direct call with a callback variant after planning.
+    let bodies = p.bodies
+    if bodies == Reached && body == None && check.function_reached(c, i) {
+        p.bodies = Planned
+    }
     let probe = lowered(m, c, i, true, mut p)
+    p.bodies = bodies
     ir.truncate(mut p.helpers, first)
     trim_helper_index(mut p)
     let mut callees: List[u32] = ir.empty_list()
@@ -2455,7 +2462,15 @@ fn plan_results(
     } else {
         []
     }
-    p.replay_inputs = Some(ReplayInputs(phase: ProbeInputs, rows: map.new()))
+    // On a small warm queue the changed roots can supply the next walk as well as each
+    // other. The checked bodies and view and step policies stay fixed through that walk.
+    // Keep rotating only embedded inputs on a full build or a larger queue.
+    let phase = if same && waiting <= REPLAY_INPUT_ROWS {
+        ObservedInputs
+    } else {
+        ProbeInputs
+    }
+    p.replay_inputs = Some(ReplayInputs(phase: phase, rows: map.new()))
     let mut next = 0u64
     while next < list.len(queue) {
         let i = queue[next]
@@ -2599,7 +2614,13 @@ fn plan_results(
             settle_words(lidx, mut p, i, replace(mut unread[i], ir.empty_list()))
         }
     }
-    p.replay_inputs = None
+    if let Some(
+        mut pending,
+    ) = p.replay_inputs && pending.phase == ObservedInputs && !map.is_empty(pending.rows) {
+        pending.phase = MemberInputs
+    } else {
+        p.replay_inputs = None
+    }
     p.bodies = Reached
     let count = plan_pages(current)
     if count > 0 {
@@ -2837,7 +2858,9 @@ fn propagate_edges(b: ir.Body, mut state: List[u8], mut bits: List[u64], mut mar
 }
 
 // Find a private, non-escaping local return slot pointer created in block 0 and read at a return.
-fn local_return_ptr(b: ir.Body, n: u64) -> Option[u32] {
+// No word starts constant. Only a store of a word already marked SAME can give the slot
+// its first constant, so check for one while proving the pointer does not escape.
+fn local_return_ptr(b: ir.Body, n: u64, state: List[u8]) -> Option[u32] {
     if n == 0 || n >= LARGE_ARGUMENT {
         return None
     }
@@ -2909,6 +2932,7 @@ fn local_return_ptr(b: ir.Body, n: u64) -> Option[u32] {
             return None
         }
     }
+    let mut stored_constant = false
     for k in 0u64 .. list.len(b.insts) {
         let inst = b.insts[k]
         match inst {
@@ -2923,9 +2947,14 @@ fn local_return_ptr(b: ir.Body, n: u64) -> Option[u32] {
                 }
             },
             ir.Read(..) => {},
-            ir.Store(value: v, ..) => {
+            ir.Store(address: a, value: v) => {
                 if v.id == candidate {
                     return None
+                }
+                if !stored_constant
+                    && state[ir.value_name(v)] == SAME
+                    && addr_out_field(b, a, candidate) != None {
+                    stored_constant = true
                 }
             },
             ir.Call(call: id) => {
@@ -2958,7 +2987,11 @@ fn local_return_ptr(b: ir.Body, n: u64) -> Option[u32] {
             },
         }
     }
-    Some(candidate)
+    if stored_constant {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 fn join_slot_word(
@@ -3200,7 +3233,7 @@ fn agreed(b: ir.Body, n: u64, result: Option[u32]) -> List[(u32, u64)] {
         }
     }
     propagate_edges(b, mut state, mut bits, mut mark)
-    if let Some(ptr) = local_return_ptr(b, n) {
+    if let Some(ptr) = local_return_ptr(b, n, state) {
         propagate_return_slot(b, n, ptr, mut state, mut bits, mut mark)
         propagate_edges(b, mut state, mut bits, mut mark)
     }

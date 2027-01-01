@@ -1702,6 +1702,43 @@ fn wide_callers_reproject_a_shared_inline_edit_after_reopening_pages() {
     deferred_plan_edits(source, WideInline)
 }
 
+// Lowering can embed an optional lookup that source expansion refused. Its
+// caller returns a wide result, so even probing the result needs the lookup.
+@test
+fn deferred_record_lookup_loads_with_the_edited_reader() {
+    let source =
+        #|type Table { keys: List[u64], values: List[u64], mask: u64 }
+        #|type Row { a: u64, b: u64, c: u64, d: u64 }
+        #|fn adjust(t: Table, key: u64) -> Option[u64] {
+        #|    let mut at = key & t.mask
+        #|    loop {
+        #|        let held = t.keys[at]
+        #|        if held == 0 { break None }
+        #|        if held == key { break Some(t.values[at]) }
+        #|        at = int.wrapping_add(at, 1) & t.mask
+        #|    }
+        #|}
+        #|fn bias(n: u64) -> u64 { n ^ @ }
+        #|fn offset(x: u64) -> u64 { x + 1 }
+        #|fn other(x: u64) -> u64 { if x == 0 { offset(x) } else { 1 + other(x - 1) } }
+        #|fn probe(x: u64) -> Row {
+        #|    let mut t = Table(keys: [7u64, 11, 0, 3], values: [17u64, 19, 0, 13], mask: 3)
+        #|    let mut n = 0u64
+        #|    for i in 0u64 .. 3 {
+        #|        n = n * 100 + match adjust(t, bias(x + i)) { Some(v) => v, None => 42 }
+        #|        t.values[0] += 1
+        #|    }
+        #|    Row(a: n, b: x, c: t.values[0], d: t.mask)
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert("\(other(314))" != "")
+        #|    let row = probe(other(2))
+        #|    assert((row.a ^ row.b ^ row.c ^ row.d) != 0)
+        #|    Ok(())
+        #|}
+    deferred_plan_edits(source, RecordLookup)
+}
+
 type DeferredEdit: key =
     RetryBounds
     | KnownResult
@@ -1710,6 +1747,7 @@ type DeferredEdit: key =
     | IsolateRead
     | ChangedScalar
     | WideInline
+    | RecordLookup
 
 fn deferred_plan_edits(source: String, edit: DeferredEdit) {
     let mut saved = check.no_checkpoint()
@@ -1775,12 +1813,17 @@ fn deferred_plan_edits(source: String, edit: DeferredEdit) {
                 assert(wanted[wf_fn_index(m, "inside")])
             }
         }
-        if step > 0 && edit == KnownResult {
-            let fixed = wf_fn_index(m, "fixed")
-            assert(check.left_unread(m, c, fixed))
+        if step > 0 && (edit == KnownResult || edit == RecordLookup) {
+            let name = if edit == RecordLookup {
+                "probe"
+            } else {
+                "fixed"
+            }
+            let reader = wf_fn_index(m, name)
+            assert(check.left_unread(m, c, reader))
             let needed = result
                 .unwrap(native.reachable_columns(mut warm, m, c, member.X86_64Linux, false))
-            assert(needed[helper] && needed[fixed])
+            assert(needed[helper] && needed[reader])
             assert(check.load_columns(m, mut c, made, needed))
         }
         while check.any_unread(c) {
@@ -1801,6 +1844,9 @@ fn deferred_plan_edits(source: String, edit: DeferredEdit) {
             assert(check.left_unread(m, c, wf_fn_index(m, "other")))
         }
         let image = result.unwrap(native.executable_session(mut warm, m, c))
+        if edit == RecordLookup {
+            assert(!map.contains(warm.inputs.index, ir.narrow(helper)))
+        }
         if edit == WideInline && step == 1 {
             assert(!map.contains(warm.inputs.index, ir.narrow(wf_fn_index(m, "bias"))))
             for name in ["early", "adjust"] {
@@ -1828,6 +1874,13 @@ fn deferred_plan_edits(source: String, edit: DeferredEdit) {
             option.unwrap(native.checked_link(warm)).members
                 == option.unwrap(native.checked_link(once)).members,
         )
+        if edit == RecordLookup {
+            assert(!map.contains(warm.inputs.index, ir.narrow(wf_fn_index(m, "offset"))))
+            assert(
+                check.build_reach(m, c, warm.inputs.index)
+                    == check.build_reach(fresh, cold, once.inputs.index),
+            )
+        }
         members = native.checkpoint(warm)
         let lowering = native.take_lowering(mut warm)
         if step > 0 && edit != RetryBounds && edit != KnownResult {
@@ -2883,6 +2936,30 @@ fn plan_series(steps: List[(String, bool)]) {
             }
         }
     }
+}
+
+@test
+fn result_probes_keep_the_planned_call_before_callback_specialization() {
+    let seed =
+        #|type Row { a: u64, b: u64, c: u64, d: u64 }
+        #|fn up(n: u64) -> u64 { n + 1 }
+        #|fn down(n: u64) -> u64 { n + 2 }
+        #|fn bias(n: u64) -> u64 { n ^ 271 }
+        #|fn fold(n: u64, f: scoped fn(u64) -> u64) -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. n { acc = int.wrapping_add(acc, f(i)) }
+        #|    acc
+        #|}
+        #|fn caller(n: u64) -> Row {
+        #|    Row(a: fold(n, up), b: bias(n), c: n, d: n ^ 7)
+        #|}
+        #|fn main() -> i64 {
+        #|    let r = caller(12)
+        #|    int.truncate(r.a ^ r.b ^ r.c ^ r.d)
+        #|}
+    let edited = swap(seed, "n ^ 271", "n ^ 347")
+    let rebound = swap(seed, "fold(n, up)", "fold(n, down)")
+    delta_series(seed, edited, seed, rebound)
 }
 
 @test
