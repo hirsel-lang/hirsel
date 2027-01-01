@@ -11,12 +11,11 @@ Build from this standalone directory with a release kit. The runner needs `HostE
 ```sh
 "$HIRSEL" build . --frozen --grant Exec=host -o "$RUN/gpu-bench"
 cd "$RUN"
-taskset -c "$CPU" ./gpu-bench emit 31 ./hirsel-gpu spirv map triple 8 triple.hirsel
-taskset -c "$CPU" ./gpu-bench emit 31 ./hirsel-gpu assets graphics "$VS" "$FS" "$SCENE"
-taskset -c "$CPU" ./gpu-bench emit 31 ./hirsel-gpu bindings compute "$CS" 64 1 1 "$HELPERS" "$BODY"
+"$HIRSEL" build scene --gpu triple.gpu.json --emit job -o triple.job
+taskset -c "$CPU" ./gpu-bench emit 31 ./hirsel-gpu triple.job
 ```
 
-Set `RUN` to an existing absolute directory and `CPU` to an available logical CPU. Put the compiler and input files there. The map example uses the ordinary function in [the GPU documentation](../../../docs/spec/gpu.md). Arguments following the executable go directly to the compiler, with the original file order.
+Set `RUN` to an existing absolute directory and `CPU` to an available logical CPU. Put the compiler and input files there. Capture any plan, including a linked pair, with the same compiler generation as the helper you time. The runner reads the job once before warmup, feeds its bytes on stdin for each process, and records the job digest.
 
 Each invocation uses a fresh process. One warmup establishes the expected binary stdout. The sampler uses an odd number of repetitions from 3 through 10001, drains stdout through EOF, waits for exit, then checks every byte against the reference. Empty output, mismatches, child failures, more than 64 MiB of stdout or a two-minute timeout fail the run. The monotonic clock covers process creation, startup, input reads, compilation, output transfer and exit. It excludes argument preparation, output comparison and hashing. Validate semantic correctness separately with the consumers.
 
@@ -41,7 +40,7 @@ taskset -c "$CPU" ./gpu-bench edit 31 "$HIRSEL" spirv
 taskset -c "$CPU" ./gpu-bench edit 11 "$HIRSEL" spirv --remote
 ```
 
-Each round changes a multiplier in a helper called by a separate map entry.
+Each round changes a multiplier in a named helper module called by a separate map entry.
 A per-run comment gives the fixture a new source identity without clearing
 any cache. The first pair warms the processes' filesystem and build inputs.
 Each pair must report a local or remote build as requested, then a local
@@ -55,6 +54,6 @@ JSON delivery. Source writes, reading back and verifying the artifact against
 the reported product, size and digest, and removing it are outside the clock.
 The receipt includes every digest in order, starting with the warmup. The
 temporary directory is removed at the end. Use `spirv`, `msl`, `wgsl` or
-`assets`. A bindings-only output can legitimately survive a body edit.
+`native`.
 These are timings to a file on disk. Pipeline creation, submission and
 presentation must be measured by the consumer.

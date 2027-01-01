@@ -1,16 +1,11 @@
 //! Specialize a checked scene function into a structured shader in source evaluation order.
 
-type SceneFile {
-    path: String,
-    start: u64,
-    end: u64
-}
-
 type Scene {
     m: source.syntax.Module,
     c: hcompiler.check.Checked,
-    start: u64,
-    files: List[SceneFile]
+    root: u32,
+    paths: List[String],
+    ends: List[u64]
 }
 
 type ExprId = source.syntax.ExprId
@@ -24,84 +19,218 @@ type Frame {
     destination: Option[shader.Local]
 }
 
-type Origin {
+pub type SourceSite {
+    path: String,
+    start: u64,
     end: u64,
-    calls: List[u64],
-    site: ExprId
+    line: u64,
+    column: u64
+}
+
+pub type SourceFrame {
+    stack: String,
+    declaration: SourceSite,
+    parent: Option[u64],
+    call: Option[SourceSite]
+}
+
+pub type Origin {
+    first: u64,
+    end: u64,
+    frame: u64,
+    site: SourceSite,
+    generated: bool
+}
+
+pub type ShaderSourceMap {
+    frames: List[SourceFrame],
+    origins: List[Origin]
 }
 
 type Emitter {
     p: shader.Program,
     calls: List[u64],
-    site: ExprId,
-    origins: List[Origin],
+    frame: u64,
+    site: source.lex.Span,
+    source: ShaderSourceMap,
+    lines: List[hcompiler.check.FileLines],
     early: Map[u64, bool],
-    position: Option[shader.Value],
-    local_index: Option[shader.Value]
+    builtin: Option[(u64, shader.Value)]
 }
 
-fn location(start: u64, span: source.lex.Span, files: List[SceneFile], data: Bytes) -> String {
-    let pos: u64 = int.widen(span.start)
-    if pos < start {
-        return "gpu byte \(pos)"
+// The parser pins premature EOF inside its own unit, even for one-byte files.
+fn file_row(ends: List[u64], span: source.lex.Span) -> u64 {
+    std.list.partition_point(
+        ends,
+        int.widen::[u32, u64](span.start),
+        fn(end: u64, at: u64) -> bool noalloc {
+            end <= at
+        },
+    )
+}
+
+fn fault_site(
+    paths: List[String],
+    files: List[Bytes],
+    ends: List[u64],
+    span: source.lex.Span,
+) -> String {
+    let i = file_row(ends, span)
+    if i == 0 || i > list.len(files) {
+        return "gpu byte \(span.start)"
     }
-    let at = pos - start
-    for i in 0u64 .. list.len(files) {
-        let file = view files[i]
-        if at <= file.end || i + 1 == list.len(files) && at == file.end + 1 {
-            let (
-                line,
-                column,
-            ) = source.hdata.line_col(list.slice(data, file.start, file.end), at - file.start)
-            return "\(file.path):\(line):\(column)"
-        }
+    let raw = view files[i - 1]
+    let at = int.widen::[u32, u64](span.start) - ends[i - 1]
+    let line = 1 + std.list.count_byte(raw, 0, at, b'\n')
+    let mut pos = if let Some(last) = std.list.rfind_byte(raw, 0, at, b'\n') {
+        last + 1
+    } else {
+        0u64
     }
-    "scene byte \(at)"
+    let mut column = 1u64
+    while pos < at {
+        let (step, _) = source.lex.unit(raw, pos)
+        pos += step
+        column += 1
+    }
+    "\(paths[i - 1]):\(line):\(column)"
 }
 
 fn read_scene(text: String) -> Result[Scene, String] {
-    read_named_scene(text, [])
+    read_gpu_units(["scene.hirsel"], ["scene"], [clone(string.as_bytes(text))])
 }
 
-fn read_named_scene(text: String, take files: List[SceneFile]) -> Result[Scene, String] {
-    let data = string.as_bytes(text)
-    let mut raw = clone(string.as_bytes(device_source()))
-    let start = list.len(raw)
-    list.append(mut raw, data)
-    let ends: List[u64] = [start, list.len(raw)]
-    let mut m = hcompiler.check.read_units(take raw, ["gpu", "scene"], ends, source.lex.MAX_SOURCE)
+fn read_gpu_units(
+    paths: List[String],
+    units: List[String],
+    files: List[Bytes],
+) -> Result[Scene, String] {
+    if list.len(paths) != list.len(files) || list.len(units) != list.len(files) {
+        return Error("each GPU source needs a path, module and file")
+    }
+    let mut raw = string.into_bytes(device_source())
+    let mut names: List[String] = ["gpu"]
+    let mut ends: List[u64] = [list.len(raw)]
+    let mut root = 0u32
+    for i in 0u64 .. list.len(files) {
+        let name = view units[i]
+        let parts = hcompiler.check.components(name)
+        for part in parts {
+            if !source.content.component(part) {
+                return Error("\(paths[i]): invalid GPU module \(name)")
+            }
+        }
+        if parts[0] == "gpu" || (list.len(parts) > 1 && (parts[0] == "core" || parts[0] == "std")) {
+            return Error("\(paths[i]): reserved GPU module \(name)")
+        }
+        if name == "scene" && root == 0 {
+            root = int.narrow(i + 1)
+        }
+        if list.len(files[i]) > source.lex.MAX_SOURCE - list.len(raw) {
+            return Error("\(paths[i]): GPU sources exceed the Hirsel source limit")
+        }
+        list.push(mut names, clone(name))
+        list.append(mut raw, files[i])
+        list.push(mut ends, list.len(raw))
+    }
+    if root == 0 {
+        return Error("GPU sources must include the scene module")
+    }
+    let mut m = hcompiler.check.read_units(take raw, names, ends, source.lex.MAX_SOURCE)
         ?=> |fault| match fault {
             source.syntax.Lexical(
                 e,
-            ) => "\(location(start, e.span, files, data)) \(source.lex.refusal_text(e.code))",
+            ) => "\(fault_site(paths, files, ends, e.span)) \(source.lex.refusal_text(e.code))",
             source.syntax.Syntax(
                 code,
                 span,
-            ) => "\(location(start, span, files, data)) \(source.syntax.fault_text(code))",
+            ) => "\(fault_site(paths, files, ends, span)) \(source.syntax.fault_text(code))",
         }
     let c = hcompiler.check.check(mut m)
-        ?=> |e| "\(location(start, e.span, files, data)) \(e.message)"
-    Ok(Scene(m: take m, c: take c, start, files: take files))
+        ?=> |e| "\(fault_site(paths, files, ends, e.span)) \(e.message)"
+    Ok(Scene(m: take m, c: take c, root, paths: clone(paths), ends: take ends))
 }
 
-fn scene_diagnostic(s: Scene, calls: List[u64], site: ExprId, why: String) -> String {
-    let mut path = string.new()
-    for f in calls {
-        if path != "" {
-            string.push(mut path, " -> ")
+fn captured(s: Scene, unit: u32) -> bool {
+    unit != 0 && int.widen(unit) < list.len(s.ends)
+}
+
+fn name_span(s: Scene, f: u64) -> source.lex.Span {
+    source.lex.span_of(source.syntax.token(s.m, s.m.functions[f].name))
+}
+
+fn source_site(
+    s: Scene,
+    span: source.lex.Span,
+    mut lines: List[hcompiler.check.FileLines],
+) -> SourceSite {
+    let i = file_row(s.ends, span)
+    let base = s.ends[i - 1]
+    let (line, column) = hcompiler.check.line_column(s.m, mut lines, span.start)
+    SourceSite(
+        path: clone(s.paths[i - 1]),
+        start: int.widen::[u32, u64](span.start) - base,
+        end: source.lex.end(span) - base,
+        line,
+        column,
+    )
+}
+
+fn location(site: SourceSite) -> String {
+    "\(site.path):\(site.line):\(site.column)"
+}
+
+fn entry_location(e: Entry) -> String {
+    location(e.source.frames[0].declaration)
+}
+
+fn origin_text(source_map: ShaderSourceMap, instruction: u64) -> String {
+    let row = std.list.partition_point(
+        source_map.origins,
+        instruction,
+        fn(origin: Origin, id: u64) -> bool noalloc {
+            origin.end <= id
+        },
+    )
+    if instruction != 0 && row < list.len(source_map.origins) {
+        let origin = view source_map.origins[row]
+        let stack = view source_map.frames[origin.frame].stack
+        let label = if origin.generated {
+            " (generated)"
+        } else {
+            ""
         }
-        string.push(mut path, hcompiler.check.token_text(s.m, s.m.functions[f].name))
+        return "\(stack) at \(location(origin.site))\(label)"
     }
-    let data = list.slice(s.m.source, s.start, list.len(s.m.source))
-    let at = location(s.start, source.syntax.expr_span(s.m, site), s.files, data)
-    "\(path) at \(at) \(why)"
+    let root = view source_map.frames[0]
+    "\(root.stack) at \(location(root.declaration))"
 }
 
-fn mark(mut w: Emitter) {
-    let end = shader.instruction_count(w.p)
-    let n = list.len(w.origins)
-    if end > 0 && (n == 0 || w.origins[n - 1].end < end) {
-        list.push(mut w.origins, Origin(end, calls: clone(w.calls), site: w.site))
+fn entry_origin(e: Entry, instruction: u64) -> String {
+    origin_text(e.source, instruction)
+}
+
+fn shader_diagnostic(source_map: ShaderSourceMap, d: shader.Diagnostic) -> String {
+    "\(origin_text(source_map, d.instruction)) \(shader.reason_text(d.reason)) at instruction \(d.instruction)"
+}
+
+fn entry_diagnostic(e: Entry, d: shader.Diagnostic) -> String {
+    shader_diagnostic(e.source, d)
+}
+
+fn mark(s: Scene, generated: bool, mut w: Emitter) {
+    let end = shader.instruction_count(w.p) + 1
+    let first = if let Some(last) = std.list.last(w.source.origins) {
+        last.end
+    } else {
+        1u64
+    }
+    if end > first {
+        let site = source_site(s, w.site, mut w.lines)
+        list.push(
+            mut w.source.origins,
+            Origin(first, end, frame: w.frame, site: take site, generated),
+        )
     }
 }
 
@@ -201,10 +330,12 @@ fn specialize(
     mut w: Emitter,
 ) -> Result[List[Binding], String] {
     let mut args: List[shader.Value] = [stage_input(s, f, stage, mapped, mut w.p)?]
+    mark(s, true, mut w)
     let mut bindings: List[Binding] = list.new()
     let params = s.m.functions[f].params
     for i in 1u32 .. params.len {
         let param = s.m.params[int.widen(params.start + i)]
+        w.site = source.lex.span_of(source.syntax.token(s.m, param.name))
         let name = hcompiler.check.token_text(s.m, param.name)
         let kind = binding_kind(s, s.c.signatures[f].params[int.widen(i)]) ?=> |e| "\(name) \(e)"
         if mapped
@@ -219,13 +350,16 @@ fn specialize(
         }
         list.push(mut args, value)
         list.push(mut bindings, Binding(name: take name, kind))
+        mark(s, true, mut w)
     }
+    w.site = name_span(s, f)
     prepare_functions(s, f, stage, mut w)?
     if mapped {
         let dst = shader.push(params.len - 1, mut w.p)
         let count = shader.push(params.len, mut w.p)
         let active = shader.binary(Lt, args[0], count, mut w.p)
         shader.begin_if(active, mut w.p)
+        mark(s, true, mut w)
         let Some(value) = inline_function(s, f, args, mut w)? else {
             return Error("mapped helper did not produce a value")
         }
@@ -259,50 +393,56 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
     }
     for f in 0u64 .. list.len(s.m.functions) {
         let root = view s.m.functions[f]
-        if root.unit != 1 || !hcompiler.check.spelled(s.m, root.name, name) {
+        if root.unit != s.root || !hcompiler.check.spelled(s.m, root.name, name) {
             continue
         }
+        let mut lines: List[hcompiler.check.FileLines] = []
+        let site = name_span(s, f)
+        let declaration = source_site(s, site, mut lines)
         if root.generics.len != 0 || root.params.len == 0 {
-            return Error("\(name) must be a concrete function with a stage input")
+            return Error(
+                "\(name) at \(location(declaration)) must be a concrete function with a stage input",
+            )
         }
         let words = if mapped {
             root.params.len + 1
         } else {
             root.params.len - 1
         }
+        let entry = SourceFrame(
+            stack: clone(name),
+            declaration: take declaration,
+            parent: None,
+            call: None,
+        )
         let mut w = Emitter(
             p: shader.strict(shader.program(name, stage, words)),
             calls: list.new(),
-            site: root.body,
-            origins: list.new(),
+            frame: 0,
+            site,
+            lines: take lines,
+            source: ShaderSourceMap(frames: [take entry], origins: []),
             early: map.new(),
-            local_index: None,
-            position: None,
+            builtin: None,
         )
         let bindings = match specialize(s, f, stage, mapped, mut w) {
             Ok(take bindings) => take bindings,
             Error(why) => {
-                if list.is_empty(w.calls) {
-                    list.push(mut w.calls, f)
-                }
-                return Error(scene_diagnostic(s, w.calls, w.site, why))
+                let at = source_site(s, w.site, mut w.lines)
+                return Error("\(w.source.frames[w.frame].stack) at \(location(at)) \(why)")
             },
         }
-        let layout = match shader.validated_layout(w.p) {
-            Ok(take layout) => take layout,
-            Error(d) => {
-                let why = "\(shader.reason_text(d.reason)) at instruction \(d.instruction)"
-                for origin in w.origins {
-                    if d.instruction <= origin.end {
-                        return Error(scene_diagnostic(s, origin.calls, origin.site, why))
-                    }
-                }
-                return Error(scene_diagnostic(s, [f], root.body, why))
-            },
-        }
-        let Emitter(p: take program, ..) = take w
-        let e = Entry(program: take program, layout: take layout, bindings: take bindings, mapped)
-        validate_access(e, e.layout)?
+        mark(s, true, mut w)
+        let layout = shader.validated_layout(w.p) ?=> |d| shader_diagnostic(w.source, d)
+        let Emitter(p: take program, source: take source_map, ..) = take w
+        let e = Entry(
+            program: take program,
+            layout: take layout,
+            bindings: take bindings,
+            mapped,
+            source: take source_map,
+        )
+        validate_access(e, e.layout) ?=> |why| "\(entry_location(e)) \(why)"
         return Ok(take e)
     }
     Error("no scene function named \(name)")
@@ -351,6 +491,11 @@ fn prepare_functions(
     mut w: Emitter,
 ) -> Result[(), String] {
     let mut pending: List[u64] = [root]
+    let input = match stage {
+        shader.Vertex => "instance_id",
+        shader.Fragment => "position",
+        shader.Compute(..) => "local_index",
+    }
     while let Some(f) = list.pop(mut pending) {
         if map.get(w.early, f) != None {
             continue
@@ -365,18 +510,13 @@ fn prepare_functions(
             if s.c.kind[at] == hcompiler.check.FUNCTION {
                 let target: u64 = int.widen(s.c.target[at])
                 let callee = view s.m.functions[target]
-                if callee.unit == 1 {
+                if captured(s, callee.unit) {
                     list.push(mut pending, target)
                 } else if callee.unit == 0
-                    && stage == shader.Fragment
-                    && option.is_none(w.position)
-                    && hcompiler.check.spelled(s.m, callee.name, "position") {
-                    w.position = intrinsic("position", [], mut w.p)?
-                } else if callee.unit == 0
-                    && option.is_none(w.local_index)
-                    && hcompiler.check.spelled(s.m, callee.name, "local_index") {
-                    if let shader.Compute(..) = stage {
-                        w.local_index = intrinsic("local_index", [], mut w.p)?
+                    && option.is_none(w.builtin)
+                    && hcompiler.check.spelled(s.m, callee.name, input) {
+                    if let Some(value) = intrinsic(input, [], mut w.p)? {
+                        w.builtin = Some((target, value))
                     }
                 }
             }
@@ -389,6 +529,7 @@ fn prepare_functions(
         }
         map.insert(mut w.early, f, early)
     }
+    mark(s, true, mut w)
     Ok(())
 }
 
@@ -404,10 +545,34 @@ fn inline_function(
             return Error("recursive call to \(hcompiler.check.token_text(s.m, function.name))")
         }
     }
-    list.push(mut w.calls, f)
-    if function.unit != 1 || function.body.index == source.syntax.NO_BODY {
+    if !captured(s, function.unit) || function.body.index == source.syntax.NO_BODY {
         return Error("host function cannot execute on the device")
     }
+    let parent = w.frame
+    let caller_site = w.site
+    if !list.is_empty(w.calls) {
+        let name = hcompiler.check.token_text(s.m, function.name)
+        let qualified = if function.unit == s.root {
+            take name
+        } else {
+            "\(s.m.units[int.widen(function.unit)].name).\(name)"
+        }
+        let stack = "\(w.source.frames[parent].stack) -> \(qualified)"
+        let call = source_site(s, caller_site, mut w.lines)
+        w.site = name_span(s, f)
+        let declaration = source_site(s, w.site, mut w.lines)
+        w.frame = list.len(w.source.frames)
+        list.push(
+            mut w.source.frames,
+            SourceFrame(
+                stack: take stack,
+                declaration: take declaration,
+                parent: Some(parent),
+                call: Some(take call),
+            ),
+        )
+    }
+    list.push(mut w.calls, f)
     let sig = view s.c.signatures[f]
     let mut locals: Map[u32, Slot] = map.new()
     for i in 0u64 .. list.len(args) {
@@ -429,6 +594,7 @@ fn inline_function(
     let mut frame = Frame(locals: take locals, returning, loop_depth: 0, destination)
     if returning {
         shader.begin_loop(mut w.p)
+        mark(s, true, mut w)
     }
     let tail = emit_expr(s, function.body, mut frame, mut w)?
     if function.waits {
@@ -449,8 +615,10 @@ fn inline_function(
     } else if sig.result != hcompiler.types.UNIT {
         return Error("missing device return value")
     }
-    mark(mut w)
+    mark(s, true, mut w)
     let _ = list.pop(mut w.calls)
+    w.frame = parent
+    w.site = caller_site
     Ok(result_value)
 }
 
@@ -462,11 +630,13 @@ fn load_slot(slot: Slot, mut p: shader.Program) -> shader.Value {
 }
 
 fn emit_statement(s: Scene, i: u64, mut frame: Frame, mut w: Emitter) -> Result[(), String] {
+    let prior = w.site
     match s.m.stmts[i] {
         source.syntax.Eval(x) => {
             let _ = emit_expr(s, x, mut frame, mut w)?
         },
         source.syntax.Let(mutable: mutable, value: x, ..) => {
+            w.site = source.syntax.expr_span(s.m, x)
             let value = emit_expr(s, x, mut frame, mut w)?
             if let Some(v) = value {
                 let slot = if mutable {
@@ -478,6 +648,11 @@ fn emit_statement(s: Scene, i: u64, mut frame: Frame, mut w: Emitter) -> Result[
             }
         },
         source.syntax.Assign(op: op, target: target, value: x, ..) => {
+            w
+                .site = source.lex.span(
+                int.widen(source.syntax.expr_span(s.m, target).start),
+                source.lex.end(source.syntax.expr_span(s.m, x)),
+            )
             let at: u64 = int.widen(target.index)
             if s.c.kind[at] != hcompiler.check.LOCAL {
                 return Error("device assignment requires a local variable")
@@ -495,6 +670,8 @@ fn emit_statement(s: Scene, i: u64, mut frame: Frame, mut w: Emitter) -> Result[
             shader.set(local, value, mut w.p)
         },
     }
+    mark(s, false, mut w)
+    w.site = prior
     Ok(())
 }
 
@@ -539,10 +716,10 @@ fn emit_expr(
     mut frame: Frame,
     mut w: Emitter,
 ) -> Result[Option[shader.Value], String] {
-    mark(mut w)
-    let prior = replace(mut w.site, x)
+    mark(s, false, mut w)
+    let prior = replace(mut w.site, source.syntax.expr_span(s.m, x))
     let value = emit_node(s, x, mut frame, mut w)?
-    mark(mut w)
+    mark(s, false, mut w)
     w.site = prior
     Ok(value)
 }
@@ -721,13 +898,10 @@ fn emit_call(
     if kind == hcompiler.check.FUNCTION {
         let f: u64 = int.widen(target)
         if s.m.functions[f].unit == 0 {
+            if let Some((function, value)) = w.builtin && function == f {
+                return Ok(Some(value))
+            }
             let name = hcompiler.check.token_text(s.m, s.m.functions[f].name)
-            if name == "local_index" && option.is_some(w.local_index) {
-                return Ok(w.local_index)
-            }
-            if name == "position" && option.is_some(w.position) {
-                return Ok(w.position)
-            }
             return intrinsic(name, values, mut w.p)
         }
         return inline_function(s, f, values, mut w)

@@ -1,7 +1,7 @@
 //! Time fresh compiler processes. Compare complete emitted artifacts after each exit.
 
 const USAGE: String =
-    "usage: gpu-bench edit ROUNDS HIRSEL PRODUCT [--remote] | gpu-bench emit ROUNDS PROGRAM ARGS... | gpu-bench cpu ROUNDS HIRSEL BEFORE AFTER PACKAGE [FLAGS...]"
+    "usage: gpu-bench edit ROUNDS HIRSEL PRODUCT [--remote] | gpu-bench emit ROUNDS PROGRAM JOB | gpu-bench cpu ROUNDS HIRSEL BEFORE AFTER PACKAGE [FLAGS...]"
 
 type Host {
     root: Dir,
@@ -27,6 +27,7 @@ type Series: codec + readable {
 type Receipt: codec + readable {
     program: String,
     arguments: List[String],
+    job_sha256: Option[String],
     output_bytes: u64,
     output_sha256: String,
     runs: List[Series],
@@ -38,6 +39,7 @@ fn invoke(
     arguments: List[String],
     cwd: String,
     executable: String,
+    input: Bytes,
 ) -> Result[Run, String] {
     let mut words: List[Bytes] = []
     for arg in arguments {
@@ -49,7 +51,11 @@ fn invoke(
         set: [("LC_ALL", b"C")],
         remove: [],
         cwd: clone(cwd),
-        stdin: Null,
+        stdin: if list.is_empty(input) {
+            Null
+        } else {
+            Pipe
+        },
         stdout: Pipe,
         stderr: Inherited,
         foreground: false,
@@ -58,11 +64,20 @@ fn invoke(
     let until: Until = At(h.clock, start + 120000000000)
     let Spawned(
         take child,
-        _,
+        take send,
         take out,
         _,
     ) = exec.host_path(h.exec, program, command) ?=> |_| "cannot start \(program) in \(cwd)"
     let mut child = take child
+    if !list.is_empty(input) {
+        let Some(take writer) = take send else {
+            return Error("missing stdin pipe")
+        }
+        let mut writer = take writer
+        let sent = std.net.send_all(mut writer, input, b"", until)
+        drop(take writer)
+        sent ?=> |_| "\(program) input failed or timed out"
+    }
     let Some(take pipe) = take out else {
         return Error("missing stdout pipe")
     }
@@ -119,12 +134,13 @@ fn measure(
     arguments: List[String],
     roots: List[String],
     executable: String,
+    input: Bytes,
     rounds: u64,
 ) -> Result[Receipt, String] {
     let mut reference: Bytes = []
     let mut runs: List[Series] = []
     for cwd in roots {
-        let warm = invoke(h, program, arguments, cwd, executable)?
+        let warm = invoke(h, program, arguments, cwd, executable, input)?
         if list.is_empty(runs) {
             reference = clone(warm.output)
         } else {
@@ -145,7 +161,7 @@ fn measure(
     for round in 0u64 .. rounds {
         for slot in 0u64 .. list.len(roots) {
             let i = (round + slot) % list.len(roots)
-            let sample = invoke(h, program, arguments, roots[i], executable)?
+            let sample = invoke(h, program, arguments, roots[i], executable, input)?
             verify(reference, sample.output) ?=> |why| "\(roots[i]) round \(round): \(why)"
             list.push(mut runs[i].times_ns, sample.ns)
             runs[i].peak_rss_bytes = order.max(runs[i].peak_rss_bytes, sample.peak_bytes)
@@ -157,6 +173,11 @@ fn measure(
     Ok(Receipt(
         program: clone(program),
         arguments: clone(arguments),
+        job_sha256: if list.is_empty(input) {
+            None
+        } else {
+            Some(std.sha256.hex(input))
+        },
         output_bytes: list.len(reference),
         output_sha256: std.sha256.hex(reference),
         runs: take runs,
@@ -165,11 +186,15 @@ fn measure(
 
 fn run(h: Host, argv: Args, mode: String, rounds: u64, path: String) -> Result[Receipt, String] {
     let mut arguments: List[String] = []
-    if mode == "emit" && args.len(argv) >= 4 {
-        for i in 3u64 .. args.len(argv) {
-            list.push(mut arguments, clone(option.unwrap(args.get(argv, i))))
+    if mode == "emit" && args.len(argv) == 4 {
+        let job = option.unwrap(args.get(argv, 3))
+        let mut input: Bytes = []
+        std.file.read_bounded(h.root, mut input, job, 134217728)
+            ?=> |_| "cannot read GPU job in \(job)"
+        if list.is_empty(input) {
+            return Error("empty GPU job")
         }
-        return measure(h, path, arguments, [""], "", rounds)
+        return measure(h, path, ["--job"], [""], "", input, rounds)
     }
     if mode != "cpu" || args.len(argv) < 6 {
         return Error(USAGE)
@@ -189,7 +214,15 @@ fn run(h: Host, argv: Args, mode: String, rounds: u64, path: String) -> Result[R
     }
     list.push(mut arguments, "-o")
     list.push(mut arguments, "../\(executable)")
-    let measured = measure(h, path, arguments, [clone(before), clone(after)], executable, rounds)
+    let measured = measure(
+        h,
+        path,
+        arguments,
+        [clone(before), clone(after)],
+        executable,
+        [],
+        rounds,
+    )
     std.dir.remove_all(h.root, scratch) ?=> |_| "cannot remove build directory"
     measured
 }
@@ -297,7 +330,7 @@ fn edit_sample(
     origin: String,
     product: String,
 ) -> Result[Run, String] {
-    let sample = invoke(h, path, arguments, cwd, "")?
+    let sample = invoke(h, path, arguments, cwd, "", [])?
     let raw = string.from_utf8(clone(sample.output)) ?=> |_| "invalid build response"
     let mut artifact: Bytes = []
     let output = "\(cwd)/shader.bin"
@@ -324,13 +357,16 @@ fn edits(
     cwd: String,
     rounds: u64,
 ) -> Result[EditReceipt, String] {
-    if !list.contains(["spirv", "wgsl", "msl", "assets"], product) {
-        return Error("edit needs a code-bearing product: spirv, wgsl, msl or assets")
+    if !list.contains(["spirv", "wgsl", "msl", "native"], product) {
+        return Error("edit needs a code-bearing product: spirv, wgsl, msl or native")
     }
     let nonce = core.host.mono_ns(h.clock)
-    let plan = "{\"product\":\"\(product)\",\"stage\":\"map\",\"entry\":\"transform\",\"workgroup\":[64,1,1],\"sources\":[\"helper.hirsel\",\"entry.hirsel\"]}"
+    let plan = "{\"product\":\"\(product)\",\"stage\":\"map\",\"entry\":\"transform\",\"workgroup\":[64,1,1],\"sources\":[[\"helper.hirsel\",\"factor\"],\"entry.hirsel\"]}"
     std.file.write(h.root, "\(cwd)/plan.json", string.as_bytes(plan)) ?=> |_| "cannot write plan"
-    std.file.write(h.root, "\(cwd)/entry.hirsel", b"pub fn transform(i: u32) -> u32 { scale(i) }\n")
+    std.file.write(
+        h.root, "\(cwd)/entry.hirsel",
+        b"pub fn transform(i: u32) -> u32 { factor.scale(i) }\n",
+    )
         ?=> |_| "cannot write entry"
     let mut arguments: List[
         String,
@@ -362,7 +398,7 @@ fn edits(
     let mut digests: List[String] = []
     for round in 0u64 .. (rounds + 1) {
         let factor = round + 3
-        let code = "// run \(nonce)\nfn scale(i: u32) -> u32 { int.wrapping_mul(i, \(factor)u32) }\n"
+        let code = "// run \(nonce)\npub fn scale(i: u32) -> u32 { int.wrapping_mul(i, \(factor)u32) }\n"
         std.file.write(h.root, "\(cwd)/helper.hirsel", string.as_bytes(code))
             ?=> |_| "cannot edit helper"
         let a = edit_sample(h, path, arguments, cwd, origin, product)?

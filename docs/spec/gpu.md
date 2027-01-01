@@ -1,6 +1,6 @@
 # Native GPU compilation for Hirsel
 
-Language and host contract · 1 January 2027
+Language and host contract · 2 January 2027
 
 ## Contract
 
@@ -24,7 +24,7 @@ Replace displaced builders, duplicate decoding, raw offsets and target rewrites 
 
 ## Implemented command and source profile
 
-Use `hirsel build MEMBER --gpu PLAN -o OUTPUT`. The member is a directory relative to the invocation, defaulting to the current directory. The plan and its ordered source paths are relative to the member. Outputs are relative to the invocation. This request compiles only the declared sources and requires no package, lock, host grants, graphics driver or device. A shader file can also belong to a host package. The compiler joins the files in order with a newline after each. Keep declarations in one module and use source-relative diagnostics to locate errors.
+Use `hirsel build MEMBER --gpu PLAN -o OUTPUT`. The member is a directory relative to the invocation, defaulting to the current directory. The plan and its ordered source paths are relative to the member. Outputs are relative to the invocation. This request compiles only the declared sources and requires no package, lock, host grants, graphics driver or device. A shader file can also belong to a host package. Each file is a separate parser input. A path string belongs to the root module `scene`. An entry such as `["common/visibility.hirsel","visibility"]` puts the file in the named module. Multiple files can declare into the same module. Use a public declaration for a helper called from another module, for example `visibility.intersects_plane(...)`. Put stage entries in `scene`. The reserved device module is `gpu`. Only the files explicitly listed are available. An unterminated declaration or comment cannot flow into the following file.
 
 A map takes an ordinary function with a leading unsigned index and a single u32 result. For example, save this in `triple.hirsel`. A CPU program can also call this definition directly.
 
@@ -46,23 +46,42 @@ hirsel build . --gpu triple.gpu.json -o copy.spv --metrics second.json
 hirsel prof builds first.json second.json
 ```
 
-Change `product` to `bindings` for the host argument records or `wgsl` for WebGPU. A graphics pair uses a fragment entry instead of a workgroup.
+Change `product` to `native` for a single Hirsel file with host argument records and target code or `wgsl` for WebGPU. A graphics pair uses a fragment entry instead of a workgroup.
 
 ```json
-{"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel"]}
+{"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel",["geometry.hirsel","geometry"]]}
 ```
 
 ### Source, cache and profiling
 
 A Codebase client passes the member and plan to the same build command. For example, `codebase build data demo --member shaders --gpu triple.gpu.json -o triple.spv --json` reads the plan and all named files from one pinned edition. It never consults a local file to supply a missing source. The compiler reports the plan in `source_tree.gpu`, the shader compiler identity, the source root, file demand, a null lock and the output digest. A missing file or invalid job cannot produce a successful receipt.
 
-The disk tier named `gpu` uses the ordinary build store. Its key covers the pinned GPU program, typed plan, source paths in order and exact bytes. JSON spacing, checkout location, profiling options and output paths do not change the result. The host profile does not select different shader math. Use `--store DIR` to select a store and `--no-cache-write` for read-only reuse. An intact hit skips both the shader program and any remote call. Cache entries hold emitted bytes. Runtime pipelines stay with their device.
+The disk tier named `gpu` uses the ordinary build store. Its key covers the pinned GPU program, typed plan, ordered source paths, module assignments and exact bytes. JSON spacing, checkout location, profiling options and output paths do not change the result. The host profile does not select different shader math. Use `--store DIR` to select a store and `--no-cache-write` for read-only reuse. An intact hit skips both the shader program and any remote call. Cache entries hold emitted bytes. Runtime pipelines stay with their device.
 
 Use `--remote` with a matching client and build pool. A miss sends the captured job with both compiler identities. The driver validates the reply against the request digest. A missing client, incompatible pool or invalid reply fails the request. There is no implicit local retry. Compiling a shader on a remote CPU does not execute it on a GPU.
 
 The commissioned pool carries the complete pinned build batch as one release snapshot. Canonical options select `hirsel.gpu.job.v1`, page zero and no flags, entry, grants or root override. The manifest, options and batch header leave 33,554,078 bytes for a job on a pool miss. The worker validates both pins and the snapshot before compiling. The publisher binds the checked reply to the full batch digest in the separate `gpu-build-cache/v1` scope. A signed pool hit still reports `remote` because the local driver contacted the client.
 
-The build response includes `result.artifact`, `sha256`, `bytes` and `result.gpu` with stage, product, entry and origin (`local`, `remote` or `cache`). `--report-phases`, `--self-profile`, `--metrics` and `--generate-trace` use the [build profiling tools](profiling.md). Read `gpu_capture`, `gpu_cache`, `gpu_backend`, `gpu_publish` and `gpu_output` as elapsed compiler work. Backend time includes transport on a remote miss. Skipped backend and publication phases are absent. Time dispatch, completion and readback separately on the device.
+The build response includes `result.artifact`, `sha256`, `bytes` and `result.gpu` with stage, product, entry, edition and origin (`local`, `remote` or `cache`). The edition is the SHA-256 of the canonical job. A changed comment moves the edition even if the target bytes are identical. The artifact digest covers the exact published bytes. The cache key also includes the compiler pin.
+
+`--report-phases`, `--self-profile`, `--metrics` and `--generate-trace` use the [build profiling tools](profiling.md). Read `gpu_capture`, `gpu_cache`, `gpu_backend`, `gpu_publish` and `gpu_output` as elapsed compiler work. The local backend includes `gpu_decode`, `gpu_check`, `gpu_lower`, `gpu_link` for a pair, and `gpu_emit`. `gpu_process` is the remainder including image preparation and pipe I/O. A remote backend reports `gpu_remote_roundtrip`, including transport and worker time. The driver cannot split the clocks further. Do not add a parent duration to its children. The report omits skipped backend and publication phases. No timing data enters cached products. Time dispatch, completion and readback separately on the device.
+
+### Editing and replay
+
+```sh
+hirsel dev . --gpu post.gpu.json -o live/post.json --json
+```
+
+The foreground session observes the plan and the exact source bytes read during capture. It watches a missing input for recovery. A cache miss starts the pinned GPU helper, reusing its sealed executable across edits. A completed replacement goes to a temporary file beside the requested destination. A source change observed before rename invalidates it. A failed edit leaves the previous artifact in place. Interrupt to stop.
+
+Each v2 JSON event identifies the member and plan under `subject`. Its `payload` has `state` (`published` or `failed`), `edition`, `artifact`, `sha256`, `origin`, `error` and `elapsed_ns`. A failed capture can lack an edition. On success, compare the bytes you read to the reported digest and a linked product to the reported edition. The file may already have changed again. Prepare the replacement off the frame path. Swap a compatible pair only at a frame boundary. Keep the old pipeline until the last referencing submission retires. If the interface changed, rebuild the corresponding host layout and resources first. Consumers own frame policy.
+
+```sh
+hirsel build . --gpu triple.gpu.json --emit job -o triple.job
+"$KIT/libexec/hirsel/hirsel-gpu" --job --profile < triple.job > replay.spv
+```
+
+A job is a version-specific replay of the exact plan and sources, including their contents. Capture reads the selected tree, skips caches and compilation, and reports `origin=capture`. Use the same kit to replay it. The helper writes optional local timings to standard error. The [process benchmark](../../tools/hirsel-gpu/bench/README.md) uses this path.
 
 ### Entry points and resources
 
@@ -72,8 +91,7 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 
 | Product | Result |
 | --- | --- |
-| `assets` | Hirsel accessors for the entry name, SPIR-V bytes and MSL source |
-| `bindings` | Hirsel argument records, no-allocation packers, sizes and applicable dispatch guards |
+| `native` | One Hirsel module with entry names, SPIR-V bytes, MSL, typed records, no-allocation packers, sizes and applicable dispatch guards |
 | `msl` | Metal source, suitable for offline library compilation |
 | `spirv` | A single binary Vulkan shader module |
 | `wgsl` | A single WebGPU module with storage-backed parameters |
@@ -82,13 +100,21 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 
 Push fields follow declaration order after the stage input. Each uses one 32-bit word. Scalar types are u32, i32 and f32. Texture, sampler, read, write and atomic resources have distinct argument types. Packers reject insufficient spare space and overlapping writable buffer slots before appending. Callers must still establish buffer sizes, resource ownership, usage and texture compatibility. In particular `gpu.load`, `load3` and `load4` use explicit word offsets. The tool does not prove arbitrary offset expressions safe. General source indexing is refused. In WGSL resource bindings use their push word index in group zero. Storage-backed parameters use group one, binding zero. The host chooses the immediate profile only when supported. WGSL has no explicit guarantee equivalent to SPIR-V NoContraction.
 
+Use `gpu.instance_id()` in a vertex entry for the instance index, including the first instance. `gpu.discard()` terminates the current fragment block without updating color or depth. After divergent discard, any implicit texture sample or derivative must still satisfy uniformity. Use `gpu.sample_lod` for an explicit level. `gpu.bounded_index(value, last)` maps f32 to the inclusive unsigned range `0..last`, with negatives and NaNs at zero and positive overflow at `last`. Establish a nonempty resource before computing the last valid index. `gpu.quotient` and `gpu.remainder` take two u32 words. The compiler rejects a zero divisor literal and substitutes one for a dynamic zero divisor. `gpu.exp`, `gpu.sign` and `gpu.fract` take one f32 value.
+
 Use `gpu.position()` for fragment position. The compiler declares this input once, including calls inside branches and helpers. Declare other varying inputs once at entry scope and pass the values to helpers. The paired `smooth4`, `flat4`, `flat2`, `flat_u` and `flat_f` operations use `_in` and `_out` suffixes. Locations must be compile-time u32 values from 0 to 15. Location zero already carries the fragment UV. Match producer and consumer types and interpolation exactly. Use `gpu.sample_lod` for explicit level sampling inside divergent control flow.
 
 The source profile accepts unlabeled `while`, `break` and `continue`. Ensure progress and bound actual work in the source. It rejects trapping loop limits, result-bearing breaks and direct returns from a loop body. An inlined helper may return within its own invocation. Uniformity rules still apply across loop exits.
 
-The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. A linked graphics request produces `assets`, `bindings` or `msl`. Request raw SPIR-V or WGSL per stage. Bindings use the checked layout without emitting native code. A single-target request only generates the requested target.
+The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. Request raw SPIR-V or WGSL per stage. A single-target request only generates the requested target. For a `gpu.compact8` kernel, pass the generated `compact_ENTRY()` descriptor and packed push words to the Gfx command encoder with the actual zero-based output and indirect capacities. Check the returned handle before recording dependent draws. Reset, dispatch or a possible storage write invalidates an earlier handle. Use the Gfx graph to validate device ownership, usage and input ranges.
 
-For a browser build, the graphics plan above reads and checks the scene once. The result has `vertex` and `fragment` objects. Each contains the `entry` name, WGSL `source` and a `fields` array of `[name, type]` pairs in word order. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules when the stages declare overlapping globals. Check the field types and order against the host before packaging an asset. General source-level tiled writes and automatic compiler offload are outside this profile.
+### Linked browser products
+
+The graphics plan checks both stages together. A `web` or `web-immediate` document carries `product`, `edition`, `interface`, `inputs`, `vertex` and `fragment`. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together. Each stage has its own `entry`, WGSL `source`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses`, `push_bytes` and `origins`. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
+
+The interface digest is SHA-256 over three UTF-8 lines with no final newline. The lines contain the product name, then the vertex and fragment shape objects as compact JSON. Preserve this order of keys in each object — `entry`, `fields`, `ports`, `uses`, `push_bytes`. A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
+
+Each `origins` triple is a half-open UTF-8 byte interval in WGSL followed by a Hirsel location and inlined helper path. Generated declarations or glue can have no entry. WebGPU diagnostic offsets are UTF-16 code units. Convert to byte offsets before intersecting intervals. Treat unmapped output as generated code. The underlying compiler preserves file-relative byte spans and one-based source lines and scalar columns. A link mismatch identifies both source entries.
 
 ## Example of GPU-assisted source indexing
 
@@ -124,11 +150,8 @@ pub fn line_masks(block: u32, source_words: gpu.Read) -> u32 {
 ```
 
 ```sh
-for product in bindings spirv; do
-  printf '{"product":"%s","stage":"map","entry":"line_masks","workgroup":[64,1,1],"sources":["line_masks.hirsel"]}\n' "$product" > "$product.gpu.json"
-done
-hirsel build --gpu bindings.gpu.json -o line_arguments.hirsel
-hirsel build --gpu spirv.gpu.json -o lines.spv
+printf '{"product":"native","stage":"map","entry":"line_masks","workgroup":[64,1,1],"sources":["line_masks.hirsel"]}\n' > lines.gpu.json
+hirsel build . --gpu lines.gpu.json -o line_masks_gpu.hirsel
 ```
 
 Compare ordered offsets against a byte scan, including CRLF, embedded zeros, malformed UTF-8, block boundaries, partial workgroups and an untouched output canary. This produces a line index only. It does not tokenize source or change compilation.

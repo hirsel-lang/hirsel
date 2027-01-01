@@ -1,0 +1,190 @@
+fn emit(e: Entry, product: String, mut out: Bytes) -> Result[(), String] {
+    let layout = view e.layout
+    let name = view layout.entry
+    if product == "spirv" {
+        list.append(mut out, shader.emit_spirv(e.program) ?=> |d| entry_diagnostic(e, d))
+        return Ok(())
+    }
+    let code = match product {
+        "native" => {
+            let mut s = shader.hirsel_source(e.program, name) ?=> |d| entry_diagnostic(e, d)
+            string.push(mut s, "\n")
+            string.push(mut s, packer(e, name))
+            if let Compute(x, y, z) = layout.stage {
+                string.push(
+                    mut s, "pub fn local_size_\(name)() -> Inline[u32, 3] noalloc { [\(x)u32, \(y)u32, \(z)u32] }\n\n",
+                )
+                if e.mapped {
+                    string.push(mut s, map_guard(name, x))
+                } else {
+                    string.push(mut s, shader.compact_guard(e.program, name))
+                }
+            }
+            take s
+        },
+        "msl" => shader.emit_msl(e.program) ?=> |d| entry_diagnostic(e, d),
+        "wgsl"
+            | "wgsl-immediate" => shader.wgsl(e.program, product == "wgsl-immediate")
+            ?=> |d| entry_diagnostic(e, d),
+        _ => return Error("unsupported stage product \(product)"),
+    }
+    list.append(mut out, string.as_bytes(code))
+    list.push(mut out, b'\n')
+    Ok(())
+}
+
+fn port_name(port: shader.Port) -> String {
+    match port {
+        Position => "position",
+        VertexId => "vertex",
+        InstanceId => "instance",
+        GridId => "grid",
+        LocalIndex => "local",
+        Color => "color",
+        Flat(n) => "flat\(n)",
+        Smooth(n) => "smooth\(n)",
+    }
+}
+
+fn access_name(access: shader.Access) -> String {
+    match access {
+        BufferRead => "read",
+        BufferWrite => "write",
+        BufferAtomic => "atomic",
+        TextureSample => "sample",
+        TextureFetch => "fetch",
+        SamplerRead => "sampler",
+    }
+}
+
+// Hash precisely what the host must rebind. A moved instruction or source comment
+// changes the edition and source map while leaving this identity stable.
+fn stage_interface(e: Entry) -> String {
+    let mut out = "{\"entry\":"
+    std.json.push_quoted(mut out, e.layout.entry)
+    string.push(mut out, ",\"fields\":[")
+    for i in 0u64 .. list.len(e.bindings) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let b = view e.bindings[i]
+        string.push(mut out, "[")
+        std.json.push_quoted(mut out, b.name)
+        string.push(mut out, ",")
+        std.json.push_quoted(mut out, handle(b.kind))
+        string.push(mut out, "]")
+    }
+    string.push(mut out, "],\"ports\":[")
+    let mut ports: List[String] = []
+    for (writing, port, ty) in shader.stage_ports(e.program) {
+        let scalar = match ty.kind {
+            Float => "f32",
+            Uint => "u32",
+            Sint => "i32",
+            Truth => "bool",
+        }
+        let direction = if writing {
+            "out"
+        } else {
+            "in"
+        }
+        list.push(mut ports, "[\"\(direction)\",\"\(port_name(port))\",\"\(scalar)\",\(ty.lanes)]")
+    }
+    list.sort_ordered(mut ports)
+    for i in 0u64 .. list.len(ports) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, ports[i])
+    }
+    let mut uses: List[String] = []
+    for usage in e.layout.uses {
+        let slot = option.unwrap(usage.word)
+        list.push(mut uses, "[\(slot),\"\(access_name(usage.access))\"]")
+    }
+    list.sort_ordered(mut uses)
+    string.push(mut out, "],\"uses\":[")
+    for i in 0u64 .. list.len(uses) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, uses[i])
+    }
+    string.push(mut out, "],\"push_bytes\":\(e.layout.push_bytes)}")
+    take out
+}
+
+fn web_stage(e: Entry, fields: String, immediate: bool, mut out: String) -> Result[(), String] {
+    let (source, ranges) = shader.wgsl_mapped(e.program, immediate) ?=> |d| entry_diagnostic(e, d)
+    string.push(mut out, string.slice(fields, 0, string.byte_len(fields) - 1))
+    string.push(mut out, ",\"origins\":[")
+    for i in 0u64 .. list.len(ranges) {
+        let (instruction, start, end) = ranges[i]
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "[\(start),\(end),")
+        std.json.push_quoted(mut out, entry_origin(e, instruction))
+        string.push(mut out, "]")
+    }
+    string.push(mut out, "],\"source\":")
+    std.json.push_quoted(mut out, source)
+    string.push(mut out, "}")
+    Ok(())
+}
+
+fn linked(vs: Entry, fs: Entry) -> Result[(), String] {
+    let vertex = view vs.layout.entry
+    let fragment = view fs.layout.entry
+    let sites = "\(entry_location(vs)) and \(entry_location(fs))"
+    shader.link(vs.program, fs.program)
+        ?=> |d| "\(vertex) -> \(fragment) (\(sites)): \(entry_diagnostic(fs, d))"
+    // The stages use one push block. Equal byte widths alone would permit
+    // swapping same-typed resources or a texture with a sampler.
+    for i in 0u64 .. std.order.min(list.len(vs.bindings), list.len(fs.bindings)) {
+        if vs.bindings[i] != fs.bindings[i] {
+            return Error("\(vertex) and \(fragment) disagree on push field \(i) (\(sites))")
+        }
+    }
+    Ok(())
+}
+
+fn emit_pair(
+    vs: Entry,
+    fs: Entry,
+    plan: driver.GpuPlan,
+    files: List[Bytes],
+    job: Bytes,
+) -> Result[Bytes, String] {
+    let product = view plan.product
+    if product == "web" || product == "web-immediate" {
+        let immediate = product == "web-immediate"
+        let vertex = stage_interface(vs)
+        let fragment = stage_interface(fs)
+        let layout = std.sha256.hex(string.as_bytes("\(product)\n\(vertex)\n\(fragment)"))
+        let edition = std.sha256.hex(job)
+        let mut json = "{\"product\":\"\(product)\",\"edition\":\"\(edition)\",\"interface\":\"\(layout)\",\"inputs\":["
+        // Different graphics plans can share a helper. Consumers compare its bytes
+        // across the complete replacement before submitting either pipeline.
+        for i in 0u64 .. list.len(files) {
+            if i > 0 {
+                string.push(mut json, ",")
+            }
+            string.push(mut json, "[")
+            std.json.push_quoted(mut json, plan.sources[i])
+            string.push(mut json, ",")
+            std.json.push_quoted(mut json, plan.units[i])
+            string.push(mut json, ",\"\(std.sha256.hex(files[i]))\"]")
+        }
+        string.push(mut json, "],\"vertex\":")
+        web_stage(vs, vertex, immediate, mut json)?
+        string.push(mut json, ",\"fragment\":")
+        web_stage(fs, fragment, immediate, mut json)?
+        string.push(mut json, "}\n")
+        return Ok(string.into_bytes(take json))
+    }
+    let mut out: Bytes = []
+    emit(vs, product, mut out)?
+    emit(fs, product, mut out)?
+    Ok(take out)
+}

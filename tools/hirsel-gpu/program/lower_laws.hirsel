@@ -87,16 +87,16 @@ fn lower_refuses_unsafe_or_host_only_paths_at_their_source() -> Result[(), Strin
     ] {
         let body = "fn child(v: u32) { \(statement) }\n"
         let text = "\(body)pub fn run(i: u32) { child(i) }"
-        refuses_scene(text, "run -> child at scene byte", why)?
+        refuses_scene(text, "run -> child at scene.hirsel:", why)?
     }
     refuses_scene(
         "pub fn run(i: u32, too_wide: u64) {}",
-        "run at scene byte",
+        "run at scene.hirsel:",
         "unsupported push parameter",
     )?
     refuses_scene(
         "pub fn run(i: u32) { gpu.uv_out(gpu.vec2(0.0f32, 0.0f32)) }",
-        "run at scene byte",
+        "run at scene.hirsel:",
         "stage port",
     )?
     Ok(())
@@ -125,8 +125,185 @@ fn while_preserves_break_continue_and_inline_returns() -> Result[(), String] {
     let _ = single(source_text, "run", stage, "wgsl")?
     refuses_scene(
         "pub fn run(i: u32) { while i < 2u32 { return } }",
-        "run at scene byte",
+        "run at scene.hirsel:",
         "return inside while",
     )?
+    Ok(())
+}
+
+@test
+fn gpu_units_resolve_by_module_and_share_declarations_across_files() -> Result[(), String] {
+    let scene = read_gpu_units(
+        ["a.hirsel", "stub.hirsel", "b.hirsel", "a-helper.hirsel", "root.hirsel"],
+        ["left", "scene", "right", "left", "scene"],
+        [
+            b"pub fn shade(i: u32) -> u32 { bump(i) } // no trailing newline",
+            b"fn merge(a: u32, b: u32) -> u32 { int.wrapping_add(a, b) }",
+            b"pub fn shade(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }",
+            b"fn bump(i: u32) -> u32 { int.wrapping_add(i, gpu.local_index()) }",
+            b"pub fn run(i: u32) -> u32 { merge(left.shade(i), right.shade(i)) }",
+        ],
+    )?
+    let simple = read_scene(
+        "pub fn run(i: u32) -> u32 { int.wrapping_add(int.wrapping_add(i, gpu.local_index()), int.wrapping_mul(i, 3u32)) }",
+    )?
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    let entry = lower_scene(scene, "run", stage, true)?
+    let direct = lower_scene(simple, "run", stage, true)?
+    assert(entry_location(entry) == "root.hirsel:1:8")
+    assert(emitted_metal(entry)? == emitted_metal(direct)?)
+    assert(
+        result.unwrap(shader.emit_spirv(entry.program))
+            == result.unwrap(shader.emit_spirv(direct.program)),
+    )
+    let Error(why) = lower_scene(scene, "shade", stage, true) else {
+        return Error("selected a helper outside the scene module")
+    }
+    assert(string.contains(why, "no scene function named shade"))
+    Ok(())
+}
+
+@test
+fn gpu_units_reject_hidden_names_and_foreign_declarations() -> Result[(), String] {
+    for call in ["helper(i)", "other.hidden(i)", "missing.helper(i)"] {
+        let body = "pub fn run(i: u32) {\n    \(call)\n}"
+        let Error(
+            why,
+        ) = read_gpu_units(
+            ["helpers.hirsel", "entry.hirsel"],
+            ["other", "scene"],
+            [b"pub fn helper(i: u32) {}\nfn hidden(i: u32) {}", string.into_bytes(take body)],
+        ) else {
+            return Error("unexpectedly resolved \(call)")
+        }
+        if !string.contains(why, "entry.hirsel:2:") {
+            return Error("wrong module for \(call) in \(why)")
+        }
+    }
+    for name in ["gpu", "gpu.ops", "core.list", "std.path", "bad..module", "bad/name"] {
+        let Error(
+            why,
+        ) = read_gpu_units(
+            ["entry.hirsel", "foreign.hirsel"],
+            ["scene", clone(name)],
+            [b"", b"fn bad() {}"],
+        ) else {
+            return Error("admitted \(name) as a shader module")
+        }
+        assert(string.contains(why, "foreign.hirsel") && string.contains(why, name))
+    }
+    assert(result.is_err(read_gpu_units(["f.hirsel"], ["helper"], [b""])))
+    assert(result.is_err(read_gpu_units(["f.hirsel"], ["scene"], [])))
+    Ok(())
+}
+
+@test
+fn gpu_units_distinguish_eof_first_tokens_and_unicode_columns() -> Result[(), String] {
+    for (
+        a,
+        b,
+        expected,
+    ) in [
+        (b"fn split() {", b"}", "a.hirsel:1:12"),
+        (b"fn prior() {}", b"@", "b.hirsel:1:1"),
+        (b"fn prior() {}", b"/*", "b.hirsel:1:1"),
+        (b"", b"\xff", "b.hirsel:1:1"),
+        (b"", string.into_bytes("fn f() { let _ = \"é🌿\"; /*"), "b.hirsel:1:24"),
+        (b"// x", string.into_bytes("fn f() { let _ = \"é🌿\"; missing() }"), "b.hirsel:1:24"),
+    ] {
+        let Error(
+            why,
+        ) = read_gpu_units(
+            ["a.hirsel", "empty.hirsel", "b.hirsel"],
+            ["scene", "scene", "scene"],
+            [clone(a), b"", clone(b)],
+        ) else {
+            return Error("accepted broken source at \(expected)")
+        }
+        if !string.starts_with(why, "\(expected) ") {
+            return Error("expected \(expected), got \(why)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn gpu_units_keep_half_open_ranges_and_stacks_through_backend_validation() -> Result[(), String] {
+    let entry = "pub fn run(i: u32, words: gpu.Read) { let _ = ops.get(i, words) }"
+    let helper = "pub fn get(i: u32, words: gpu.Read) -> u32 { load(i, words) }"
+    for (prefix, line) in [("", 2u64), ("// λ雪\r\n// é🌿\n", 4u64)] {
+        let leaf = "\(prefix)fn load(i: u32, words: gpu.Read) -> u32 {\n    gpu.load(words, i)\n}"
+        let scene = read_gpu_units(
+            ["lib/api.hirsel", "run.hirsel", "lib/load.hirsel"],
+            ["ops", "scene", "ops"],
+            [
+                clone(string.as_bytes(helper)),
+                clone(string.as_bytes(entry)),
+                clone(string.as_bytes(leaf)),
+            ],
+        )?
+        let e = lower_scene(scene, "run", shader.Compute(x: 1, y: 1, z: 1), false)?
+        let id = e.layout.uses[0].instruction
+        let stack = "run -> ops.get -> ops.load"
+        let expected = "\(stack) at lib/load.hirsel:\(line):5"
+        let mapped = entry_origin(e, id)
+        if mapped != expected {
+            return Error("expected \(expected), got \(mapped)")
+        }
+        let d = shader.Diagnostic(instruction: id, reason: BadLayout)
+        assert(string.contains(entry_diagnostic(e, d), expected))
+        assert(entry_origin(e, 0) == "run at run.hirsel:1:8")
+        assert(entry_origin(e, shader.instruction_count(e.program) + 1) == entry_origin(e, 0))
+        let mut next = 1u64
+        for origin in e.source.origins {
+            assert(origin.first == next && origin.end > next)
+            next = origin.end
+            if origin.first <= id && id < origin.end {
+                assert(!origin.generated)
+                assert(
+                    string.slice(leaf, origin.site.start, origin.site.end) == "gpu.load(words, i)",
+                )
+                let frame = view e.source.frames[origin.frame]
+                assert(frame.stack == stack && frame.declaration.path == "lib/load.hirsel")
+                let Some(call) = view frame.call else {
+                    return Error("missing the call from get to load")
+                }
+                assert(call.path == "lib/api.hirsel")
+                assert(string.slice(helper, call.start, call.end) == "load(i, words)")
+                let Some(other) = view e.source.frames[option.unwrap(frame.parent)].call else {
+                    return Error("missing the call from run to get")
+                }
+                assert(other.path == "run.hirsel")
+                assert(string.slice(entry, other.start, other.end) == "ops.get(i, words)")
+            }
+        }
+        assert(next == shader.instruction_count(e.program) + 1)
+        assert(e.source.origins[0].generated)
+    }
+    Ok(())
+}
+
+@test
+fn gpu_units_report_helper_sites_for_lowering_and_shader_errors() -> Result[(), String] {
+    for (
+        body,
+        why,
+    ) in [("i + 1u32", "may trap"), ("gpu.uv_out(gpu.vec2(0.0f32, 0.0f32))", "stage port")] {
+        let helper = "// π\npub fn shade(i: u32) {\n    let _ = \(body)\n}"
+        let scene = read_gpu_units(
+            ["entry.hirsel", "fx.hirsel"],
+            ["scene", "fx"],
+            [b"pub fn run(i: u32) { fx.shade(i) }", string.into_bytes(take helper)],
+        )?
+        let Error(
+            message,
+        ) = lower_scene(scene, "run", shader.Compute(x: 8, y: 1, z: 1), false) else {
+            return Error("accepted \(body) on compute")
+        }
+        if !string.contains(message, "run -> fx.shade at fx.hirsel:3:13")
+            || !string.contains(message, why) {
+            return Error("lost helper location or \(why) in \(message)")
+        }
+    }
     Ok(())
 }

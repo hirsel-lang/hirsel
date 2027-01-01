@@ -1,0 +1,219 @@
+fn gpu_dev_product(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    pin: Bytes,
+    job: Bytes,
+    mut compiler: prepared_run.GpuCompiler,
+) -> Result[(String, Bytes), String] {
+    let (cache, take hit) = gpu_lookup(d, launcher, commands, request, pin, job)?
+    if let Some(take image) = take hit {
+        return Ok(("cache", take image))
+    }
+    let (take image, _) = prepared_run.run_gpu(launcher, pin, job, false, mut compiler)?
+    if list.is_empty(image) {
+        return Error("GPU compilation returned an empty artifact")
+    }
+    gpu_store(cache, image)?
+    Ok(("local", take image))
+}
+
+fn gpu_dev_publish(
+    clock: Clock,
+    d: Dir,
+    path: String,
+    image: Bytes,
+    mut snapshot: watch_cli.Snapshot,
+) -> Result[bool, String] {
+    let Some((parent, name)) = dev_launch_core.split_parent_leaf(path) else {
+        return Error("invalid GPU output: \(path)")
+    }
+    let dir = if parent == "." {
+        d
+    } else {
+        self_host.ensure_dir_all(d, parent)?
+    }
+    let mut tmp = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
+    let prefix = if string.starts_with(name, ".hirsel-gpu-") {
+        ".hirsel-edit-"
+    } else {
+        ".hirsel-gpu-"
+    }
+    string.push(mut tmp, prefix)
+    let mut file = std.file.create_temp(dir, mut tmp) ?=> |_| "cannot stage \(path)"
+    let wrote = result.is_ok(host.write(mut file, image))
+    let closed = result.is_ok(host.close(take file))
+    if wrote && closed {
+        if !watch_cli.observation_current(d, mut snapshot, host.wall_ms(clock))
+            || prepared_run.watch_stopped() {
+            let _ = host.remove(dir, tmp)
+            return Ok(false)
+        }
+        if result.is_ok(host.rename(dir, tmp, name)) {
+            return Ok(true)
+        }
+    }
+    let _ = host.remove(dir, tmp)
+    Error("cannot atomically write \(path)")
+}
+
+fn gpu_dev_event(
+    out: Stdout,
+    err: Stderr,
+    json: bool,
+    subject: String,
+    output: String,
+    edition: Option[String],
+    outcome: Result[(String, String), String],
+    elapsed: u64,
+) -> Result[(), Exit] {
+    if !json {
+        let text = match outcome {
+            Ok((origin, digest)) => "\(origin) \(output) sha256:\(digest)",
+            Error(why) => clone(why),
+        }
+        let from = match edition {
+            Some(id) => " edition:\(id)",
+            None => "",
+        }
+        stderr.write(err, "hirsel dev: \(text)\(from) (\(elapsed / 1000) us)\n")
+            ?=> main.stderr_exit
+        return Ok(())
+    }
+    let source = match edition {
+        Some(id) => std.json.quote(id),
+        None => "null",
+    }
+    let detail = match outcome {
+        Ok((origin, digest)) => {
+            "\"state\":\"published\",\"sha256\":\"\(digest)\",\"origin\":\"\(origin)\",\"error\":null"
+        },
+        Error(why) => {
+            "\"state\":\"failed\",\"sha256\":null,\"origin\":null,\"error\":\(std.json.quote(why))"
+        },
+    }
+    let payload = "{\(detail),\"edition\":\(source),\"artifact\":\(std.json.quote(output)),\"elapsed_ns\":\(elapsed)}"
+    stdout.write(
+        out, "{\"v\":2,\"kind\":\"event\",\"subject\":\(subject),\"payload\":\(payload)}\n",
+    )
+        ?=> main.stdout_exit
+    Ok(())
+}
+
+pub fn serve_gpu_dev(
+    clock: Clock,
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] {
+    let json = parse.has_option(commands, request, "--json")
+    let invalid = scoped fn(why: String) -> Result[(), Exit] {
+        main.emit(out, err, dev_launch_core.dev_invalid(json, why))
+    }
+    let (member, plan_path, output) = match dev_launch_core.dev_gpu_target(commands, request) {
+        Ok(take target) => take target,
+        Error(why) => return invalid(why),
+    }
+    let rel = match self_host.product_output(d, output) {
+        Ok(take path) => take path,
+        Error(why) => return invalid(why),
+    }
+    let Some(dest) = compiler_flags_core.normalize_rel(rel) else {
+        return invalid("invalid GPU output: \(output)")
+    }
+    if dest == "." || dest == gpu_paths(member, [clone(plan_path)])[0] {
+        return invalid("invalid GPU output: \(output)")
+    }
+    let pin = match prepared_run.serving_pin("hirsel-gpu") {
+        Ok(take digest) => take digest,
+        Error(why) => return main.emit(out, err, dev_launch_core.dev_blocked(json, why)),
+    }
+    let mut receipt = TreeReceipt(
+        root: "",
+        base: None,
+        work: source_tree.Work(dirs: 0, files: 0, bytes: 0),
+        lock: None,
+        toolchain: std.hex.encode(pin),
+        output: None,
+    )
+    let subject = "{\"kind\":\"dev\",\"member\":\(std.json.quote(member)),\"gpu\":\(std.json.quote(plan_path))}"
+    let mut compiler = prepared_run.gpu_compiler()
+    let mut last: List[String] = []
+    let destinations: List[String] = [clone(dest)]
+    let base = generation_platform.directory_scope(d)
+    loop {
+        generation_platform.release_directories(clone(base), d)
+        if prepared_run.watch_stopped() {
+            return Error(Exit(status: 130))
+        }
+        let start = host.mono_ns(clock)
+        let mut observed = Some(watch_cli.observation())
+        let capture = gpu_capture(
+            d,
+            member,
+            plan_path,
+            None,
+            source_tree.Pipes(input, out),
+            destinations,
+            mut receipt,
+            mut observed,
+        )
+        let Some(take mut snap) = take observed else {
+            return Error(Exit(status: 70))
+        }
+        let mut edition: Option[String] = None
+        let outcome: Result[(String, String), String] = match take capture {
+            Error(take why) => {
+                watch_cli.recover_files(d, mut snap, last, GPU_MAX_INPUT)
+                Error(take why)
+            },
+            Ok((plan, take job)) => {
+                edition = Some(std.sha256.hex(job))
+                match gpu_dev_product(d, launcher, commands, request, pin, job, mut compiler) {
+                    Error(take why) => Error(take why),
+                    Ok((origin, take image)) => {
+                        let digest = std.sha256.hex(image)
+                        match gpu_dev_publish(clock, d, dest, image, mut snap) {
+                            Ok(false) => continue,
+                            Ok(true) => {
+                                last = gpu_paths(member, plan.sources)
+                                Ok((take origin, take digest))
+                            },
+                            Error(take why) => Error(take why),
+                        }
+                    },
+                }
+            },
+        }
+        if prepared_run.watch_stopped() {
+            return Error(Exit(status: 130))
+        }
+        if result.is_err(outcome)
+            && !watch_cli.observation_current(d, mut snap, host.wall_ms(clock)) {
+            continue
+        }
+        gpu_dev_event(
+            out,
+            err,
+            json,
+            subject,
+            output,
+            edition,
+            outcome,
+            host.mono_ns(clock) - start,
+        )?
+        loop {
+            if prepared_run.watch_wait(watch_cli.POLL_MS) {
+                return Error(Exit(status: 130))
+            }
+            if watch_cli.snapshot_changed(d, mut snap, host.wall_ms(clock)) {
+                break
+            }
+        }
+    }
+}

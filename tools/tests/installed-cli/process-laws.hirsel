@@ -2641,6 +2641,106 @@ fn read_past(mut pipe: ReadHalf, take unread: String, want: String) -> String {
     take rest
 }
 
+fn gpu_edit_event(s: cli.Site, clock: Clock, mut stream: ReadHalf, failure: String) -> String {
+    let deadline = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 15000))
+    let mut raw: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(4096)
+        let Ok(n) = host.recv_bounded(mut stream, mut chunk, 4096, deadline) else {
+            fail("timed out waiting for the GPU edit")
+        }
+        if n == 0 {
+            fail("the GPU session stopped early")
+        }
+        list.append(mut raw, chunk)
+        if list.ends_with(raw, b"\n") {
+            break
+        }
+    }
+    let line = result.unwrap(string.from_utf8(take raw))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, line))
+        assert(cli.u64_at(doc, "/v") == Some(2))
+        assert(cli.text_at(doc, "/kind") == Some("event"))
+        assert(cli.text_at(doc, "/subject/member") == Some("scene"))
+        assert(cli.text_at(doc, "/subject/gpu") == Some("plans/map.json"))
+        assert(cli.text_at(doc, "/payload/artifact") == Some("live/result.spv"))
+        assert(option.is_some(cli.u64_at(doc, "/payload/elapsed_ns")))
+        if !string.is_empty(failure) {
+            assert(cli.text_at(doc, "/payload/state") == Some("failed"))
+            cli.contains(
+                "failed GPU edit",
+                option.unwrap(cli.text_at(doc, "/payload/error")),
+                failure,
+            )
+            assert(cli.text_at(doc, "/payload/sha256") == None)
+            return ""
+        }
+        if cli.text_at(doc, "/payload/state") != Some("published") {
+            fail("GPU publication failed: \(line)")
+        }
+        let image = cli.get_bytes(s, "live/result.spv")
+        assert(list.len(image) >= 20 && list.word_le::[u32](image, 0) == 0x07230203)
+        assert(cli.text_at(doc, "/payload/sha256") == Some(std.sha256.hex(image)))
+        let edition = option.unwrap(cli.text_at(doc, "/payload/edition"))
+        assert(string.byte_len(edition) == 64)
+        take edition
+    }
+}
+
+@test
+fn gpu_dev_publishes_only_complete_edits_and_rewatches_the_plan(root: Dir, x: Exec, clock: Clock) {
+    let s = cli.site(root, x, "gpu-dev")
+    let plan =
+        #|{"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["helper.hirsel","entry.hirsel"]}
+    let original = "fn value(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }"
+    cli.put(s, "scene/plans/map.json", plan)
+    cli.put(s, "scene/helper.hirsel", original)
+    cli.put(s, "scene/entry.hirsel", "pub fn triple(i: u32) -> u32 { value(i) }")
+    let scene = result.unwrap(host.open_dir(s.home, "scene"))
+    let plans = result.unwrap(host.open_dir(scene, "plans"))
+    let line = "dev scene --gpu plans/map.json -o live/result.spv --json"
+    let Spawned(
+        take mut child,
+        _,
+        Some(take mut events),
+        Some(take errors),
+    ) = cli.start(s, "hirsel", line) else {
+        fail("missing GPU session pipes")
+    }
+    let first = gpu_edit_event(s, clock, mut events, "")
+    let good = cli.get_bytes(s, "live/result.spv")
+    result.unwrap(std.file.replace(
+        scene, "helper.hirsel", b"fn value(i: u32) -> u32 { missing_helper(i) }",
+    ))
+    let _ = gpu_edit_event(s, clock, mut events, "helper.hirsel")
+    assert(cli.get_bytes(s, "live/result.spv") == good)
+    result.unwrap(std.file.replace(plans, "map.json", b"{"))
+    let _ = gpu_edit_event(s, clock, mut events, "invalid GPU plan JSON")
+    let next = cli.replace_all(plan, "helper.hirsel", "next.hirsel")
+    result.unwrap(std.file.replace(plans, "map.json", string.as_bytes(next)))
+    let _ = gpu_edit_event(s, clock, mut events, "scene/next.hirsel")
+    assert(cli.get_bytes(s, "live/result.spv") == good)
+    let edited = cli.replace_all(original, "3u32", "5u32")
+    result.unwrap(std.file.replace(scene, "next.hirsel", string.as_bytes(edited)))
+    let second = gpu_edit_event(s, clock, mut events, "")
+    let changed = cli.get_bytes(s, "live/result.spv")
+    assert(second != first && changed != good)
+    let built = cli.run_as(s, "hirsel", "build scene --gpu plans/map.json --no-cache -o one.spv")
+    assert(built.status == 0 && cli.get_bytes(s, "one.spv") == changed)
+    result.unwrap(std.file.replace(scene, "helper.hirsel", string.as_bytes(original)))
+    result.unwrap(std.file.replace(plans, "map.json", string.as_bytes(plan)))
+    assert(gpu_edit_event(s, clock, mut events, "") == first)
+    assert(cli.get_bytes(s, "live/result.spv") == good)
+    result.unwrap(exec.signal(mut child, SigInt))
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000))
+    let Ok(Exited(130)) = exec.wait(mut child, until) else {
+        fail("GPU edit session did not exit 130 on interrupt")
+    }
+    cli.same("GPU stderr", cli.drain(take errors), "")
+    cli.same("extra GPU events", cli.drain(take events), "")
+}
+
 fn probe_line(n: Net, port: u16, label: String) -> String {
     let Ok(take socket) = host.connect(n, std.net.localhost(port), Never) else {
         fail("\(label): cannot connect to serving generation on 127.0.0.1:\(port)")

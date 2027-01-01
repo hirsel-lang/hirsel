@@ -23,6 +23,7 @@ fn gpu_sources(
     paths: List[String],
     pipes: source_tree.Pipes,
     mut receipt: TreeReceipt,
+    mut observed: Option[watch_cli.Snapshot],
 ) -> Result[List[Bytes], String] {
     if let Some(mut tree) = opened {
         let read = source_tree.gather_from(mut tree, paths, pipes)
@@ -42,7 +43,20 @@ fn gpu_sources(
                 }
                 clone(data)
             },
-            None => self_host.read_regular_bounded(d, path, left)?,
+            None => match self_host.read_regular_bounded(d, path, left) {
+                Ok(take data) => {
+                    if let Some(mut snap) = observed {
+                        watch_cli.observe_file(mut snap, path, Some(clone(data)), left)
+                    }
+                    take data
+                },
+                Error(take why) => {
+                    if let Some(mut snap) = observed {
+                        watch_cli.observe_file(mut snap, path, None, left)
+                    }
+                    return Error(take why)
+                },
+            },
         }
         left -= list.len(data)
         list.push(mut files, take data)
@@ -58,6 +72,7 @@ fn gpu_capture(
     pipes: source_tree.Pipes,
     outputs: List[String],
     mut receipt: TreeReceipt,
+    mut observed: Option[watch_cli.Snapshot],
 ) -> Result[(GpuPlan, Bytes), String] {
     if !std.path.is_valid(path) || string.starts_with(path, "-") {
         return Error("--gpu expects a member-relative plan path")
@@ -72,7 +87,7 @@ fn gpu_capture(
         opened = Some(source_tree.open(source.root, clone(place.store), limits))
     }
     let plans = gpu_paths(member, [clone(path)])
-    let data = gpu_sources(d, mut opened, plans, pipes, mut receipt)?
+    let data = gpu_sources(d, mut opened, plans, pipes, mut receipt, mut observed)?
     let plan = gpu_plan(data[0])?
     let names = gpu_paths(member, plan.sources)
     if option.is_none(view asked) {
@@ -82,7 +97,7 @@ fn gpu_capture(
             }
         }
     }
-    let files = gpu_sources(d, mut opened, names, pipes, mut receipt)?
+    let files = gpu_sources(d, mut opened, names, pipes, mut receipt, mut observed)?
     if let Some(mut tree) = opened {
         source_tree.settle(mut tree, member)?
     }
@@ -99,13 +114,24 @@ fn gpu_request(
     path: String,
     mut receipt: TreeReceipt,
 ) -> Result[render.Output, String] {
+    let emission = compiler_flags_core.option_value(commands, request, "--emit")
+    let capture_only = emission == Some("job")
+    if !capture_only && emission != None {
+        return Error("build --gpu takes its product from the plan or accepts --emit job for replay")
+    }
     for opt in request.options {
         let flag = table.option_name(commands[request.command], opt.option)
         match flag {
             "--gpu"
+                | "--emit"
                 | "-o"
                 | "--json"
-                | "--remote"
+                | "--source-tree"
+                | "--source-tree-stdio"
+                | "--source-base" => {},
+            "--code-store" if option.is_some(view asked) => {},
+            _ if capture_only => return Error("--gpu --emit job cannot be combined with \(flag)"),
+            "--remote"
                 | "--frozen"
                 | "--locked"
                 | "--store"
@@ -114,14 +140,10 @@ fn gpu_request(
                 | "--offline"
                 | "--no-remote-cache"
                 | "--no-cache"
-                | "--source-tree"
-                | "--source-tree-stdio"
-                | "--source-base"
                 | "--report-phases"
                 | "--self-profile"
                 | "--generate-trace"
                 | "--metrics" => {},
-            "--code-store" if option.is_some(view asked) => {},
             _ => return Error("--gpu cannot be combined with \(flag)"),
         }
     }
@@ -148,7 +170,8 @@ fn gpu_request(
     let trace = value("--generate-trace")
     let metrics = value("--metrics")
     let detailed = option.is_some(view trace) || option.is_some(view metrics)
-    if detailed || has("--report-phases") || has("--self-profile") {
+    let profiled = detailed || has("--report-phases") || has("--self-profile")
+    if profiled {
         let _ = generation_platform.start_trace(detailed)
     }
     let start = native.boundary()
@@ -167,17 +190,49 @@ fn gpu_request(
     }
     let pin = prepared_run.serving_pin("hirsel-gpu")?
     receipt.toolchain = std.hex.encode(pin)
-    let (plan, take job) = gpu_capture(d, member, path, asked, pipes, destinations, mut receipt)?
+    let mut observed: Option[watch_cli.Snapshot] = None
+    let (
+        plan,
+        take job,
+    ) = gpu_capture(d, member, path, asked, pipes, destinations, mut receipt, mut observed)?
+    if capture_only {
+        let edition = std.sha256.hex(job)
+        self_host.atomic_write_rel(d, destinations[0], job)?
+        let gpu = gpu_identity(plan, "capture", edition)
+        return Ok(gpu_written(
+            output,
+            list.len(job),
+            edition, ",\"gpu\":\(gpu)",
+            "",
+            has("--json"),
+            mut receipt,
+        ))
+    }
     let captured = native.boundary()
     let (cache, take hit) = gpu_lookup(d, launcher, commands, request, pin, job)?
     let looked = native.boundary()
+    let mut backend: Option[GpuTimes] = None
     let (origin, take image) = match take hit {
         Some(take data) => ("cache", take data),
         None => {
             let data = if remote {
                 remote_gpu(launcher, option.unwrap_or(value("--remote"), ""), job)?
             } else {
-                prepared_run.run_gpu(launcher, pin, job)?
+                let mut compiler = prepared_run.gpu_compiler()
+                let (
+                    take data,
+                    take stderr,
+                ) = prepared_run.run_gpu(launcher, pin, job, profiled, mut compiler)?
+                if profiled {
+                    let text = string.from_utf8(take stderr) ?=> |_| "invalid GPU timing bytes"
+                    let format: std.json.Format[
+                        GpuTimes,
+                    ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare GPU timings"
+                    let decoded: GpuTimes = std.json.from_string_in_scope(format, text)
+                        ?=> |_| "invalid GPU timing data"
+                    backend = Some(take decoded)
+                }
+                take data
             }
             if list.is_empty(data) {
                 return Error("GPU compilation returned an empty artifact")
@@ -204,7 +259,7 @@ fn gpu_request(
         profile: has("--self-profile"),
         frames: false,
     )
-    let gpu = "{\"stage\":\(std.json.quote(plan.stage)),\"product\":\(std.json.quote(plan.product)),\"entry\":\(std.json.quote(plan.entry)),\"origin\":\"\(origin)\"}"
+    let gpu = gpu_identity(plan, origin, std.sha256.hex(job))
     let (
         extra,
         take notes,
@@ -215,15 +270,33 @@ fn gpu_request(
         metrics,
         cache,
         gpu,
+        backend,
+        origin == "remote",
         [start, captured, looked, compiled, published, native.boundary()],
     )?
+    Ok(gpu_written(output, list.len(image), digest, extra, take notes, has("--json"), mut receipt))
+}
+
+fn gpu_identity(plan: GpuPlan, origin: String, edition: String) -> String {
+    "{\"stage\":\(std.json.quote(plan.stage)),\"product\":\(std.json.quote(plan.product)),\"entry\":\(std.json.quote(plan.entry)),\"origin\":\"\(origin)\",\"edition\":\"\(edition)\"}"
+}
+
+fn gpu_written(
+    output: String,
+    size: u64,
+    digest: String,
+    extra: String,
+    take notes: String,
+    json: bool,
+    mut receipt: TreeReceipt,
+) -> render.Output {
     receipt.output = Some(clone(digest))
     let mut out = string.new()
-    if has("--json") {
-        let result = "{\"artifact\":\(std.json.quote(output)),\"sha256\":\"\(digest)\",\"bytes\":\(list.len(image))\(extra)}"
+    if json {
+        let result = "{\"artifact\":\(std.json.quote(output)),\"sha256\":\"\(digest)\",\"bytes\":\(size)\(extra)}"
         out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
     }
-    Ok(render.Output(status: 0, out: take out, err: take notes))
+    render.Output(status: 0, out: take out, err: take notes)
 }
 
 pub fn serve_gpu(

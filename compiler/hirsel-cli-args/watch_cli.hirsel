@@ -592,6 +592,7 @@ type FileStamp {
     present: bool,
     stamp: Stamp,
     meta: Option[Meta],
+    limit: Option[u64],
 }
 
 // Metadata taken before a read, so a write racing the read moves it again.
@@ -628,6 +629,26 @@ pub type Snapshot {
     dirs: List[DirStamp],
 }
 
+pub fn observation() -> Snapshot {
+    Snapshot(last_scan: 0, files: [], dirs: [])
+}
+
+pub fn observe_file(mut snap: Snapshot, path: String, take data: Option[Bytes], limit: u64) {
+    let present = option.is_some(view data)
+    let raw = option.unwrap_or(take data, [])
+    list.push(
+        mut snap.files,
+        FileStamp(
+            path: clone(path),
+            is_source: false,
+            present,
+            stamp: stamp(take raw, false),
+            meta: None,
+            limit: Some(limit),
+        ),
+    )
+}
+
 // Within a fixed, ordered watch list, identify exactly what snapshot_changed
 // compares. A comment-only save can keep the source layout and the same result.
 pub fn snapshot_digest(mut snap: Snapshot) -> Inline[u8, 32] {
@@ -651,28 +672,52 @@ pub fn snapshot_digest(mut snap: Snapshot) -> Inline[u8, 32] {
     std.sha256.hash(raw)
 }
 
-fn stamp_file(d: Dir, path: String, is_source: bool) -> FileStamp {
-    let meta = file_meta(d, path)
+fn watch_bytes(d: Dir, path: String, meta: Option[Meta], limit: Option[u64]) -> Option[Bytes] {
     let mut data: Bytes = list.new()
-    match std.file.read(d, mut data, clone(path)) {
-        Ok(
-            (),
-        ) => FileStamp(
-            path: clone(path),
-            is_source,
-            present: true,
-            stamp: stamp(take data, is_source),
-            meta,
-        ),
-        Error(
-            _,
-        ) => FileStamp(
-            path: clone(path),
-            is_source,
-            present: false,
-            stamp: stamp([], false),
-            meta: None,
-        ),
+    if let Some(max) = limit {
+        let Some(st) = meta else {
+            return None
+        }
+        if st.size > max {
+            return None
+        }
+        result.ok(std.file.read_bounded(d, mut data, path, max))?
+    } else {
+        result.ok(std.file.read(d, mut data, path))?
+    }
+    Some(take data)
+}
+
+fn stamp_file(d: Dir, path: String, is_source: bool, limit: Option[u64]) -> FileStamp {
+    let meta = file_meta(d, path)
+    let data = watch_bytes(d, path, meta, limit)
+    let present = option.is_some(view data)
+    FileStamp(
+        path: clone(path),
+        is_source,
+        present,
+        stamp: stamp(option.unwrap_or(take data, []), present && is_source),
+        meta: if present {
+            meta
+        } else {
+            None
+        },
+        limit,
+    )
+}
+
+pub fn recover_files(d: Dir, mut snap: Snapshot, paths: List[String], cap: u64) {
+    let mut seen: Map[String, bool] = map.new()
+    for file in snap.files {
+        map.insert(mut seen, clone(file.path), true)
+    }
+    let mut left = cap
+    for path in paths {
+        if !map.contains(seen, path) {
+            let file = stamp_file(d, path, false, Some(left))
+            left -= list.len(file.stamp.raw)
+            list.push(mut snap.files, take file)
+        }
     }
 }
 
@@ -732,8 +777,9 @@ pub fn build_snapshot(
                 present: true,
                 stamp: stamp(clone(data), is_source),
                 meta: None,
+                limit: None,
             ),
-            None => stamp_file(d, clone(p), is_source),
+            None => stamp_file(d, p, is_source, None),
         }
         list.push(mut files, take one)
     }
@@ -748,7 +794,7 @@ pub fn build_snapshot(
 pub fn refresh_snapshot(d: Dir, mut snap: Snapshot) {
     for i in 0u64 .. list.len(snap.files) {
         let old = view snap.files[i]
-        let mut next = stamp_file(d, old.path, old.is_source)
+        let mut next = stamp_file(d, old.path, old.is_source, old.limit)
         if old.is_source && old.present && next.present && old.stamp.raw == next.stamp.raw {
             next.stamp.layout = clone(old.stamp.layout)
         }
@@ -779,22 +825,18 @@ pub fn snapshot_changed(d: Dir, mut snap: Snapshot, now_ms: u64) -> bool {
             && meta_equal(meta, snap.files[i].meta) {
             continue
         }
-        let mut data: Bytes = list.new()
-        let present = match std.file.read(d, mut data, clone(snap.files[i].path)) {
-            Ok(()) => true,
-            Error(_) => false,
-        }
+        let data = watch_bytes(d, snap.files[i].path, meta, snap.files[i].limit)
         let after = file_meta(d, snap.files[i].path)
         if (option.is_some(meta) || option.is_some(after)) && !meta_equal(meta, after) {
             return true
         }
         snap.files[i].meta = after
-        if present != snap.files[i].present {
+        if option.is_some(view data) != snap.files[i].present {
             return true
         }
-        if present {
+        if let Some(take raw) = take data {
             let is_source = snap.files[i].is_source
-            if let Moved() = restamp(mut snap.files[i].stamp, data, is_source) {
+            if let Moved() = restamp(mut snap.files[i].stamp, raw, is_source) {
                 return true
             }
         }
@@ -807,6 +849,20 @@ pub fn snapshot_changed(d: Dir, mut snap: Snapshot, now_ms: u64) -> bool {
     }
     snap.last_scan = now_ms
     false
+}
+
+pub fn observation_current(d: Dir, mut snap: Snapshot, now_ms: u64) -> bool {
+    if snapshot_changed(d, mut snap, now_ms) {
+        return false
+    }
+    for file in snap.files {
+        let current = file_meta(d, file.path)
+        if (option.is_some(current) || option.is_some(file.meta))
+            && !meta_equal(current, file.meta) {
+            return false
+        }
+    }
+    true
 }
 
 pub type DevState = DevBuilding | DevActive | DevRestart | DevFailed

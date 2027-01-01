@@ -1,232 +1,85 @@
-//! Compile a captured shader job or a list of source files.
-const USAGE: String =
-    "usage: hirsel-gpu --job | hirsel-gpu (assets|bindings|msl|spirv|wgsl|wgsl-immediate|web|web-immediate) (graphics VS FS|vertex VS|fragment FS|compute CS X Y Z|map FN X) SOURCE..."
-
-fn diagnostic(name: String, d: shader.Diagnostic) -> String {
-    "\(name): shader instruction \(d.instruction) rejected (\(shader.reason_text(d.reason)))"
-}
-
-fn emit(e: Entry, product: String, mut out: Bytes) -> Result[(), String] {
-    let layout = view e.layout
-    let name = view layout.entry
-    if product == "spirv" {
-        list.append(mut out, shader.emit_spirv(e.program) ?=> |d| diagnostic(name, d))
-        return Ok(())
-    }
-    let code = match product {
-        "assets" => shader.hirsel_source(e.program, name) ?=> |d| diagnostic(name, d),
-        "bindings" => {
-            let mut s = packer(e, name)
-            if let Compute(x, y, z) = layout.stage {
-                string.push(
-                    mut s, "pub fn local_size_\(name)() -> Inline[u32, 3] noalloc { [\(x)u32, \(y)u32, \(z)u32] }\n\n",
-                )
-                if e.mapped {
-                    string.push(mut s, map_guard(name, x))
-                } else {
-                    string.push(mut s, shader.compact_guard(e.program, name))
-                }
-            }
-            take s
-        },
-        "msl" => shader.emit_msl(e.program) ?=> |d| diagnostic(name, d),
-        "wgsl"
-            | "wgsl-immediate" => shader.wgsl(e.program, product == "wgsl-immediate")
-            ?=> |d| diagnostic(name, d),
-        _ => return Error(USAGE),
-    }
-    list.append(mut out, string.as_bytes(code))
-    list.push(mut out, b'\n')
-    Ok(())
-}
-
-// Web hosts need both modules and their exact ordered fields. Keep modules separate
-// because two stages can declare overlapping resource globals in the same namespace.
-fn web_stage(e: Entry, immediate: bool, mut out: String) -> Result[(), String] {
-    let source = shader.wgsl(e.program, immediate) ?=> |d| diagnostic(e.layout.entry, d)
-    string.push(mut out, "{\"entry\":")
-    std.json.push_quoted(mut out, e.layout.entry)
-    string.push(mut out, ",\"fields\":[")
-    for i in 0u64 .. list.len(e.bindings) {
-        if i > 0 {
-            string.push(mut out, ",")
-        }
-        let b = view e.bindings[i]
-        string.push(mut out, "[")
-        std.json.push_quoted(mut out, b.name)
-        string.push(mut out, ",")
-        std.json.push_quoted(mut out, handle(b.kind))
-        string.push(mut out, "]")
-    }
-    string.push(mut out, "],\"source\":")
-    std.json.push_quoted(mut out, source)
-    string.push(mut out, "}")
-    Ok(())
-}
-
-pub fn graphics(
-    text: String,
-    vertex: String,
-    fragment: String,
-    product: String,
-) -> Result[Bytes, String] {
-    graphics_scene(read_scene(text)?, vertex, fragment, product)
-}
-
-fn graphics_scene(
-    scene: Scene,
-    vertex: String,
-    fragment: String,
-    product: String,
-) -> Result[Bytes, String] {
-    if product == "spirv" || product == "wgsl" || product == "wgsl-immediate" {
-        return Error("select a single vertex or fragment entry for this output")
-    }
-    if vertex == fragment {
-        return Error("vertex and fragment must be distinct entries")
-    }
-    let vs = lower_scene(scene, vertex, shader.Vertex, false)?
-    let fs = lower_scene(scene, fragment, shader.Fragment, false)?
-    shader.link(vs.program, fs.program) ?=> |d| diagnostic("\(vertex) -> \(fragment)", d)
-    // Each binding is a word in the same push block on a graphics pipeline.
-    for i in 0u64 .. std.order.min(list.len(vs.bindings), list.len(fs.bindings)) {
-        if vs.bindings[i] != fs.bindings[i] {
-            return Error("\(vertex) and \(fragment) disagree on push field \(i)")
-        }
-    }
-    if product == "web" || product == "web-immediate" {
-        let immediate = product == "web-immediate"
-        let mut json = "{\"vertex\":"
-        web_stage(vs, immediate, mut json)?
-        string.push(mut json, ",\"fragment\":")
-        web_stage(fs, immediate, mut json)?
-        string.push(mut json, "}\n")
-        return Ok(clone(string.as_bytes(json)))
-    }
-    let mut out: Bytes = []
-    emit(vs, product, mut out)?
-    emit(fs, product, mut out)?
-    Ok(take out)
-}
-
-pub fn single(
-    text: String,
-    name: String,
-    stage: shader.Stage,
-    product: String,
-) -> Result[Bytes, String] {
-    emit_scene(read_scene(text)?, name, stage, false, product)
-}
-
-fn emit_scene(
-    scene: Scene,
-    name: String,
-    stage: shader.Stage,
-    mapped: bool,
-    product: String,
-) -> Result[Bytes, String] {
-    let e = lower_scene(scene, name, stage, mapped)?
-    let mut out: Bytes = []
-    emit(e, product, mut out)?
-    Ok(take out)
-}
-
-pub fn compile_job(job: Bytes) -> Result[Bytes, String] {
+//! The pinned executable and remote worker receive exactly the same captured job.
+fn compile(job: Bytes, now: scoped fn() -> u64) -> Result[(Bytes, driver.GpuTimes), String] {
+    let start = now()
     let (plan, files) = driver.read_gpu_job(job)?
-    let mut text = string.new()
-    let mut ranges: List[SceneFile] = []
-    for i in 0u64 .. list.len(files) {
-        let start = string.byte_len(text)
-        let path = view plan.sources[i]
-        let Some(piece) = string.view_utf8(files[i]) else {
-            return Error("\(path): expected UTF-8 Hirsel source")
-        }
-        string.push(mut text, piece)
-        list.push(mut ranges, SceneFile(path: clone(path), start, end: string.byte_len(text)))
-        string.push(mut text, "\n")
-    }
-    let scene = read_named_scene(text, take ranges)?
+    let decoded = now()
+    let scene = read_gpu_units(plan.sources, plan.units, files)?
+    let checked = now()
     let size = plan.workgroup
     let stage = match plan.stage {
-        "graphics" => return graphics_scene(scene, plan.entry, plan.fragment, plan.product),
-        "vertex" => shader.Vertex,
+        "graphics" | "vertex" => shader.Vertex,
         "fragment" => shader.Fragment,
         "map" | "compute" => shader.Compute(x: size[0], y: size[1], z: size[2]),
         _ => return Error("unsupported GPU stage \(plan.stage)"),
     }
-    emit_scene(scene, plan.entry, stage, plan.stage == "map", plan.product)
-}
-
-fn sources(root: Dir, argv: Args, first: u64) -> Result[String, String] {
-    if first >= args.len(argv) {
-        return Error(USAGE)
-    }
-    let mut text = string.new()
-    for i in first .. args.len(argv) {
-        let path = option.unwrap(args.get(argv, i))
+    let entry = lower_scene(scene, plan.entry, stage, plan.stage == "map")?
+    let (lowered, linked_at, take image) = if plan.stage == "graphics" {
+        let fs = lower_scene(scene, plan.fragment, shader.Fragment, false)?
+        let lowered = now()
+        linked(entry, fs)?
+        let linked_at = now()
+        (lowered, linked_at, emit_pair(entry, fs, plan, files, job)?)
+    } else {
+        let lowered = now()
         let mut data: Bytes = []
-        std.file.read(root, mut data, path) ?=> |_| "cannot read \(path)"
-        let Some(s) = string.view_utf8(data) else {
-            return Error("\(path): expected UTF-8 Hirsel source")
-        }
-        string.push(mut text, s)
-        string.push(mut text, "\n")
+        emit(entry, plan.product, mut data)?
+        (lowered, lowered, take data)
     }
-    Ok(take text)
+    let elapsed = driver.GpuTimes(
+        decode: decoded - start,
+        check: checked - decoded,
+        lower: lowered - checked,
+        link: linked_at - lowered,
+        emit: now() - linked_at,
+    )
+    Ok((take image, elapsed))
 }
 
-fn axis(argv: Args, n: u64) -> Result[u32, String] {
-    let Some(s) = args.get(argv, n) else {
-        return Error(USAGE)
-    }
-    let x: u32 = int.parse(s) ?=> |_| "invalid workgroup dimension \(s)"
-    if x == 0 {
-        return Error("workgroup dimensions must be positive")
-    }
-    Ok(x)
+pub fn compile_job(job: Bytes) -> Result[Bytes, String] {
+    let (take image, _) = compile(
+        job,
+        scoped fn() -> u64 {
+            0
+        },
+    )?
+    Ok(take image)
 }
 
-fn run(argv: Args, root: Dir, input: Stdin) -> Result[Bytes, String] {
-    let Some(product) = args.get(argv, 0) else {
-        return Error(USAGE)
+fn run(argv: Args, clock: Clock, input: Stdin, err: Stderr) -> Result[Bytes, String] {
+    let profile = args.get(argv, 1) == Some("--profile")
+    if args.get(argv, 0) != Some("--job")
+        || args.len(argv)
+            != (
+                if profile {
+                    2u64
+                } else {
+                    1u64
+                }
+            ) {
+        return Error("usage: hirsel-gpu --job [--profile] < capture")
     }
-    if product == "--job" {
-        if args.len(argv) != 1 {
-            return Error(USAGE)
-        }
-        let mut job: Bytes = []
-        std.io.read_all(input, mut job) ?=> |_| "cannot read GPU job on stdin"
+    let mut job: Bytes = []
+    std.io.read_all(input, mut job) ?=> |_| "cannot read GPU job on stdin"
+    if !profile {
         return compile_job(job)
     }
-    let Some(kind) = args.get(argv, 1) else {
-        return Error(USAGE)
-    }
-    let Some(name) = args.get(argv, 2) else {
-        return Error(USAGE)
-    }
-    match kind {
-        "graphics" => {
-            let Some(fs) = args.get(argv, 3) else {
-                return Error(USAGE)
-            }
-            graphics(sources(root, argv, 4)?, name, fs, product)
+    let (take image, times) = compile(
+        job,
+        scoped fn() -> u64 {
+            core.host.mono_ns(clock)
         },
-        "map" => {
-            let stage = shader.Compute(x: axis(argv, 3)?, y: 1, z: 1)
-            emit_scene(read_scene(sources(root, argv, 4)?)?, name, stage, true, product)
-        },
-        "compute" => {
-            let stage = shader.Compute(x: axis(argv, 3)?, y: axis(argv, 4)?, z: axis(argv, 5)?)
-            single(sources(root, argv, 6)?, name, stage, product)
-        },
-        "vertex" => single(sources(root, argv, 3)?, name, shader.Vertex, product),
-        "fragment" => single(sources(root, argv, 3)?, name, shader.Fragment, product),
-        _ => Error(USAGE),
-    }
+    )?
+    let fmt: std.json.Format[
+        driver.GpuTimes,
+    ] = std.json.interop(RejectUnknown) ?=> |_| "cannot prepare GPU profile"
+    let mut text = string.new()
+    std.json.push_typed(mut text, fmt, times) ?=> |_| "cannot encode GPU profile"
+    stderr.write(err, text) ?=> |_| "cannot report GPU profile"
+    Ok(take image)
 }
 
-pub fn main(argv: Args, root: Dir, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] {
-    match run(argv, root, input) {
+pub fn main(argv: Args, clock: Clock, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] {
+    match run(argv, clock, input, err) {
         Ok(data) => {
             stdout.write_bytes(out, data) ?=> |_| Exit(status: 74)
             Ok(())
