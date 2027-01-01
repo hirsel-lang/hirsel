@@ -1614,12 +1614,10 @@ type RevisionSpan: plain + key {
     size: u64,
 }
 
-// The publisher's last committed rows and their byte ranges in that slot's manifest.
+// The publisher's last committed rows and their first references in that slot.
 type PublishedRows {
     slot: Bytes,
-    shard: u64,
     rows: List[Revision],
-    spans: List[RevisionSpan],
     pages: List[HbinPosition],
 }
 
@@ -1829,67 +1827,147 @@ fn commit_generation_batch(
     take ends
 }
 
+fn history_blob_at(raw: Bytes, offset: u64, step: u64) -> Blob {
+    let at = history_pair_at(raw, offset, step)
+    let lanes: Simd[u8, 32] = list.lanes(raw, at)
+    let mut hash: Inline[u8, 32] = [0; 32]
+    inline.set_lanes(mut hash, 0, lanes)
+    (hash, list.word_le(raw, at + 32))
+}
+
+fn history_blobs(raw: Bytes, arrays: List[HistoryArray], mut next: u64) -> List[Blob] {
+    let (start, count, step) = arrays[next]
+    next += 1
+    let mut blobs: List[Blob] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        list.push(mut blobs, history_blob_at(raw, start + i * step, step))
+    }
+    take blobs
+}
+
+// Let the derived codec own the variable fields. Give it zero counts in place of
+// the page arrays, then materialize those once from the original authenticated bytes.
+fn history_row(
+    raw: Bytes,
+    position: HistoryPosition,
+    arrays: List[HistoryArray],
+    mut fields: Bytes,
+) -> Result[Revision, std.codec.DecodeError] {
+    list.truncate(mut fields, 0)
+    let mut offset = position.start
+    for (start, count, step) in arrays {
+        list.append(mut fields, list.slice(raw, offset, start - 4))
+        std.codec.put_u32(mut fields, 0)
+        offset = start + count * step
+    }
+    list.append(mut fields, list.slice(raw, offset, position.after))
+    let mut row = std.codec.decode(std.codec.of::[Revision](), fields)?
+    let mut next = 0u64
+    if let Some(take mut output) = replace(mut row.output, None) {
+        output.5.1 = history_blobs(raw, arrays, mut next)
+        row.output = Some(take output)
+    }
+    match replace(mut row.pages, NoPages) {
+        NoPages => {},
+        RegionPages(take mut pages) => {
+            for i in 0u64 .. list.len(pages.tables) {
+                pages.tables[i] = history_blobs(raw, arrays, mut next)
+            }
+            row.pages = RegionPages(take pages)
+        },
+        TestPrograms(take mut programs) => {
+            for i in 0u64 .. list.len(programs) {
+                programs[i].base = history_blobs(raw, arrays, mut next)
+                if let Some(take mut image) = replace(mut programs[i].image, None) {
+                    image.1.1 = history_blobs(raw, arrays, mut next)
+                    programs[i].image = Some(take image)
+                }
+                let (start, count, step) = arrays[next]
+                next += 1
+                let mut pages: List[CodePage] = list.with_capacity(count)
+                for j in 0u64 .. count {
+                    let at = start + j * step
+                    let blob = history_blob_at(raw, at, step)
+                    list.push(mut pages, (blob, list.word_le(raw, at + step - 8)))
+                }
+                programs[i].pages = take pages
+            }
+            row.pages = TestPrograms(take programs)
+        },
+    }
+    row.component = history_blobs(raw, arrays, mut next)
+    row.members = history_blobs(raw, arrays, mut next)
+    if next != list.len(arrays) {
+        return Error(std.codec.Invalid(position.start))
+    }
+    Ok(take row)
+}
+
+// Stored starts are physical offsets in the current body. Fitting charges canonical
+// bytes, regardless of the stored widths. Even a reused row can move in a new slot.
+fn saved_spans(layout: HistoryLayout) -> List[RevisionSpan] {
+    let mut spans: List[RevisionSpan] = list.with_capacity(layout.count)
+    for row in layout.rows {
+        let mut size = row.after - row.start
+        if layout.arrays.pairs != 0 {
+            for i in row.first_array .. row.past_arrays {
+                size += layout.arrays.spans[i].1 * (HISTORY_PAIR - HISTORY_ID)
+            }
+        }
+        list.push(mut spans, RevisionSpan(start: row.start, size))
+    }
+    take spans
+}
+
 fn decode_manifest(
     raw: Bytes,
-) -> Result[(u64, List[Revision], List[RevisionSpan]), std.codec.DecodeError] {
-    let mut at = 0u64
-    let _ = std.codec.take_u64(raw, mut at)?
-    let shard = std.codec.take_u64(raw, mut at)?
-    let single: std.codec.Codec[Revision] = std.codec.of()
-    let count = std.codec.take_count(raw, mut at, std.codec.least(single))?
-    let mut rows: List[Revision] = list.with_capacity(count)
-    let mut spans: List[RevisionSpan] = list.with_capacity(count)
-    for _ in 0u64 .. count {
-        let start = at
-        list.push(mut rows, std.codec.take_with(raw, mut at, single)?)
-        list.push(mut spans, RevisionSpan(start: start, size: at - start))
+) -> Result[(HistoryLayout, List[Revision], List[RevisionSpan]), std.codec.DecodeError] {
+    let layout = history_layout(raw, 0, true)?
+    let mut rows: List[Revision] = list.with_capacity(layout.count)
+    let mut fields: Bytes = []
+    for row in layout.rows {
+        let arrays = list.slice(layout.arrays.spans, row.first_array, row.past_arrays)
+        list.push(mut rows, history_row(raw, row, arrays, mut fields)?)
     }
-    if at != list.len(raw) {
-        return Error(std.codec.Trailing(at))
-    }
-    Ok((shard, take rows, take spans))
+    let spans = saved_spans(layout)
+    Ok((take layout, take rows, take spans))
 }
 
 fn prior_manifest(
     store: self_host.BuildCache,
     mut held: HeldHistory,
     mut timed: compile_stats.Sections,
-) -> (u64, List[Revision], List[RevisionSpan], Option[ManifestBody], List[HbinPosition]) {
+) -> (u64, List[Revision], List[RevisionSpan], Option[HistoryQuery], List[HbinPosition]) {
     let previous = replace(mut held.published, None)
-    let Some(take body) = hbin_unseal(store, held.arena.index) else {
+    let Some(take body) = hbin_manifest_body(store, held.arena.index) else {
         return (0, [], [], None, [])
     }
-    let mut pages: List[HbinPosition] = []
     let raw = manifest_bytes(body)
+    let mut pages: List[HbinPosition] = []
     let (
-        shard,
+        take layout,
         take rows,
         take spans,
     ) = if let Some(
         take old,
     ) = take previous && held.arena.stamp != None && held.arena.index.slot == old.slot {
-        let PublishedRows(
-            shard,
-            rows: take rows,
-            spans: take spans,
-            pages: take saved,
-            ..,
-        ) = take old
+        let Ok(take layout) = history_layout(raw, 0, true) else {
+            return (0, [], [], None, [])
+        }
+        let PublishedRows(rows: take rows, pages: take saved, ..) = take old
         pages = take saved
-        (shard, take rows, take spans)
+        let spans = saved_spans(layout)
+        (take layout, take rows, take spans)
     } else {
         let Ok(take saved) = decode_manifest(raw) else {
             return (0, [], [], None, [])
         }
         take saved
     }
-    for row in view rows {
-        if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
-            return (0, [], [], None, [])
-        }
-    }
-    compile_stats.handled(mut timed, list.len(rows), list.len(raw))
-    (shard, take rows, take spans, Some(take body), take pages)
+    let shard: u64 = list.word_le(raw, 8)
+    compile_stats.handled(mut timed, list.len(rows), layout.arrays.expanded)
+    let prior = HistoryQuery(body: take body, layout: take layout)
+    (shard, take rows, take spans, Some(take prior), take pages)
 }
 
 fn write_batch(
@@ -1974,14 +2052,15 @@ fn write_batch(
         old_count,
         take pages,
     )?
-    let encoded = encode_history(index, size, mut spans, take raw)?
-    compile_stats.handled(mut timed, kept.0, list.len(encoded))
+    let (take prefix, take prior) = encode_history(index, spans, take raw)?
+    compile_stats.handled(mut timed, kept.0, size)
     compile_stats.leave(mut timed, "history_write")
     compile_stats.enter(mut timed)
+    let encoded = pack_selected(take prefix, size, list.len(live.order), take prior)
     let (
         sealed,
         take ordered,
-    ) = hbin_commit(
+    ) = hbin_commit_body(
         held.dir,
         store.master,
         mut held.arena,
@@ -1989,7 +2068,8 @@ fn write_batch(
         objects,
         kept.1,
         whole,
-        encoded,
+        [],
+        Some(take encoded),
         mut timed,
     )?
     // Only the writer of this successful flip knows which bytes it sealed.
@@ -2001,13 +2081,11 @@ fn write_batch(
     }
     compile_stats.leave(mut timed, "object_write")
     held.stale = false
-    let (_, next, take saved) = take index
+    let (_, _, take saved) = take index
     held
         .published = Some(PublishedRows(
         slot: clone(held.arena.index.slot),
-        shard: next,
         rows: take saved,
-        spans: take spans,
         pages: take ordered,
     ))
     list.push(mut held.shards, shard % SHARDS)
@@ -2280,35 +2358,48 @@ fn fit_revisions(
     Ok((take plan, (kept, take chunks), (index_len, (total, shard, take rows))))
 }
 
-// A row is either freshly staged or unchanged. The latter still has the exact bytes that
-// encoded it, even after newer rows displace others or the oldest checks fall away.
+// Staging prepends, replaces and trims. The remaining old rows still occur
+// in the original order, so one forward walk selects their checked ranges.
 fn encode_history(
     index: HistoryIndex,
-    size: u64,
-    mut spans: List[RevisionSpan],
-    take raw: Option[ManifestBody],
-) -> Result[Bytes, String] {
+    spans: List[RevisionSpan],
+    take prior: Option[HistoryQuery],
+) -> Result[(Bytes, Option[HistoryQuery]), String] {
     let count = list.len(index.2)
-    list.truncate(mut spans, count)
-    let mut encoded: Bytes = list.with_capacity(size)
-    std.codec.put_u64(mut encoded, index.0)
-    std.codec.put_u64(mut encoded, index.1)
-    std.codec_sink.put_count(mut encoded, count) ?=> |_| "cannot encode native index"
-    let single: std.codec.Codec[Revision] = std.codec.of()
-    for i in 0u64 .. count {
-        let start = list.len(encoded)
-        let span = spans[i]
-        if let Some(previous) = view raw && span.start != 0 {
-            list.append(
-                mut encoded,
-                list.slice(manifest_bytes(previous), span.start, span.start + span.size),
-            )
-        } else {
-            std.codec.encode(single, mut encoded, index.2[i]) ?=> |_| "cannot encode native index"
-        }
-        spans[i].start = start
+    let mut fresh = 0u64
+    let mut length = empty_index_len()?
+    while fresh < count && spans[fresh].start == 0 {
+        length += spans[fresh].size
+        fresh += 1
     }
-    Ok(take encoded)
+    let mut prefix: Bytes = list.with_capacity(length)
+    std.codec.put_u64(mut prefix, index.0)
+    std.codec.put_u64(mut prefix, index.1)
+    std.codec_sink.put_count(mut prefix, fresh) ?=> |_| "cannot encode native index"
+    let single: std.codec.Codec[Revision] = std.codec.of()
+    for i in 0u64 .. fresh {
+        std.codec.encode(single, mut prefix, index.2[i]) ?=> |_| "cannot encode native index"
+    }
+    let mut prior = take prior
+    if let Some(take mut saved) = replace(mut prior, None) {
+        let mut next = fresh
+        for i in 0u64 .. list.len(saved.layout.rows) {
+            let row = saved.layout.rows[i]
+            if next == count {
+                break
+            }
+            if row.start == spans[next].start {
+                saved.layout.rows[next - fresh] = row
+                next += 1
+            }
+        }
+        if next != count {
+            return Error("cannot encode native index")
+        }
+        list.truncate(mut saved.layout.rows, next - fresh)
+        prior = Some(take saved)
+    }
+    Ok((take prefix, take prior))
 }
 
 fn empty_pages() -> PageDirectory {

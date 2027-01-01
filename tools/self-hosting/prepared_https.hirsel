@@ -2714,6 +2714,7 @@ type HistoryArrays {
     pairs: u64,
     seen: u64,
     expanded: u64,
+    // A saving writer needs every array in wire order, even the empty ones.
     capture: bool,
     spans: List[HistoryArray],
 }
@@ -2730,7 +2731,7 @@ fn skip_history_array(
     width: u64,
     mut arrays: HistoryArrays,
 ) -> Result[(), std.codec.DecodeError] {
-    if !arrays.capture || width < HISTORY_PAIR {
+    if (!arrays.capture && arrays.pairs == 0) || width < HISTORY_PAIR {
         let count = std.codec.take_count(raw, mut at, width)?
         at += count * width
         return Ok(())
@@ -2742,7 +2743,7 @@ fn skip_history_array(
         width
     }
     let count = std.codec.take_count(raw, mut at, step)?
-    if count > 0 {
+    if count > 0 || arrays.capture {
         list.push(mut arrays.spans, (at, count, step))
     }
     if ids {
@@ -2892,13 +2893,7 @@ fn history_layout(
         at += pairs * HISTORY_PAIR
         expanded -= at - 16
     }
-    let mut arrays = HistoryArrays(
-        pairs,
-        seen: 0,
-        expanded,
-        capture: capture || pairs != 0,
-        spans: [],
-    )
+    let mut arrays = HistoryArrays(pairs, seen: 0, expanded, capture, spans: [])
     let count = std.codec.take_count(raw, mut at, std.codec.least(codec))?
     let fits = total <= capacity
     let writer = if fits {
@@ -2921,7 +2916,7 @@ fn history_layout(
         let same = saved_writer == writer
         same_writer = same_writer || same
         changed_writer = changed_writer || !same
-        if same && fits {
+        if capture || (same && fits) {
             list.push(
                 mut rows,
                 HistoryPosition(
@@ -2965,40 +2960,129 @@ fn index_revisions(
     Ok(HistoryQuery(body: take body, layout: take layout))
 }
 
-// Fitting, trimming and unchanged row spans always use the canonical encoding.
-// Only the sealed bytes change, and only if the dictionary pays for itself.
+// Fixed-width arrays were bounded by history_layout, including every dictionary id.
+// Their order is the wire order, distinct from visit_pages' first-charge order.
+fn history_pair_at(raw: Bytes, offset: u64, step: u64) -> u64 {
+    if step >= HISTORY_PAIR {
+        return offset
+    }
+    let id: u64 = int.widen(list.word_le::[u32](raw, offset))
+    FIRST_HISTORY_PAIR + id * HISTORY_PAIR
+}
+
+// Fitting and trimming charge canonical lengths. Compact only when it pays.
 // A collision only loses a chance to share a pair. Always compare the full digest
 // and size before reusing one. Filling the slots costs at most half the raw bytes.
 fn pack_history(raw: Bytes, live: u64) -> Option[Bytes] {
-    if list.len(raw) < LEAST_PAGE_BYTES
-        || list.len(raw) > HISTORY_LIMIT
-        || live > list.len(raw) / (HISTORY_PAIR + HISTORY_ID)
-        || option.is_none(history_size(list.len(raw), 0, HISTORY_LIMIT))
-        || compact_manifest(raw) {
+    pack_history_rows(raw, live, list.len(raw), None)
+}
+
+fn pack_selected(
+    take prefix: Bytes,
+    size: u64,
+    live: u64,
+    take prior: Option[HistoryQuery],
+) -> Bytes {
+    let mut prefix = take prefix
+    if let Some(take packed) = pack_history_rows(prefix, live, size, prior) {
+        return take packed
+    }
+    // A compact encoding did not pay. Append the retained canonical bytes
+    // directly to the prefix. This result is sealed without a second attempt.
+    if let Some(saved) = view prior {
+        let fresh: u64 = int.widen(list.word_le::[u32](prefix, 16))
+        let count = fresh + list.len(saved.layout.rows)
+        list.set_word_le::[u32](mut prefix, 16, int.narrow(count))
+        list.reserve(mut prefix, size - list.len(prefix))
+        let raw = manifest_bytes(saved.body)
+        for row in saved.layout.rows {
+            if saved.layout.arrays.pairs == 0 {
+                list.append(mut prefix, list.slice(raw, row.start, row.after))
+            } else {
+                let arrays = list.slice(saved.layout.arrays.spans, row.first_array, row.past_arrays)
+                expand_history_arrays(raw, row.start, row.after, arrays, mut prefix)
+            }
+        }
+    }
+    take prefix
+}
+
+// A fresh prefix and the selected prior rows always share one dictionary.
+// Even an unchanged suffix can have new ids or a different collision order.
+fn pack_history_rows(
+    prefix: Bytes,
+    live: u64,
+    size: u64,
+    prior: Option[HistoryQuery],
+) -> Option[Bytes] {
+    if size < LEAST_PAGE_BYTES
+        || size > HISTORY_LIMIT
+        || live > size / (HISTORY_PAIR + HISTORY_ID)
+        || option.is_none(history_size(size, 0, HISTORY_LIMIT))
+        || compact_manifest(prefix) {
         return None
     }
-    let layout = result.ok(history_layout(raw, 0, true))?
+    let layout = result.ok(history_layout(prefix, 0, true))?
     let mut capacity = 1u64
-    while capacity * 16 < list.len(raw) {
+    while capacity * 16 < size {
         capacity *= 2
     }
     // Zero marks an empty slot. Four probes bound the work even for colliding prefixes.
     let mut ids: List[u32] = []
     list.fill(mut ids, capacity, 0u32)
-    let mut packed: Bytes = list.with_capacity(list.len(raw))
-    list.append(mut packed, list.slice(raw, 0, 16))
+    let mut packed: Bytes = list.with_capacity(size)
+    list.append(mut packed, list.slice(prefix, 0, 16))
     std.codec.put_u32(mut packed, int.U32_MAX)
     std.codec.put_u32(mut packed, 0)
-    let mut rows: Bytes = list.with_capacity(list.len(raw) / 4)
-    let mut offset = 16u64
+    let mut rows: Bytes = list.with_capacity(size / 4)
     let mut next = 0u32
-    for (start, count, step) in layout.arrays.spans {
+    pack_arrays(
+        prefix,
+        16,
+        list.len(prefix),
+        layout.arrays.spans,
+        mut ids,
+        mut packed,
+        mut rows,
+        mut next,
+    )
+    if let Some(saved) = view prior {
+        let count = layout.count + list.len(saved.layout.rows)
+        list.set_word_le::[u32](mut rows, 0, int.narrow(count))
+        let raw = manifest_bytes(saved.body)
+        for row in saved.layout.rows {
+            let spans = list.slice(saved.layout.arrays.spans, row.first_array, row.past_arrays)
+            pack_arrays(raw, row.start, row.after, spans, mut ids, mut packed, mut rows, mut next)
+        }
+    }
+    if list.len(packed) + list.len(rows) >= size {
+        return None
+    }
+    list.set_word_le(mut packed, 20, next)
+    list.append(mut packed, rows)
+    Some(take packed)
+}
+
+fn pack_arrays(
+    raw: Bytes,
+    begin: u64,
+    end: u64,
+    spans: List[HistoryArray],
+    mut ids: List[u32],
+    mut packed: Bytes,
+    mut rows: Bytes,
+    mut next: u32,
+) {
+    let capacity = list.len(ids)
+    let mut offset = begin
+    for (start, count, step) in spans {
         list.append(mut rows, list.slice(raw, offset, start))
         offset = start
         for _ in 0u64 .. count {
-            let hash: u64 = list.word_le(raw, offset)
+            let at = history_pair_at(raw, offset, step)
+            let hash: u64 = list.word_le(raw, at)
             let first = hash & (capacity - 1)
-            let pair = list.slice(raw, offset, offset + HISTORY_PAIR)
+            let pair = list.slice(raw, at, at + HISTORY_PAIR)
             for i in 0u64 .. 4 {
                 let slot = (first + i) & (capacity - 1)
                 let used = ids[slot]
@@ -3018,20 +3102,13 @@ fn pack_history(raw: Bytes, live: u64) -> Option[Bytes] {
                 ids[slot] = next
                 break
             }
-            if step > HISTORY_PAIR {
-                list.append(mut rows, list.slice(raw, offset + HISTORY_PAIR, offset + step))
-            }
             offset += step
+            if step == HISTORY_PAIR + 8 || step == HISTORY_ID + 8 {
+                list.append(mut rows, list.slice(raw, offset - 8, offset))
+            }
         }
     }
-    // The remaining suffix would be appended identically in either representation.
-    if list.len(packed) + list.len(rows) >= offset {
-        return None
-    }
-    list.set_word_le(mut packed, 20, next)
-    list.append(mut packed, rows)
-    list.append(mut packed, list.slice(raw, offset, list.len(raw)))
-    Some(take packed)
+    list.append(mut rows, list.slice(raw, offset, end))
 }
 
 // The layout has checked the bounds of all spans and every id before this copy.
