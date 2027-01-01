@@ -722,6 +722,10 @@ charges from the task charge, as for a connection still open, and the last drop 
 them to the owner. Reading a payload and sharing or dropping a holder that is not the last
 are not events.
 
+Constructing, sharing, cloning, reading and dropping a `Shared` need no `Tasks` grant.
+A native program running without the scheduler keeps the same logical charges. Its single
+unit uses a local count and cleans the payload immediately on the last drop.
+
 The last drop sends its refund before it returns and wakes home if home is waiting, so the
 refund needs no later operation of the dropping unit, which may wait forever or end. Home, or
 the owner that keeps the charges after home ends, takes every refund sent to it as long as it

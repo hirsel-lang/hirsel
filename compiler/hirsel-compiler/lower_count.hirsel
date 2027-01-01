@@ -4,11 +4,20 @@ fn counted_payload(c: check.Checked, t: u32) -> Option[u32] {
     if int.widen(t) < types.FIRST_COMPOSITE {
         return None
     }
-    if let types.ArcOf(x) | types.RcOf(x) = c.tys[int.widen(t)] {
+    if let types.ArcOf(x) | types.RcOf(x) | types.SharedOf(x) = c.tys[int.widen(t)] {
         Some(x)
     } else {
         None
     }
+}
+
+fn unit_counted_payload(c: check.Checked, p: Program, t: u32) -> Option[u32] {
+    if p.tasks && int.widen(t) >= types.FIRST_COMPOSITE {
+        if let types.SharedOf(_) = c.tys[int.widen(t)] {
+            return None
+        }
+    }
+    counted_payload(c, t)
 }
 
 // OWN-8 follows the checked chain of holders without moving any of them.
@@ -161,7 +170,7 @@ fn held_field(
 }
 
 // The word read from each holder of `t`, outermost first, to reach payload word `start`.
-fn held_steps(c: check.Checked, l: Lower, t: u32, start: u64) -> Option[List[u64]] {
+fn held_steps(c: check.Checked, t: u32, start: u64) -> Option[List[u64]] {
     let mut steps: List[u64] = ir.empty_list()
     let mut cur = t
     while types.held(c.tys, cur) != types.NO_TYPE {
@@ -285,7 +294,7 @@ fn can_borrow_held(
     h: source.syntax.ExprId,
     root: u64,
 ) -> bool {
-    held_steps(c, l, type_at(c, h), 0) != None
+    held_steps(c, type_at(c, h), 0) != None
         && (held_local(m, c, l, h) != None || can_borrow_place(m, c, mut l, h, root))
 }
 
@@ -297,7 +306,7 @@ fn borrow_held(
     start: u64,
     root: u64,
 ) -> Result[Option[Place], String] {
-    let Some(steps) = held_steps(c, l, type_at(c, h), start) else {
+    let Some(steps) = held_steps(c, type_at(c, h), start) else {
         return Ok(None)
     }
     if let Some(held) = held_local(m, c, l, h) {
@@ -393,10 +402,6 @@ fn counted_call_match(m: source.syntax.Module, e: source.syntax.ExprId, kind: u8
         || check.spelled(m, q, "shared")
 }
 
-fn retain_shared(mut l: Lower, node: ir.ValueId) -> List[ir.ValueId] {
-    runtime1(mut l, "task_shared_share", node, 1, false)
-}
-
 fn observed_arc(c: check.Checked, l: Lower, ty: u32) -> bool {
     if !l.program.tasks {
         return false
@@ -408,13 +413,17 @@ fn observed_arc(c: check.Checked, l: Lower, ty: u32) -> bool {
     }
 }
 
-fn share_node(c: check.Checked, mut l: Lower, ty: u32, node: ir.ValueId) {
+fn share_node(c: check.Checked, mut l: Lower, ty: u32, node: ir.ValueId) -> ir.ValueId {
+    if let types.SharedOf(_) = c.tys[int.widen(ty)] && l.program.tasks {
+        return one(runtime1(mut l, "task_shared_share", node, 1, false))
+    }
     let op = if observed_arc(c, l, ty) {
         "task_share"
     } else {
         "arc_share"
     }
     let _ = runtime1(mut l, op, node, 0, false)
+    node
 }
 
 // Both operations observe the same uniqueness event. Only try_unwrap
@@ -560,9 +569,13 @@ fn allocate_node(
     let Some(padded) = int.checked_add(n, 7u64 + prefix * 8) else {
         return Error("node payload size overflow")
     }
-    let physical = constant(mut l, 8 * (prefix + width))
-    let price = constant(mut l, padded - padded % 8)
-    Ok(one(runtime2(mut l, "map_alloc", physical, price, 1, true)))
+    Ok(charged_node(mut l, prefix + width, padded - padded % 8))
+}
+
+fn charged_node(mut l: Lower, width: u64, cost: u64) -> ir.ValueId {
+    let physical = constant(mut l, 8 * width)
+    let price = constant(mut l, cost)
+    one(runtime2(mut l, "map_alloc", physical, price, 1, true))
 }
 
 // MEM-29. A Log is a Cell[List[E]]. Appends borrow the cell and
@@ -847,30 +860,14 @@ fn clone_value(
         return Some(ir.dup(v))
     }
     if counted_payload(c, t) != None {
-        share_node(c, mut l, t, v[0])
-        return Some(ir.dup(v))
-    }
-    if let types.SharedOf(_) = c.tys[int.widen(t)] {
-        if !l.program.tasks {
-            return None
-        }
-        return Some(retain_shared(mut l, v[0]))
+        return Some([share_node(c, mut l, t, v[0])])
     }
     if let Some(el) = list_element(c, t) {
         if types.plain(m, c.tys, c.field_ty, el) {
             return copy_parts(m, c, mut l, t, v)
         }
     }
-    if helper_hazard(
-        m,
-        c,
-        t,
-        if l.program.tasks {
-            TASK_COPY
-        } else {
-            COPY
-        },
-    ) {
+    if helper_hazard(m, c, t, COPY) {
         return None
     }
     Some(helper_call(m, c, mut l, COPY, t, v))
