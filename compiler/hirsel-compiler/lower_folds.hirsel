@@ -12,6 +12,7 @@ type FoldAtom: plain + key =
     | FoldSwap(u64)
     | FoldReverse(u64)
     | FoldUnary(machine.FloatOp, u64)
+    | FoldChoice(u64, u64, u64)
 
 type FoldNode: plain {
     atom: FoldAtom,
@@ -22,7 +23,8 @@ type FoldTree {
     nodes: List[FoldNode],
     proofs: List[u64],
     bound: Option[(u64, i64, i64)],
-    aliases: List[(u64, u64)]
+    aliases: List[(u64, u64)],
+    picks: List[(u64, u64)]
 }
 
 type FoldCheck: plain + key =
@@ -361,11 +363,25 @@ fn fold_expr(
         return None
     }
     let v = word_before(tree.aliases, value)
+    for (name, node) in tree.picks {
+        if v == name {
+            return Some(fold_resize(mut tree, node, ty))
+        }
+    }
     let width = rw_width(ty) / 8
     if steady(b, s, u, g, v, LOOP_DEPTH) {
         return Some(fold_node(mut tree, ty, FoldWord(v)))
     }
     let inst = lane_def(b, u, v)?
+    if let ir.Call(
+        ..,
+    ) = inst && !list.is_empty(tree.picks) && machine.inline_select(b, def_in(u, v)) {
+        let (cond, yes, no, _) = select_picked(b, def_in(u, v))
+        let mask = fold_condition(b, s, u, c, g, ir.value_name(cond), true, depth - 1, mut tree)?
+        let x = fold_expr(b, s, u, c, g, ir.value_name(yes), ty, depth - 1, mut tree)?
+        let y = fold_expr(b, s, u, c, g, ir.value_name(no), ty, depth - 1, mut tree)?
+        return Some(fold_pick(mut tree, ty, mask, x, y))
+    }
     if let ir.Read(address: a, ..) = inst {
         let node = fold_read(b, s, u, c, g, a, mut tree)?
         return Some(fold_resize(mut tree, node, ty))
@@ -577,6 +593,124 @@ fn fold_arm(
     None
 }
 
+fn fold_pick(mut tree: FoldTree, ty: ir.Int, mask: u64, x: u64, y: u64) -> u64 {
+    let mask = if rw_width(tree.nodes[mask].ty) == rw_width(ty) {
+        mask
+    } else {
+        fold_node(mut tree, ty, FoldCast(mask, true))
+    }
+    if let FoldOp(ir.BitXor, a, d) = tree.nodes[x].atom && a == y {
+        let delta = fold_node(mut tree, ty, FoldOp(ir.BitAnd, mask, d))
+        return fold_node(mut tree, ty, FoldOp(ir.BitXor, y, delta))
+    }
+    fold_node(mut tree, ty, FoldChoice(mask, x, y))
+}
+
+fn fold_upper(nodes: List[FoldNode], bounds: SplitBounds, term: u64) -> u64 {
+    let mut upper: List[u64] = []
+    for node in nodes {
+        let top = match node.atom {
+            FoldBits(bits) => bits,
+            FoldWord(v) => bounds.top[v],
+            FoldChoice(_, x, y) => order.max(upper[x], upper[y]),
+            FoldOp(ir.BitAnd, x, y) => order.min(upper[x], upper[y]),
+            FoldOp(
+                ir.BitOr | ir.BitXor,
+                x,
+                y,
+            ) => option.unwrap_or(int.checked_add(upper[x], upper[y]), int.U64_MAX),
+            FoldLoad(..)
+                | FoldOp(..)
+                | FoldSaturate(..)
+                | FoldCast(..)
+                | FoldCompare(..)
+                | FoldSwap(..)
+                | FoldShift(..)
+                | FoldMagnitude(..)
+                | FoldLimit(..)
+                | FoldReverse(..)
+                | FoldUnary(..) => int.U64_MAX,
+        }
+        ir.push(mut upper, top)
+    }
+    upper[term]
+}
+
+fn fold_choices(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    settled: List[Option[bool]],
+    first: u64,
+    branches: u64,
+    mut tree: FoldTree,
+) -> Option[bool] {
+    let mut t = first
+    let mut left = branches
+    let mut defs: List[u64] = []
+    for _ in q.blocks {
+        if t == q.head {
+            return Some(left == 0)
+        }
+        if let Some(e) = sure_edge(b, u, settled, t) {
+            t = int.widen(b.edges[e].target.id)
+            continue
+        }
+        let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term else {
+            return None
+        }
+        if left == 0 {
+            return None
+        }
+        left -= 1
+        let mut miss = no
+        let mask = if let Some((x, lo, span, bit, _, mid, rest)) = paired_intervals(b, t) {
+            if left == 0
+                || !q.inside[lane_target(b, mid)]
+                || sure_edge(b, u, settled, lane_target(b, mid)) != None {
+                return None
+            }
+            left -= 1
+            miss = rest
+            let input = fold_expr(b, s, u, c, g, ir.value_name(x), ir.U64, TREE_DEPTH, mut tree)?
+            let flag = fold_node(mut tree, ir.U64, FoldBits(bit))
+            let base = fold_node(mut tree, ir.U64, FoldBits((1u64 << 63) + lo))
+            let last = fold_node(mut tree, ir.U64, FoldBits((1u64 << 63) + span + 1))
+            let folded = fold_node(mut tree, ir.U64, FoldOp(ir.BitOr, input, flag))
+            let shifted = fold_node(mut tree, ir.U64, FoldOp(ir.Sub, folded, base))
+            fold_node(mut tree, ir.I64, FoldCompare(ir.Lt, false, shifted, last))
+        } else {
+            fold_condition(b, s, u, c, g, ir.value_name(v), true, TREE_DEPTH, mut tree)?
+        }
+        let (join, a) = fold_arm(b, q, u, settled, yes, PR_NONE)?
+        let (other, d) = fold_arm(b, q, u, settled, miss, PR_NONE)?
+        if join != other {
+            return None
+        }
+        let name = ir.value_name(ir.param(b, join, 0))
+        if miss == no && (s.root[a] == PR_NONE || s.root[d] == PR_NONE) {
+            select_defs(b, mut defs)
+            if let Some(predicate) = implied_select(b, defs, words_of(s), ir.value_name(v), a, d) {
+                ir.push(mut tree.aliases, (name, predicate))
+                t = join
+                continue
+            }
+        }
+        if rw_width(tree.nodes[mask].ty) != 64 {
+            return None
+        }
+        let x = fold_expr(b, s, u, c, g, a, ir.U64, TREE_DEPTH, mut tree)?
+        let y = fold_expr(b, s, u, c, g, d, ir.U64, TREE_DEPTH, mut tree)?
+        let result = fold_pick(mut tree, ir.U64, mask, x, y)
+        ir.push(mut tree.picks, (name, result))
+        t = join
+    }
+    None
+}
+
 fn fold_initial(pos: u64) -> FoldTotal {
     FoldTotal(
         at: pos,
@@ -617,18 +751,18 @@ fn fold_magnitude(nodes: List[FoldNode], at: u64, signed: bool) -> Option[u64] {
     }
 }
 
-fn fold_check(nodes: List[FoldNode], f: FoldTotal, single: bool) -> FoldCheck {
+fn fold_check(tree: FoldTree, bounds: SplitBounds, f: FoldTotal, single: bool) -> FoldCheck {
     if f.check != CheckTerms || f.op != ir.Add && f.op != ir.Sub {
         return f.check
     }
     let signed = rw_signed(f.ty)
     let top = if f.count {
         1u64
-    } else if let Some(n) = fold_magnitude(nodes, f.term, signed) {
+    } else if let Some(n) = fold_magnitude(tree.nodes, f.term, signed) {
         n
-    } else if let FoldOp(ir.Mul, a, d) = nodes[f.term].atom {
-        let x = option.unwrap_or(fold_magnitude(nodes, a, signed), PR_NONE)
-        let y = option.unwrap_or(fold_magnitude(nodes, d, signed), PR_NONE)
+    } else if let FoldOp(ir.Mul, a, d) = tree.nodes[f.term].atom {
+        let x = option.unwrap_or(fold_magnitude(tree.nodes, a, signed), PR_NONE)
+        let y = option.unwrap_or(fold_magnitude(tree.nodes, d, signed), PR_NONE)
         multiplied(x, y)
     } else {
         PR_NONE
@@ -648,10 +782,16 @@ fn fold_check(nodes: List[FoldNode], f: FoldTotal, single: bool) -> FoldCheck {
             x,
             y,
         ) = fold_input(
-            nodes,
+            tree.nodes,
             probe,
-        ) && y != PR_NONE && nodes[x].ty == ir.I16 && nodes[y].ty == ir.I16 {
+        ) && y != PR_NONE && tree.nodes[x].ty == ir.I16 && tree.nodes[y].ty == ir.I16 {
             return CheckFactors
+        }
+    }
+    if f.ty == ir.U64 && !list.is_empty(tree.picks) {
+        let bound = multiplied(fold_upper(tree.nodes, bounds, f.term), f.scale)
+        if bound <= int.U64_MAX / 4 {
+            return CheckCarry(int.U64_MAX / order.max(bound, 1))
         }
     }
     if single && f.ty == ir.U64 && f.scale <= 1u64 << 32 {
@@ -955,7 +1095,14 @@ fn fold_step(
     }
     f.op = op
     f.ty = ty
-    f.count = f.mask != PR_NONE && (op == ir.Add || op == ir.Sub) && word_is(words_of(s), term, 1)
+    if op == ir.Add || op == ir.Sub {
+        if f.mask != PR_NONE {
+            f.count = word_is(words_of(s), term, 1)
+        } else if let Some(ir.Compare(..)) = lane_def(b, u, term) {
+            f.mask = fold_condition(b, s, u, c, g, term, true, TREE_DEPTH, mut tree)?
+            f.count = true
+        }
+    }
     if f.check != FoldSafe && f.count && op == ir.Add && !rw_signed(ty) {
         let most = most_initial(b, bounds, q, pos)
         if most <= greatest(ty) && bounds.top[c.limit] <= greatest(ty) - most {
@@ -1006,6 +1153,8 @@ fn fold_step(
         && rw_width(tree.nodes[f.mask].ty) == 8 {
         let one = fold_node(mut tree, ir.U8, FoldBits(1))
         fold_resize(mut tree, one, ty)
+    } else if f.count {
+        fold_node(mut tree, ty, FoldBits(1))
     } else {
         fold_expr(b, s, u, c, g, term, ty, TREE_DEPTH, mut tree)?
     }
@@ -1165,6 +1314,7 @@ fn fold_body(
 ) -> Option[(LaneStream, LaneWork)] {
     let mut divisions: List[u64] = []
     let mut branch = PR_NONE
+    let mut branches = 0u64
     let mut lengths: List[u64] = []
     let mut checks: List[u64] = []
     let mut reads: List[LaneStream] = []
@@ -1198,12 +1348,13 @@ fn fold_body(
                     }
                     ir.push(mut lengths, front_name(u, g, n))
                 } else {
-                    if (t != stopped || branch != PR_NONE) && (first || list.is_empty(divisions))
+                    if first && (t != stopped || branch != PR_NONE)
                         || !first
                             && (!q.inside[lane_target(b, yes)] || !q.inside[lane_target(b, no)]) {
                         return None
                     }
                     branch = t
+                    branches += 1
                 }
             }
         }
@@ -1264,7 +1415,7 @@ fn fold_body(
         if list.contains(reads, source) {
             continue
         }
-        if source.shift != PR_NONE {
+        if branches > 1 || source.shift != PR_NONE {
             return None
         }
         let mut length = PR_NONE
@@ -1292,7 +1443,19 @@ fn fold_body(
         proofs: [],
         bound: None,
         aliases: lane_aliases(b, q, bounds.way),
+        picks: [],
     )
+    if !list.is_empty(divisions) {
+        branch = PR_NONE
+    } else if branches > 1 {
+        if stopped == q.head
+            || !fold_choices(b, s, q, u, c, g, settled, stopped, branches, mut tree)? {
+            return None
+        }
+        branch = PR_NONE
+    } else if branch != PR_NONE && branch != stopped {
+        return None
+    }
     let mut totals: List[FoldTotal] = []
     let mut position: Option[(u64, ir.Int)] = None
     let mut same_arm = true
@@ -1348,7 +1511,19 @@ fn fold_body(
         if pos == c.at || g.moved[v] != PR_NONE || rises_with(g, v) != None {
             continue
         }
-        let choice = fold_choice(b, u, q, pos, branch, settled, tree.aliases)?
+        let choice = if let Some(
+            choice,
+        ) = fold_choice(b, u, q, pos, branch, settled, tree.aliases) {
+            choice
+        } else {
+            if first
+                || branch == PR_NONE
+                || list.len(g.params) != fixed + 1
+                || !fold_choices(b, s, q, u, c, g, settled, branch, 1, mut tree)? {
+                return None
+            }
+            fold_choice(b, u, q, pos, PR_NONE, settled, tree.aliases)?
+        }
         if branch != PR_NONE && choice.3 == PR_NONE && list.len(g.params) == fixed + 2 {
             if let Some(ty) = fold_position_type(b, s, u, c, choice.2) {
                 if position != None || !choice.1 {
@@ -1360,7 +1535,7 @@ fn fold_body(
             same_arm = choice.1
         }
         let mut f = fold_step(b, s, u, c, g, bounds, q, pos, choice, mut tree)?
-        f.check = fold_check(tree.nodes, f, list.len(g.params) == fixed + 1)
+        f.check = fold_check(tree, bounds, f, list.len(g.params) == fixed + 1)
         if f.search != None && (fixed != 1 || list.len(g.params) != 2 || b.task_base != 0) {
             return None
         }
@@ -1751,6 +1926,11 @@ fn fold_values(
                     lane_binary(mut w, mut g, "pick_i8", data[l][i], table)
                 }
                 FoldOp(op, l, r) => fold_binary(mut w, mut g, op, node.ty, data[l][i], data[r][i]),
+                FoldChoice(
+                    mask,
+                    x,
+                    y,
+                ) => fold_blend(mut w, mut g, data[mask][i], data[x][i], data[y][i]),
                 FoldSaturate(
                     l,
                     r,
@@ -2237,6 +2417,11 @@ fn fold_uses(nodes: List[FoldNode], at: u64, mut used: List[bool]) {
     }
     used[at] = true
     match nodes[at].atom {
+        FoldChoice(mask, x, y) => {
+            fold_uses(nodes, mask, mut used)
+            fold_uses(nodes, x, mut used)
+            fold_uses(nodes, y, mut used)
+        }
         FoldOp(_, l, r) | FoldCompare(_, _, l, r) | FoldSaturate(l, r) | FoldLimit(_, l, r) => {
             fold_uses(nodes, l, mut used)
             fold_uses(nodes, r, mut used)
