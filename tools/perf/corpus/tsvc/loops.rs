@@ -381,6 +381,502 @@ fn biased_prefix(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
     }
 }
 
+fn twice_updated(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n - 1 {
+        let base = y[i] + z[i] * u[i];
+        y[i] = base + u[i] * v[i];
+        x[i] = y[i] + x[i + 1] * u[i]
+    }
+}
+
+fn overwrite_next(x: &mut [F], y: &mut [F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n - 1 {
+        x[i] = y[i] + z[i] * u[i];
+        y[i] = z[i] + y[i];
+        x[i + 1] = y[i] + x[i + 1] * u[i]
+    }
+}
+
+fn quadratic_neighbors(x: &mut [F], y: &[F], z: &[F], u: &mut [F], n: usize) {
+    for i in 0..n - 1 {
+        let a = y[i];
+        let b = z[i];
+        x[i] = a + b * b + a * a + b;
+        u[i] = x[i] + x[i + 1]
+    }
+}
+
+fn overlapping_pair(x: &mut [F], y: &[F], z: &[F], v: &[F], n: usize) {
+    for i in 0..n - 1 {
+        x[i + 1] = y[i] + v[i];
+        x[i] = y[i] + z[i]
+    }
+}
+
+fn squared_mix(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n {
+        let gain = y[i] + z[i] * u[i];
+        x[i] = gain * gain
+    }
+}
+
+fn replace_scale(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        let gain = y[i] + z[i];
+        y[i] = x[i] + u[i];
+        x[i] = gain * v[i]
+    }
+}
+
+fn delayed_scale(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    let mut gain: F = 0.0;
+    for i in 0..n {
+        x[i] = gain * v[i];
+        gain = y[i] + z[i];
+        y[i] = x[i] + u[i]
+    }
+}
+
+fn delayed_product(x: &mut [F], y: &mut [F], z: &[F], u: &mut [F], v: &[F], n: usize) {
+    for i in 0..n - 1 {
+        x[i + 1] = y[i] + z[i];
+        y[i] = z[i] * v[i];
+        u[i] = x[i] * v[i]
+    }
+}
+
+fn adjacent_products(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    let mut prev: F = 0.0;
+    for i in 0..n {
+        let next = y[i] * z[i];
+        x[i] = next + prev;
+        prev = next
+    }
+}
+
+fn masked_difference(x: &mut [F], y: &[F], z: &mut [F], u: &[F], n: usize) {
+    for i in 0..n {
+        if x[i] > y[i] {
+            let diff = x[i] - y[i] * u[i];
+            z[i] += diff;
+            x[i] = diff
+        }
+    }
+}
+
+fn rolling_pair(x: &mut [F], y: &[F], n: usize) {
+    let mut prev = y[n - 1];
+    for i in 0..n {
+        let value = y[i];
+        x[i] = (value + prev) * 0.5;
+        prev = value
+    }
+}
+
+fn rolling_triple(x: &mut [F], y: &[F], n: usize) {
+    let mut prev = y[n - 1];
+    let mut older = y[n - 2];
+    for i in 0..n {
+        let value = y[i];
+        x[i] = (value + prev + older) * 0.333;
+        older = prev;
+        prev = value
+    }
+}
+
+fn alternating_column(x: &mut [F], y: &[F], z: &mut [F], u: &[F], m: usize) {
+    for i in 0..m {
+        for j in 1..m {
+            x[j] = 1.0 - x[j - 1];
+            let k = j * m + i;
+            z[k] = x[j] + y[k] * u[j]
+        }
+    }
+}
+
+fn last_row_carry(x: &mut [F], y: &mut [F], z: &[F], m: usize) {
+    for i in 1..m {
+        for j in 0..m {
+            let k = j * m + i;
+            x[i] = y[k] - x[i - 1];
+            y[k] = x[i] + z[k]
+        }
+    }
+}
+
+fn held_square(x: &[F], y: &mut [F], z: &[F], u: &[F], v: &mut [F], w: &[F], n: usize) {
+    let mut weight: F = 0.0;
+    for i in 0..n {
+        if x[i] > 0.0 {
+            weight = u[i] * u[i]
+        };
+        y[i] = weight * z[i] + u[i];
+        v[i] = (weight + 1.0) * w[i]
+    }
+}
+
+fn shifted_product(x: &mut [F], y: &[F], z: &mut [F], u: &[F], n: usize) {
+    for i in 1..n {
+        let total = x[i] + y[i];
+        x[i] = total + z[i - 1];
+        z[i] *= u[i]
+    }
+}
+
+fn positive_mix(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        if y[i] > 0.0 {
+            x[i] += y[i] * z[i]
+        }
+    }
+}
+
+fn masked_pair(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        if v[i] >= 0.125 {
+            x[i] += z[i] * u[i];
+            y[i] += z[i] * z[i]
+        }
+    }
+}
+
+fn conditional_product(x: &mut [F], y: &mut [F], z: &mut [F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        let term = u[i] * v[i];
+        x[i] += term;
+        if x[i] < 0.0 {
+            y[i] += term
+        };
+        z[i] += x[i] * u[i]
+    }
+}
+
+fn conditional_replace(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        x[i] = z[i] + v[i] * u[i];
+        if x[i] > 0.0 {
+            y[i] = x[i] + y[i]
+        } else {
+            x[i] = u[i] * v[i]
+        }
+    }
+}
+
+fn guarded_column(x: &mut [F], y: &[F], z: &[F], m: usize) {
+    for i in 0..m {
+        if x[i] > 0.0 {
+            for j in 1..m {
+                let k = j * m + i;
+                x[k] = x[k - m] + y[k] * z[k]
+            }
+        }
+    }
+}
+
+fn column_and_tail(
+    x: &mut [F],
+    y: &[F],
+    z: &[F],
+    u: &mut [F],
+    v: &[F],
+    w: &[F],
+    q: &[F],
+    m: usize,
+) {
+    for i in 0..m {
+        for j in 0..m {
+            let k = j * m + i;
+            x[k] += y[k] * z[k]
+        }
+        u[i] = v[i] + w[i] * q[i]
+    }
+}
+
+fn half_coefficient(x: &mut [F], y: &[F], z: &[F], u: &[F], n: usize) {
+    for i in 0..n {
+        if i + 1 < n / 2 {
+            x[i] += y[i] * z[i]
+        } else {
+            x[i] += y[i] * u[i]
+        }
+    }
+}
+
+fn conditional_carry(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n - 1 {
+        if x[i] < 0.0 {
+            if y[i] < 0.0 {
+                x[i] += z[i] * u[i]
+            };
+            y[i + 1] = z[i] + u[i] * v[i]
+        }
+    }
+}
+
+fn alternate_negate(x: &mut [F], y: &mut [F], z: &mut [F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        if x[i] > 0.0 {
+            z[i] = -z[i] + u[i] * v[i]
+        } else {
+            y[i] = -y[i] + u[i] * v[i]
+        };
+        x[i] = y[i] + z[i] * u[i]
+    }
+}
+
+fn nested_negate(x: &mut [F], y: &mut [F], z: &mut [F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        if x[i] > 0.0 {
+            z[i] = -z[i] + v[i] * v[i]
+        } else {
+            y[i] = -y[i] + u[i] * u[i];
+            if y[i] > x[i] {
+                z[i] += u[i] * v[i]
+            }
+        };
+        x[i] = y[i] + z[i] * u[i]
+    }
+}
+
+fn negative_mix(x: &[F], y: &[F], z: &mut [F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        if x[i] < 0.0 && y[i] > x[i] {
+            z[i] += u[i] * v[i]
+        }
+    }
+}
+
+fn split_square(x: &mut [F], y: &mut [F], z: &mut [F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        if x[i] > y[i] {
+            x[i] += y[i] * u[i];
+            if n > 10 {
+                z[i] += u[i] * u[i]
+            } else {
+                z[i] = u[i] * v[i] + 1.0
+            }
+        } else {
+            y[i] = x[i] + v[i] * v[i];
+            z[i] = x[i] + u[i] * u[i]
+        }
+    }
+}
+
+fn nonzero_mix(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        if y[i] != 0.0 {
+            x[i] += y[i] * z[i]
+        }
+    }
+}
+
+fn greater_mix(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    for i in 0..n {
+        if x[i] > y[i] {
+            x[i] += y[i] * z[i]
+        }
+    }
+}
+
+fn reflected_mix(x: &mut [F], y: &mut [F], z: &[F], n: usize) {
+    for i in 0..n {
+        let value = x[n - 1 - i] + y[i] * z[i];
+        x[i] = value - 1.0;
+        y[i] = value
+    }
+}
+
+fn twin_mix(x: &mut [F], y: &mut [F], z: &[F], u: &[F], v: &[F], n: usize) {
+    for i in 0..n {
+        let value = y[i] * z[i] + x[i] * u[i] + v[i];
+        x[i] = value - 1.0;
+        y[i] = value
+    }
+}
+
+fn indexed_pair(x: &mut [F], y: &[F], n: usize) {
+    let mut prev = n - 1;
+    for i in 0..n {
+        x[i] = (y[i] + y[prev]) * 0.5;
+        prev = i
+    }
+}
+
+fn indexed_triple(x: &mut [F], y: &[F], n: usize) {
+    let mut prev = n - 1;
+    let mut older = n - 2;
+    for i in 0..n {
+        x[i] = (y[i] + y[prev] + y[older]) * 0.333;
+        older = prev;
+        prev = i
+    }
+}
+
+fn broadcast_head(x: &mut [F], n: usize) {
+    for i in 0..n {
+        x[i] = x[0]
+    }
+}
+
+fn diagonal_mix(x: &mut [F], y: &[F], z: &[F], m: usize) {
+    for i in 0..m {
+        let p = i * m + i;
+        x[p] += y[p] * z[p]
+    }
+}
+
+fn identity_columns(x: &mut [F], m: usize) {
+    for i in 0..m {
+        for j in 0..m {
+            x[j * m + i] = 0.0
+        }
+        x[i * m + i] = 1.0
+    }
+}
+
+fn north_west(x: &mut [F], m: usize) {
+    for i in 1..m {
+        for j in 1..m {
+            let p = i * m + j;
+            x[p] = x[p - 1] + x[p - m]
+        }
+    }
+}
+
+fn ordered_sum(x: &mut [F], y: &[F], n: usize) {
+    let mut total: F = 0.0;
+    for i in 0..n {
+        total += y[i]
+    }
+    x[0] = total
+}
+
+fn eight_quads(x: &mut [F], y: &[F]) {
+    let mut total: F = 0.0;
+    for i in 0..8 {
+        let mut local: F = 0.0;
+        for j in 0..4 {
+            local += y[4 * i + j]
+        }
+        total += local
+    }
+    x[0] = total
+}
+
+fn ordered_product(x: &mut [F], y: &[F], n: usize) {
+    let mut value: F = 1.0;
+    for i in 0..n {
+        value *= y[i]
+    }
+    x[0] = value
+}
+
+fn inner_product(x: &mut [F], y: &[F], z: &[F], n: usize) {
+    let mut total: F = 0.0;
+    for i in 0..n {
+        total += y[i] * z[i]
+    }
+    x[0] = total
+}
+
+fn maximum(x: &mut [F], y: &[F], n: usize) {
+    let mut best = y[0];
+    for i in 0..n {
+        if y[i] > best {
+            best = y[i]
+        }
+    }
+    x[0] = best
+}
+
+fn argmax(x: &mut [F], y: &[F], n: usize) {
+    let mut best = y[0];
+    let mut pos: usize = 0;
+    for i in 0..n {
+        if y[i] > best {
+            best = y[i];
+            pos = i
+        }
+    }
+    x[0] = best;
+    x[1] = (pos) as F
+}
+
+fn minimum(x: &mut [F], y: &[F], n: usize) {
+    let mut best = y[0];
+    for i in 1..n {
+        if y[i] < best {
+            best = y[i]
+        }
+    }
+    x[0] = best
+}
+
+fn decay(x: &mut [F], n: usize) {
+    let mut value: F = 1.0;
+    for _ in 0..n / 2 {
+        value *= 0.99
+    }
+    x[0] = value
+}
+
+fn magnitude_argmax(x: &mut [F], y: &[F], n: usize, step: usize) {
+    let mut best = (y[0]).abs();
+    let mut pos: usize = 0;
+    for i in 1..n {
+        let value = (y[i * step]).abs();
+        if value > best {
+            best = value;
+            pos = i
+        }
+    }
+    x[0] = best;
+    x[1] = (pos) as F
+}
+
+fn sum_of_pairs(x: &mut [F], y: &mut [F], z: &mut [F], u: &[F], v: &[F], w: &[F], n: usize) {
+    let mut total: F = 0.0;
+    for i in 0..n {
+        x[i] = u[i] + v[i];
+        total += x[i];
+        y[i] = u[i] + w[i];
+        total += y[i]
+    }
+    z[0] = total
+}
+
+fn matrix_argmax(x: &mut [F], y: &[F], m: usize) {
+    let mut best = y[0];
+    let mut row: usize = 0;
+    let mut col: usize = 0;
+    for i in 0..m {
+        for j in 0..m {
+            let value = y[i * m + j];
+            if value > best {
+                best = value;
+                row = i;
+                col = j
+            }
+        }
+    }
+    x[0] = best;
+    x[1] = (row) as F;
+    x[2] = (col) as F
+}
+
+fn matrix_max(x: &mut [F], y: &[F], m: usize) {
+    let mut best = y[0];
+    for i in 0..m {
+        for j in 0..m {
+            let value = y[i * m + j];
+            if value > best {
+                best = value
+            }
+        }
+    }
+    x[0] = best
+}
+
 #[derive(Clone)]
 struct Data {
     x: Vec<F>,
@@ -456,11 +952,69 @@ fn apply(id: usize, buf: &mut Data, n: usize, m: usize, step: usize, idx: &[usiz
         44 => weighted_columns(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, m),
         45 => product_neighbors(&mut buf.x, &mut buf.y, &buf.z, &buf.u, n),
         46 => biased_prefix(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        47 => twice_updated(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        48 => overwrite_next(&mut buf.x, &mut buf.y, &buf.z, &buf.u, n),
+        49 => quadratic_neighbors(&mut buf.x, &buf.y, &buf.z, &mut buf.u, n),
+        50 => overlapping_pair(&mut buf.x, &buf.y, &buf.z, &buf.v, n),
+        51 => squared_mix(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        52 => replace_scale(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        53 => delayed_scale(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        54 => delayed_product(&mut buf.x, &mut buf.y, &buf.z, &mut buf.u, &buf.v, n),
+        55 => adjacent_products(&mut buf.x, &buf.y, &buf.z, n),
+        56 => masked_difference(&mut buf.x, &buf.y, &mut buf.z, &buf.u, n),
+        57 => rolling_pair(&mut buf.x, &buf.y, n),
+        58 => rolling_triple(&mut buf.x, &buf.y, n),
+        59 => alternating_column(&mut buf.x, &buf.y, &mut buf.z, &buf.u, m),
+        60 => last_row_carry(&mut buf.x, &mut buf.y, &buf.z, m),
+        61 => held_square(&buf.x, &mut buf.y, &buf.z, &buf.u, &mut buf.v, &buf.w, n),
+        62 => shifted_product(&mut buf.x, &buf.y, &mut buf.z, &buf.u, n),
+        63 => positive_mix(&mut buf.x, &buf.y, &buf.z, n),
+        64 => masked_pair(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        65 => conditional_product(&mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, n),
+        66 => conditional_replace(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        67 => guarded_column(&mut buf.x, &buf.y, &buf.z, m),
+        68 => column_and_tail(
+            &mut buf.x, &buf.y, &buf.z, &mut buf.u, &buf.v, &buf.w, &buf.q, m,
+        ),
+        69 => half_coefficient(&mut buf.x, &buf.y, &buf.z, &buf.u, n),
+        70 => conditional_carry(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        71 => alternate_negate(&mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, n),
+        72 => nested_negate(&mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, n),
+        73 => negative_mix(&buf.x, &buf.y, &mut buf.z, &buf.u, &buf.v, n),
+        74 => split_square(&mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, n),
+        75 => nonzero_mix(&mut buf.x, &buf.y, &buf.z, n),
+        76 => greater_mix(&mut buf.x, &buf.y, &buf.z, n),
+        77 => reflected_mix(&mut buf.x, &mut buf.y, &buf.z, n),
+        78 => twin_mix(&mut buf.x, &mut buf.y, &buf.z, &buf.u, &buf.v, n),
+        79 => indexed_pair(&mut buf.x, &buf.y, n),
+        80 => indexed_triple(&mut buf.x, &buf.y, n),
+        81 => broadcast_head(&mut buf.x, n),
+        82 => diagonal_mix(&mut buf.x, &buf.y, &buf.z, m),
+        83 => identity_columns(&mut buf.x, m),
+        84 => north_west(&mut buf.x, m),
+        85 => ordered_sum(&mut buf.x, &buf.y, n),
+        86 => eight_quads(&mut buf.x, &buf.y),
+        87 => ordered_product(&mut buf.x, &buf.y, n),
+        88 => inner_product(&mut buf.x, &buf.y, &buf.z, n),
+        89 => maximum(&mut buf.x, &buf.y, n),
+        90 => argmax(&mut buf.x, &buf.y, n),
+        91 => minimum(&mut buf.x, &buf.y, n),
+        92 => decay(&mut buf.x, n),
+        93 => magnitude_argmax(&mut buf.x, &buf.y, n, step),
+        94 => sum_of_pairs(
+            &mut buf.x, &mut buf.y, &mut buf.z, &buf.u, &buf.v, &buf.w, n,
+        ),
+        95 => matrix_argmax(&mut buf.x, &buf.y, m),
+        96 => matrix_max(&mut buf.x, &buf.y, m),
         _ => unreachable!(),
     }
 }
 pub fn bench(id: usize, dim: usize, rounds: usize, mask: usize) -> (u64, u64) {
-    let n = if dim <= 128 { dim * dim } else { dim };
+    let n = if dim <= 128 && dim != 32 {
+        dim * dim
+    } else {
+        dim
+    };
     let idx: Vec<_> = (0..n).map(|i| (i * 37 + 13) % n).collect();
     let mut base = Data {
         x: generate(n, 1234567),
@@ -473,6 +1027,11 @@ pub fn bench(id: usize, dim: usize, rounds: usize, mask: usize) -> (u64, u64) {
         g: generate(n, 1240986),
         h: generate(n, 1241903),
     };
+    if id == 87 {
+        for y in &mut base.y {
+            *y = 1.0 + *y * 0.01;
+        }
+    }
     let mut buf = base.clone();
     let mut ns = 0;
     let mut digest = 14695981039346656037u64;
