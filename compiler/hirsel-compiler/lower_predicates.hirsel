@@ -1,0 +1,1281 @@
+fn quotient_test(ty: ir.Int, op: ir.CompareOp, d: u64, k: u64) -> Option[FusedPlan] {
+    let signed = rw_signed(ty)
+    if d == 0 || signed && d == int.U64_MAX || rw_extend(d, ty) != d || rw_extend(k, ty) != k {
+        return None
+    }
+    let down = signed && d >> 63 != 0
+    let below = signed && k >> 63 != 0
+    let negative = k != 0 && down != below
+    let relation = if down {
+        mirrored(op)
+    } else {
+        op
+    }
+    let step = if down {
+        int.wrapping_neg(d)
+    } else {
+        d
+    }
+    let magnitude = if below {
+        int.wrapping_neg(k)
+    } else {
+        k
+    }
+    let least = fuse_min(ty)
+    let most = fuse_max(ty)
+    let limit = if negative {
+        int.wrapping_neg(least)
+    } else {
+        most
+    }
+    let near = match int.checked_mul(magnitude, step) {
+        Some(n) if n <= limit => n,
+        None | Some(..) => return Some(Always(rw_order(relation, !negative, false))),
+    }
+    let far = near + order.min(step - 1, limit - near)
+    let lo = if negative {
+        int.wrapping_neg(far)
+    } else if signed && k == 0 {
+        int.wrapping_neg(step - 1)
+    } else {
+        near
+    }
+    let hi = if negative {
+        int.wrapping_neg(near)
+    } else {
+        far
+    }
+    if relation == ir.Lt || relation == ir.Ge {
+        if lo == least {
+            return Some(Always(relation == ir.Ge))
+        }
+        return Some(SingleCmp(op: relation, ty: ty, rhs: lo))
+    }
+    if relation == ir.Gt || relation == ir.Le {
+        if hi == most {
+            return Some(Always(relation == ir.Le))
+        }
+        return Some(SingleCmp(op: relation, ty: ty, rhs: hi))
+    }
+    let equal = fuse_and(ty, ir.Ge, lo, ir.Le, hi)?
+    Some(
+        if relation == ir.Eq {
+            equal
+        } else {
+            fuse_negate(equal)
+        },
+    )
+}
+
+fn exclusive_order(a: FuseCmp, b: FuseCmp) -> Option[FusedPlan] {
+    if a.x != b.x || a.ty != b.ty || !fuse_is_upper(a.op) || !fuse_is_upper(b.op) {
+        return None
+    }
+    let (low, high) = if fuse_less(a.ty, a.c, b.c) || a.c == b.c && a.op == ir.Lt {
+        (a, b)
+    } else {
+        (b, a)
+    }
+    fuse_and(a.ty, ir.opposite(low.op), low.c, high.op, high.c)
+}
+
+fn quotient_form(b: ir.Body, at: List[u64], test: FuseCmp) -> Option[(ir.ValueId, FusedPlan)] {
+    let i = at[ir.value_name(test.x)]
+    if i == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, ty: ty, left: x, right: c, fail: None, ..) = b.insts[i] else {
+        return None
+    }
+    if ty != test.ty {
+        return None
+    }
+    let d = word_const(b, at, c)?
+    if op == ir.Div {
+        return Some((x, quotient_test(ty, test.op, d, test.c)?))
+    }
+    let j = at[ir.value_name(x)]
+    if op != ir.Rem || j == PR_NONE || rw_signed(ty) || d == 0 {
+        return None
+    }
+    let ir.Binary(op: ir.BitAnd, left: a, right: m, fail: None, ..) = b.insts[j] else {
+        return None
+    }
+    let bits = word_const(b, at, m)?
+    if bits == 0 || bits & (bits - 1) != 0 || bits > fuse_max(ty) {
+        return None
+    }
+    let zero = rw_order(test.op, 0 < test.c, test.c == 0)
+    let set = rw_order(test.op, bits % d < test.c, bits % d == test.c)
+    if zero == set {
+        return Some((a, Always(zero)))
+    }
+    Some((
+        x,
+        SingleCmp(
+            op: if zero {
+                ir.Eq
+            } else {
+                ir.Ne
+            },
+            ty: ty,
+            rhs: 0,
+        ),
+    ))
+}
+
+type FloatTest: plain {
+    x: u64,
+    y: u64,
+    wide: bool,
+    mask: u64
+}
+
+fn inverted_float(p: FloatTest) -> FloatTest {
+    FloatTest(x: p.x, y: p.y, wide: p.wide, mask: p.mask ^ 15)
+}
+
+fn float_pair(p: FloatTest, q: FloatTest, and: bool) -> Option[FloatTest] {
+    if p.wide != q.wide {
+        return None
+    }
+    if p.x == p.y && q.x == q.y && p.x != q.x {
+        if p.mask == q.mask && (and && p.mask == 7 || !and && p.mask == 8) {
+            return Some(FloatTest(x: p.x, y: q.x, wide: p.wide, mask: p.mask))
+        }
+        return None
+    }
+    let (a, b) = if p.x == p.y {
+        (q, p)
+    } else {
+        (p, q)
+    }
+    let right = if a.x == b.x && a.y == b.y {
+        b.mask
+    } else if a.x == b.y && a.y == b.x {
+        (b.mask & 10) | ((b.mask & 1) << 2) | ((b.mask & 4) >> 2)
+    } else if b.x == b.y && (a.x == b.x || a.y == b.x) && (and == (a.mask & 8 == 0)) {
+        if b.mask & 2 != 0 {
+            15u64
+        } else {
+            0u64
+        }
+    } else {
+        return None
+    }
+    Some(FloatTest(
+        x: a.x,
+        y: a.y,
+        wide: a.wide,
+        mask: if and {
+            a.mask & right
+        } else {
+            a.mask | right
+        },
+    ))
+}
+
+fn float_input(b: ir.Body, at: List[u64], x: u64, op: machine.FloatOp) -> Option[u64] {
+    let i = at[x]
+    if i == PR_NONE {
+        return None
+    }
+    let (actual, _) = machine.inline_float(b, i)?
+    let ir.Call(call: c) = b.insts[i] else {
+        return None
+    }
+    if actual != op {
+        return None
+    }
+    Some(pk_arg(b, b.calls[int.widen(c.id)], 0))
+}
+
+fn float_relation(b: ir.Body, at: List[u64], v: ir.ValueId) -> Option[FloatTest] {
+    let (op, wide, x, y) = extreme_made(b, at, v)?
+    let m = if op == machine.FEq {
+        2u64
+    } else if op == machine.FLt {
+        1u64
+    } else if op == machine.FLe {
+        3u64
+    } else {
+        return None
+    }
+    let mask = if x != y {
+        m
+    } else if m == 1 {
+        0u64
+    } else {
+        7u64
+    }
+    if wide {
+        if let (
+            Some(l),
+            Some(r),
+        ) = (float_input(b, at, x, machine.FWiden), float_input(b, at, y, machine.FWiden)) {
+            return Some(FloatTest(x: l, y: r, wide: false, mask))
+        }
+    }
+    Some(FloatTest(x, y, wide, mask))
+}
+
+fn float_test(
+    b: ir.Body,
+    at: List[u64],
+    joins: List[(u64, FloatTest)],
+    v: ir.ValueId,
+    depth: u64,
+) -> Option[FloatTest] {
+    let n = ir.value_name(v)
+    let i = at[n]
+    if i == PR_NONE {
+        for (x, p) in joins {
+            if x == n {
+                return Some(p)
+            }
+        }
+        return None
+    }
+    if depth == 0 {
+        return None
+    }
+    if let ir.Compare(op: op, left: l, right: r, ..) = b.insts[i] && (op == ir.Eq || op == ir.Ne) {
+        let c = word_const(b, at, r)?
+        if c > 1 {
+            return None
+        }
+        let p = float_test(b, at, joins, l, depth - 1)?
+        return Some(
+            if (op == ir.Eq) == (c == 1) {
+                p
+            } else {
+                inverted_float(p)
+            },
+        )
+    }
+    if let ir.Binary(
+        op: op,
+        left: l,
+        right: r,
+        fail: None,
+        ..,
+    ) = b.insts[i] && (op == ir.BitAnd || op == ir.BitOr) {
+        let a = float_test(b, at, joins, l, depth - 1)?
+        let d = float_test(b, at, joins, r, depth - 1)?
+        return float_pair(a, d, op == ir.BitAnd)
+    }
+    float_relation(b, at, v)
+}
+
+type FloatExit: plain =
+    TestEdges(yes: ir.EdgeId, no: ir.EdgeId)
+    | TestJoin(target: u64, param: ir.ValueId)
+
+fn float_exit(
+    b: ir.Body,
+    f: PrFlow,
+    at: List[u64],
+    uses: List[u64],
+    joins: List[(u64, FloatTest)],
+    t: u64,
+    left: FloatTest,
+    into: ir.EdgeId,
+    shared: ir.EdgeId,
+    on_yes: bool,
+) -> Option[(FloatTest, FloatExit)] {
+    let edge = b.edges[int.widen(into.id)]
+    let mid: u64 = int.widen(edge.target.id)
+    if mid == 0 || mid == t || edge.args.len != 0 || f.exc[mid] || list.len(f.preds[mid]) != 1 {
+        return None
+    }
+    let block = b.blocks[mid]
+    let (rhs, exit, negate) = match block.term {
+        ir.Jump(out) => {
+            let other = b.edges[int.widen(shared.id)]
+            let join: u64 = int.widen(other.target.id)
+            let row = b.edges[int.widen(out.id)]
+            if row.target != other.target
+                || row.args.len != 1
+                || other.args.len != 1
+                || join == 0
+                || join == t
+                || join == mid
+                || f.exc[join]
+                || list.len(f.preds[join]) != 2
+                || !list.is_empty(f.headers) && f.headers[join]
+                || word_const(b, at, b.pool[int.widen(other.args.start)])
+                    != Some(
+                        if on_yes {
+                            0u64
+                        } else {
+                            1u64
+                        },
+                    ) {
+                return None
+            }
+            (
+                b.pool[int.widen(row.args.start)],
+                TestJoin(target: join, param: ir.param(b, join, 0)),
+                false,
+            )
+        }
+        ir.Branch(condition: v, yes: y, no: n) => {
+            let reverse = select_same_edge(
+                b,
+                if on_yes {
+                    y
+                } else {
+                    n
+                },
+                shared,
+            )
+            if !reverse
+                && !select_same_edge(
+                    b,
+                    if on_yes {
+                        n
+                    } else {
+                        y
+                    },
+                    shared,
+                ) {
+                return None
+            }
+            let apart = if reverse == on_yes {
+                n
+            } else {
+                y
+            }
+            let paths = if on_yes {
+                TestEdges(yes: apart, no: shared)
+            } else {
+                TestEdges(yes: shared, no: apart)
+            }
+            (v, paths, reverse)
+        }
+        ir.Switch(..) | ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => return None,
+    }
+    if block.insts.len != 0 {
+        let i: u64 = int.widen(block.insts.start)
+        if block.insts.len != 1
+            || at[ir.value_name(rhs)] != i
+            || uses[ir.value_name(rhs)] != 1
+            || option.is_none(float_relation(b, at, rhs)) {
+            return None
+        }
+    }
+    let p = float_test(b, at, joins, rhs, 5)?
+    let result = float_pair(
+        left,
+        if negate {
+            inverted_float(p)
+        } else {
+            p
+        },
+        on_yes,
+    )?
+    Some((result, exit))
+}
+
+fn combined_float(
+    b: ir.Body,
+    f: PrFlow,
+    at: List[u64],
+    uses: List[u64],
+    joins: List[(u64, FloatTest)],
+    t: u64,
+) -> Option[(FloatTest, FloatExit)] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let left = float_test(b, at, joins, c, 5)?
+    if let Some(pair) = float_exit(b, f, at, uses, joins, t, left, y, n, true) {
+        return Some(pair)
+    }
+    float_exit(b, f, at, uses, joins, t, left, n, y, false)
+}
+
+fn predicate_push(mut w: ir.Body, inst: ir.Inst, origin: ir.Origin) {
+    ir.push(mut w.insts, inst)
+    ir.push(mut w.origins, origin)
+}
+
+fn predicate_const(mut w: ir.Body, c: u64, origin: ir.Origin) -> ir.ValueId {
+    let r = fresh_value(mut w)
+    predicate_push(mut w, ir.Const(result: r, bits: c), origin)
+    r
+}
+
+fn predicate_binary(
+    mut w: ir.Body,
+    op: ir.BinaryOp,
+    a: ir.ValueId,
+    b: ir.ValueId,
+    origin: ir.Origin,
+) -> ir.ValueId {
+    let r = fresh_value(mut w)
+    let ty = if op == ir.Shr {
+        ir.U64
+    } else {
+        ir.I64
+    }
+    predicate_push(mut w, ir.Binary(op, ty, result: r, left: a, right: b, fail: None), origin)
+    r
+}
+
+fn predicate_call(
+    mut w: ir.Body,
+    name: String,
+    args: List[ir.ValueId],
+    origin: ir.Origin,
+) -> ir.ValueId {
+    let r = fresh_value(mut w)
+    let callee = intrinsic_name(mut w, name)
+    let inst = pk_call(mut w, callee, args, r)
+    predicate_push(mut w, inst, origin)
+    r
+}
+
+fn emit_float_test(mut w: ir.Body, p: FloatTest, origin: ir.Origin) -> ir.ValueId {
+    let invert = p.mask & 8 != 0
+    let m = if invert {
+        p.mask ^ 15
+    } else {
+        p.mask
+    }
+    if m == 0 {
+        return predicate_const(
+            mut w,
+            if invert {
+                1
+            } else {
+                0
+            },
+            origin,
+        )
+    }
+    let (a, b) = if m == 4 || m == 6 {
+        (value_of(p.y), value_of(p.x))
+    } else {
+        (value_of(p.x), value_of(p.y))
+    }
+    let lt = if p.wide {
+        "f64_lt"
+    } else {
+        "f32_lt"
+    }
+    let le = if p.wide {
+        "f64_le"
+    } else {
+        "f32_le"
+    }
+    let eq = if p.wide {
+        "f64_eq"
+    } else {
+        "f32_eq"
+    }
+    let result = if m == 5 {
+        let l = predicate_call(mut w, lt, [a, b], origin)
+        let g = predicate_call(mut w, lt, [b, a], origin)
+        predicate_binary(mut w, ir.BitOr, l, g, origin)
+    } else if m == 7 {
+        let l = predicate_call(mut w, eq, [a, a], origin)
+        if a == b {
+            l
+        } else {
+            let r = predicate_call(mut w, eq, [b, b], origin)
+            predicate_binary(mut w, ir.BitAnd, l, r, origin)
+        }
+    } else {
+        let name = if m == 2 {
+            eq
+        } else if m == 1 || m == 4 {
+            lt
+        } else {
+            le
+        }
+        predicate_call(mut w, name, [a, b], origin)
+    }
+    if !invert {
+        return result
+    }
+    let one = predicate_const(mut w, 1, origin)
+    predicate_binary(mut w, ir.BitXor, result, one, origin)
+}
+
+fn float_negated(b: ir.Body, at: List[u64], v: ir.ValueId, wide: bool) -> Option[u64] {
+    let (op, width, x, y) = extreme_made(b, at, v)?
+    if op != machine.FSub || width != wide || bits_made(b, at, x) != Some(extreme_sign(wide)) {
+        return None
+    }
+    Some(y)
+}
+
+type ScalarRule: plain =
+    RangeTest(ir.ValueId, FusedPlan)
+    | OrderTest(FloatTest)
+    | TestWord(ir.Inst)
+    | Canonical(u64, bool)
+    | NegateSingle(u64)
+    | KeptBits(ir.ValueId, u64)
+    | BitIs(ir.ValueId, u64, ir.CompareOp)
+
+fn float_identity(b: ir.Body, at: List[u64], v: ir.ValueId) -> Option[ScalarRule] {
+    let (op, wide) = machine.inline_float(b, at[ir.value_name(v)])?
+    if op == machine.FSub {
+        let arg = float_negated(b, at, v, wide)?
+        return Some(Canonical(float_negated(b, at, value_of(arg), wide)?, wide))
+    }
+    if op == machine.FNarrow {
+        let arg = float_input(b, at, ir.value_name(v), machine.FNarrow)?
+        if let Some(x) = float_input(b, at, arg, machine.FWiden) {
+            return Some(Canonical(x, false))
+        }
+        let x = float_negated(b, at, value_of(arg), true)?
+        return Some(NegateSingle(float_input(b, at, x, machine.FWiden)?))
+    }
+    if wide && (op == machine.FEq || op == machine.FLe || op == machine.FLt) {
+        let p = float_relation(b, at, v)?
+        if !p.wide {
+            return Some(OrderTest(p))
+        }
+    }
+    None
+}
+
+fn integer_test(
+    b: ir.Body,
+    at: List[u64],
+    consts: List[Option[u64]],
+    v: ir.ValueId,
+    op: ir.CompareOp,
+    l: ir.ValueId,
+    r: ir.ValueId,
+) -> Option[ScalarRule] {
+    if let Some(test) = fuse_extract_cmp(b, at, consts, v) {
+        if let Some(rule) = permuted_sign(b, at, test) {
+            return Some(rule)
+        }
+        let (x, plan) = quotient_form(b, at, test)?
+        return Some(RangeTest(x, plan))
+    }
+    if op != ir.Ne && op != ir.Eq {
+        return None
+    }
+    let a = resolve_cmp_form(b, at, consts, l, 3)?
+    let c = resolve_cmp_form(b, at, consts, r, 3)?
+    if let Some(union) = combine_cmp_mask(consts, false, a, c) {
+        let xor = union ^ combine_cmp_mask(consts, true, a, c)?
+        let mask = if op == ir.Ne {
+            xor
+        } else {
+            7 ^ xor
+        }
+        if mask == 0 || mask == 7 {
+            return Some(RangeTest(l, Always(mask == 7)))
+        }
+        return Some(TestWord(ir.Compare(
+            op: mask_to_cmp(mask)?,
+            ty: a.ty,
+            result: v,
+            left: a.left,
+            right: a.right,
+        )))
+    }
+    let first = fuse_extract_cmp(b, at, consts, l)?
+    let last = fuse_extract_cmp(b, at, consts, r)?
+    let plan = exclusive_order(first, last)?
+    Some(RangeTest(
+        first.x,
+        if op == ir.Eq {
+            fuse_negate(plan)
+        } else {
+            plan
+        },
+    ))
+}
+
+fn predicate_rule(
+    b: ir.Body,
+    at: List[u64],
+    consts: List[Option[u64]],
+    joins: List[(u64, FloatTest)],
+    i: u64,
+) -> Option[(ir.ValueId, ScalarRule)] {
+    match b.insts[i] {
+        ir.Compare(
+            op: op,
+            left: l,
+            right: r,
+            result: v,
+            ..,
+        ) => Some((v, integer_test(b, at, consts, v, op, l, r)?)),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            if row.results.len != 1 {
+                return None
+            }
+            let v = b.pool[int.widen(row.results.start)]
+            if machine.inline_bit_count(b, i) == Some(machine.SwapBytes) {
+                return Some((v, cancel_permutations(b, at, v, 64)?))
+            }
+            Some((v, float_identity(b, at, v)?))
+        }
+        ir.Binary(op: ir.Shr, ty: ir.U64, result: v, right: k, fail: None, ..) => {
+            let shift = word_const(b, at, k)?
+            if shift != 32 && shift != 48 {
+                return None
+            }
+            Some((v, cancel_permutations(b, at, v, 64 - shift)?))
+        }
+        ir.Binary(op: ir.BitAnd | ir.BitOr, result: v, fail: None, ..) => {
+            if let ir.Binary(op: ir.BitOr, ..) = b.insts[i] {
+                if let Some(rule) = cancel_permutations(b, at, v, 8) {
+                    return Some((v, rule))
+                }
+            }
+            Some((v, OrderTest(float_test(b, at, joins, v, 4)?)))
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => None,
+    }
+}
+
+fn emit_predicate_rule(
+    mut w: ir.Body,
+    rule: ScalarRule,
+    v: ir.ValueId,
+    origin: ir.Origin,
+) -> ir.ValueId {
+    match rule {
+        RangeTest(x, plan) => fuse_emit_val(mut w, x, plan, origin, true),
+        OrderTest(p) => emit_float_test(mut w, p, origin),
+        TestWord(inst) => {
+            predicate_push(mut w, inst, origin)
+            v
+        }
+        Canonical(x, wide) => predicate_call(
+            mut w,
+            if wide {
+                "f64_canonical"
+            } else {
+                "f32_canonical"
+            },
+            [value_of(x)],
+            origin,
+        ),
+        KeptBits(x, mask) => {
+            if mask == int.U64_MAX {
+                return x
+            }
+            let m = predicate_const(mut w, mask, origin)
+            predicate_binary(mut w, ir.BitAnd, x, m, origin)
+        }
+        BitIs(x, mask, op) => {
+            let m = predicate_const(mut w, mask, origin)
+            let bit = predicate_binary(mut w, ir.BitAnd, x, m, origin)
+            fuse_emit_val(mut w, bit, SingleCmp(op, ty: ir.U64, rhs: 0), origin, true)
+        }
+        NegateSingle(x) => {
+            let sign = predicate_const(mut w, extreme_sign(false), origin)
+            predicate_call(mut w, "f32_sub", [sign, value_of(x)], origin)
+        }
+    }
+}
+
+fn predicate_branch(mut w: ir.Body, p: FloatTest, y: ir.EdgeId, n: ir.EdgeId) -> ir.Terminator {
+    if p.mask == 0 {
+        return ir.Jump(n)
+    }
+    if p.mask == 15 {
+        return ir.Jump(y)
+    }
+    let (test, yes, no) = if p.mask & 8 == 0 {
+        (p, y, n)
+    } else {
+        (inverted_float(p), n, y)
+    }
+    let c = emit_float_test(mut w, test, ir.origin(0, false, 0))
+    ir.Branch(condition: c, yes, no)
+}
+
+fn scalar_relations(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.is_empty(b.insts) {
+        return None
+    }
+    let floats = string.contains(b.spelling, "f32_") || string.contains(b.spelling, "f64_")
+    let mut relevant = floats || string.contains(b.spelling, "u64_swap_bytes")
+    for inst in view b.insts {
+        if let ir.Compare(op: ir.Eq | ir.Ne, ..)
+            | ir.Binary(op: ir.Div | ir.Rem | ir.BitOr, fail: None, ..) = inst {
+            relevant = true
+            break
+        }
+    }
+    if !relevant || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut at: List[u64] = []
+    let mut consts: List[Option[u64]] = []
+    if !fact_value_defs(b, mut at, mut consts) || !single_words(b) {
+        return None
+    }
+    let uses = if floats {
+        pr_uses(b)
+    } else {
+        ir.empty_list()
+    }
+    let mut joins: List[(u64, FloatTest)] = []
+    let mut rules: List[(u64, ir.ValueId, ScalarRule)] = []
+    let mut blocks: List[(u64, u64, Option[(FloatTest, FloatExit)])] = []
+    for t in f.order {
+        let start = list.len(rules)
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let Some((v, rule)) = predicate_rule(b, at, consts, joins, i) {
+                ir.push(mut rules, (i, v, rule))
+            }
+        }
+        let exit = if floats {
+            combined_float(b, f, at, uses, joins, t)
+        } else {
+            None
+        }
+        if let Some((p, TestJoin(param: v, ..))) = exit {
+            ir.push(mut joins, (ir.value_name(v), p))
+        }
+        if list.len(rules) != start || option.is_some(exit) {
+            ir.push(mut blocks, (t, list.len(rules), exit))
+        }
+    }
+    if list.is_empty(blocks) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut to: List[u64] = []
+    pr_grow(mut to, int.widen(b.values))
+    let mut j = 0u64
+    for (t, end, exit) in blocks {
+        let start = list.len(w.insts)
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            if j < end && rules[j].0 == i {
+                let (_, v, rule) = rules[j]
+                let new = emit_predicate_rule(mut w, rule, v, b.origins[i])
+                to[ir.value_name(v)] = ir.value_name(new)
+                if let RangeTest(_, Always(yes)) = rule {
+                    if let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term && c == v {
+                        w.blocks[t].term = ir.Jump(
+                            if yes {
+                                y
+                            } else {
+                                n
+                            },
+                        )
+                    }
+                }
+                j += 1
+            } else {
+                predicate_push(mut w, b.insts[i], b.origins[i])
+            }
+        }
+        if let Some((p, path)) = exit {
+            let term = match path {
+                TestJoin(target: join, param: v) => {
+                    let result = emit_float_test(mut w, p, ir.origin(0, false, 0))
+                    to[ir.value_name(v)] = ir.value_name(result)
+                    w.blocks[join].params.len = 0
+                    ir.Jump(fresh_edge(mut w, join, []))
+                }
+                TestEdges(yes: y, no: n) => predicate_branch(mut w, p, y, n),
+            }
+            w.blocks[t].term = term
+        }
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    }
+    pr_grow(mut to, int.widen(w.values))
+    pr_rename_rows(mut w, to)
+    for i in 0u64 .. list.len(w.insts) {
+        pr_rename_uses(mut w.insts[i], to)
+    }
+    w = keep_reached(w, reached_blocks(w))
+    let flow = pr_flow(pr_exits(w))?
+    let _ = drop_unused(mut w, flow)
+    Some(take w)
+}
+
+type WordSeries: plain {
+    entry: u64,
+    head: u64,
+    done: ir.EdgeId,
+    count: ir.ValueId,
+    seed: ir.ValueId,
+    scale: Option[ir.ValueId],
+    descending: bool,
+    mask: u64,
+    guard: Option[(ir.ValueId, ir.ValueId, ir.ValueId)],
+}
+
+fn series_operand(
+    b: ir.Body,
+    at: List[u64],
+    v: ir.ValueId,
+    op: ir.BinaryOp,
+    x: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let ir.Binary(op: actual, ty: ir.I64, left: l, right: r, ..) = low_made(b, at, v)? else {
+        return None
+    }
+    if op != actual {
+        return None
+    }
+    if l == x {
+        return Some(r)
+    }
+    if r == x && op != ir.Sub {
+        return Some(l)
+    }
+    None
+}
+
+fn series_mask(b: ir.Body, at: List[u64], v: ir.ValueId) -> (ir.ValueId, u64) {
+    if let Some(ir.Binary(op: ir.BitAnd, left: x, right: mask, ..)) = low_made(b, at, v) {
+        if let Some(bits) = word_const(b, at, mask) && bits & int.wrapping_add(bits, 1) == 0 {
+            return (x, bits)
+        }
+    }
+    (v, int.U64_MAX)
+}
+
+fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[WordSeries] {
+    let h = b.blocks[head]
+    if head == 0 || f.exc[head] || list.len(f.preds[head]) != 2 || !pure_choice_work(b, h) {
+        return None
+    }
+    let stacked = h.params.len == 3
+    if !stacked && h.params.len != 2 {
+        return None
+    }
+    let at = view sites.defs
+    let i = ir.param(b, head, 0)
+    let acc = ir.param(b, head, 1)
+    let test = if stacked {
+        let ir.Branch(no: e, ..) = h.term else {
+            return None
+        }
+        let block: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+        if block == 0
+            || block == head
+            || f.exc[block]
+            || list.len(f.preds[block]) != 1
+            || b.blocks[block].params.len != 0
+            || !pure_choice_work(b, b.blocks[block]) {
+            return None
+        }
+        block
+    } else {
+        head
+    }
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[test].term else {
+        return None
+    }
+    let k = at[ir.value_name(c)]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: x, right: limit, ..) = b.insts[k] else {
+        return None
+    }
+    if rw_signed(ty) || x != i {
+        return None
+    }
+    let down = op == ir.Eq || op == ir.Ne
+    if !down && op != ir.Lt || down && word_const(b, at, limit) != Some(0) {
+        return None
+    }
+    let (step, done) = if op == ir.Eq {
+        (n, y)
+    } else {
+        (y, n)
+    }
+    let mut back = step
+    let mut inside: List[u64] = [head, test]
+    let mut last = test
+    for _ in 0u64 .. 4 {
+        let t: u64 = int.widen(b.edges[int.widen(back.id)].target.id)
+        if t == head {
+            break
+        }
+        if t == 0
+            || f.exc[t]
+            || list.len(f.preds[t]) != 1
+            || b.blocks[t].params.len != 0
+            || !pure_choice_work(b, b.blocks[t]) {
+            return None
+        }
+        let ir.Jump(e) = b.blocks[t].term else {
+            return None
+        }
+        ir.push(mut inside, t)
+        last = t
+        back = e
+    }
+    let edge = b.edges[int.widen(back.id)]
+    if int.widen::[u32, u64](edge.target.id) != head {
+        return None
+    }
+    let entry = if f.preds[head][0] == last {
+        f.preds[head][1]
+    } else {
+        f.preds[head][0]
+    }
+    let ir.Jump(first) = b.blocks[entry].term else {
+        return None
+    }
+    let begin: u64 = int.widen(b.edges[int.widen(first.id)].args.start)
+    let next: u64 = int.widen(edge.args.start)
+    let one = series_operand(
+        b,
+        at,
+        b.pool[next],
+        if down {
+            ir.Sub
+        } else {
+            ir.Add
+        },
+        i,
+    )?
+    if word_const(b, at, one) != Some(1) {
+        return None
+    }
+    let count = if down {
+        b.pool[begin]
+    } else {
+        if word_const(b, at, b.pool[begin]) != Some(0)
+            || list.contains(inside, sites.home[ir.value_name(limit)]) {
+            return None
+        }
+        limit
+    }
+    let (add, mask) = series_mask(b, at, b.pool[next + 1])
+    let term = series_operand(b, at, add, ir.Add, acc)?
+    let (base, cut) = series_mask(b, at, term)
+    if cut < mask {
+        let mut s = LowBits(need: [], defs: made_at(b), enters: [], from: [], into: [], work: [])
+        ir.fill(mut s.need, ir.names(b), 0)
+        ir.fill(mut s.enters, ir.names(b), (PR_NONE, 0))
+        low_edges(b, mut s)
+        low_roots(b, mut s)
+        low_spread(b, mut s)
+        if s.need[ir.value_name(acc)] > int.widen::[u32, u64](int.trailing_zeros(~cut)) {
+            return None
+        }
+    }
+    let scale = if base == i {
+        None
+    } else {
+        let by = series_operand(b, at, base, ir.Mul, i)?
+        if list.contains(inside, sites.home[ir.value_name(by)]) {
+            return None
+        }
+        Some(by)
+    }
+    let guard = if stacked {
+        let ir.Branch(condition: cond, ..) = h.term else {
+            return None
+        }
+        let cmp = at[ir.value_name(cond)]
+        if cmp == PR_NONE || rw_width(ty) > 32 {
+            return None
+        }
+        let ir.Compare(op: ir.Lt, ty: ir.U64, left: depth, right: floor, ..) = b.insts[cmp] else {
+            return None
+        }
+        if depth != ir.param(b, head, 2)
+            || list.contains(inside, sites.home[ir.value_name(floor)]) {
+            return None
+        }
+        let cost = series_operand(b, at, b.pool[next + 2], ir.Sub, depth)?
+        if list.contains(inside, sites.home[ir.value_name(cost)])
+            || word_const(b, at, cost)? > 4294967295 {
+            return None
+        }
+        Some((b.pool[begin + 2], floor, cost))
+    } else {
+        None
+    }
+    Some(WordSeries(
+        entry,
+        head,
+        done,
+        count,
+        seed: b.pool[begin + 1],
+        scale,
+        descending: down,
+        mask,
+        guard,
+    ))
+}
+
+fn series_compare(mut w: ir.Body, l: ir.ValueId, r: ir.ValueId, origin: ir.Origin) -> ir.ValueId {
+    let v = fresh_value(mut w)
+    predicate_push(mut w, ir.Compare(op: ir.Ge, ty: ir.U64, result: v, left: l, right: r), origin)
+    v
+}
+
+fn emit_series(b: ir.Body, mut w: ir.Body, s: WordSeries) {
+    let range = b.blocks[s.entry].insts
+    let start = list.len(w.insts)
+    for k in int.widen(range.start) .. ir.end(range) {
+        predicate_push(mut w, b.insts[k], b.origins[k])
+    }
+    let origin = ir.origin(0, false, 0)
+    let one = predicate_const(mut w, 1, origin)
+    let half = predicate_binary(mut w, ir.Shr, s.count, one, origin)
+    let prev = predicate_binary(mut w, ir.Sub, s.count, one, origin)
+    let odd = predicate_binary(mut w, ir.BitOr, prev, one, origin)
+    let mut sum = predicate_binary(mut w, ir.Mul, half, odd, origin)
+    if s.descending {
+        sum = predicate_binary(mut w, ir.Add, sum, s.count, origin)
+    }
+    if let Some(by) = s.scale {
+        sum = predicate_binary(mut w, ir.Mul, sum, by, origin)
+    }
+    sum = predicate_binary(mut w, ir.Add, sum, s.seed, origin)
+    let mut final = s.count
+    if s.descending || s.mask != int.U64_MAX {
+        let zero = predicate_const(mut w, 0, origin)
+        if s.descending {
+            final = zero
+        }
+        if s.mask != int.U64_MAX {
+            let mask = predicate_const(mut w, s.mask, origin)
+            let low = predicate_binary(mut w, ir.BitAnd, sum, mask, origin)
+            let empty = series_compare(mut w, zero, s.count, origin)
+            sum = predicate_call(mut w, machine.SELECT_WORD, [empty, s.seed, low], origin)
+        }
+    }
+    let args: List[ir.ValueId] = if let Some((depth, floor, cost)) = s.guard {
+        let used = predicate_binary(mut w, ir.Mul, s.count, cost, origin)
+        let left = predicate_binary(mut w, ir.Sub, depth, used, origin)
+        let enough = series_compare(mut w, depth, used, origin)
+        let above = series_compare(mut w, left, floor, origin)
+        let safe = predicate_binary(mut w, ir.BitAnd, enough, above, origin)
+        let initial = if s.descending {
+            s.count
+        } else {
+            predicate_const(mut w, 0, origin)
+        }
+        let cursor = predicate_call(mut w, machine.SELECT_WORD, [safe, final, initial], origin)
+        let total = predicate_call(mut w, machine.SELECT_WORD, [safe, sum, s.seed], origin)
+        let room = predicate_call(mut w, machine.SELECT_WORD, [safe, left, depth], origin)
+        [cursor, total, room]
+    } else {
+        w.blocks[s.head].term = ir.Jump(s.done)
+        [final, sum]
+    }
+    let go = fresh_edge(mut w, s.head, args)
+    w.blocks[s.entry].term = ir.Jump(go)
+    w.blocks[s.entry].insts = pk_range(start, list.len(w.insts))
+}
+
+fn summed_series(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.is_empty(f.headers) {
+        return None
+    }
+    let sites = bound_sites(b, f)?
+    let mut plans: List[WordSeries] = []
+    for t in f.order {
+        if f.headers[t] {
+            if let Some(plan) = series_plan(b, f, sites, t) {
+                ir.push(mut plans, plan)
+            }
+        }
+    }
+    if list.is_empty(plans) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for plan in plans {
+        emit_series(b, mut w, plan)
+    }
+    w = keep_reached(w, reached_blocks(w))
+    let flow = pr_flow(pr_exits(w))?
+    let _ = drop_unused(mut w, flow)
+    Some(take w)
+}
+
+fn scalar_predicates(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 {
+        return None
+    }
+    let sums = summed_series(b, mut known)
+    let next = match view sums {
+        Some(w) => scalar_relations(w, mut known),
+        None => scalar_relations(b, mut known),
+    }
+    if option.is_some(view next) {
+        take next
+    } else {
+        take sums
+    }
+}
+
+fn shuffled_word(
+    b: ir.Body,
+    at: List[u64],
+    v: ir.ValueId,
+    op: ir.BinaryOp,
+    c: u64,
+) -> Option[ir.ValueId] {
+    let ir.Binary(op: actual, ty: ty, left: l, right: r, ..) = low_made(b, at, v)? else {
+        return None
+    }
+    if op != actual
+        || ty != ir.U64 && (op != ir.BitAnd || ty != ir.I64)
+        || word_const(b, at, r) != Some(c) {
+        return None
+    }
+    Some(l)
+}
+
+fn shuffled_groups(b: ir.Body, at: List[u64], x: ir.ValueId, width: u64) -> Option[ir.ValueId] {
+    let mut v = x
+    for step in [4u64, 2u64, 1u64] {
+        let ir.Binary(op: ir.BitOr, ty: ir.I64, left: l, right: r, ..) = low_made(b, at, v)? else {
+            return None
+        }
+        let mask = (int.U64_MAX >> (64 - width)) / ((1u64 << step) + 1)
+        let low = shuffled_word(b, at, l, ir.Shl, step)?
+        let high = shuffled_word(b, at, r, ir.BitAnd, mask)?
+        v = shuffled_word(b, at, low, ir.BitAnd, mask)?
+        if shuffled_word(b, at, high, ir.Shr, step) != Some(v) {
+            return None
+        }
+    }
+    Some(v)
+}
+
+fn permutation(b: ir.Body, at: List[u64], v: ir.ValueId, width: u64) -> Option[(ir.ValueId, u64)] {
+    let shuffled = if width == 8 {
+        v
+    } else {
+        let x = if width == 64 {
+            v
+        } else {
+            shuffled_word(b, at, v, ir.Shr, 64 - width)?
+        }
+        rw_swapped(b, at[ir.value_name(x)])?
+    }
+    if let Some(root) = shuffled_groups(b, at, shuffled, width) {
+        return Some((root, width - 1))
+    }
+    if width == 8 {
+        return None
+    }
+    Some((shuffled, width - 8))
+}
+
+fn cancel_permutations(b: ir.Body, at: List[u64], v: ir.ValueId, width: u64) -> Option[ScalarRule] {
+    let (mid, first) = permutation(b, at, v, width)?
+    let mask = int.U64_MAX >> (64 - width)
+    let inner = option.unwrap_or(shuffled_word(b, at, mid, ir.BitAnd, mask), mid)
+    let (x, second) = permutation(b, at, inner, width)?
+    if first != second {
+        return None
+    }
+    Some(KeptBits(x, mask))
+}
+
+fn permuted_sign(b: ir.Body, at: List[u64], test: FuseCmp) -> Option[ScalarRule] {
+    let width = rw_width(test.ty)
+    if rw_signed(test.ty) || test.c != 1u64 << (width - 1) || test.op != ir.Lt && test.op != ir.Ge {
+        return None
+    }
+    let (x, flip) = permutation(b, at, test.x, width)?
+    let bit = 1u64 << ((width - 1) ^ flip)
+    let op = if test.op == ir.Lt {
+        ir.Eq
+    } else {
+        ir.Ne
+    }
+    Some(BitIs(x, bit, op))
+}
+
+fn specialized_float(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    f: u64,
+    values: List[List[ir.ValueId]],
+    indirect: List[bool],
+    mut prepared: Option[EmbeddedInput],
+) -> bool {
+    if !l.embed
+        || l.program.tasks
+        || c.observe_laws
+        || l.program.component_headers != None
+        || !map.is_empty(c.coverage)
+        || f >= list.len(m.functions)
+        || l.law_caller >= list.len(m.functions)
+        || f == l.law_caller
+        || list.len(l.inlined) >= INLINE_ROWS
+        || list.len(l.exits) >= 8
+        || l.growth >= INLINE_GROWTH
+        || inline_pass_disabled(l.program) {
+        return false
+    }
+    let sig = signature_of(c, mut l.program, f)
+    if !types.is_float(sig.result) || list.len(values) != list.len(sig.params) {
+        return false
+    }
+    let mut fixed = false
+    for i in 0u64 .. list.len(values) {
+        if indirect[i]
+            || list.len(values[i]) != 1
+            || sig.modes[i] != source.syntax.PLAIN
+            || !types.is_float(sig.params[i]) {
+            return false
+        }
+        fixed = fixed || const_value(l, values[i][0]) != None
+    }
+    if !fixed
+        || in_exits(l.exits, f)
+        || !declared(m, mut l.program, f).noalloc
+        || !ordinary_helper(m, f)
+        || check.inline_unread(m, c, f)
+        || check.runs_check(c, f)
+        || on_cycle(mut l.program, f)
+        || !numbered(m, c, mut l, f)
+        || check.verifier_arithmetic(m, m.functions[l.law_caller]) {
+        return false
+    }
+    let Ok(take body) = trial_body(m, c, mut l, f, values, indirect, false, mut prepared) else {
+        return false
+    }
+    let cap = least(6, INLINE_GROWTH - l.growth)
+    let Ok(cost) = trial_price(mut l.program.trial_prices, f, take body, cap) else {
+        return false
+    }
+    if cost > cap {
+        return false
+    }
+    l.growth += cost
+    true
+}
