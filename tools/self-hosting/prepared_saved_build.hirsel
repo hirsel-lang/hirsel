@@ -325,26 +325,76 @@ fn hbin_stamp(dir: Dir, leaf: String) -> Option[HbinStamp] {
 
 const PARSE_INDEX: String = "parse-index.hpack"
 
+// A ParseFile has only a 32-byte digest and an unsigned length. Once take_count
+// has bounded their extent, an entire row can be skipped or copied unchanged.
+fn decode_parse_index(
+    raw: Bytes,
+    visit: scoped fn(Bytes, u64, u64) -> bool,
+) -> Result[List[check.ParseRow], std.codec.DecodeError] {
+    let mut at = 0u64
+    let count = std.codec.take_count(
+        raw,
+        mut at,
+        std.codec.least(std.codec.of::[check.ParseRow]()),
+    )?
+    let width = std.codec.least(std.codec.of::[check.ParseFile]())
+    let mut rows: List[check.ParseRow] = []
+    for _ in 0u64 .. count {
+        let start = at
+        let pin = std.codec.take_bytes_view(raw, mut at)?
+        let n = std.codec.take_count(raw, mut at, width)?
+        let end = at + n * width
+        if !visit(pin, start, end) {
+            at = end
+            continue
+        }
+        let mut files: List[check.ParseFile] = list.with_capacity(n)
+        while at < end {
+            let hash: Inline[
+                u8,
+                32,
+            ] = option.unwrap(inline.from_bytes(list.slice(raw, at, at + 32)))
+            list.push(mut files, (hash, list.word_le(raw, at + 32)))
+            at += width
+        }
+        list.push(mut rows, (clone(pin), take files))
+    }
+    if at != list.len(raw) {
+        return Error(std.codec.Trailing(at))
+    }
+    Ok(take rows)
+}
+
+fn all_parse_rows(_: Bytes, _: u64, _: u64) -> bool {
+    true
+}
+
 // None when there is an index that this process cannot read.
-fn read_parse_index(
+fn read_parse_rows(
     store: self_host.BuildCache,
     mut timed: compile_stats.Sections,
-) -> Option[List[check.ParseRow]] {
+    visit: scoped fn(Bytes, u64, u64) -> bool,
+) -> Option[(Bytes, List[check.ParseRow])] {
     let scope = parse_scope()
     let Some(take raw) = open_record_in(store, scope, PARSE_INDEX, scope) else {
         let path = "\(history_rel(store))/\(PARSE_INDEX)"
         return if let Error(NotFound) = host.stat(store.workspace, path) {
-            Some([])
+            Some(([], []))
         } else {
             None
         }
     }
-    let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
     compile_stats.handled(mut timed, 1, list.len(raw))
-    match std.codec.decode(codec, raw) {
-        Ok(take rows) => Some(take rows),
-        Error(_) => None,
-    }
+    let rows = result.ok(decode_parse_index(raw, visit))?
+    Some((take raw, take rows))
+}
+
+fn read_parse_index(
+    store: self_host.BuildCache,
+    mut timed: compile_stats.Sections,
+) -> Option[List[check.ParseRow]] {
+    let (_, take rows) = read_parse_rows(store, mut timed, all_parse_rows)?
+    Some(take rows)
 }
 
 fn charge_parses(mut live: Map[String, bool], rows: List[check.ParseRow]) -> u64 {
@@ -423,13 +473,20 @@ pub fn load_parse_cache(
 ) -> check.UnitParseCache {
     compile_stats.enter(mut timed)
     let mut cache = check.empty_parse_cache()
-    for (pin, files) in option.unwrap_or(read_parse_index(store, mut timed), []) {
-        if pin != identity {
-            continue
-        }
+    if let Some(
+        (_, take rows),
+    ) = read_parse_rows(
+        store,
+        mut timed,
+        scoped fn(pin: Bytes, _: u64, _: u64) -> bool {
+            pin == identity
+        },
+    ) {
         let scope = parse_scope()
-        for file in files {
-            read_parse_file(store, scope, file, mut cache, mut timed)
+        for (_, files) in rows {
+            for file in files {
+                read_parse_file(store, scope, file, mut cache, mut timed)
+            }
         }
     }
     compile_stats.leave(mut timed, "parse_read")
@@ -481,6 +538,28 @@ fn write_pages(
     true
 }
 
+// replace_parse_row retains the new row and a prefix of the other writers, in order.
+fn encode_parse_index(
+    rows: List[check.ParseRow],
+    previous: Bytes,
+    others: List[(u64, u64)],
+) -> Result[Bytes, std.codec.EncodeError] {
+    let mut raw: Bytes = []
+    std.codec_sink.put_count(mut raw, list.len(rows))?
+    if !list.is_empty(rows) {
+        let single: std.codec.Codec[check.ParseRow] = std.codec.of()
+        std.codec.encode(single, mut raw, rows[0])?
+        if list.len(rows) > 1 {
+            list.reserve(mut raw, others[list.len(rows) - 2].1 - others[0].0)
+        }
+        for i in 1u64 .. list.len(rows) {
+            let (start, end) = others[i - 1]
+            list.append(mut raw, list.slice(previous, start, end))
+        }
+    }
+    Ok(take raw)
+}
+
 // The caller holds the store's lock and has written the pages, so this writes only those that
 // another process has removed since.
 fn write_parses(
@@ -492,7 +571,23 @@ fn write_parses(
     mut timed: compile_stats.Sections,
 ) {
     compile_stats.enter(mut timed)
-    let mut rows = option.unwrap_or(read_parse_index(store, mut timed), [])
+    let mut others: List[(u64, u64)] = []
+    let (
+        take previous,
+        take mut rows,
+    ) = option.unwrap_or(
+        read_parse_rows(
+            store,
+            mut timed,
+            scoped fn(pin: Bytes, start: u64, end: u64) -> bool {
+                if pin != identity {
+                    list.push(mut others, (start, end))
+                }
+                true
+            },
+        ),
+        ([], []),
+    )
     compile_stats.leave(mut timed, "parse_read")
     compile_stats.enter(mut timed)
     let dropped = check.replace_parse_row(
@@ -506,14 +601,19 @@ fn write_parses(
         compile_stats.leave(mut timed, "parse_write")
         return
     }
-    let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
-    let mut raw: Bytes = []
-    if result.is_err(std.codec.encode(codec, mut raw, rows))
-        || !write_parse_record(store, dir, PARSE_INDEX, parse_scope(), raw) {
+    let Ok(take raw) = encode_parse_index(rows, previous, others) else {
         compile_stats.leave(mut timed, "parse_write")
         return
     }
-    compile_stats.handled(mut timed, 1, list.len(raw))
+    if raw == previous {
+        mark_used(store, "\(history_rel(store))/\(PARSE_INDEX)")
+    } else {
+        if !write_parse_record(store, dir, PARSE_INDEX, parse_scope(), raw) {
+            compile_stats.leave(mut timed, "parse_write")
+            return
+        }
+        compile_stats.handled(mut timed, 1, list.len(raw))
+    }
     for hash in dropped {
         let _ = std.file.remove(dir, parse_blob_name(hash))
     }
@@ -898,8 +998,7 @@ fn named_files(
             return None
         }
         if name == PARSE_INDEX {
-            let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
-            let Ok(take rows) = std.codec.decode(codec, data) else {
+            let Ok(take rows) = decode_parse_index(data, all_parse_rows) else {
                 return None
             }
             let _ = charge_parses(mut live, rows)
