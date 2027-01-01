@@ -1426,3 +1426,246 @@ fn specialized_float(
     l.growth += cost
     true
 }
+
+type LastWrites {
+    entry: u64,
+    back: u64,
+    limit: ir.ValueId,
+    hits: List[ir.ValueId]
+}
+
+fn last_writes(b: ir.Body, f: PrFlow, sites: BoundSites, q: Turning) -> Option[LastWrites] {
+    let h = b.blocks[q.head]
+    if h.params.len < 2
+        || h.params.len > 64
+        || h.insts.len != 1
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || !natural_loop(f, q)
+        || !holds_no_loop(f, q.head, q.blocks) {
+        return None
+    }
+    let entry = f.src[q.into[0]]
+    let back = f.src[q.back[0]]
+    let ir.Jump(_) = b.blocks[entry].term else {
+        return None
+    }
+    let ir.Jump(_) = b.blocks[back].term else {
+        return None
+    }
+    let ir.Branch(condition: more, yes: yes, no: no) = h.term else {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        result: test,
+        left: i,
+        right: limit,
+    ) = b.insts[int.widen(h.insts.start)] else {
+        return None
+    }
+    if i != ir.param(b, q.head, 0)
+        || test != more
+        || b.edges[int.widen(yes.id)].args.len != 0
+        || !q.inside[lane_target(b, yes)]
+        || q.inside[lane_target(b, no)]
+        || q.inside[sites.home[ir.value_name(limit)]] {
+        return None
+    }
+    let at = view sites.defs
+    let next = value_of(block_arg(b, q.back[0], 0))
+    let one = series_operand(b, at, next, ir.Add, ir.I64, i)?
+    if word_const(b, at, one) != Some(1) {
+        return None
+    }
+    let mut hits: List[ir.ValueId] = []
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    let mut turns: List[u64] = []
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        if f.exc[t] {
+            return None
+        }
+        let block = b.blocks[t]
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let ir.Const(..)
+                | ir.Binary(fail: None, ..)
+                | ir.Compare(..)
+                | ir.Place(fail: None, ..)
+                | ir.Read(..) = b.insts[k] else {
+                return None
+            }
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        if let ir.Jump(e) = block.term {
+            if !q.inside[lane_target(b, e)] {
+                return None
+            }
+        } else if let ir.Branch(yes: l, no: r, ..) = block.term {
+            if !q.inside[lane_target(b, l)] || !q.inside[lane_target(b, r)] {
+                return None
+            }
+            ir.push(mut turns, t)
+        } else {
+            return None
+        }
+    }
+    if list.len(turns) + 1 != int.widen(h.params.len) {
+        return None
+    }
+    for j in 1u64 .. int.widen(h.params.len) {
+        let old = ir.value_name(ir.param(b, q.head, j))
+        let new = block_arg(b, q.back[0], j)
+        let mut count = 0u64
+        for v in uses {
+            if v == old || v == new {
+                count += 1
+            }
+        }
+        let join = sites.home[new]
+        if count != 2
+            || join == q.head
+            || !q.inside[join]
+            || b.blocks[join].params.len != 1
+            || ir.value_name(ir.param(b, join, 0)) != new
+            || list.len(f.preds[join]) != 2 {
+            return None
+        }
+        for t in turns {
+            let ir.Branch(condition: cond, yes: y, no: n) = b.blocks[t].term else {
+                return None
+            }
+            if lane_target(b, n) != join || block_arg(b, int.widen(n.id), 0) != old {
+                continue
+            }
+            let ir.Compare(..) = room_inst(b, at, cond)? else {
+                return None
+            }
+            if !pr_dominates(f.idom, t, back) {
+                return None
+            }
+            let mut arm = lane_target(b, y)
+            for _ in q.blocks {
+                if arm == join {
+                    break
+                }
+                if list.len(f.preds[arm]) != 1 {
+                    return None
+                }
+                let ir.Jump(e) = b.blocks[arm].term else {
+                    return None
+                }
+                arm = lane_target(b, e)
+            }
+            if arm != join {
+                return None
+            }
+            ir.push(mut hits, cond)
+            break
+        }
+        if list.len(hits) != j {
+            return None
+        }
+    }
+    Some(LastWrites(entry, back, limit, hits: take hits))
+}
+
+fn copy_turn_block(b: ir.Body, mut w: ir.Body, t: u64) -> u64 {
+    let start = list.len(w.insts)
+    let r = b.blocks[t].insts
+    for k in int.widen(r.start) .. ir.end(r) {
+        predicate_push(mut w, b.insts[k], b.origins[k])
+    }
+    start
+}
+
+fn write_last(b: ir.Body, mut w: ir.Body, q: Turning, plan: LastWrites) {
+    let origin = ir.origin(0, false, 0)
+    let begin = value_of(block_arg(b, q.into[0], 0))
+    let mut start = copy_turn_block(b, mut w, plan.entry)
+    let zero = predicate_const(mut w, 0, origin)
+    let one = predicate_const(mut w, 1, origin)
+    let all = predicate_const(mut w, (1u64 << list.len(plan.hits)) - 1, origin)
+    let empty = series_compare(mut w, begin, plan.limit, origin)
+    let end = predicate_call(mut w, machine.SELECT_WORD, [empty, begin, plan.limit], origin)
+    let mut initial: List[ir.ValueId] = [end]
+    let left = fresh_value(mut w)
+    let seen = fresh_value(mut w)
+    let mut params: List[ir.ValueId] = [left]
+    for j in 1u64 .. int.widen(b.blocks[q.head].params.len) {
+        ir.push(mut initial, value_of(block_arg(b, q.into[0], j)))
+        ir.push(mut params, ir.param(b, q.head, j))
+    }
+    ir.push(mut initial, zero)
+    ir.push(mut params, seen)
+    w.blocks[plan.entry].insts = pk_range(start, list.len(w.insts))
+    let intro = fresh_edge(mut w, q.head, initial)
+    w.blocks[plan.entry].term = ir.Jump(intro)
+    let header = pk_pool(mut w, params)
+    w.blocks[q.head].params = header
+    start = list.len(w.insts)
+    let exhausted = series_compare(mut w, begin, left, origin)
+    let complete = series_compare(mut w, seen, all, origin)
+    let stop = predicate_binary(mut w, ir.BitOr, exhausted, complete, origin)
+    let prev = predicate_binary(mut w, ir.Sub, left, one, origin)
+    let i = ir.param(b, q.head, 0)
+    let select = intrinsic_name(mut w, machine.SELECT_WORD)
+    let inst = pk_call(mut w, select, [stop, end, prev], i)
+    predicate_push(mut w, inst, origin)
+    let _ = copy_turn_block(b, mut w, q.head)
+    w.blocks[q.head].insts = pk_range(start, list.len(w.insts))
+    start = copy_turn_block(b, mut w, plan.back)
+    let mut args: List[ir.ValueId] = [i]
+    let mut found = seen
+    for j in 0u64 .. list.len(plan.hits) {
+        let old = ir.param(b, q.head, j + 1)
+        let new = value_of(block_arg(b, q.back[0], j + 1))
+        let bit = predicate_const(mut w, 1u64 << j, origin)
+        let prior = predicate_binary(mut w, ir.BitAnd, seen, bit, origin)
+        let keep = series_compare(mut w, prior, one, origin)
+        let chosen = predicate_call(mut w, machine.SELECT_WORD, [keep, old, new], origin)
+        ir.push(mut args, chosen)
+        let hit = predicate_binary(mut w, ir.Mul, plan.hits[j], bit, origin)
+        found = predicate_binary(mut w, ir.BitOr, found, hit, origin)
+    }
+    ir.push(mut args, found)
+    let again = fresh_edge(mut w, q.head, args)
+    w.blocks[plan.back].term = ir.Jump(again)
+    w.blocks[plan.back].insts = pk_range(start, list.len(w.insts))
+}
+
+fn last_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.is_empty(f.headers) {
+        return None
+    }
+    let sites = bound_sites(b, f)?
+    let mut out: Option[ir.Body] = None
+    for q in loop_groups(b, f, true, None) {
+        if let Some(take plan) = last_writes(b, f, sites, q) {
+            let mut w = match take out {
+                Some(take current) => take current,
+                None => ir.dup(b)
+            }
+            write_last(b, mut w, q, plan)
+            out = Some(take w)
+        }
+    }
+    let Some(take result) = take out else {
+        return None
+    }
+    let mut w = keep_reached(result, reached_blocks(result))
+    let flow = pr_flow(pr_exits(w))?
+    let _ = drop_unused(mut w, flow)
+    Some(take w)
+}
