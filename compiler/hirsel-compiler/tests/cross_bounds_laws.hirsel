@@ -576,6 +576,32 @@ fn cross_call_bounds() {
     assert(lower.checked_bounds(bad_lane[0]) & 2 == 0)
     let past = cost_bodies(swap(source, "start, at)", "start, int.wrapping_add(at, 1))"))
     assert(lower.checked_bounds(past[0]) & 2 == 0)
+    let turn =
+        #|graph v1
+        #|values 10
+        #|b0(v0, v1, v2):
+        #|  v3 = lt u64 v0, v1
+        #|  v4 = const 0
+        #|  v5 = const 1
+        #|  branch v3, b1(v1, v0, v2), b3
+        #|b1(v6, v7, v8):
+        #|  branch v8, b1(v7, v6, v4), b2(v7)
+        #|b2(v9):
+        #|  return v5, v9
+        #|b3:
+        #|  return v4, v0
+        #|
+    let exchanged = rv_finish(load(turn))
+    let fixed = rv_finish(load(swap(turn, "b1(v7, v6, v4)", "b1(v6, v7, v4)")))
+    let mut notes: Option[List[lower.DecisionNote]] = None
+    assert(lower.checked_bounds_for(exchanged, 0, 1, 1, mut notes) == 1)
+    assert(lower.checked_bounds_for(fixed, 0, 1, 1, mut notes) == 3)
+    for (again, value) in [(0u64, 4u64), (1u64, 9u64)] {
+        let mut vm = rn_vm()
+        assert(rn_exec(mut vm, [], exchanged, [4, 9, again]) == Some([1, value]))
+        assert(rn_exec(mut vm, [], fixed, [4, 9, again]) == Some([1, 4]))
+        assert(vm.status == 0)
+    }
     bounds_faults()
     bounds_edits()
 }
@@ -1181,6 +1207,7 @@ fn a_join_keeps_a_bound_made_before_both_arms() {
         "if k >= n { return 1 }\nlet x = if c == 7 { k + 1 } else { n }\nif x > n { return 2 }\n0"
     let lesser = "let x = if k < n { k } else { n }\nif x > n { return 2 }\n0"
     let greater = "let x = if k < n { n } else { k }\nif x < n { return 2 }\n0"
+    let diff = "let x = if n > k { n - k } else { 0 }\nif x > n { return 2 }\n0"
     let rows = [
         (clone(step), true),
         (swap(step, "{ k + 1 } else { n }", "{ n } else { k + 1 }"), true),
@@ -1188,9 +1215,11 @@ fn a_join_keeps_a_bound_made_before_both_arms() {
         (swap(lesser, "x > n", "x > k"), true),
         (clone(greater), true),
         (swap(greater, "x < n", "x < k"), true),
+        (clone(diff), true),
         (swap(step, "k + 1", "k + 2"), false),
         (swap(lesser, "x > n", "x < n"), false),
         (swap(greater, "x < n", "x > n"), false),
+        (swap(diff, "else { 0 }", "else { k }"), false),
     ]
     let inputs: List[(u64, u64, u64)] = [(7, 1, 0), (0, 1, 0), (7, 9, 4), (0, 4, 9)]
     for (code, settled) in rows {
@@ -1968,6 +1997,79 @@ fn an_uncalled_function_never_refuses_its_program() {
         }
         if let Error(why) = native.entry_object(m, c, []) {
             fail("\(body): \(why)")
+        }
+    }
+}
+
+@test
+fn grouped_bounds_keep_two_guard_windows() {
+    let source =
+        #|graph v1
+        #|values 13
+        #|b0(v0, v1, v2):
+        #|  v3 = const 4
+        #|  v4 = sub v1, v3
+        #|  v5 = const 1
+        #|  v6 = const 0
+        #|  jump b1(v6)
+        #|b1(v7):
+        #|  v8 = lt u64 v7, v2
+        #|  branch v8, b2, b5
+        #|b2:
+        #|  v9 = ge u64 v1, v3
+        #|  branch v9, b3, b6
+        #|b3:
+        #|  v10 = le u64 v0, v4
+        #|  branch v10, b4(v7), b6
+        #|b4(v11):
+        #|  v12 = add v11, v5
+        #|  jump b1(v12)
+        #|b5:
+        #|  return v7
+        #|b6:
+        #|  raise bounds cleanup b7
+        #|b7:
+        #|  propagate
+        #|b8:
+        #|  raise bounds cleanup b7
+        #|
+    let mut known = lower.nothing_known()
+    let different = rv_finish(load(swap(source, "b4(v7), b6", "b4(v7), b8")))
+    assert(lower.grouped_bounds(different, mut known) == None)
+    let before = rv_finish(load(source))
+    let Some(after) = lower.grouped_bounds(before, mut known) else {
+        fail(graph.print(before))
+    }
+    assert(ir.validate(after, ir.After) == Ok(()), graph.print(after))
+    rv_check_flow(after, mut known)
+    let cases: List[
+        (u64, u64),
+    ] = [
+        (0u64, 0u64),
+        (0, 3),
+        (0, 4),
+        (1, 4),
+        (1, 5),
+        (1u64 << 63, (1u64 << 63) + 4),
+        (int.U64_MAX - 4, int.U64_MAX),
+        (int.U64_MAX - 3, int.U64_MAX),
+        (int.U64_MAX, 3),
+    ]
+    for (at, len) in cases {
+        for turns in [0u64, 2u64] {
+            let args: List[u64] = [at, len, turns]
+            let mut left = rn_vm()
+            let mut right = rn_vm()
+            let (old, n) = guard_path(mut left, before, clone(args), 32)
+            let (new, m) = guard_path(mut right, after, clone(args), 32)
+            assert(old == new)
+            let got = rn_exec(mut right, [], after, args)
+            if turns == 0 || len >= 4 && at <= len - 4 {
+                assert(old == 0 && got == Some([turns]) && right.status == 0)
+                assert(turns == 0 || m < n)
+            } else {
+                assert(old == 6 && got == None && right.status == PAST_END)
+            }
         }
     }
 }

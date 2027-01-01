@@ -575,16 +575,35 @@ fn bound_test(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, e: u64) {
     }
 }
 
-fn bound_edge(b: ir.Body, g: BoundGraph, after: BoundState, t: u64, e: u64) -> BoundState {
-    let mut next = ir.dup(after)
+fn empty_bound_state() -> BoundState {
+    BoundState(words: [], minimum: 0, ordered: false)
+}
+
+fn bound_edge(
+    b: ir.Body,
+    g: BoundGraph,
+    mut after: BoundState,
+    t: u64,
+    e: u64,
+    last: bool,
+    mut args: List[BoundWord],
+) -> BoundState {
+    let mut next = if last {
+        replace(mut after, empty_bound_state())
+    } else {
+        ir.dup(after)
+    }
     bound_test(b, g, mut next, t, e)
     let edge = b.edges[e]
-    let to: u64 = int.widen(edge.target.id)
     if edge.args.len != 0 {
-        let tested = ir.dup(next.words)
-        for i in 0u64 .. int.widen(edge.args.len) {
-            let v = b.pool[int.widen(edge.args.start) + i]
-            next.words[ir.value_name(ir.param(b, to, i))] = tested[ir.value_name(v)]
+        let to: u64 = int.widen(edge.target.id)
+        // Back edges can permute their own parameters. Read every argument before writing any.
+        list.clear(mut args)
+        for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+            list.push(mut args, next.words[ir.value_name(b.pool[i])])
+        }
+        for i in 0u64 .. list.len(args) {
+            next.words[ir.value_name(ir.param(b, to, i))] = args[i]
         }
     }
     take next
@@ -621,30 +640,42 @@ fn meet_bounds(mut a: BoundState, b: BoundState, widen: bool) -> bool {
 }
 
 fn derive_bounds(b: ir.Body, g: BoundGraph, f: PrFlow) -> List[BoundState] {
-    let mut at: List[BoundState] = []
+    let mut at: List[BoundState] = list.with_capacity(list.len(b.blocks))
     for _ in b.blocks {
-        ir.push(mut at, BoundState(words: [], minimum: 0, ordered: false))
+        ir.push(mut at, empty_bound_state())
     }
     at[0] = bound_entry(b, g)
+    let mut pending: List[bool] = []
+    list.fill(mut pending, list.len(b.blocks), false)
+    pending[0] = true
+    let mut edges: List[u64] = []
+    let mut args: List[BoundWord] = []
     for round in 0u64 .. 6 {
         let mut changed = false
         for t in f.order {
-            if list.is_empty(at[t].words) {
+            // A meet can only weaken its destination, so it still admits every unchanged input.
+            if !pending[t] {
+                continue
+            }
+            pending[t] = false
+            list.clear(mut edges)
+            rw_term_edges(b, t, mut edges)
+            if list.is_empty(edges) {
                 continue
             }
             let mut s = ir.dup(at[t])
             bound_block(b, g, mut s, t)
-            let mut edges: List[u64] = []
-            rw_term_edges(b, t, mut edges)
-            for e in edges {
+            for i in 0u64 .. list.len(edges) {
+                let e = edges[i]
                 let to: u64 = int.widen(b.edges[e].target.id)
-                let next = bound_edge(b, g, s, t, e)
+                let next = bound_edge(b, g, mut s, t, e, i + 1 == list.len(edges), mut args)
                 if list.is_empty(at[to].words) {
                     at[to] = take next
-                    changed = true
-                } else if meet_bounds(mut at[to], next, round > 0) {
-                    changed = true
+                } else if !meet_bounds(mut at[to], next, round > 0) {
+                    continue
                 }
+                pending[to] = true
+                changed = true
             }
         }
         if !changed {
@@ -733,6 +764,8 @@ fn check_bounds_noted(
     let mut answer = BOTH_BOUNDS
     let unwind = unwind_paths(f)
     let mut returned = false
+    let mut edges: List[u64] = []
+    let mut args: List[BoundWord] = []
     for t in 0u64 .. list.len(b.blocks) {
         if !f.reach[t] {
             continue
@@ -772,17 +805,21 @@ fn check_bounds_noted(
             )
             return 0
         }
+        list.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        if t != 0 && list.is_empty(edges) {
+            continue
+        }
         let mut s = ir.dup(proof[t])
         bound_block(b, g, mut s, t)
         if let ir.Return(r) = b.blocks[t].term && t == 0 {
             answer = answer & bound_return(b, s, r, success)
             returned = true
         }
-        let mut edges: List[u64] = []
-        rw_term_edges(b, t, mut edges)
-        for e in edges {
+        for i in 0u64 .. list.len(edges) {
+            let e = edges[i]
             let to: u64 = int.widen(b.edges[e].target.id)
-            let mut next = bound_edge(b, g, s, t, e)
+            let mut next = bound_edge(b, g, mut s, t, e, i + 1 == list.len(edges), mut args)
             if !admits_bounds(proof[to], next) {
                 note_bounds_refusal(
                     mut notes,
@@ -3870,6 +3907,8 @@ type RoomFacts {
     dom: List[u64],
     taken: List[CheckedLess],
     scaled: List[Multiple],
+    // The groups of this exact body and flow, in discovery order.
+    loops: List[Turning],
 }
 
 // `times` of `word`, whose failure to fit a word leaves the block.
@@ -5084,13 +5123,8 @@ fn range_way(b: ir.Body, t: u64) -> Option[bool] {
     }
 }
 
-fn prepare_room_facts(b: ir.Body, f: PrFlow, mut ready: Option[RoomFacts]) {
-    if option.is_some(view ready) {
-        return
-    }
-    let Some(BoundSites(defs: take defs, home: take home)) = bound_sites(b, f) else {
-        return
-    }
+fn room_facts(b: ir.Body, f: PrFlow, take groups: Option[List[Turning]]) -> Option[RoomFacts] {
+    let BoundSites(defs: take defs, home: take home) = bound_sites(b, f)?
     let mut taken: List[CheckedLess] = []
     let mut scaled: List[Multiple] = []
     for t in f.order {
@@ -5119,12 +5153,17 @@ fn prepare_room_facts(b: ir.Body, f: PrFlow, mut ready: Option[RoomFacts]) {
         }
     }
     let dom = split_idoms(f, list.len(b.blocks))
-    ready = Some(RoomFacts(
+    let loops = match take groups {
+        Some(take found) => take found,
+        None => loop_groups(b, f, false, None),
+    }
+    Some(RoomFacts(
         defs: take defs,
         home: take home,
         dom: take dom,
         taken: take taken,
         scaled: take scaled,
+        loops: take loops,
     ))
 }
 
@@ -5490,10 +5529,11 @@ fn strided_slice_rewrites(
     b: ir.Body,
     f: PrFlow,
     q: RoomFacts,
+    slices: List[StrideSlice],
     mut exact: List[u64],
     mut ways: List[(u64, bool)],
 ) {
-    for s in stride_slices(b, f, q) {
+    for s in slices {
         for k in 0u64 .. list.len(b.insts) {
             let ir.Binary(result: v, fail: Some(_), ..) = b.insts[k] else {
                 continue
@@ -5640,13 +5680,15 @@ fn settled_room(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
             asks = true
         }
     }
-    if !asks || !know_flow(b, mut known) {
+    if !asks || option.is_none(view ready) && !know_flow(b, mut known) {
         return None
     }
     let Some(f) = view known.flow else {
         return None
     }
-    prepare_room_facts(b, f, mut ready)
+    if option.is_none(view ready) {
+        ready = room_facts(b, f, None)
+    }
     let Some(q) = view ready else {
         return None
     }
@@ -5654,7 +5696,7 @@ fn settled_room(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
     let mut exact: List[u64] = []
     let mut ways: List[(u64, bool)] = []
     let mut edits: List[(u64, ir.Inst)] = []
-    strided_slice_rewrites(b, f, q, mut exact, mut ways)
+    strided_slice_rewrites(b, f, q, slices, mut exact, mut ways)
     for t in f.order {
         let range = b.blocks[t].insts
         for i in int.widen(range.start) .. ir.end(range) {
@@ -5679,10 +5721,9 @@ fn settled_room(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
             ir.push(mut ways, (t, way))
         }
     }
-    let loops = loop_groups(b, f, false, None)
     let mut places: List[(CheckedLess, u64, u64)] = []
     for row in q.taken {
-        if let Some((block, inst)) = less_place(b, f, q, loops, row) {
+        if let Some((block, inst)) = less_place(b, f, q, q.loops, row) {
             ir.push(mut places, (row, block, inst))
         }
     }
@@ -5702,7 +5743,7 @@ fn settled_room(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
     let mut moved: List[(u64, u64, u64)] = []
     for (row, block, inst) in places {
         rw_apply(mut w, Unchecked(inst: row.inst))
-        if b.task_base == 0 && loops_around(loops, block) < loops_around(loops, row.block) {
+        if b.task_base == 0 && loops_around(q.loops, block) < loops_around(q.loops, row.block) {
             ir.push(mut moved, (row.inst, block, inst))
         }
     }
@@ -6903,7 +6944,7 @@ fn falling_tests(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> 
     for t in 0u64 .. list.len(b.blocks) {
         asks = asks || range_way(b, t) != None
     }
-    if !asks || !know_flow(b, mut known) {
+    if !asks {
         return None
     }
     let mut out: Option[ir.Body] = None
@@ -6921,7 +6962,7 @@ fn falling_tests(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> 
 }
 
 fn falling_once(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> Option[ir.Body] {
-    if !know_flow(b, mut known) {
+    if option.is_none(view ready) && !know_flow(b, mut known) {
         return None
     }
     let mut made: Option[ir.Body] = None
@@ -6929,12 +6970,17 @@ fn falling_once(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
         if list.is_empty(f.headers) {
             return None
         }
-        let loops = loop_groups(b, f, false, None)
-        if list.is_empty(loops) {
+        if option.is_none(view ready) {
+            let loops = loop_groups(b, f, false, None)
+            if list.is_empty(loops) {
+                return None
+            }
+            ready = room_facts(b, f, Some(take loops))
+        }
+        let Some(q) = view ready else {
             return None
         }
-        prepare_room_facts(b, f, mut ready)
-        let Some(q) = view ready else {
+        if list.is_empty(q.loops) {
             return None
         }
         let mut best: Option[StridedFalling] = None
@@ -6948,7 +6994,7 @@ fn falling_once(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
             let Some(o) = order_when(b, q.defs, c, way) else {
                 continue
             }
-            if let Some(cand) = strided_falling_test(b, f, q, loops, o, way, t) {
+            if let Some(cand) = strided_falling_test(b, f, q, q.loops, o, way, t) {
                 let better = match view best {
                     Some(prev) => cand.need > prev.need,
                     None => true,
@@ -6979,9 +7025,9 @@ fn falling_once(b: ir.Body, mut known: Known, mut ready: Option[RoomFacts]) -> O
                 if (constant_sum(b, q, o.low) != None) != sums {
                     continue
                 }
-                if let Some(r) = falling_test(b, f, q, loops, o, way, t) {
+                if let Some(r) = falling_test(b, f, q, q.loops, o, way, t) {
                     made = test_once(b, q, r)
-                } else if let Some(r) = carried_test(b, f, q, loops, o, way, t) {
+                } else if let Some(r) = carried_test(b, f, q, q.loops, o, way, t) {
                     made = test_once(b, q, r)
                 }
             }
@@ -7092,25 +7138,30 @@ fn row_index(b: ir.Body, defs: List[u64], v: u64) -> (u64, u64) {
     (base, offset)
 }
 
+fn row_branch(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.EdgeId)] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let miss = b.edges[int.widen(n.id)]
+    if miss.args.len != 0 {
+        return None
+    }
+    let ir.Raise(cause: ir.Bounds, ..) = b.blocks[int.widen(miss.target.id)].term else {
+        return None
+    }
+    Some((v, y))
+}
+
 // The list bound a block ends with, as `(compare, index, limit)`.
 fn row_test(b: ir.Body, defs: List[u64], uses: List[u64], t: u64) -> Option[(u64, u64, u64)] {
-    let block = b.blocks[t]
-    let ir.Branch(condition: v, yes: y, no: n) = block.term else {
-        return None
-    }
+    let (v, y) = row_branch(b, t)?
     let at = defs[ir.value_name(v)]
+    let r = b.blocks[t].insts
     if at == PR_NONE
-        || at < int.widen(block.insts.start)
-        || at >= ir.end(block.insts)
+        || at < int.widen(r.start)
+        || at >= ir.end(r)
         || uses[ir.value_name(v)] != 1
-        || b.edges[int.widen(y.id)].args.len != 0
-        || b.edges[int.widen(n.id)].args.len != 0 {
-        return None
-    }
-    let ir.Raise(
-        cause: ir.Bounds,
-        ..,
-    ) = b.blocks[int.widen(b.edges[int.widen(n.id)].target.id)].term else {
+        || b.edges[int.widen(y.id)].args.len != 0 {
         return None
     }
     let ir.Compare(op: ir.Lt, ty: ir.U64, left: index, right: limit, ..) = b.insts[at] else {
@@ -7657,15 +7708,47 @@ fn share_row(
     Some(take setup)
 }
 
+fn start_row_output(
+    b: ir.Body,
+    mut w: ir.Body,
+    mut after: List[u64],
+    mut opening: List[u64],
+    mut grows: List[bool],
+) {
+    if list.is_empty(w.blocks) {
+        ir.fill(mut after, list.len(b.insts), PR_NONE)
+        ir.fill(mut opening, list.len(b.blocks), PR_NONE)
+        ir.fill(mut grows, list.len(b.blocks), false)
+        w = ir.dup(b)
+    }
+}
+
 // Tests each list of a run of reads once, against the furthest one. An index below a limit less
 // the furthest constant is that far below the limit, so no sum of the run wraps and every test
 // holds. Mixed-width rows have a checked path for partial stores. For read-only rows a miss
 // repeats the tests and checked sums in order, preserving the first failure.
-fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> Option[ir.Body] {
-    if list.len(b.origins) != list.len(b.insts) || !know_flow(b, mut known) || !looping(known) {
+fn row_bounds(
+    b: ir.Body,
+    mut known: Known,
+    take sites: Option[BoundSites],
+    take groups: Option[List[Turning]],
+) -> Option[ir.Body] {
+    if list.len(b.origins) != list.len(b.insts)
+        || option.is_none(view groups) && !know_flow(b, mut known)
+        || !looping(known) {
         return None
     }
     let Some(f) = view known.flow else {
+        return None
+    }
+    // A window needs just two bounds branches. Its final pass may carry arguments.
+    let mut starts: List[u64] = []
+    for t in f.order {
+        if row_branch(b, t) != None {
+            ir.push(mut starts, t)
+        }
+    }
+    if list.len(starts) < 2 {
         return None
     }
     let BoundSites(defs: take defs, home: take owner) = match take sites {
@@ -7675,17 +7758,29 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
     // Match the operand counts in share_row without counting address rows again.
     let mut spare: List[u64] = []
     let uses = pr_counts_core(b, mut spare, false, true, false)
-    let mut any = false
-    for t in f.order {
-        any = any
-            || row_test(b, defs, uses, t) != None
-            || option.is_some(window_test(b, f, defs, uses, t))
+    let mut kept = 0u64
+    let mut has_window = false
+    for k in 0u64 .. list.len(starts) {
+        let t = starts[k]
+        if row_test(b, defs, uses, t) == None {
+            if option.is_none(window_test(b, f, defs, uses, t)) {
+                continue
+            }
+            has_window = true
+        }
+        starts[kept] = t
+        kept += 1
     }
-    if !any {
+    // Read-only rows must save ROW_SAVED tests. A mixed row needs just
+    // one opening, then more than ROW_SAVED other bounds branches.
+    if kept == 0 || !has_window && kept <= ROW_SAVED && list.len(starts) <= ROW_SAVED + 1 {
         return None
     }
     let n = list.len(b.blocks)
-    let loops = loop_groups(b, f, false, None)
+    let loops = match take groups {
+        Some(take found) => take found,
+        None => loop_groups(b, f, false, None),
+    }
     let mut within: List[u64] = ir.empty_list()
     ir.fill(mut within, n, PR_NONE)
     for k in 0u64 .. list.len(loops) {
@@ -7699,15 +7794,13 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
     let mut made: List[RowMade] = ir.empty_list()
     // The rows after each instruction, and at the start of each block for its parameters.
     let mut after: List[u64] = ir.empty_list()
-    ir.fill(mut after, list.len(b.insts), PR_NONE)
     let mut opening: List[u64] = ir.empty_list()
-    ir.fill(mut opening, n, PR_NONE)
     let mut grows: List[bool] = ir.empty_list()
-    ir.fill(mut grows, n, false)
     let mut budget = PICK_BODY
-    let mut w = ir.dup(b)
+    let mut w = ir.empty()
     let mut changed = false
-    for t in f.order {
+    for pos in 0u64 .. kept {
+        let t = starts[pos]
         if taken[t] || f.exc[t] || within[t] == PR_NONE {
             continue
         }
@@ -7723,6 +7816,7 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
                 continue
             }
             if let Some(row) = checked_row(b, f, defs, base, length, pass) {
+                start_row_output(b, mut w, mut after, mut opening, mut grows)
                 let origin = b.origins[i]
                 if let Some(
                     take setup,
@@ -7756,6 +7850,7 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
         if !still {
             continue
         }
+        start_row_output(b, mut w, mut after, mut opening, mut grows)
         changed = true
         let mut words: List[u64] = ir.empty_list()
         for k in keys {
@@ -7957,8 +8052,8 @@ fn row_made(
 }
 
 pkg fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    // Room and falling tests discard their facts on a rewrite. Only the sites are
-    // needed for grouping, which replaces them with the replay's sites on success.
+    // While ready is present, known.flow belongs to this body. Both room
+    // passes discard ready before checking any other body, even on refusal.
     let mut ready: Option[RoomFacts] = None
     let first = settled_room(b, mut known, mut ready)
     let once = match view first {
@@ -7975,11 +8070,11 @@ pkg fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if settled == None {
         settled = take first
     }
-    let mut sites = match take ready {
-        Some(
-            RoomFacts(defs: take defs, home: take home, ..),
-        ) => Some(BoundSites(defs: take defs, home: take home)),
-        None => None,
+    let mut sites: Option[BoundSites] = None
+    let mut groups: Option[List[Turning]] = None
+    if let Some(RoomFacts(defs: take defs, home: take home, loops: take loops, ..)) = take ready {
+        sites = Some(BoundSites(defs: take defs, home: take home))
+        groups = Some(take loops)
     }
     let mut notes = replace(mut known.notes, None)
     let out = match view settled {
@@ -7988,11 +8083,13 @@ pkg fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     known.notes = take notes
     if option.is_some(view out) {
+        // A replay brings its own sites. Its flow and loops must be checked anew.
+        groups = None
         settled = take out
     }
     let rows = match view settled {
-        Some(w) => row_bounds(w, mut known, take sites),
-        None => row_bounds(b, mut known, take sites),
+        Some(w) => row_bounds(w, mut known, take sites, take groups),
+        None => row_bounds(b, mut known, take sites, take groups),
     }
     if option.is_some(view rows) {
         take rows
@@ -8050,7 +8147,9 @@ fn grouped_bounds_noted(
         )
         return None
     }
-    let _ = know_flow(b, mut known)
+    if option.is_none(view sites) {
+        let _ = know_flow(b, mut known)
+    }
     let Some(f) = view known.flow else {
         note_bounds_ask(
             mut notes,

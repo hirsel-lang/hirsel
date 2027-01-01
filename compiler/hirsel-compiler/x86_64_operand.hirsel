@@ -52,6 +52,8 @@ const REPEATED_COMPARE: u64 = 32768
 
 const COMPARE_OP: u64 = 65536
 
+const CARRY_QUERY: u64 = 131072
+
 // After immediate folding, later passes can rename or remove these operands.
 // Include the operations float lowering and address fusion can introduce.
 fn patterns(ops: List[machine.Op]) -> u64 {
@@ -203,6 +205,11 @@ fn patterns(ops: List[machine.Op]) -> u64 {
                     | machine.Expect(..)
                     | machine.Define(..) => 0u64,
             }
+    }
+    // A comparison or a zero test can consume a carry. Keep bit-result
+    // blocks eligible across the flag rewrites that precede carry reuse.
+    if compares != 0 || found & (TEST_WORD | BIT_RESULT) != 0 {
+        found = found | CARRY_QUERY
     }
     if compares > 1 {
         found = found | REPEATED_COMPARE
@@ -633,8 +640,12 @@ fn share_large_block(
     mut saved: List[LargeWords],
     count: List[u64],
     record_edges: bool,
-) -> bool {
+) -> (bool, bool, bool) {
     let mut changed = false
+    // Record the inputs to hoisting and promotion as we share each block.
+    // A rewritten immediate no longer counts, but a switch tail still does.
+    let mut backedge = false
+    let mut large_r10 = false
     let tail_start = switch_tail_start(ops)
     for j in 0u64 .. list.len(ops) {
         let op = ops[j]
@@ -651,10 +662,12 @@ fn share_large_block(
                     state.vals[int.widen(d)] = n
                     state.known = state.known | reg_bit(d)
                 } else {
+                    large_r10 = large_r10 || d == machine.R10
                     state.vals[int.widen(d)] = n
                     state.known = state.known | reg_bit(d)
                 }
             } else {
+                large_r10 = large_r10 || (d == machine.R10 && n > 0xffffffff)
                 state.known = state.known & ~reg_bit(d)
             }
             continue
@@ -662,8 +675,9 @@ fn share_large_block(
         if silent(op) {
             continue
         }
-        if record_edges && j < tail_start {
-            if let machine.Branch(to: t, ..) | machine.Jump(to: t) = op {
+        if let machine.Branch(to: t, ..) | machine.Jump(to: t) = op {
+            backedge = backedge || t <= block
+            if record_edges && j < tail_start {
                 if state.known != 0 && t > block && t < list.len(count) && count[t] == 1 {
                     entry[t] = list.len(saved)
                     ir.push(mut saved, state)
@@ -759,7 +773,7 @@ fn share_large_block(
     if changed {
         remove_terms(mut ops)
     }
-    changed
+    (changed, backedge, large_r10)
 }
 
 fn segment_break(op: machine.Op) -> bool {
@@ -1248,83 +1262,6 @@ fn hoist_loop_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: 
     if nb < 2 {
         return
     }
-    let mut has_backedge = false
-    let mut has_r10_wide = false
-    for i in 0u64 .. nb {
-        for op in view p.blocks[i].ops {
-            match op {
-                machine.Jump(to: t) | machine.Branch(to: t, ..) if t <= i && t < nb => {
-                    has_backedge = true
-                }
-                machine.Imm(dst: d, bits: bits) if d == machine.R10 && bits > 0xffffffff => {
-                    has_r10_wide = true
-                }
-                machine.Enter(..)
-                    | machine.Move(..)
-                    | machine.Imm(..)
-                    | machine.Literal(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.Lea(..)
-                    | machine.Field(..)
-                    | machine.Arith(..)
-                    | machine.ArithImm(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.ShiftImm(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Select(..)
-                    | machine.SetBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Load(..)
-                    | machine.Store(..)
-                    | machine.LoadNarrow(..)
-                    | machine.StoreNarrow(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.TaskGuard(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..)
-                    | machine.Branch(..)
-                    | machine.Jump(..)
-                    | machine.Ret
-                    | machine.Trap
-                    | machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => {}
-            }
-        }
-    }
-    if !has_backedge || !has_r10_wide {
-        return
-    }
     let mut pred_head: List[u64] = ir.empty_list()
     ir.fill(mut pred_head, nb, int.U64_MAX)
     let mut pred_src: List[u64] = ir.empty_list()
@@ -1758,6 +1695,8 @@ fn share_large_words(
 ) {
     let status = p.status
     let mut falls = true
+    let mut has_backedge = false
+    let mut has_large_r10 = false
     let mut entry: List[u64] = ir.empty_list()
     ir.fill(mut entry, list.len(p.blocks), int.U64_MAX)
     let mut saved: List[LargeWords] = ir.empty_list()
@@ -1773,7 +1712,11 @@ fn share_large_words(
             state.known = 0
         }
         falls = entered && (list.is_empty(ops) || !departs(ops))
-        if share_large_block(
+        let (
+            changed,
+            backedge,
+            large_r10,
+        ) = share_large_block(
             status,
             i,
             mut p.blocks[i].ops,
@@ -1782,12 +1725,20 @@ fn share_large_words(
             mut saved,
             count,
             true,
-        ) {
+        )
+        has_backedge = has_backedge || backedge
+        has_large_r10 = has_large_r10 || large_r10
+        if changed {
             touch_block(mut scratch, i)
             ir.clear(mut ins)
         }
     }
-    hoist_loop_large_words(mut p, mut ins, mut scratch)
+    if !has_large_r10 {
+        return
+    }
+    if has_backedge {
+        hoist_loop_large_words(mut p, mut ins, mut scratch)
+    }
     let mut no_entry: List[u64] = ir.empty_list()
     let mut no_saved: List[LargeWords] = ir.empty_list()
     let no_count: List[u64] = ir.empty_list()

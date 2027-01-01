@@ -2126,6 +2126,8 @@ fn pr_promote_slots(
     }
     // Liveness of each slot at block entry: a read before any store in the block, or
     // live at exit and not stored.
+    let mut wide: List[bool] = []
+    ir.fill(mut wide, m, false)
     let words = (m + 63) / 64
     let mut live: List[u64] = ir.empty_list()
     let mut kill: List[u64] = ir.empty_list()
@@ -2143,6 +2145,7 @@ fn pr_promote_slots(
             match view w.insts[k] {
                 ir.Read(..) => if kill[at] & bit == 0 {
                     live[at] = live[at] | bit
+                    wide[c] = true
                 },
                 ir.Store(..) => {
                     kill[at] = kill[at] | bit
@@ -2214,19 +2217,7 @@ fn pr_promote_slots(
             }
         }
     }
-    // A slot live into no block is stored before each read of its block, so one row serves
-    // every block. Only the others need a value for each block, and they come first.
-    let mut wide: List[bool] = ir.empty_list()
-    ir.fill(mut wide, m, false)
-    for t in 0u64 .. n {
-        for j in 0u64 .. words {
-            let mut bits = live[t * words + j]
-            while bits != 0 {
-                wide[(j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))] = true
-                bits = bits & (bits - 1)
-            }
-        }
-    }
+    // Propagation only copies bits. The seeds already identify every slot live into any block.
     let exit_budget = 262144u64
     let mut wide_count = 0u64
     for c in 0u64 .. list.len(slots) {
@@ -2332,8 +2323,8 @@ fn pr_promote_slots(
         }
     }
     let old = replace(mut slots, take order)
-    // Assign the reaching value of every read and edge, dropping any slot whose value is
-    // missing somewhere. Slots do not decide about each other, so a second time drops none.
+    // Keep provisional join IDs stable. Each store names an original value, so dropping
+    // a slot changes aliases but never the raw value reaching any surviving read or exit.
     let base: u64 = int.widen(w.values)
     // Parameter IDs follow the live slots in reverse postorder. Keep just
     // those slots at each join instead of a second blocks-by-slots table.
@@ -2348,94 +2339,63 @@ fn pr_promote_slots(
     let mut here: List[u64] = ir.empty_list()
     ir.fill(mut here, list.len(slots) - m, PR_NONE)
     let mut to: List[u64] = ir.empty_list()
-    let mut settled = false
-    while !settled {
-        settled = true
-        ir.clear(mut param)
-        ir.clear(mut active)
-        ir.clear(mut exit)
-        ir.fill(mut exit, n * m, PR_NONE)
-        ir.clear(mut to)
-        if m != 0 {
-            for t in f.order {
-                if t == 0 || list.len(f.preds[t]) < 2 && (list.is_empty(cold) || !cold[t]) {
-                    continue
-                }
-                let start = list.len(param)
-                for j in 0u64 .. words {
-                    let mut bits = live[t * words + j]
-                    while bits != 0 {
-                        let c = (j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
-                        let s = old[c]
-                        if good[s] {
-                            let c = cand[s]
-                            exit[t * m + c] = base + list.len(param)
-                            list.push(mut param, c)
-                        }
-                        bits = bits & (bits - 1)
-                    }
-                }
-                joins[t] = (start, list.len(param))
-                if start != list.len(param) {
-                    list.push(mut active, t)
-                }
-            }
-        }
-        pr_grow(mut to, base + list.len(param))
-        ir.clear(mut came.values)
-        if !list.is_empty(cold) {
-            ir.clear(mut came.last)
-            ir.fill(mut came.last, list.len(param), PR_NONE)
-        }
+    let mut reads: List[(u64, u64)] = []
+    let mut settled = true
+    ir.fill(mut exit, n * m, PR_NONE)
+    if m != 0 {
         for t in f.order {
-            let row = t * m
-            if m != 0 && !f.exc[t] && list.len(f.preds[t]) == 1 {
-                list.copy_within(mut exit, f.preds[t][0] * m, row, m)
+            if t == 0 || list.len(f.preds[t]) < 2 && (list.is_empty(cold) || !cold[t]) {
+                continue
             }
-            for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
-                if !list.is_empty(cold) {
-                    let fails = ir.fail_of(w, w.insts[k])
-                    if !pr_failed(joins, param, slots, mut good, exit, row, cold, fails, mut came) {
-                        settled = false
+            let start = list.len(param)
+            for j in 0u64 .. words {
+                let mut bits = live[t * words + j]
+                while bits != 0 {
+                    let c = (j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
+                    let s = old[c]
+                    if good[s] {
+                        let c = cand[s]
+                        exit[t * m + c] = base + list.len(param)
+                        list.push(mut param, c)
                     }
+                    bits = bits & (bits - 1)
                 }
-                let s = pr_slot(w, slot_of, w.insts[k])
-                if s == PR_NONE || cand[s] == PR_NONE || !good[s] {
-                    continue
+            }
+            joins[t] = (start, list.len(param))
+            if start != list.len(param) {
+                list.push(mut active, t)
+            }
+        }
+    }
+    pr_grow(mut to, base + list.len(param))
+    if !list.is_empty(cold) {
+        ir.fill(mut came.last, list.len(param), PR_NONE)
+    }
+    for t in f.order {
+        let row = t * m
+        if m != 0 && !f.exc[t] && list.len(f.preds[t]) == 1 {
+            list.copy_within(mut exit, f.preds[t][0] * m, row, m)
+        }
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            if !list.is_empty(cold) {
+                let fails = ir.fail_of(w, w.insts[k])
+                if !pr_failed(joins, param, slots, mut good, exit, row, cold, fails, mut came) {
+                    settled = false
                 }
-                let c = cand[s]
-                if c >= m {
-                    match view w.insts[k] {
-                        ir.Read(result: r, ..) => {
-                            to[ir.value_name(r)] = here[c - m]
-                        },
-                        ir.Store(value: v, ..) => {
-                            here[c - m] = ir.value_name(v)
-                        },
-                        ir.Const(..)
-                            | ir.Literal(..)
-                            | ir.Binary(..)
-                            | ir.Compare(..)
-                            | ir.Place(..)
-                            | ir.Locate(..)
-                            | ir.Drop(..)
-                            | ir.Tick(..)
-                            | ir.Call(..) => {}
-                    }
-                    continue
-                }
+            }
+            let s = pr_slot(w, slot_of, w.insts[k])
+            if s == PR_NONE || cand[s] == PR_NONE || !good[s] {
+                continue
+            }
+            let c = cand[s]
+            if c >= m {
                 match view w.insts[k] {
                     ir.Read(result: r, ..) => {
-                        if exit[row + c] == PR_NONE {
-                            good[s] = false
-                            settled = false
-                        } else {
-                            to[ir.value_name(r)] = exit[row + c]
-                        }
-                    }
+                        to[ir.value_name(r)] = here[c - m]
+                    },
                     ir.Store(value: v, ..) => {
-                        exit[row + c] = ir.value_name(v)
-                    }
+                        here[c - m] = ir.value_name(v)
+                    },
                     ir.Const(..)
                         | ir.Literal(..)
                         | ir.Binary(..)
@@ -2446,16 +2406,40 @@ fn pr_promote_slots(
                         | ir.Tick(..)
                         | ir.Call(..) => {}
                 }
+                continue
             }
-            if let ir.Raise(cleanup: fails, ..) = w.blocks[t].term && !list.is_empty(cold) {
-                if !pr_failed(joins, param, slots, mut good, exit, row, cold, fails, mut came) {
-                    settled = false
+            match view w.insts[k] {
+                ir.Read(result: r, ..) => {
+                    if exit[row + c] == PR_NONE {
+                        good[s] = false
+                        settled = false
+                    } else {
+                        let name = ir.value_name(r)
+                        to[name] = exit[row + c]
+                        list.push(mut reads, (name, s))
+                    }
                 }
+                ir.Store(value: v, ..) => {
+                    exit[row + c] = ir.value_name(v)
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => {}
             }
         }
-        if list.is_empty(active) {
-            continue
+        if let ir.Raise(cleanup: fails, ..) = w.blocks[t].term && !list.is_empty(cold) {
+            if !pr_failed(joins, param, slots, mut good, exit, row, cold, fails, mut came) {
+                settled = false
+            }
         }
+    }
+    if !list.is_empty(active) {
         for e in 0u64 .. list.len(w.edges) {
             if f.src[e] == PR_NONE {
                 continue
@@ -2476,6 +2460,8 @@ fn pr_promote_slots(
                 }
             }
         }
+    }
+    loop {
         // A parameter every edge passes one other value to is that value.
         let mut trivial = true
         while trivial {
@@ -2531,6 +2517,29 @@ fn pr_promote_slots(
                 }
             }
         }
+        if settled {
+            break
+        }
+        // A surviving slot can hold the result of a refused read. Restore that name
+        // and solve the joins again without revisiting blocks, instructions or edges.
+        for (r, s) in reads {
+            if !good[s] {
+                to[r] = r
+            }
+        }
+        for j in 0u64 .. list.len(param) {
+            to[base + j] = base + j
+        }
+        let mut n = 0u64
+        for i in 0u64 .. list.len(came.values) {
+            let (j, v) = came.values[i]
+            if good[slots[param[j]]] {
+                came.values[n] = (j, v)
+                n += 1
+            }
+        }
+        ir.truncate(mut came.values, n)
+        settled = true
     }
     let mut any = false
     for s in slots {
@@ -2541,17 +2550,26 @@ fn pr_promote_slots(
     if !any {
         return false
     }
-    // Reuse the join spans for the parameters surviving the fixed point.
-    let mut kept: List[u64] = []
+    // Give surviving slots their original dense numbering, counting even trivial
+    // joins. Reuse param for that map after saving each kept column and final ID.
+    let mut kept: List[(u64, u64)] = []
+    let mut next = base
     let mut top = base
     for t in active {
         let (start, end) = joins[t]
         let at = list.len(kept)
         for j in start .. end {
-            let p = base + j
-            if pr_resolve(to, p) == p {
-                list.push(mut kept, j)
-                top = p + 1
+            let c = param[j]
+            if good[slots[c]] {
+                let p = base + j
+                let v = pr_resolve(to, p)
+                to[p] = v
+                param[j] = next
+                if v == p {
+                    list.push(mut kept, (c, next))
+                    top = next + 1
+                }
+                next += 1
             }
         }
         joins[t] = (at, list.len(kept))
@@ -2573,8 +2591,13 @@ fn pr_promote_slots(
                 list.push(mut w.pool, v)
             }
             for i in first .. last {
-                let j = kept[i]
-                let v = pr_resolve(to, exit[f.src[e] * m + param[j]])
+                let (c, _) = kept[i]
+                let old = pr_resolve(to, exit[f.src[e] * m + c])
+                let v = if old < base {
+                    old
+                } else {
+                    param[old - base]
+                }
                 list.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
             }
             w.edges[e]
@@ -2592,8 +2615,8 @@ fn pr_promote_slots(
                 list.push(mut w.pool, v)
             }
             for i in first .. last {
-                let j = kept[i]
-                list.push(mut w.pool, ir.ValueId(id: ir.narrow(base + j)))
+                let (_, id) = kept[i]
+                list.push(mut w.pool, ir.ValueId(id: ir.narrow(id)))
             }
             w.blocks[t]
                 .params = ir.Range(
@@ -2601,6 +2624,21 @@ fn pr_promote_slots(
                 len: ir.narrow(list.len(w.pool) - start),
             )
         }
+    }
+    if next != base + list.len(param) {
+        // Each live join above now points directly to its representative. Translate
+        // reads before reusing provisional names for the final parameters.
+        for (r, _) in reads {
+            if to[r] >= base {
+                let v = to[to[r]]
+                to[r] = if v < base {
+                    v
+                } else {
+                    param[v - base]
+                }
+            }
+        }
+        ir.truncate(mut to, base)
     }
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
@@ -3481,38 +3519,55 @@ fn pr_between(p: PrParted, from: u64, to: u64) -> u64 {
 fn pr_memory_live(b: ir.Body, f: PrFlow, p: PrParted) -> List[u64] {
     let mut live: List[u64] = []
     ir.fill(mut live, list.len(b.blocks), 0)
+    // Memory needed at an exit is live on entry except for slots already
+    // stored on the way to it. Each failure leaves at its own instruction.
+    let mut rows: List[(u64, u64, u64)] = list.with_capacity(list.len(f.order))
+    let mut failures: List[(u64, u64)] = []
+    for t in f.order {
+        let mut read = 0u64
+        let mut stored = 0u64
+        let first = list.len(failures)
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[k]
+            if let Some(to) = ir.fail_of(b, inst) {
+                list.push(mut failures, (int.widen(to.id), stored))
+            }
+            let leak = p.leaks.insts[k]
+            if leak != 0 {
+                read = read | pr_between(p, 0, leak) & ~stored
+            }
+            let bit = pr_own(p, inst, 0)
+            if let ir.Store(..) = inst {
+                stored = stored | bit
+            } else {
+                read = read | bit & ~stored
+            }
+        }
+        read = read | pr_between(p, 0, p.leaks.ends[t]) & ~stored
+        list.push(mut rows, (read, stored, first))
+    }
     let mut moved = true
     while moved {
         moved = false
         let mut i = list.len(f.order)
+        let mut past = list.len(failures)
         while i > 0 {
             i -= 1
             let t = f.order[i]
-            let mut now = pr_between(p, 0, p.leaks.ends[t])
+            let (read, stored, first) = rows[i]
+            let mut now = 0u64
             for s in f.succs[t] {
                 now = now | live[s]
             }
             if let ir.Raise(cleanup: Some(to), ..) = b.blocks[t].term {
                 now = now | live[int.widen(to.id)]
             }
-            let mut k = ir.end(b.blocks[t].insts)
-            while k > int.widen(b.blocks[t].insts.start) {
-                k -= 1
-                let inst = b.insts[k]
-                let bit = pr_own(p, inst, 0)
-                if let ir.Store(..) = inst {
-                    now = now & ~bit
-                } else {
-                    now = now | bit
-                }
-                let leak = p.leaks.insts[k]
-                if leak != 0 {
-                    now = now | pr_between(p, 0, leak)
-                }
-                if let Some(to) = ir.fail_of(b, inst) {
-                    now = now | live[int.widen(to.id)]
-                }
+            now = read | now & ~stored
+            for j in first .. past {
+                let (to, before) = failures[j]
+                now = now | live[to] & ~before
             }
+            past = first
             if now != live[t] {
                 live[t] = now
                 moved = true
@@ -3587,11 +3642,23 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
     ir.fill(mut set, blocks, PR_NONE)
     let mut unset = 0u64
     let mut blank = 0u64
-    let mut moved = true
-    let mut last = false
-    while moved || last {
-        moved = false
-        for t in f.order {
+    let mut pending = clone(f.reach)
+    let mut next = 0u64
+    let count = list.len(f.order)
+    loop {
+        let last = next == count
+        let first = if last {
+            0u64
+        } else {
+            next
+        }
+        next = count
+        for i in first .. count {
+            let t = f.order[i]
+            if !last && !pending[t] {
+                continue
+            }
+            pending[t] = false
             let mut dirty = late[t]
             let mut held = if t == 0 || f.exc[t] {
                 0u64
@@ -3627,7 +3694,12 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
                 if late[s] | dirty != late[s] || set[s] & held != set[s] {
                     late[s] = late[s] | dirty
                     set[s] = set[s] & held
-                    moved = true
+                    if !pending[s] {
+                        pending[s] = true
+                        if f.rank[s] <= i {
+                            next = order.min(next, f.rank[s])
+                        }
+                    }
                 }
             }
             if last && !list.is_empty(exits) {
@@ -3637,7 +3709,6 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
         if last {
             break
         }
-        last = !moved
     }
     for i in 0u64 .. list.len(due.edges) {
         let (e, bits) = due.edges[i]
@@ -3720,6 +3791,9 @@ fn pr_costs(b: ir.Body, f: PrFlow) -> List[u64] {
     let mut cost: List[u64] = []
     ir.fill(mut cost, list.len(b.blocks), 1)
     for t in f.order {
+        if depth[t] == 0 {
+            continue
+        }
         for _ in 0u64 .. order.min(depth[t], 4) {
             cost[t] = cost[t] * LOOP_COST
         }

@@ -28,7 +28,9 @@ fn narrow_reciprocal_for(
     if add_one && mx == int.U64_MAX {
         return None
     }
-    let start = 64 - int.widen::[u32, u64](int.leading_zeros(d1))
+    // Both error tests require scale > mx. For rounding up, d1 - r >= 1.
+    // For rounding down, the nonzero remainder multiplies mx + 1.
+    let start = 64 - int.widen::[u32, u64](int.leading_zeros(order.max(d1, mx)))
     for sh in start .. 64 {
         let scale = 1u64 << sh
         let q = scale / d1
@@ -44,6 +46,8 @@ fn narrow_reciprocal_for(
             if ph == 0 {
                 return Some((pre, factor, sh, false))
             }
+            // Larger scales cannot shrink the multiplier.
+            return None
         } else {
             if r == 0 || q == 0 {
                 continue
@@ -56,6 +60,7 @@ fn narrow_reciprocal_for(
             if ph == 0 {
                 return Some((pre, q, sh, true))
             }
+            return None
         }
     }
     None
@@ -1791,13 +1796,20 @@ fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         Some(w) => division_ops(w),
         None => division_ops(b),
     }
-    for pass in [reduce_ring_sums, div_fold_rem_cmp] {
-        if !ops.scalar {
-            break
-        }
+    if ops.ring {
         let next = match view done {
-            Some(w) => pass(w, mut known),
-            None => pass(b, mut known),
+            Some(w) => reduce_ring_sums(w, mut known),
+            None => reduce_ring_sums(b, mut known),
+        }
+        if let Some(take w) = take next {
+            ops = division_ops(w)
+            done = Some(take w)
+        }
+    }
+    if ops.compare {
+        let next = match view done {
+            Some(w) => div_fold_rem_cmp(w, mut known),
+            None => div_fold_rem_cmp(b, mut known),
         }
         if let Some(take w) = take next {
             ops = division_ops(w)
@@ -1988,38 +2000,19 @@ fn div_selected(
 
 // Keep sign and width proofs at the division site. A test on one arm cannot
 // justify rounding down a negative dividend on another.
+// Single definitions let range tests use the expansion's index directly.
+// They match the defining instruction before reading a compare or an offset.
 fn div_spans(
     b: ir.Body,
     f: PrFlow,
+    def_at: List[u64],
+    consts: List[Option[u64]],
     mut selected: List[(u64, ir.ValueId)],
 ) -> (Map[u64, (i64, i64)], Map[u64, u64]) {
     let dom = split_idoms(f, list.len(b.blocks))
     let words = follow_word_sums(b, f)
     let s = sum_view(words)
     let nvals: u64 = int.widen(b.values)
-    let mut def_at: List[u64] = ir.empty_list()
-    ir.fill(mut def_at, nvals, PR_NONE)
-    let mut consts: List[Option[u64]] = ir.empty_list()
-    ir.fill(mut consts, nvals, None)
-    for i in 0u64 .. list.len(b.insts) {
-        match b.insts[i] {
-            ir.Const(result: v, bits: bits) => {
-                def_at[ir.value_name(v)] = i
-                consts[ir.value_name(v)] = Some(bits)
-            }
-            ir.Binary(result: v, ..) | ir.Compare(result: v, ..) => {
-                def_at[ir.value_name(v)] = i
-            }
-            ir.Literal(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    }
     let mut to: List[u64] = []
     pr_grow(mut to, nvals)
     let mut facts = no_facts(b)
@@ -2624,7 +2617,9 @@ fn div_operand(b: ir.Body, i: u64) -> Option[u64] {
 
 type DivisionOps: plain {
     divisions: u64,
-    scalar: bool,
+    ring: bool,
+    compare: bool,
+    hoist: bool,
     quotient: bool,
     round: bool,
 }
@@ -2632,15 +2627,24 @@ type DivisionOps: plain {
 fn division_ops(b: ir.Body) -> DivisionOps {
     let mut divisions = 0u64
     let mut scalar = false
+    let mut has_add = false
+    let mut has_eq = false
+    let mut outside_entry = false
     let mut has_low = false
     let mut has_sub = false
     let mut has_quotient = false
     let mut has_shift = false
     let mut has_scale = false
+    let entry_end = if list.is_empty(b.blocks) {
+        0u64
+    } else {
+        ir.end(b.blocks[0].insts)
+    }
     for i in 0u64 .. list.len(b.insts) {
         if let ir.Binary(op: op, ..) = b.insts[i] && (op == ir.Div || op == ir.Rem) {
             has_quotient = has_quotient || op == ir.Div
             scalar = true
+            outside_entry = i >= entry_end
             divisions += 1
         } else if let ir.Binary(op: ir.Sub, ..) = b.insts[i] {
             has_sub = true
@@ -2650,14 +2654,24 @@ fn division_ops(b: ir.Body) -> DivisionOps {
             has_shift = true
         } else if let ir.Binary(op: ir.Mul | ir.Shl, ..) = b.insts[i] {
             has_scale = true
-        } else if let ir.Binary(op: ir.Add, left: a, right: c, ..) = b.insts[i] && a == c {
-            has_scale = true
+        } else if let ir.Binary(op: ir.Add, left: a, right: c, ..) = b.insts[i] {
+            has_add = true
+            has_scale = has_scale || a == c
+        } else if let ir.Compare(op: ir.Eq | ir.Ne, ..) = b.insts[i] {
+            has_eq = true
         } else if let ir.Call(..) = b.insts[i] && machine.inline_div_wide(b, i) {
             divisions += 1
         }
     }
     let can_round = has_shift && has_scale || has_quotient && has_scale || has_sub && has_low
-    DivisionOps(divisions: divisions, scalar: scalar, quotient: has_quotient, round: can_round)
+    DivisionOps(
+        divisions: divisions,
+        ring: scalar && has_add,
+        compare: scalar && has_eq,
+        hoist: outside_entry,
+        quotient: has_quotient,
+        round: can_round,
+    )
 }
 
 fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.Body] {
@@ -2683,7 +2697,6 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
             def_count[ir.value_name(v)] += 1
         }
     }
-    let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for i in 0u64 .. list.len(b.insts) {
         if let ir.Const(result: r, bits: bits) = b.insts[i] {
@@ -2700,9 +2713,8 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
                 Some(..) => {}
             }
         } else {
-            ir.clear(mut uses)
             ir.clear(mut defs)
-            ir.operands(b, b.insts[i], mut uses, mut defs)
+            add_word_defs(b, b.insts[i], mut defs)
             for d in defs {
                 if d < nvals {
                     non_const[d] = true
@@ -2730,7 +2742,7 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
             if has_quotient && divisions > 1 {
                 shared = div_shared(b, f, def_at)
             }
-            let (sp, um) = div_spans(b, f, mut selected)
+            let (sp, um) = div_spans(b, f, def_at, const_val, mut selected)
             spans = take sp
             umax = take um
         }
@@ -2751,6 +2763,8 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
                     any = true
                 }
             }
+        } else if any {
+            break
         }
         if !any && divisions != 0 {
             if let Some(dn) = div_operand(b, i) {
@@ -2784,7 +2798,9 @@ fn expand_divisors(b: ir.Body, ops: DivisionOps, mut known: Known) -> Option[ir.
     for _ in 0u64 .. nblocks {
         ir.push(mut hoist_at, ir.empty_list())
     }
-    if know_flow(b, mut known) {
+    // With all scalar divisions in block zero, every factor has one block
+    // and its common dominator is already the root. No hoist is possible.
+    if ops.hoist && know_flow(b, mut known) {
         if let Some(f) = view known.flow {
             idom = pr_idoms(f, nblocks)
             in_loop = div_loop_blocks(f, idom, nblocks)
