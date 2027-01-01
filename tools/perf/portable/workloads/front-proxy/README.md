@@ -1,10 +1,14 @@
 # Front reverse-proxy peer benchmark
 
-Compares `hirsel.ai/front` (pinned public `hirsel-lang/front` commit `4cbd2b621b2452227f53a71211d3ccd528d531db`) against three production reverse proxies on the same Linux loopback fixture:
+Compares `hirsel.ai/front` (adapted from public `hirsel-lang/front` commit `402fa1f72d6a762ee8f40eded8039440a964e4a6`) against three production reverse proxies on the same Linux loopback fixture:
 
 - **nginx** `1.28.3` (`nginx.conf`, 1 worker, `sendfile on`, `gzip_static on`, 32 keepalive upstream connections, `limit_req_zone` rate limiting, TLS 1.3 `TLS_AES_128_GCM_SHA256`)
 - **Caddy** `2.10.2` (`Caddyfile`, `GOMAXPROCS=1`, HTTP/1.1, 32 idle upstream connections, gzip sidecar rewrite, TLS 1.3; excluded from `rate` because stock Caddy ships no rate limiter)
 - **Pingora** `0.9.1` (`peer/`, `pingora-core` + `pingora-proxy` `0.9.1`, 1 thread, 32-entry upstream keepalive pool, atomic `ArcSwap` policy reload over Unix socket, TLS 1.3 `TLS_AES_128_GCM_SHA256`)
+
+## Source adaptations
+
+The fixture uses the local SDK’s manifests, grants and inferred suspension effects. It borrows response headers and reuses the per-connection reply channel to hold an active lease until completion. The ledger reserves one return slot per live lease so a dropped reply or a disconnected client can release its claim even with a full request queue. Rate and reload still require zero dropped requests.
 
 ## Rows
 
