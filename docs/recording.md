@@ -1372,7 +1372,7 @@ the parent's take applies the end, with its identity, result or causes,
 survivor charges and residual steps. These visits have no settled tape
 encoding. With recording active the shell refuses `task.set`, `add`,
 `remove`, `cancel_all`, `try_next`, `next`, `join_until` and set cleanup as
-unsupported before touching operands. Thus `task.map` and `task.all` with
+unsupported before touching operands. Thus `task.map`, `task.map_ranges` and `task.all` with
 nonempty inputs are refused at set creation, before the first call to
 `start`. Empty inputs need no set. `task.value` follows the recording rules
 for an ordinary join.

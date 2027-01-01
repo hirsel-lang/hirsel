@@ -797,27 +797,31 @@ fn accept_and_hand_off(
 }
 ```
 
-### Zero-copy `Shared[Bytes]` fan-out to N units
+### Parallel scans of shared bytes
 
-Wrap an immutable buffer once in `Shared[Bytes]` and send cloned holders to multiple units without copying the payload:
+Give each unit a contiguous range in the same immutable buffer. Here each
+worker counts line feeds with `list.count_byte`, which uses SIMD for long
+ranges. The caller waits for the partial counts and adds them in range order.
 
 ```hirsel
-fn byte_len_unit(take buf: Shared[Bytes]) -> u64 {
-  list.len(buf)
+fn newlines(take input: Shared[Bytes], lo: u64, hi: u64) -> u64 {
+  list.count_byte(input, lo, hi, b'\n')
 }
 
-fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 {
-  let shared_buf: Shared[Bytes] = shared.new(take payload)
-  let mut inputs: List[()] = []
-  for _ in 0u64 .. workers { list.push(mut inputs, ()) }
-  let sizes = task.map(4, take inputs, fn(take _) {
-    task.spawn_unit(tasks, bytes 4096, shared.share(shared_buf), byte_len_unit)
+fn count_newlines(tasks: Tasks, take payload: Bytes, parts: u64) -> u64 {
+  let width: u64 = int.widen(task.parallelism(tasks))
+  let input = shared.new(take payload)
+  let hits = task.map_ranges(width, list.len(input), parts, fn(lo, hi) {
+    task.spawn_unit(tasks, bytes 4096, shared.share(input), lo, hi, newlines)
   })
-  let mut total: u64 = 0
-  for size in sizes { total += size }
-  total
+  list.sum(hits)
 }
 ```
+
+Choose a positive `parts` count. For uniform work, one range per worker
+usually suffices. For rows with uneven cost, several ranges per worker let
+the next child start as soon as any slot opens. Empty input starts no
+children. Use a direct call to `list.count_byte` for small buffers.
 
 ### Let the callback decide whether a call may wait
 

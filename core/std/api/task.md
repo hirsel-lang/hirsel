@@ -50,6 +50,12 @@ pub fn map[X, R: send](
     take inputs: List[X],
     start: scoped fn(take X) -> Task[R],
 ) -> List[R]
+pub fn map_ranges[R: send](
+    width: u64,
+    n: u64,
+    parts: u64,
+    start: scoped fn(u64, u64) -> Task[R],
+) -> List[R]
 pub fn all[X, T: send, E: send](
     width: u64,
     take inputs: List[X],
@@ -57,7 +63,7 @@ pub fn all[X, T: send, E: send](
 ) -> Result[List[T], E]
 ```
 
-Both functions call `start` in input order. It runs in the caller, so it can
+All three group operations call `start` in input order. It runs in the caller, so it can
 borrow local state and choose the budget and placement for each child.
 Only the values you pass to a spawn need to cross that spawn's boundary.
 At most `width` children are registered at once. Any completion frees a slot
@@ -65,17 +71,23 @@ for the next input, even while the first child is still running.
 
 - `map` returns every value in input order. Use it with a worker returning
   `Result[T, E]` to collect all successes and errors in that order.
+- `map_ranges` works like `map` over the nonempty parts of `0 .. n`.
+  It calls `start(lo, hi)` once per half-open range, waits for all the answers
+  and returns them in ascending range order. For `count = min(n, parts)`,
+  range `i` is `part_range(n, count, i)`. Zero `parts` raises `Fail`, even for
+  empty input. Ranges are calculated as slots open, with no list of inputs.
 - `all` returns `Ok(values)` in input order if every child succeeds. The first
   `Error(e)` observed in completion order stops further starts. The operation
   cancels the remaining children and waits for their cleanup under shield
   before returning `Error(e)`. Which error wins may depend on scheduling.
-- Either operation cancels and drains its remaining children if a joined
+- Each operation cancels and drains its remaining children if a joined
   child fails or is cancelled, then raises that child's causes as `value` does.
   A failure in `start` also unwinds the set under shield.
 
-Width zero raises `Fail`. With a positive width, empty inputs return `[]` or
-`Ok([])` without creating a set. For `n` inputs, the set has capacity
-`min(width, n)`. The output and its ordering indices each have `n` slots.
+Width zero raises `Fail`. With positive limits, empty inputs return `[]` or
+`Ok([])` without calling `start` or creating a set. For `m` inputs or nonempty
+ranges, the set has capacity `min(width, m)`. The output has `m` slots, as do
+the ordering indices when the set holds more than one child.
 
 ```hirsel
 fn square(take x: u64) -> u64 { x * x }
@@ -90,3 +102,19 @@ fn squares(tasks: Tasks, take xs: List[u64]) -> List[u64] {
 `task.part_range(n, parts, i)` gives the half-open interval for part `i` of
 `0 .. n`. The first `n % parts` intervals have one extra item. It raises
 `Fail` for zero parts or an index outside `0 .. parts`.
+
+### Choosing ranges for CPU work
+
+For one chunk per available worker, pass `int.widen(task.parallelism(tasks))`
+as both `width` and `parts`. For uneven work, choose more parts than workers.
+For example, with `width = 2` and `parts = 8`, a free worker can start the next
+range while another finishes a costly one. Keeping `parts` fixed preserves
+range boundaries and the order of a subsequent fold as `width` changes.
+
+Use `task.spawn_unit` to run CPU loops on multiple workers. Pass immutable
+input with `shared.share`, give each child its own result and budget enough
+bytes for that result and its scratch space. Keep the loop serial when
+dispatch would cost more than the work. Width one still starts each child.
+The caller can be cancelled at a wait. Children running long loops should call
+`task.check_cancel()` between blocks so cancellation can finish promptly.
+See the [shared byte scan](../../../docs/COOKBOOK.md#parallel-scans-of-shared-bytes).

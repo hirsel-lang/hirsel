@@ -262,10 +262,15 @@ order and registers the task it returns. Any completion can release a slot.
 The result list follows input order. `task.all` takes children returning
 `Result[T, E]` and returns `Ok` of the ordered values or the first `Error`
 observed by `next`. To collect all errors in input order, use `map`.
-Width zero raises `Fail`. Positive widths reserve at most the input count
+`task.map_ranges(width, n, parts, start)` has the same behavior as `map`
+on the `min(n, parts)` nonempty contiguous ranges of `0 .. n`. The first
+`n % parts` ranges have one extra item. The caller invokes `start(lo, hi)`
+with half-open bounds and returns one result per range in increasing order.
+The range boundaries are independent of width. Width zero or parts zero
+raises `Fail`. Positive limits reserve at most the input or range count
 in slots, with no set or starts for empty input.
 
-On the first observed child failure or cancellation, both operations stop
+On the first observed child failure or cancellation, all three operations stop
 starting children, cancel the rest and raise the original cause chain.
 `all` also stops and cancels on an application error. Set cleanup joins the
 remaining children under shield (CONC-8) before control returns to the caller.

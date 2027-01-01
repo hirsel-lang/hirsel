@@ -161,9 +161,9 @@ the next value. The chain is delivered whole to the joiner (FAIL-14). Cleaning n
 replaces the primary cause, and no cause is dropped.
 
 `core.fail_causes(take cs)` consumes a delivered `Causes` value and raises the chain again. It preserves the order, sites, messages and funding of its cells and has type `Never`.
-`std.task.value`, `std.task.map` and `std.task.all` use this operation for a
+`std.task.value`, `std.task.map`, `std.task.map_ranges` and `std.task.all` use this operation for a
 failed or cancelled child. An application `Error(e)` is an ordinary value
-for `map` and causes `all` to return that error after sibling cleanup.
+for `map` and `map_ranges` and causes `all` to return that error after sibling cleanup.
 
 A cause is stored in a **cause cell**. Propagating a failure moves the existing chain and
 reserves nothing. A cell is reserved only with an obligation that can add a cause: each
