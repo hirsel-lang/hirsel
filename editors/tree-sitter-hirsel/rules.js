@@ -371,9 +371,9 @@ module.exports = (name, entry, data = false) => grammar({
       optional(/[ui](8|16|32|64)/),
     )),
     float_literal: _ => token(choice(
-      seq(digits, '.', digits, optional(/[eE][+-]?[0-9](_?[0-9])*/), optional(/f(32|64)/)),
-      seq(digits, /[eE][+-]?[0-9](_?[0-9])*/, optional(/f(32|64)/)),
-      seq(digits, /f(32|64)/),
+      seq(digits, '.', digits, optional(/[eE][+-]?[0-9](_?[0-9])*/), optional(/f(16|32|64)/)),
+      seq(digits, /[eE][+-]?[0-9](_?[0-9])*/, optional(/f(16|32|64)/)),
+      seq(digits, /f(16|32|64)/),
     )),
     string_literal: _ => token(seq('"', stringContents, '"')),
     ...(data ? {} : {
