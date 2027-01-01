@@ -1567,6 +1567,17 @@ fn next_loop_edit(
                 let q = view groups[row.group]
                 if holds_no_loop(f, q.head, q.blocks) {
                     if let Some(
+                        update,
+                    ) = guarded_element_update(b, defs, q) && rounds.before_packing {
+                        let mut words = group_words()
+                        if let Some(
+                            take w,
+                        ) = hoist_one_loop_guard(b, f, f.idom, q, mut words, Some(update)) {
+                            rounds.promote -= 1
+                            return Some(take w)
+                        }
+                    }
+                    if let Some(
                         take p,
                     ) = disjoint_promote_plan(b, f, defs, iv_map, mut used, q, row.rises) {
                         rounds.promote -= 1
@@ -11079,12 +11090,144 @@ fn lead_guard(b: ir.Body, f: PrFlow, q: Turning, mut words: GroupWords) -> Optio
     Some(take w)
 }
 
+type GuardedElementUpdate: plain {
+    read: u64,
+    store: u64,
+    base: ir.ValueId,
+    field: PromotedField,
+}
+
+fn guarded_element_update(b: ir.Body, defs: List[u64], q: Turning) -> Option[GuardedElementUpdate] {
+    if list.len(q.back) != 1 || list.len(q.into) != 1 || b.packed.len != 0 {
+        return None
+    }
+    let mut guard = false
+    let mut read = PR_NONE
+    let mut store = PR_NONE
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        let block = b.blocks[t]
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let inst = b.insts[i]
+            if let ir.Read(..) = inst && guard && read == PR_NONE {
+                read = i
+            } else if let ir.Store(..) = inst && read != PR_NONE && store == PR_NONE {
+                store = i
+            } else if !guard_pure_stay_inst(inst) {
+                return None
+            }
+        }
+        match block.term {
+            ir.Jump(..) => {}
+            ir.Branch(..) if !guard => {
+                guard = true
+            }
+            ir.Branch(..)
+                | ir.Switch(..)
+                | ir.Raise(..)
+                | ir.Return(..)
+                | ir.Propagate
+                | ir.Unreachable => return None,
+        }
+    }
+    if store == PR_NONE {
+        return None
+    }
+    let ir.Read(address: src, result: r) = b.insts[read] else {
+        return None
+    }
+    let ir.Store(address: dst, value: v) = b.insts[store] else {
+        return None
+    }
+    let (ptr, offset, width, signed) = addr_access_step(b, src)?
+    if addr_access_step(b, dst) != Some((ptr, offset, width, signed))
+        || made_in(turn_defs(b, q, None), ptr)
+        || machine.is_wide(b, r)
+        || machine.is_wide(b, v)
+        || signed
+        || width == 0 {
+        return None
+    }
+    if width < 8 {
+        let (_, mask) = masked_word(b, defs, v)?
+        let ir.Binary(ty: ir.I64 | ir.U64 | ir.U32, ..) = b.insts[defs[ir.value_name(v)]] else {
+            return None
+        }
+        if mask > sp_mask(int.widen(width)) {
+            return None
+        }
+    }
+    Some(GuardedElementUpdate(
+        read: read,
+        store: store,
+        base: value_of(ptr),
+        field: PromotedField(field_off: offset, width: width, signed: signed, is_rmw: true),
+    ))
+}
+
+fn carry_guarded_element_update(
+    mut w: ir.Body,
+    q: Turning,
+    plan: GuardedElementUpdate,
+    pre: u64,
+    into: ir.EdgeId,
+    leave: ir.EdgeId,
+) {
+    let ir.Read(result: old, ..) = w.insts[plan.read] else {
+        fail("missing guarded read")
+    }
+    let ir.Store(value: next, ..) = w.insts[plan.store] else {
+        fail("missing guarded store")
+    }
+    let init = fresh_value(mut w)
+    let src = fresh_field_address(mut w, plan.base, plan.field)
+    let dst = fresh_field_address(mut w, plan.base, plan.field)
+    let start = list.len(w.insts)
+    ir.push(mut w.insts, ir.Place(address: src, fail: None))
+    ir.push(mut w.insts, ir.Read(address: src, result: init))
+    let origin = w.origins[plan.read]
+    ir.push(mut w.origins, origin)
+    ir.push(mut w.origins, origin)
+    w.blocks[pre].insts = pk_range(start, start + 2)
+    let entry: u64 = int.widen(into.id)
+    let back = q.back[0]
+    let params = retain_append_pool(mut w, w.blocks[q.head].params, [ir.value_name(old)])
+    let first = retain_append_pool(mut w, w.edges[entry].args, [ir.value_name(init)])
+    let rest = retain_append_pool(mut w, w.edges[back].args, [ir.value_name(next)])
+    w.blocks[q.head].params = params
+    w.edges[entry].args = first
+    w.edges[back].args = rest
+    let empty = ir.Range(start: 0, len: 0)
+    let edge: u64 = int.widen(leave.id)
+    let exit = w.edges[edge]
+    let resume = step_edge(mut w, exit.target, exit.args)
+    w.edges[edge] = ir.Edge(target: ir.BlockId(id: ir.narrow(list.len(w.blocks))), args: empty)
+    ir.push(mut w.insts, ir.Place(address: dst, fail: None))
+    ir.push(mut w.insts, ir.Store(address: dst, value: old))
+    let end_origin = w.origins[plan.store]
+    ir.push(mut w.origins, end_origin)
+    ir.push(mut w.origins, end_origin)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: empty, insts: pk_range(start + 2, start + 4), term: ir.Jump(resume)),
+    )
+    ir.push(mut w.raises, 0)
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(w.insts), false)
+    gone[plan.read] = true
+    gone[plan.store] = true
+    pr_apply(mut w, [], gone)
+}
+
 fn hoist_one_loop_guard(
     b: ir.Body,
     f: PrFlow,
     idom: List[u64],
     q: Turning,
     mut words: GroupWords,
+    update: Option[GuardedElementUpdate],
 ) -> Option[ir.Body] {
     if !natural_loop(f, q) || q.head == 0 || f.exc[q.head] {
         return None
@@ -11516,6 +11659,9 @@ fn hoist_one_loop_guard(
         w.edges[e].target = ir.BlockId(id: ir.narrow(pre_entry))
     }
     w.blocks[guard_blk].term = ir.Jump(cont_e)
+    if let Some(plan) = update {
+        carry_guarded_element_update(mut w, q, plan, pre_pass, to_head, exit_e)
+    }
     Some(w)
 }
 
@@ -11557,7 +11703,7 @@ fn first_loop_guard(
         if let Some(take w) = lead_guard(b, f, q, mut words) {
             return Some(take w)
         }
-        if let Some(take w) = hoist_one_loop_guard(b, f, idom, q, mut words) {
+        if let Some(take w) = hoist_one_loop_guard(b, f, idom, q, mut words, None) {
             return Some(take w)
         }
     }
