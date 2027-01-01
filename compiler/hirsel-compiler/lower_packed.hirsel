@@ -1478,6 +1478,7 @@ fn pk_value(x: u64, wide: bool) -> ir.ValueId {
 // What the pass writes besides the operations lowering wrote.
 fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
     let name = match op {
+        machine.PackAbsI16 => "abs_i16",
         machine.PackZero => "zero",
         machine.PackOnes => "ones",
         machine.PackPickI8 => "pick_i8",
@@ -3707,9 +3708,9 @@ fn pk_mag_divisors(w: ir.Body, f: PkMags, v: u64, wide: bool) -> Option[u64] {
     pk_mag_divisor(pk_repeated_bits(w, f.def, f.consts, v)?, wide, true)
 }
 
-// Whether `or` puts the lanes of two values together by one mask, and which lanes stay whole.
-fn pk_mag_blend(w: ir.Body, f: PkMags, x: u64, y: u64) -> Option[(u64, u64, u8)] {
-    let (a, c) = (f.def[x], f.def[y])
+// Recover the two inputs and their common mask from an or of complementary masked values.
+fn pk_blend_mask(w: ir.Body, def: List[u64], x: u64, y: u64) -> Option[(u64, u64, u64)] {
+    let (a, c) = (def[x], def[y])
     if a == PR_NONE || c == PR_NONE {
         return None
     }
@@ -3733,7 +3734,40 @@ fn pk_mag_blend(w: ir.Body, f: PkMags, x: u64, y: u64) -> Option[(u64, u64, u8)]
     } else {
         return None
     }
-    Some((taken, pk_arg(w, no, 1), f.masks.uniform[mask]))
+    Some((taken, pk_arg(w, no, 1), mask))
+}
+
+fn pk_absolute(w: ir.Body, def: List[u64], zero: List[bool], x: u64, y: u64) -> Option[u64] {
+    if list.is_empty(def) {
+        return None
+    }
+    let (yes, no, mask) = pk_blend_mask(w, def, x, y)?
+    let ir.Call(call: cmp) = room_inst(w, def, value_of(mask))? else {
+        return None
+    }
+    if machine.vector_pack(w, def[mask]) != Some(machine.PackGtI16) {
+        return None
+    }
+    let test = w.calls[int.widen(cmp.id)]
+    let l = pk_arg(w, test, 0)
+    let r = pk_arg(w, test, 1)
+    let (v, minus) = if zero[l] && no == r {
+        (r, yes)
+    } else if zero[r] && yes == l {
+        (l, no)
+    } else {
+        return None
+    }
+    let ir.Call(call: sub) = room_inst(w, def, value_of(minus))? else {
+        return None
+    }
+    let neg = w.calls[int.widen(sub.id)]
+    if machine.vector_pack(w, def[minus]) != Some(machine.PackSubI16)
+        || !zero[pk_arg(w, neg, 0)]
+        || pk_arg(w, neg, 1) != v {
+        return None
+    }
+    Some(v)
 }
 
 fn pk_mag_pack(w: ir.Body, f: PkMags, op: machine.PackOp, row: ir.CallRow) -> PkMag {
@@ -3849,9 +3883,10 @@ fn pk_mag_pack(w: ir.Body, f: PkMags, op: machine.PackOp, row: ir.CallRow) -> Pk
         machine.PackXor => pk_mag_or(a, c),
         machine.PackOr => {
             let mixed = pk_mag_or(a, c)
-            let Some((x, y, whole)) = pk_mag_blend(w, f, first, second) else {
+            let Some((x, y, mask)) = pk_blend_mask(w, f.def, first, second) else {
                 return mixed
             }
+            let whole = f.masks.uniform[mask]
             let both = pk_mag_join(f.at[x], f.at[y])
             if pk_has_mask(whole, PK_MASK_64) {
                 pk_mag_meet(mixed, both)
@@ -3932,6 +3967,7 @@ fn pk_mag_pack(w: ir.Body, f: PkMags, op: machine.PackOp, row: ir.CallRow) -> Pk
             | machine.PackShrI16
             | machine.PackSarI16
             | machine.PackSarI32
+            | machine.PackAbsI16
             | machine.PackSignI64
             | machine.PackSqrtF32
             | machine.PackSqrtF64
@@ -5581,6 +5617,7 @@ fn pk_op_uniform(
             | machine.PackMulF64
             | machine.PackDivF32
             | machine.PackDivF64
+            | machine.PackAbsI16
             | machine.PackSqrtF32
             | machine.PackSqrtF64
             | machine.PackMinF32
@@ -5806,6 +5843,8 @@ fn pk_elide_masks(mut w: ir.Body) {
     }
     let into = pk_incoming_edges(w, flow)
     let PkMasks(uniform: take masks, zero: take is_zero) = pk_masks(w, flow, into, consts)
+    let mut def: List[u64] = []
+    let mut signed_words = false
     let mut to: List[u64] = ir.empty_list()
     pr_grow(mut to, nvals)
     let mut gone: List[bool] = ir.empty_list()
@@ -5822,7 +5861,10 @@ fn pk_elide_masks(mut w: ir.Body) {
             }
             let row = w.calls[int.widen(c.id)]
             let dst = ir.value_name(w.pool[int.widen(row.results.start)])
-            let src: Option[u64] = if op == machine.PackSarI32 {
+            let src: Option[u64] = if op == machine.PackGtI16 {
+                signed_words = true
+                None
+            } else if op == machine.PackSarI32 {
                 let x = pk_arg(w, row, 0)
                 let cnt = pk_arg(w, row, 1)
                 if pk_const_of(consts, cnt) == Some(31) && pk_has_mask(masks[x], PK_MASK_32) {
@@ -5861,6 +5903,14 @@ fn pk_elide_masks(mut w: ir.Body) {
                 } else if is_zero[x] {
                     Some(y)
                 } else {
+                    if signed_words && list.is_empty(def) {
+                        def = room_defs(w)
+                    }
+                    if let Some(v) = pk_absolute(w, def, is_zero, x, y) {
+                        let callee = pk_name(mut w, machine.PackAbsI16)
+                        let abs = pk_call(mut w, callee, [value_of(v)], value_of(dst))
+                        w.insts[k] = abs
+                    }
                     None
                 }
             } else {
