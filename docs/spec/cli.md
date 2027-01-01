@@ -2097,6 +2097,38 @@ signature, not its body. FILE is relative to the library root for `std` and `cor
 `line` and `source`. A selection with more than 65536 bytes of source is refused with exit 1 and
 its size, before any of it is printed. The package need not check.
 
+### Comparing checked effects
+
+Save the effects of the production sources of one package. After editing a body or a
+callback, compare the next check with that file.
+
+```console
+$ hirsel inspect . --effects --save before.effects
+$ hirsel inspect . --effects --since before.effects
+local/app@1/main/append  allocate  no -> may  direct  list.push at main.hirsel:4:10
+local/app@1/main/fill  allocate  no -> may  transitive  local/app@1/main/append at main.hirsel:8:5 -> list.push at main.hirsel:4:10
+```
+
+`hirsel inspect DIR --effects` checks the package without executing it. It reports private and
+public functions by full definition path. A direct cause names an operation. A transitive
+cause follows a shortest path through checked calls, including generic specializations,
+known callbacks and cleanup. The report follows invocations. Passing a function to a helper
+that never calls it adds no effect. A callback with no known target retains its callable
+bound for waiting and can leave allocation unknown.
+
+`wait` reports the checker's suspension effect. `allocate` reports possible
+[budget admissions](budgets.md#mem-21-admission) found at checked operations and calls.
+`no` means the inspection found no such site. Only a declared
+[`noalloc`](language.md#lang-8-signatures) promise gives the language guarantee.
+Neither row measures execution or counts host allocations. A violation of `nowait` or `noalloc`
+still fails checking and leaves the saved file untouched.
+
+`--save FILE` writes a binary summary after a successful check. `--since FILE` reads it
+without changing it. The comparison ignores source line changes and reports both directions
+of each effect change. A new or removed definition has `unknown` on its missing side. An
+unreadable file, invalid summary or different package is an error. A change alone exits 0.
+With `--json`, `result` contains `package` and `effects`. Each row has `definition`, `effect`, `change`, `before`, `after`, `origin` and `path`. An unchanged comparison has an empty list.
+
 ### Library sources
 
 `--libraries ROOT` names a library root: `ROOT/core`, `ROOT/std` and, under

@@ -1755,6 +1755,7 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel prepare-closure ARCHIVE --output FILE --max-bytes N --max-packages N` | verifies and copies the archive for guest compilation (section 7) |
 | `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` | see [registry publication](registry.md#5-client-selection-and-transport) |
 | `hirsel inspect DIR\|ARCHIVE.hpkg\|DEPENDENCY` | prints the selected package's public interface by default; `--module` and `--filter` select from it |
+| `hirsel inspect DIR --effects [--save FILE\|--since FILE] [--json]` | checks production definitions for [changes in waiting and allocation](cli.md#comparing-checked-effects) |
 | `hirsel inspect --binary FILE [--json]` | prints the [policy an executable embeds](cli.md#embedded-policy) without running it |
 | `hirsel inspect DIR --driver [--json]` | refused with exit 2: this toolchain does not print the driver a program selects |
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |

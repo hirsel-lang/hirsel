@@ -1,0 +1,492 @@
+pub type EffectSummary: codec {
+    definition: String,
+    waits: Option[bool],
+    allocates: Option[bool],
+}
+
+pub type EffectReport {
+    summaries: List[EffectSummary],
+    nodes: List[EffectNode],
+}
+
+pub fn check_effects(
+    mut m: source.syntax.Module,
+    entry: MemberEntry,
+) -> Result[EffectReport, Refusal] {
+    let mut count = 0u64
+    let mut stats = compile_stats.no_check_stats()
+    let mut report = Some(EffectReport(summaries: [], nodes: []))
+    let _ = check_selected(mut m, Some(ir.dup(entry)), mut count, false, mut stats, mut report)?
+    Ok(option.unwrap(take report))
+}
+
+type EffectTarget: plain + key =
+    DefinitionEffect(u32, u32)
+    | LiteralEffect(u32, u32)
+    | DropEffect(u32)
+    | CallbackParameter(u32)
+
+type EffectCall {
+    target: EffectTarget,
+    token: u32,
+    waits: bool,
+    allocates: bool,
+    arguments: List[(u32, EffectTarget)],
+}
+
+type EffectBody {
+    base: u32,
+    params: source.syntax.Range,
+    wait: EffectCause,
+    allocation: EffectCause,
+    calls: List[EffectCall],
+}
+
+type EffectTrace {
+    active: u32,
+    index: Map[EffectTarget, u32],
+    bodies: List[EffectBody],
+}
+
+fn effect_trace(enabled: bool) -> Option[EffectTrace] {
+    if !enabled {
+        return None
+    }
+    Some(EffectTrace(active: NONE, index: map.new(), bodies: []))
+}
+
+fn enter_effect(
+    mut trace: EffectTrace,
+    target: EffectTarget,
+    base: u32,
+    params: source.syntax.Range,
+) {
+    let body = EffectBody(base, params, wait: NoEffect, allocation: NoEffect, calls: [])
+    if let Some(row) = ir.map_get(trace.index, target) {
+        trace.bodies[int.widen(row)] = take body
+        trace.active = row
+    } else {
+        trace.active = ir.narrow(list.len(trace.bodies))
+        ir.map_insert(mut trace.index, target, trace.active)
+        ir.push(mut trace.bodies, take body)
+    }
+}
+
+fn select_effect(mut trace: Option[EffectTrace], target: EffectTarget) -> u32 {
+    if let Some(mut rows) = trace {
+        return replace(mut rows.active, option.unwrap_or(ir.map_get(rows.index, target), NONE))
+    }
+    NONE
+}
+
+fn effect_operation(mut trace: Option[EffectTrace], token: u32, waits: bool) {
+    if let Some(mut rows) = trace && rows.active != NONE {
+        let i: u64 = int.widen(rows.active)
+        if waits {
+            if let NoEffect = rows.bodies[i].wait {
+                rows.bodies[i].wait = EffectOperation(token)
+            }
+        } else if let NoEffect = rows.bodies[i].allocation {
+            rows.bodies[i].allocation = EffectOperation(token)
+        }
+    }
+}
+
+fn effect_parameter(m: source.syntax.Module, c: Ctx, local: u32) -> u32 {
+    let Some(rows) = view c.waits.trace else {
+        return NONE
+    }
+    if rows.active == NONE {
+        return NONE
+    }
+    let body = view rows.bodies[int.widen(rows.active)]
+    if local < body.base || local - body.base >= body.params.len {
+        return NONE
+    }
+    let slot = local - body.base
+    if m.params[low(body.params) + int.widen(slot)].mode != source.syntax.PLAIN {
+        return NONE
+    }
+    slot
+}
+
+fn effect_callback(m: source.syntax.Module, mut c: Ctx, n: u32, ft: u32, quiet: bool) {
+    let waits = !c.waits.guarded && !quiet && types.callable_waits(c.tys, ft)
+    let allocates = !types.callable_noalloc(c.tys, ft)
+    if !waits && !allocates {
+        return
+    }
+    let param = if let Some(local) = local_of(m, c, n) {
+        effect_parameter(m, c, local)
+    } else {
+        NONE
+    }
+    if let Some(mut trace) = c.waits.trace && trace.active != NONE {
+        ir.push(
+            mut trace.bodies[int.widen(trace.active)].calls,
+            EffectCall(target: CallbackParameter(param), token: n, waits, allocates, arguments: []),
+        )
+    }
+}
+
+fn effect_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    target: u32,
+    variant: u32,
+    token: u32,
+    args: source.syntax.Range,
+) {
+    let def = m.functions[int.widen(target)]
+    if signature_only(def) {
+        if !def.noalloc && !list_cleanup(m, def.unit, def.name) {
+            effect_operation(mut c.waits.trace, token, false)
+        }
+        return
+    }
+    let mut arguments: List[(u32, EffectTarget)] = []
+    for k in low(args) .. high(args) {
+        let x = m.args[k].value.index
+        let j: u64 = int.widen(x)
+        let slot: u32 = ir.narrow(k - low(args))
+        if c.item.kind[j] == FUNCTION_VALUE {
+            ir.push(mut arguments, (slot, DefinitionEffect(c.item.target[j], NONE)))
+        } else if c.item.kind[j] == CLOSURE {
+            ir.push(mut arguments, (slot, LiteralEffect(x, c.waits.open.active)))
+        } else if c.item.kind[j] == LOCAL
+            && int.widen(c.item.types[j]) < list.len(c.tys)
+            && types.callable_scope(c.tys, c.item.types[j]) != None {
+            let from = effect_parameter(m, c, c.item.target[j])
+            if from != NONE {
+                ir.push(mut arguments, (slot, CallbackParameter(from)))
+            }
+        }
+    }
+    if let Some(mut trace) = c.waits.trace && trace.active != NONE {
+        ir.push(
+            mut trace.bodies[int.widen(trace.active)].calls,
+            EffectCall(
+                target: DefinitionEffect(target, variant),
+                token,
+                waits: !def.nowait && !c.waits.guarded,
+                allocates: !def.noalloc,
+                arguments: take arguments,
+            ),
+        )
+    }
+}
+
+fn effect_cleanup(mut trace: EffectTrace, record: u32) {
+    if trace.active == NONE {
+        return
+    }
+    let i: u64 = int.widen(trace.active)
+    if record == NONE {
+        if let NoEffect = trace.bodies[i].wait {
+            trace.bodies[i].wait = TaskEffect
+        }
+    } else {
+        ir.push(
+            mut trace.bodies[i].calls,
+            EffectCall(
+                target: DropEffect(record),
+                token: NONE,
+                waits: true,
+                allocates: true,
+                arguments: [],
+            ),
+        )
+    }
+}
+
+type EffectCause: plain =
+    NoEffect
+    | MissingEffect
+    | EffectOperation(u32)
+    | CallbackBound(u32)
+    | TaskEffect
+    | ViaEffect(u32, u32)
+
+type EffectInstance: key {
+    target: EffectTarget,
+    arguments: List[(u32, EffectTarget)],
+}
+
+type EffectCaller: plain {
+    row: u32,
+    token: u32,
+    waits: bool,
+    allocates: bool
+}
+
+type EffectNode {
+    target: EffectTarget,
+    wait: EffectCause,
+    allocation: EffectCause,
+    callers: List[EffectCaller],
+}
+
+type EffectGraph {
+    ids: Map[EffectInstance, u32],
+    pending: List[EffectInstance],
+    nodes: List[EffectNode],
+}
+
+fn effect_node(mut graph: EffectGraph, take instance: EffectInstance) -> u32 {
+    if let Some(id) = ir.map_get(graph.ids, instance) {
+        return id
+    }
+    let id: u32 = ir.narrow(list.len(graph.nodes))
+    ir.push(
+        mut graph.nodes,
+        EffectNode(target: instance.target, wait: NoEffect, allocation: NoEffect, callers: []),
+    )
+    ir.map_insert(mut graph.ids, ir.dup(instance), id)
+    ir.push(mut graph.pending, take instance)
+    id
+}
+
+fn actual_effect(instance: EffectInstance, target: EffectTarget) -> Option[EffectTarget] {
+    if let CallbackParameter(slot) = target {
+        for (index, actual) in instance.arguments {
+            if index == slot {
+                return Some(actual)
+            }
+        }
+        return None
+    }
+    Some(target)
+}
+
+fn connect_effects(trace: EffectTrace, mut graph: EffectGraph, i: u64) {
+    let instance = replace(
+        mut graph.pending[i],
+        EffectInstance(target: CallbackParameter(NONE), arguments: []),
+    )
+    let Some(index) = ir.map_get(trace.index, instance.target) else {
+        graph.nodes[i].wait = MissingEffect
+        graph.nodes[i].allocation = MissingEffect
+        return
+    }
+    let body = view trace.bodies[int.widen(index)]
+    graph.nodes[i].wait = body.wait
+    graph.nodes[i].allocation = body.allocation
+    for call in view body.calls {
+        let Some(target) = actual_effect(instance, call.target) else {
+            if call.waits {
+                if let NoEffect = graph.nodes[i].wait {
+                    graph.nodes[i].wait = CallbackBound(call.token)
+                }
+            }
+            if call.allocates {
+                if let NoEffect = graph.nodes[i].allocation {
+                    graph.nodes[i].allocation = MissingEffect
+                }
+            }
+            continue
+        }
+        let mut arguments: List[(u32, EffectTarget)] = []
+        for (slot, value) in call.arguments {
+            if let Some(actual) = actual_effect(instance, value) {
+                ir.push(mut arguments, (slot, actual))
+            }
+        }
+        let callee = effect_node(mut graph, EffectInstance(target, arguments: take arguments))
+        ir.push(
+            mut graph.nodes[int.widen(callee)].callers,
+            EffectCaller(
+                row: ir.narrow(i),
+                token: call.token,
+                waits: call.waits,
+                allocates: call.allocates,
+            ),
+        )
+    }
+}
+
+fn effect_status(cause: EffectCause) -> Option[bool] {
+    match cause {
+        NoEffect => Some(false),
+        MissingEffect => None,
+        EffectOperation(..) | TaskEffect | CallbackBound(..) | ViaEffect(..) => Some(true),
+    }
+}
+
+fn effect_cause(node: EffectNode, wait: bool) -> EffectCause {
+    if wait {
+        node.wait
+    } else {
+        node.allocation
+    }
+}
+
+fn spread_effects(mut nodes: List[EffectNode], wait: bool, known: bool) {
+    let mut queue: List[u32] = []
+    for i in 0u64 .. list.len(nodes) {
+        let status = effect_status(effect_cause(nodes[i], wait))
+        if (known && status == Some(true)) || (!known && status == None) {
+            ir.push(mut queue, ir.narrow(i))
+        }
+    }
+    let mut next = 0u64
+    while next < list.len(queue) {
+        let id = queue[next]
+        next += 1
+        let row: u64 = int.widen(id)
+        for k in 0u64 .. list.len(nodes[row].callers) {
+            let caller = nodes[row].callers[k]
+            if (wait && !caller.waits) || (!wait && !caller.allocates) {
+                continue
+            }
+            let at: u64 = int.widen(caller.row)
+            let previous = effect_status(effect_cause(nodes[at], wait))
+            if previous == Some(true) || (!known && previous == None) {
+                continue
+            }
+            let cause = if known {
+                ViaEffect(id, caller.token)
+            } else {
+                MissingEffect
+            }
+            if wait {
+                nodes[at].wait = cause
+            } else {
+                nodes[at].allocation = cause
+            }
+            ir.push(mut queue, caller.row)
+        }
+    }
+}
+
+fn collect_effects(
+    m: source.syntax.Module,
+    c: Ctx,
+    declared: u64,
+    package: u32,
+    mut report: EffectReport,
+) {
+    let Some(trace) = view c.waits.trace else {
+        return
+    }
+    let mut graph = EffectGraph(ids: map.new(), pending: [], nodes: [])
+    for i in 0u64 .. declared {
+        let f = m.functions[i]
+        if m.units[int.widen(f.unit)].package != package || signature_only(f) {
+            continue
+        }
+        let _ = effect_node(
+            mut graph,
+            EffectInstance(target: DefinitionEffect(ir.narrow(i), NONE), arguments: []),
+        )
+        ir.push(
+            mut report.summaries,
+            EffectSummary(
+                definition: def_path(m, i),
+                waits: Some(f.waits),
+                allocates: if f.noalloc {
+                    Some(false)
+                } else {
+                    None
+                },
+            ),
+        )
+    }
+    let mut i = 0u64
+    while i < list.len(graph.pending) {
+        connect_effects(trace, mut graph, i)
+        i += 1
+    }
+    spread_effects(mut graph.nodes, true, true)
+    spread_effects(mut graph.nodes, false, true)
+    spread_effects(mut graph.nodes, false, false)
+    for k in 0u64 .. list.len(report.summaries) {
+        if report.summaries[k].allocates == None {
+            report.summaries[k].allocates = effect_status(graph.nodes[k].allocation)
+        }
+    }
+    report.nodes = replace(mut graph.nodes, [])
+}
+
+fn effect_site(m: source.syntax.Module, mut lines: List[FileLines], token: u32) -> String {
+    if token == NONE {
+        return ""
+    }
+    let offset = source.lex.span_of(source.syntax.token(m, token)).start
+    ir.cat2(" at ", source_site(m, mut lines, offset))
+}
+
+fn effect_spelling(m: source.syntax.Module, token: u32) -> String {
+    if token == NONE {
+        return "cleanup"
+    }
+    let kind = source.lex.kind_of(source.syntax.token(m, token))
+    if kind == source.lex.BYTES {
+        return "byte literal"
+    }
+    if kind == source.lex.STRING {
+        return "string literal"
+    }
+    if spelled(m, token, "[") {
+        return "list literal"
+    }
+    if spelled(m, token, "bound") {
+        return "bound bytes"
+    }
+    wait_spelling(m, token)
+}
+
+pub fn effect_origin(report: EffectReport, i: u64, wait: bool) -> String {
+    match effect_cause(report.nodes[i], wait) {
+        NoEffect | MissingEffect => "unknown",
+        EffectOperation(..) | TaskEffect | CallbackBound(..) => "direct",
+        ViaEffect(..) => "transitive",
+    }
+}
+
+pub fn effect_path(
+    m: source.syntax.Module,
+    report: EffectReport,
+    i: u64,
+    wait: bool,
+    mut lines: List[FileLines],
+) -> String {
+    let mut row = i
+    let mut text = ""
+    loop {
+        let cause = effect_cause(report.nodes[row], wait)
+        match cause {
+            NoEffect | MissingEffect => {
+                ir.put_text(mut text, "cause unknown")
+                break
+            },
+            EffectOperation(token) | CallbackBound(token) => {
+                if let CallbackBound(_) = cause {
+                    ir.put_text(mut text, "callback ")
+                }
+                ir.put_text2(mut text, effect_spelling(m, token), effect_site(m, mut lines, token))
+                break
+            },
+            TaskEffect => {
+                ir.put_text(mut text, "drop Task")
+                break
+            },
+            ViaEffect(next, token) => {
+                row = int.widen(next)
+                match report.nodes[row].target {
+                    DefinitionEffect(id, _) => ir.put_text(mut text, def_path(m, int.widen(id))),
+                    DropEffect(
+                        id,
+                    ) => ir.put_text2(
+                        mut text,
+                        "drop ",
+                        token_text(m, m.records[int.widen(id)].name),
+                    ),
+                    LiteralEffect(..) => ir.put_text(mut text, "callback"),
+                    CallbackParameter(..) => ir.put_text(mut text, "callback"),
+                }
+                ir.put_text2(mut text, effect_site(m, mut lines, token), " -> ")
+            },
+        }
+    }
+    take text
+}
