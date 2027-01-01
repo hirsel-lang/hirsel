@@ -6,10 +6,13 @@ const UNROLL_MAX_INSTS: u64 = 192
 
 const UNROLL_MAX_RAW_INSTS: u64 = 1152
 
+type UnrollMode: plain + key = FixedTurns | DivideCount(u64) | GroupTurns
+
 type UnrollPlan: plain {
     at: u64,
     count: u64,
     step: u64,
+    mode: UnrollMode,
     start: u64,
     trip: u64,
     cap: u64,
@@ -350,11 +353,123 @@ fn unroll_copy(
     Some((first, second))
 }
 
+fn shrinking_turns(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    count: u64,
+    stay: u64,
+    leave: u64,
+) -> Option[UnrollPlan] {
+    if b.task_base != 0 || list.len(q.back) != 1 {
+        return None
+    }
+    let at = pr_param_index(b, q.head, value_of(count))
+    if at == PR_NONE {
+        return None
+    }
+    let next = b.pool[int.widen(b.edges[q.back[0]].args.start) + at]
+    let i = def_in(u, ir.value_name(next))
+    if i == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, ty: ir.U64, left: x, right: by, ..) = b.insts[i] else {
+        return None
+    }
+    if ir.value_name(x) != count || s.root[ir.value_name(by)] != PR_NONE {
+        return None
+    }
+    let n = s.offset[ir.value_name(by)]
+    let divisor = if op == ir.Shr && n > 0 && n < 64 {
+        1u64 << int.truncate(n)
+    } else if op == ir.Div && n > 1 {
+        n
+    } else {
+        return None
+    }
+    let start = entry_word(b, s, q, x)?
+    let mut left = start
+    let mut trip = 0u64
+    while left != 0 && trip < UNROLL_MAX_TRIP {
+        left /= divisor
+        trip += 1
+    }
+    if left != 0 || trip == 0 {
+        return None
+    }
+    Some(UnrollPlan(
+        at: at,
+        count: count,
+        step: 0,
+        mode: DivideCount(divisor),
+        start: start,
+        trip: trip,
+        cap: UNROLL_MAX_TRIP,
+        folded_adds: (PR_NONE, PR_NONE),
+        stay: stay,
+        leave: leave,
+    ))
+}
+
+fn scalar_turns(b: ir.Body, q: Turning, trip: u64) -> u64 {
+    if b.task_base != 0 || list.len(q.back) != 1 || list.len(q.blocks) > 16 {
+        return 0
+    }
+    if b.blocks[q.head].params.len < 3 {
+        return 0
+    }
+    let mut reads = false
+    let mut stores = false
+    let mut work = 0u64
+    for t in q.blocks {
+        let r = b.blocks[t].insts
+        work += int.widen(r.len)
+        if work > 64 {
+            return 0
+        }
+        for i in int.widen(r.start) .. ir.end(r) {
+            if let ir.Read(..) = b.insts[i] {
+                reads = true
+            } else if let ir.Store(..) = b.insts[i] {
+                stores = true
+            } else if let ir.Call(..) = b.insts[i] && !machine.inline_select(b, i) {
+                return 0
+            }
+        }
+    }
+    if !reads {
+        return 0
+    }
+    if stores && trip <= UNROLL_MAX_TRIP {
+        return trip
+    }
+    if stores || work > 20 || trip <= UNROLL_MAX_TRIP || trip % 2 != 0 {
+        return 0
+    }
+    if trip % 4 == 0 {
+        4
+    } else {
+        2
+    }
+}
+
 fn unroll_plan(
     b: ir.Body,
     s: Sums,
     q: Turning,
     u: Turned,
+    mut notes: Option[Asker],
+) -> Option[UnrollPlan] {
+    plan_turns(b, s, q, u, false, mut notes)
+}
+
+fn plan_turns(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    scalar: bool,
     mut notes: Option[Asker],
 ) -> Option[UnrollPlan] {
     if q.head == 0 || list.is_empty(q.into) || list.is_empty(q.back) {
@@ -419,6 +534,14 @@ fn unroll_plan(
             0u64
         }
         (sm, lg, extra, false)
+    }
+    if scalar && ty == ir.U64 {
+        if exact_ne && s.offset[large] == 0 {
+            return shrinking_turns(b, s, q, u, small, stay, leave)
+        }
+        if !exact_ne && s.root[small] == PR_NONE && s.offset[small] == 1 - lead {
+            return shrinking_turns(b, s, q, u, large, stay, leave)
+        }
     }
     let count = s.root[small]
     let base_off = s.offset[small]
@@ -491,14 +614,20 @@ fn unroll_plan(
     } else {
         (PR_NONE, PR_NONE)
     }
+    let width = if scalar && trip > UNROLL_GENERAL_TRIP && step == 1 && start == 0 {
+        scalar_turns(b, q, trip)
+    } else {
+        0u64
+    }
     let cap = if trip > UNROLL_MAX_TRIP
+        || width == trip
         || folded_adds.0 != PR_NONE
         || trip > UNROLL_GENERAL_TRIP && tiny_unroll(b, q, trip) {
         UNROLL_MAX_TRIP
     } else {
         UNROLL_GENERAL_TRIP
     }
-    if trip > cap {
+    if trip > cap && width == 0 {
         if option.is_some(view notes) {
             note_decision(
                 mut notes,
@@ -533,8 +662,17 @@ fn unroll_plan(
         at: at,
         count: count,
         step: step,
+        mode: if trip > cap {
+            GroupTurns
+        } else {
+            FixedTurns
+        },
         start: start,
-        trip: trip,
+        trip: if trip > cap {
+            width
+        } else {
+            trip
+        },
         cap: cap,
         folded_adds: folded_adds,
         stay: stay,
@@ -692,6 +830,7 @@ fn unroll_bind_exits(b: ir.Body, f: PrFlow, merges: List[(u64, u64)]) -> ir.Body
 
 fn unroll_body_cost(
     b: ir.Body,
+    s: Sums,
     q: Turning,
     leaf_exits: List[u64],
     plan: UnrollPlan,
@@ -712,7 +851,19 @@ fn unroll_body_cost(
             known_const[ir.value_name(r)] = true
         }
     }
-    known_const[plan.count] = true
+    if plan.mode != GroupTurns {
+        known_const[plan.count] = true
+        if list.len(q.back) == 1 {
+            let args = b.edges[q.back[0]].args
+            for i in 0u64 .. int.widen(args.len) {
+                let param = ir.param(b, q.head, i)
+                let next = ir.value_name(b.pool[int.widen(args.start) + i])
+                if s.root[next] == ir.value_name(param) && entry_word(b, s, q, param) != None {
+                    known_const[ir.value_name(param)] = true
+                }
+            }
+        }
+    }
     let mut propagated = true
     while propagated {
         propagated = false
@@ -794,7 +945,7 @@ fn unroll_body_cost(
                 ir.Place(..) | ir.Locate(..) => {
                     raw += 1
                 }
-                ir.Const(bits: n, ..) if n < 4096 => {
+                ir.Const(bits: n, ..) if n <= 0xffffffff => {
                     raw += 1
                 }
                 ir.Binary(result: r, ..)
@@ -1070,8 +1221,14 @@ fn unroll_one(
     } else {
         ir.origin(0, false, 0)
     }
-    for iter in 0u64 .. plan.trip {
-        let next_head = if iter + 1 < plan.trip {
+    let mut current = plan.start
+    let copies = if plan.mode == GroupTurns {
+        plan.trip - 1
+    } else {
+        plan.trip
+    }
+    for iter in 0u64 .. copies {
+        let next_head = if iter + 1 < copies {
             base_block + (iter + 1) * stride
         } else {
             q.head
@@ -1092,12 +1249,20 @@ fn unroll_one(
         }
         let head_ps = b.blocks[q.head].params
         let mut head_params: List[ir.ValueId] = ir.empty_list()
-        let count_val = fresh_value(mut w)
+        let head_start = list.len(w.insts)
         for p_idx in 0u64 .. int.widen(head_ps.len) {
             let old_v = ir.value_name(b.pool[int.widen(head_ps.start) + p_idx])
             let fresh = fresh_value(mut w)
             ir.push(mut head_params, fresh)
-            if p_idx == plan.at {
+            if p_idx == plan.at && plan.mode != GroupTurns {
+                let count_val = fresh_value(mut w)
+                ir.push(mut w.insts, ir.Const(result: count_val, bits: current))
+                ir.push(mut w.origins, head_origin)
+                current = match plan.mode {
+                    FixedTurns => current + plan.step,
+                    DivideCount(by) => current / by,
+                    GroupTurns => current,
+                }
                 k.value[old_v] = ir.value_name(count_val)
             } else {
                 k.value[old_v] = ir.value_name(fresh)
@@ -1120,9 +1285,6 @@ fn unroll_one(
                 k.value[v] = ir.value_name(fresh_value(mut w))
             }
         }
-        let head_start = list.len(w.insts)
-        ir.push(mut w.insts, ir.Const(result: count_val, bits: plan.start + iter * plan.step))
-        ir.push(mut w.origins, head_origin)
         let hb = b.blocks[q.head]
         for i in int.widen(hb.insts.start) .. ir.end(hb.insts) {
             let inst = copied_inst(b, mut k, b.insts[i], None, mut w)
@@ -1141,8 +1303,12 @@ fn unroll_one(
             unroll_block(b, t, b.blocks[t].term, mut k, mut w)
         }
     }
-    w.blocks[q.head].term = ir.Jump(leave_edge)
     let first_head = ir.BlockId(id: ir.narrow(base_block))
+    if plan.mode == GroupTurns {
+        w.edges[q.back[0]].target = first_head
+        return
+    }
+    w.blocks[q.head].term = ir.Jump(leave_edge)
     for e in 0u64 .. old_edges {
         if int.widen(w.edges[e].target.id) == q.head {
             w.edges[e].target = first_head
@@ -1613,7 +1779,7 @@ fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
             continue
         }
         scan_turn(b, q, None, mut u)
-        let Some(plan) = unroll_plan(b, s, q, u, mut notes) else {
+        let Some(plan) = plan_turns(b, s, q, u, true, mut notes) else {
             if list.is_empty(selected) {
                 owned = unroll_affine(b, f, s, q, u, mut notes)
                 if option.is_none(view owned) {
@@ -1653,7 +1819,7 @@ fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
         let test_inst = head_test(b, q, u)
         let Some(
             (body_insts, raw_insts),
-        ) = unroll_body_cost(b, q, leaf_exits, plan, test_inst, mut notes) else {
+        ) = unroll_body_cost(b, s, q, leaf_exits, plan, test_inst, mut notes) else {
             continue
         }
         let total = plan.trip * body_insts
@@ -1695,12 +1861,33 @@ fn unroll_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir
         let mut w = ir.dup(source)
         for (i, plan, leaf_exits) in view selected {
             let q = view loops[i]
-            if b.task_base == 0 && plan.trip >= 2 && plan.step == 1 && plan.start == 0
+            if plan.mode == FixedTurns
+                && b.task_base == 0
+                && plan.trip >= 2
+                && plan.step == 1
+                && plan.start == 0
                 && list.len(loops) >= 3
                 && block_lanes(b, f, s, loops, q, plan, merges, mut w, mut notes) {
                 continue
             }
-            if option.is_some(view notes) {
+            if option.is_some(view notes) && plan.mode == GroupTurns {
+                note_decision(
+                    mut notes,
+                    unroll_head_place(b, q),
+                    "direct_unroll",
+                    "applied",
+                    "loops",
+                    "grouped_scalar_turns",
+                    Profitability,
+                    evidence_cap("width", plan.trip, 4),
+                    0,
+                    0,
+                    0,
+                    "group scalar turns with one loop test",
+                    "loops.grouped_scalar_turns",
+                    "partial_unroll",
+                )
+            } else if option.is_some(view notes) {
                 note_decision(
                     mut notes,
                     unroll_head_place(b, q),
