@@ -785,18 +785,55 @@ fn callback_replaced(m: source.syntax.Module, c: Ctx, f: source.syntax.Function,
     false
 }
 
-fn callback_input(
+fn specialized_param_nowait(
     m: source.syntax.Module,
-    mut c: Ctx,
-    f: source.syntax.Function,
-    p: source.syntax.Param,
-    t: u32,
-    quiet: bool,
-) -> u32 {
-    if quiet && (p.mode != source.syntax.TAKE || !callback_replaced(m, c, f, p.name)) {
-        return nonwaiting_callable(mut c, t)
+    tys: List[types.TypeRow],
+    instances: Instances,
+    sig_params: List[u32],
+    f: u64,
+    param: u64,
+) -> bool {
+    if f >= list.len(m.functions) || param >= list.len(sig_params) {
+        return false
     }
-    t
+    let Some(row) = instance_row(instances, GENERIC_FUNCTION, ir.narrow(f)) else {
+        return false
+    }
+    let x = instances.rows[row]
+    let def = m.functions[f]
+    let mut callback = int.widen::[u32, u64](x.start)
+        + int.widen::[u32, u64](m.functions[int.widen(x.template)].generics.len)
+    let end = int.widen::[u32, u64](x.start + x.len)
+    if callback >= end {
+        return false
+    }
+    for k in 0u64 .. int.widen(def.params.len) {
+        let p = m.params[low(def.params) + k]
+        let pt = sig_params[k]
+        if callback < end && specializes_callback(m, tys, def.unit, p, pt) {
+            if k == param {
+                return !types.callable_waits(tys, instances.args[callback])
+            }
+            callback += 1
+        }
+    }
+    false
+}
+
+fn param_nowait_ctx(m: source.syntax.Module, c: Ctx, f: u64, param: u64) -> bool {
+    if !specialized_param_nowait(m, c.tys, c.generic.instances, c.signatures[f].params, f, param) {
+        return false
+    }
+    let def = m.functions[f]
+    let p = m.params[low(def.params) + param]
+    p.mode != source.syntax.TAKE || !callback_replaced(m, c, def, p.name)
+}
+
+pub fn param_nowait(m: source.syntax.Module, c: Checked, f: u64, param: u64) -> bool {
+    if f >= list.len(c.signatures) {
+        return false
+    }
+    specialized_param_nowait(m, c.tys, c.instances, c.signatures[f].params, f, param)
 }
 
 fn concrete_header_body(
@@ -809,13 +846,6 @@ fn concrete_header_body(
     let mut params: List[u32] = list.with_capacity(int.widen(f.params.len))
     let mut modes: List[u8] = list.with_capacity(int.widen(f.params.len))
     enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
-    let mut callback = 0u64
-    let mut end = 0u64
-    if c.generic.current != NONE {
-        let x = c.generic.instances.rows[int.widen(c.generic.current)]
-        callback = int.widen(x.start) + list.len(c.generic.types)
-        end = int.widen(x.start + x.len)
-    }
     let mut seen: Map[Bytes, bool] = map.new()
     for k in 0u64 .. int.widen(f.params.len) {
         let p = m.params[int.widen(f.params.start) + k]
@@ -843,14 +873,7 @@ fn concrete_header_body(
             t
         }
         count_type(m, p, pt)?
-        let mut input = pt
-        if callback < end && specializes_callback(m, c.tys, f.unit, p, pt) {
-            let actual = c.generic.instances.args[callback]
-            let quiet = !types.callable_waits(c.tys, actual)
-            input = callback_input(m, mut c, f, p, pt, quiet)
-            callback += 1
-        }
-        ir.push(mut params, input)
+        ir.push(mut params, pt)
         ir.push(mut modes, passing_mode(m, p))
     }
     let anchor = declared_anchor(m, f)?
@@ -941,9 +964,34 @@ fn check_function_body(
         FnBody(result: result, view_result: is_view_return(m, f.result), views: views)
     }
     start_body(mut c, kind, f.unit)
+    let mut callback = 0u64
+    let mut callback_end = 0u64
+    if c.generic.current != NONE {
+        let x = c.generic.instances.rows[int.widen(c.generic.current)]
+        callback = int.widen(x.start) + list.len(c.generic.types)
+        callback_end = int.widen(x.start + x.len)
+    }
+    let mut open_cb = 0u64
     for k in 0u64 .. int.widen(f.params.len) {
         let p = m.params[int.widen(f.params.start) + k]
-        let _ = bind(m, mut c, p.name, inputs[k], writable_mode(passing_mode(m, p)))
+        let local = bind(m, mut c, p.name, inputs[k], writable_mode(passing_mode(m, p)))
+        if specializes_callback(m, c.tys, f.unit, p, inputs[k]) {
+            let quiet = if callback < callback_end {
+                let actual = c.generic.instances.args[callback]
+                callback += 1
+                !types.callable_waits(c.tys, actual)
+            } else if c.waits.open.active != NONE {
+                let row = view c.waits.open.rows[int.widen(c.waits.open.active)]
+                let q = open_cb < list.len(row.quiet) && row.quiet[open_cb]
+                open_cb += 1
+                q
+            } else {
+                false
+            }
+            if quiet && (p.mode != source.syntax.TAKE || !callback_replaced(m, c, f, p.name)) {
+                ir.map_insert(mut c.body.nowait_locals, local, true)
+            }
+        }
     }
     c.body.waits = f.waits && c.waits.open.active == NONE
     c.waits.caller = if c.waits.collect {
@@ -986,7 +1034,7 @@ fn check_function_body(
     } else {
         codec_walk(m, c, i)?
     }
-    if !inferred && got != types.NEVER && !types.fits_callable(c.tys, got, result) {
+    if !inferred && got != types.NEVER && !fits_callable_expr(m, c, f.body, got, result) {
         match region_fits(m, c, got, result) {
             Some(true) => return Ok(()),
             Some(false) => return Error(region_misfit(m, c, token_of(m, f.body), got, result)),
@@ -1106,7 +1154,6 @@ fn wait_body(
             c.session.unit = f.unit
             let sig = concrete_header(m, mut c, i, mut names)?
             c.signatures[i] = take sig
-            open_callback_inputs(m, mut c, i)
         }
         let base = list.len(c.item.local_ty)
         check_function_body(m, mut c, i)?

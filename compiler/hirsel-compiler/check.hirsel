@@ -591,7 +591,9 @@ pub type BodyCheck {
     callback_arm: u32,
     view_initializer: u32,
     equality: (u32, u32),
-    column: u32
+    column: u32,
+    nowait_locals: Map[u32, bool],
+    nowait_exprs: Map[u32, bool]
 }
 
 pub type MoveSession {
@@ -626,6 +628,8 @@ fn body_check(kind: BodyKind) -> BodyCheck {
         view_initializer: NONE,
         equality: (NONE, NONE),
         column: NONE,
+        nowait_locals: map.new(),
+        nowait_exprs: map.new(),
     )
 }
 
@@ -1221,7 +1225,8 @@ type BreakScope: plain {
     want: u32,
     label: u32,
     from: u32,
-    kind: u8
+    kind: u8,
+    nowait: bool
 }
 
 fn push_break(
@@ -1244,7 +1249,7 @@ fn push_break(
     }
     ir.push(
         mut c.body.breaks,
-        BreakScope(ty: init_ty, want: want_ty, label: label, from: from, kind: kind),
+        BreakScope(ty: init_ty, want: want_ty, label: label, from: from, kind: kind, nowait: true),
     )
     Ok(())
 }
@@ -1259,11 +1264,15 @@ fn body_from(m: source.syntax.Module, b: source.syntax.ExprId, t: u32) -> u32 {
     0
 }
 
-fn pop_break(mut c: Ctx) -> u32 {
+fn pop_break_scope(mut c: Ctx) -> (u32, bool) {
     match ir.pop(mut c.body.breaks) {
-        Some(scope) => scope.ty,
-        None => types.UNIT
+        Some(scope) => (scope.ty, scope.nowait),
+        None => (types.UNIT, false),
     }
+}
+
+fn pop_break(mut c: Ctx) -> u32 {
+    pop_break_scope(mut c).0
 }
 
 fn find_break(
@@ -1485,7 +1494,7 @@ pub fn expect(
     if want != types.NO_TYPE
         && got != want
         && got != types.NEVER
-        && !types.fits_callable(c.tys, got, want)
+        && !fits_callable_expr(m, c, e, got, want)
         && !types.fills(c.tys, got, want) {
         match region_fits(m, c, got, want) {
             Some(true) => return Ok(()),
@@ -1742,8 +1751,15 @@ fn infer_bare(
             } else {
                 push_break(m, mut c, lbl, 0, 2, types.NEVER, want)?
                 let bt = block(m, mut c, t, stmts, tail, want)?
-                let broke = pop_break(mut c)
-                if broke == types.NEVER {
+                let (broke, broke_nowait) = pop_break_scope(mut c)
+                let tail_nowait = if bt == types.NEVER {
+                    true
+                } else if let Some(tx) = tail {
+                    known_nowait(m, c, tx)
+                } else {
+                    false
+                }
+                let res = if broke == types.NEVER {
                     bt
                 } else if bt == types.NEVER || bt == broke {
                     broke
@@ -1753,6 +1769,12 @@ fn infer_bare(
                     expect(m, c, e, bt, broke)?
                     broke
                 }
+                if types.callable_waits(c.tys, res)
+                    && tail_nowait
+                    && (broke == types.NEVER || broke_nowait) {
+                    ir.map_insert(mut c.body.nowait_exprs, e.index, true)
+                }
+                res
             }
         }
         StepBound(size: s, body: b, token: t, ..) => {
@@ -1818,7 +1840,11 @@ fn infer_bare(
             push_break(m, mut c, lbl, body_from(m, b, t), 0, types.NEVER, want)?
             let bt = expr(m, mut c, b, types.UNIT)?
             expect(m, c, b, bt, types.UNIT)?
-            pop_break(mut c)
+            let (broke, broke_nowait) = pop_break_scope(mut c)
+            if broke_nowait && types.callable_waits(c.tys, broke) {
+                ir.map_insert(mut c.body.nowait_exprs, e.index, true)
+            }
+            broke
         }
         While(condition: x, body: b, limit: n, label: lbl, token: t) => {
             no_fail(
@@ -1904,6 +1930,10 @@ fn infer_bare(
                     let hint = c.body.breaks[top].want
                     let vt = infer_arm(m, mut c, x, hint)?
                     expect(m, c, x, vt, hint)?
+                    if vt != types.NEVER {
+                        c.body.breaks[top].nowait = c.body.breaks[top].nowait
+                            && known_nowait(m, c, x)
+                    }
                     vt
                 }
                 None => types.UNIT,
@@ -2021,7 +2051,8 @@ fn infer_bare(
                         "a tuple item needs a value",
                     ))
                 }
-                let item = if w != types.NO_TYPE && types.fits_callable(c.tys, got, w) {
+                let item = if w != types.NO_TYPE
+                    && fits_callable_expr(m, c, arg(m, r, i).value, got, w) {
                     w
                 } else {
                     got

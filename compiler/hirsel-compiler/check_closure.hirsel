@@ -864,7 +864,7 @@ fn closure(
             ),
         )
     }
-    if got != types.NEVER && !types.fits_callable(c.tys, got, result) {
+    if got != types.NEVER && !fits_callable_expr(m, c, b, got, result) {
         return Error(refuse(
             m,
             t,
@@ -1687,7 +1687,7 @@ fn callable_instance(
         }
         let mut key: List[u32] = []
         if int.widen(def.params.len) == list.len(params)
-            && specialize_callbacks(m, c, def, def.params, params, mut key) {
+            && specialize_callbacks(m, mut c, def, def.params, params, mut key) {
             let target = option.unwrap_or(instance_of(m, mut c, GENERIC_FUNCTION, f, key, at)?, f)
             return Ok((target, NONE))
         }
@@ -1721,7 +1721,7 @@ fn callable_instance(
         }
         bounded(m, mut c, low(g) + k, bound[k], at)?
     }
-    let narrowed = specialize_callbacks(m, c, def, def.params, params, mut bound)
+    let narrowed = specialize_callbacks(m, mut c, def, def.params, params, mut bound)
     let target = call_instance(m, mut c, f, bound, at, result)?
     let variant = if c.generic.open && narrowed && target == f && open_body(m, c, def) {
         open_callback_variant(m, mut c, f, bound, at)?
@@ -1830,7 +1830,13 @@ fn named_fits(
         } else {
             sig_modes[k]
         }
-        fits = fits && k < list.len(params) && sig_params[k] == params[k] && mode == modes[k]
+        let param_fits = k < list.len(params)
+            && (
+                sig_params[k] == params[k]
+                    || param_nowait_ctx(m, c, index, k)
+                        && nonwaiting_callable(mut c, sig_params[k]) == params[k]
+            )
+        fits = fits && param_fits && mode == modes[k]
     }
     let allows_waits = types.callable_waits(c.tys, want)
     let narrow = allows_waits && keeps_callback_effect(c, e)
@@ -2111,8 +2117,109 @@ fn disjoint(m: source.syntax.Module, c: Ctx, args: source.syntax.Range) -> Resul
     Ok(())
 }
 
-fn callable_effects(m: source.syntax.Module, mut c: Ctx, n: u32, ft: u32) -> Result[(), Refusal] {
-    if types.callable_waits(c.tys, ft) {
+fn known_nowait(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let raw = c.item.types[at]
+    if raw == types.NEVER {
+        return true
+    }
+    let ty = if let types.CodeOf(sig) = c.tys[int.widen(raw)] {
+        sig
+    } else {
+        raw
+    }
+    if types.callable_scope(c.tys, ty) == None {
+        return false
+    }
+    if !types.callable_waits(c.tys, ty) {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        Name(..) => c.item.kind[at] == LOCAL
+            && ir.map_contains(c.body.nowait_locals, c.item.target[at]),
+        Moved(operand: v, ..)
+            | Ascribe(value: v, ..)
+            | Bound(body: v, ..)
+            | StepBound(body: v, ..)
+            | RegionBlock(body: v, ..)
+            | Entered(body: v, ..) => known_nowait(m, c, v),
+        If(
+            yes: y,
+            no: Some(other),
+            ..,
+        ) => (c.item.types[int.widen(y.index)] == types.NEVER || known_nowait(m, c, y))
+            && (c.item.types[int.widen(other.index)] == types.NEVER || known_nowait(m, c, other)),
+        Match(arms: arms, ..) => {
+            for i in low(arms) .. high(arms) {
+                let body = m.arms[i].body
+                if c.item.types[int.widen(body.index)] != types.NEVER && !known_nowait(m, c, body) {
+                    return false
+                }
+            }
+            true
+        }
+        Block(tail: tail, label: lbl, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                ir.map_contains(c.body.nowait_exprs, e.index)
+            } else if let Some(tx) = tail {
+                known_nowait(m, c, tx)
+            } else {
+                false
+            }
+        }
+        Loop(..) => ir.map_contains(c.body.nowait_exprs, e.index),
+        Literal(..)
+            | Unit(..)
+            | Unary(..)
+            | Binary(..)
+            | Call(..)
+            | Field(..)
+            | Index(..)
+            | If(..)
+            | Return(..)
+            | While(..)
+            | For(..)
+            | Interval(..)
+            | Break(..)
+            | Continue(..)
+            | Try(..)
+            | TryMap(..)
+            | Elements(..)
+            | Repeat(..)
+            | Format(..)
+            | Tuple(..)
+            | Explicit(..)
+            | Closure(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Update(..) => false,
+    }
+}
+
+fn fits_callable_expr(
+    m: source.syntax.Module,
+    c: Ctx,
+    e: source.syntax.ExprId,
+    got: u32,
+    want: u32,
+) -> bool {
+    if types.fits_callable(c.tys, got, want) {
+        return true
+    }
+    types.callable_waits(c.tys, got)
+        && !types.callable_waits(c.tys, want)
+        && known_nowait(m, c, e)
+        && types.fits_callable_ignoring_waits(c.tys, got, want)
+}
+
+fn callable_effects(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    ft: u32,
+    quiet: bool,
+) -> Result[(), Refusal] {
+    if types.callable_waits(c.tys, ft) && !quiet {
         wait_here(mut c, WaitCallback(n))
     }
     if c.body.nofail && !types.callable_nofail(c.tys, ft) {
@@ -2138,7 +2245,8 @@ fn call_value(
     } else {
         got
     }
-    let result = callable_arguments(m, mut c, n, ft, args)?
+    let quiet = known_nowait(m, c, f)
+    let result = callable_arguments(m, mut c, n, ft, args, quiet)?
     disjoint(m, c, args)?
     c.item.kind[int.widen(e.index)] = CALL_VALUE
     c.item.target[int.widen(e.index)] = ft
@@ -2159,11 +2267,12 @@ fn callable_arguments(
     n: u32,
     ft: u32,
     args: source.syntax.Range,
+    quiet: bool,
 ) -> Result[u32, Refusal] {
     let Some((params, result)) = types.callable_parts(c.tys, ft) else {
         return Error(refuse(m, n, "LANG-13", "only functions and callable values are called"))
     }
-    callable_effects(m, mut c, n, ft)?
+    callable_effects(m, mut c, n, ft, quiet)?
     arity(m, n, args, list.len(params))?
     let modes = types.callable_modes(c.tys, ft)
     for i in 0u64 .. list.len(params) {
@@ -3075,7 +3184,7 @@ fn named_mapper(
                 || types.callable_modes(c.tys, ft)[0] != source.syntax.TAKE {
                 return Error(refuse(m, n, "LANG-13", "a mapper must accept the error by take"))
             }
-            callable_effects(m, mut c, n, ft)?
+            callable_effects(m, mut c, n, ft, ir.map_contains(c.body.nowait_locals, local))?
             expect(m, c, f, result, ferr)?
             let _ = expr(m, mut c, f, ty)?
             c.item.kind[int.widen(e.index)] = CALL_VALUE
