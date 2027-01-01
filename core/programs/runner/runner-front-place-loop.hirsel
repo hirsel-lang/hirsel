@@ -275,33 +275,45 @@ fn write_place_stream(
     let _ = channel.send(events, PlaceDisconnected)
 }
 
+type FrontAcceptance = AcceptIdle | AcceptPending | AcceptHeld(Box[FrontArrival], u64)
+
+type FrontParking: key = AcceptRunning | AcceptParking | AcceptSuspended
+
 type FrontAcceptState {
     load: Option[core.Publisher[WorkerLoad]],
     last_count: u64,
     permits: Sender[FrontPermit],
     interrupt: ClockHand,
     network: bool,
-    pending: bool,
-    parked: bool,
+    admission: FrontAcceptance,
+    parking: FrontParking,
     withdrawn: bool,
     released: bool,
     unlistened: bool,
-    needs_ack: bool,
     deadline: u64,
     cut: Option[u64],
     closed: bool,
-    held: Option[(Box[FrontArrival], u64)],
     place_closed: bool,
 }
 
-fn front_accept_turn(
-    mut group: EdgeTransportLoop,
-    mut site: PlaceFrontLoop,
-    mut accept: FrontAcceptState,
-) -> bool {
+fn accept_pending(accept: FrontAcceptState) -> bool noalloc {
+    match view accept.admission {
+        AcceptPending => true,
+        AcceptIdle | AcceptHeld(..) => false,
+    }
+}
+
+fn accept_holds_client(accept: FrontAcceptState) -> bool noalloc {
+    match view accept.admission {
+        AcceptHeld(..) => true,
+        AcceptIdle | AcceptPending => false,
+    }
+}
+
+fn publish_front_load(group: EdgeTransportLoop, mut accept: FrontAcceptState) {
     if let Some(load) = view accept.load {
         let count = map.len(group.clients.connections)
-            + if option.is_some(accept.held) {
+            + if accept_holds_client(accept) {
                 1u64
             } else {
                 0u64
@@ -311,40 +323,51 @@ fn front_accept_turn(
             accept.last_count = count
         }
     }
+}
+
+fn front_accept_turn(
+    mut group: EdgeTransportLoop,
+    mut site: PlaceFrontLoop,
+    mut accept: FrontAcceptState,
+) -> bool {
+    publish_front_load(group, mut accept)
     if let Some(cut) = accept.cut {
         if !accept.closed && host.mono_ns(group.clock) >= cut {
             accept.closed = true
-            if accept.pending && !accept.parked && !accept.withdrawn {
+            if accept_pending(accept) && accept.parking == AcceptRunning && !accept.withdrawn {
                 core.clock.advance_to(mut accept.interrupt, accept.deadline)
             }
         }
     }
-    if accept.needs_ack && !accept.pending && option.is_none(accept.held) {
+    let idle = match view accept.admission {
+        AcceptIdle => true,
+        AcceptPending | AcceptHeld(..) => false,
+    }
+    if accept.parking == AcceptParking && idle {
         let sessions = map.len(site.table.sessions)
         let generation = group.limits.generation
         let heads = map.len(group.clients.connections) - sessions
         if !send_front_input(mut group, mut site, AcceptParked(generation, heads, sessions)) {
             return false
         }
-        accept.needs_ack = false
+        accept.parking = AcceptSuspended
     }
     let refusal_room = group.admission.refusing < list.len(group.admission.refusals)
     let normal_room = !front_sockets_full(group, map.len(site.legs))
         && map.len(group.clients.connections) < front_socket_cap(group)
     let arrival_room = normal_room || (accept.network && refusal_room)
-    let backlogged = front_backlogged(site) || option.is_some(accept.held)
     if !accept.closed
         && !accept.withdrawn
         && !accept.unlistened
-        && !accept.parked
-        && !accept.pending
-        && !backlogged
+        && accept.parking == AcceptRunning
+        && idle
+        && !front_backlogged(site)
         && arrival_room {
         let Some(next) = grant_front_accept(accept.permits, accept.deadline) else {
             return false
         }
         accept.deadline = next
-        accept.pending = true
+        accept.admission = AcceptPending
     }
     true
 }
@@ -370,11 +393,12 @@ fn place_front_turn(
     if resume && !front_shared_ready(mut group, mut dest) {
         return None
     }
-    if !front_deferred(dest) {
-        if let Some((take arrival, accepted)) = replace(mut accept.held, None) {
-            if !start_front_client(mut group, box.unbox(take arrival), accepted, mut dest) {
-                return None
-            }
+    if !front_deferred(dest) && accept_holds_client(accept) {
+        let AcceptHeld(take arrival, accepted) = replace(mut accept.admission, AcceptIdle) else {
+            fail("unreachable")
+        }
+        if !start_front_client(mut group, box.unbox(take arrival), accepted, mut dest) {
+            return None
         }
     }
     if let ViaLink(mut site) = dest {
@@ -431,25 +455,14 @@ fn place_front_turn(
             earliest = order.min(earliest, site.table.deadlines[0u64].0)
         }
     }
-    if let Some(load) = view accept.load {
-        let count = map.len(group.clients.connections)
-            + if option.is_some(accept.held) {
-                1u64
-            } else {
-                0u64
-            }
-        if accept.last_count != count {
-            let _ = posted.publish(load, shared.new(WorkerLoad(live: count)))
-            accept.last_count = count
-        }
-    }
+    publish_front_load(group, mut accept)
     if let Some(cut) = accept.cut {
         if !accept.closed {
             earliest = order.min(earliest, cut)
         }
     }
     if (accept.released || accept.unlistened)
-        && option.is_none(accept.held)
+        && !accept_holds_client(accept)
         && map.len(group.clients.connections) == 0u64
         && group.admission.refusing == 0u64 {
         return None
@@ -568,7 +581,10 @@ fn dispatch_front_event(
         let AcceptedClient(take arrival, accepted) = take item else {
             fail("unreachable")
         }
-        accept.pending = false
+        if !accept_pending(accept) {
+            return false
+        }
+        accept.admission = AcceptIdle
         let past_cut = match accept.cut {
             Some(cut) => accepted >= cut,
             None => false,
@@ -578,7 +594,7 @@ fn dispatch_front_event(
         } else if !front_shared_ready(mut group, mut dest) {
             false
         } else if front_deferred(dest) {
-            accept.held = Some((take arrival, accepted))
+            accept.admission = AcceptHeld(take arrival, accepted)
             true
         } else {
             start_front_client(mut group, box.unbox(take arrival), accepted, mut dest)
@@ -720,23 +736,22 @@ fn on_place_event(
                 }
             },
             PlaceOutput(ParkAccept(generation)) => {
-                if generation != group.limits.generation || accept.parked {
+                if generation != group.limits.generation || accept.parking != AcceptRunning {
                     false
                 } else {
-                    accept.parked = true
-                    accept.needs_ack = true
+                    accept.parking = AcceptParking
                     rest_front_place(group.routing, true)
-                    if accept.pending {
+                    if accept_pending(accept) {
                         core.clock.advance_to(mut accept.interrupt, accept.deadline)
                     }
                     true
                 }
             },
             PlaceOutput(ResumeAccept(generation)) => {
-                if generation != group.limits.generation || !accept.parked || accept.needs_ack {
+                if generation != group.limits.generation || accept.parking != AcceptSuspended {
                     false
                 } else {
-                    accept.parked = false
+                    accept.parking = AcceptRunning
                     rest_front_place(group.routing, false)
                     true
                 }
@@ -747,7 +762,7 @@ fn on_place_event(
                 } else {
                     accept.withdrawn = true
                     stop_front_place(group.routing)
-                    if accept.pending && !accept.parked {
+                    if accept_pending(accept) && accept.parking == AcceptRunning {
                         core.clock.advance_to(mut accept.interrupt, accept.deadline)
                     }
                     match channel.send(accept.permits, ReleaseListener(take reply)) {
@@ -769,10 +784,11 @@ fn on_place_event(
                     session,
                 ) => return on_place_output(mut group, mut site, Close(session, 0u16)),
             AcceptInterrupted => {
-                if (!accept.parked && !accept.withdrawn && !accept.closed) || !accept.pending {
+                if (accept.parking == AcceptRunning && !accept.withdrawn && !accept.closed)
+                    || !accept_pending(accept) {
                     false
                 } else {
-                    accept.pending = false
+                    accept.admission = AcceptIdle
                     true
                 }
             },
