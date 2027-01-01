@@ -31,6 +31,9 @@ type Times {
 type Trial {
     keys: List[String],
     sessions: List[std.wsock.Connected],
+    heartbeat_at: u64,
+    heartbeat_group: u64,
+    heartbeats: u64,
     expected: List[u64],
     totals: Totals,
     create: Times,
@@ -110,6 +113,51 @@ fn disconnect(c: Client, mut trial: Trial) -> Result[(), String] {
     Ok(())
 }
 
+// Every session in the trial must stay connected through the mixed census,
+// including during a long burst on the two hot keys. RFC 6455 section 5.5.3
+// allows an unsolicited Pong as a heartbeat. It costs no Store transaction.
+fn heartbeat(c: Client, mut socket: std.wsock.Connected) -> Result[(), String] {
+    runner.wire_client.send(mut socket.writer, mut socket.outgoing, 10u8, b"", c.clk)
+        ?=> |_| "session heartbeat failed"
+    Ok(())
+}
+
+// Spread the held sessions over half the idle interval instead of waking
+// every packed slot while other callers are waiting for an upgrade.
+const HEARTBEAT_GROUPS: u64 = 60
+
+fn next_heartbeat(c: Client) -> u64 {
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    std.clock.deadline_after_ms(host.mono_ns(c.clk), socket.idle_ms / (2 * HEARTBEAT_GROUPS))
+}
+
+fn await_visit(
+    c: Client,
+    mut trial: Trial,
+    take visit_job: Task[Receipt],
+) -> Result[Receipt, String] {
+    let mut pending = take visit_job
+    loop {
+        if host.mono_ns(c.clk) >= trial.heartbeat_at {
+            let mut i = trial.heartbeat_group
+            while i < list.len(trial.sessions) {
+                heartbeat(c, mut trial.sessions[i])?
+                trial.heartbeats += 1
+                i += HEARTBEAT_GROUPS
+            }
+            trial.heartbeat_group = (trial.heartbeat_group + 1) % HEARTBEAT_GROUPS
+            trial.heartbeat_at = next_heartbeat(c)
+        }
+        match task.join_until(take pending, At(c.clk, trial.heartbeat_at)) {
+            Ok(Ok(take receipt)) => return Ok(take receipt),
+            Ok(Error(_)) => return Error("client task failed"),
+            Error(take waiting) => {
+                pending = take waiting
+            },
+        }
+    }
+}
+
 fn wave(
     c: Client,
     t: Tasks,
@@ -118,6 +166,10 @@ fn wave(
     writes: u64,
     wake: bool,
 ) -> Result[(), String] {
+    if list.is_empty(trial.sessions) {
+        trial.heartbeat_group = 0
+        trial.heartbeat_at = next_heartbeat(c)
+    }
     let mut first = 0u64
     while first < n {
         let end = order.min(first + 4, n)
@@ -137,7 +189,7 @@ fn wave(
         }
         let mut problem = ""
         while let Some(take job) = list.pop(mut jobs) {
-            let mut r = task.join(take job) ?=> |_| "client task failed"
+            let mut r = await_visit(c, mut trial, take job)?
             trial.totals.opened += r.opened
             trial.totals.sent += r.sent
             trial.totals.acknowledged += r.acknowledged
@@ -288,17 +340,14 @@ fn plan(levels: List[u64]) -> Totals {
     Totals(planned, opened: 0, sent: 0, acknowledged: 0, late: 0, errors: 0, admission_errors: 0)
 }
 
-fn measure(
-    h: Host,
-    c: Client,
-    tasks: Tasks,
-    hub: String,
-    actor: String,
-) -> Result[(), String] {
+fn measure(h: Host, c: Client, tasks: Tasks, hub: String, actor: String) -> Result[(), String] {
     let levels = levels_for(h.row)
     let mut trial = Trial(
         keys: [],
         sessions: [],
+        heartbeat_at: 0,
+        heartbeat_group: 0,
+        heartbeats: 0,
         expected: [],
         totals: plan(levels),
         create: Times(planned: [], send: []),
@@ -327,6 +376,7 @@ fn measure(
         wake_state_verified,
         qualified,
     )
+    let fields = "\(fields),\"transport_pongs\":\(trial.heartbeats)"
     if !qualified {
         let _ = stdout.write_line(h.log, "{\(fields)}")
         result1?

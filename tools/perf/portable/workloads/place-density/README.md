@@ -38,8 +38,12 @@ that the birth did not change. At 5, 10, 20 and 50 keys (full 10, 100, 500 and
 then all keys stop, wake and receive a further write. This makes 6N writes per
 level, 510 or 9,660 total. Up to four clients start together in each closed-loop
 batch. Each connection stays open until the next connection to that key takes
-over or all clients disconnect. The active census therefore includes one open
-Wire session per Place. The idle census follows the last disconnect.
+over or all clients disconnect. During long batches the driver sends
+WebSocket Pong heartbeats to keep the other connections open. It spreads
+them over half the WebSocket idle interval so they do not arrive in one
+burst. The report counts these control frames separately as `transport_pongs`. The active
+census includes one open Wire session per Place. The idle census follows
+the last disconnect.
 The first latency starts at batch dispatch. Send latency starts at the transaction
 send after admission. The deadline is ten seconds. An open failure, missing or
 incorrect answer, incomplete census or more than 1% late disqualifies the row.
@@ -57,6 +61,10 @@ must agree with the worker census. Each serving slot needs at least one thread
 besides the dispatcher. During cooling, `Starting` and `Failed` are separate
 counts. The host can retry idle shutdown without a caller. The receipt includes
 the largest number failed in any one cooling sample.
+If the worker disappears between the paginated status report and the process
+scan while cooling, the driver repeats both observations once. It accepts
+that transition only when every Place is cold and the worker is gone.
+The time to zero includes this confirmation.
 
 Zero requires all children cold and the worker gone. Idle is configured to
 1,750 ms for small and 7,500 ms for full. Elapsed time runs from the

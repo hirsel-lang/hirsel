@@ -17,6 +17,11 @@ The default is `~/.cache/hirsel-scratch/place-objects`. Use a new preparation
 after changing the kit or App. The directory includes the local host state
 and operator configuration. Keep it private and discard it after the run.
 
+Each invocation uses new keys and leaves its Places published. Small publishes
+31 Places and full publishes 1,019. A dry run and one measurement of both sizes
+use 2,100 of the default 4,096 publications. Prepare a new deployment for each
+independent comparison, even if the kit and App have stayed the same.
+
 The Hub maps a key to a Place with its own process and Store. The driver
 requests a route, opens a managed Wire session and checks the result of a
 committed Store transaction. It keeps its own count, key-specific payload
@@ -33,9 +38,9 @@ answer table prevented a second mutation. The App keeps that table itself: a
 session on a published origin does not take the Runner's recovered stream calls. The alarms case schedules durable
 trigger entries, restarts the isolated host before they are due, and checks
 the Store transition is stable across repeated reads. It reports the largest
-observed lateness in milliseconds. Burst-wake evicts a cohort and sends its
-first calls together. Every answer is checked against the stored counter and
-payload digest.
+observed lateness in milliseconds. Zero means every alarm fired in its due
+millisecond. Burst-wake evicts a cohort and sends its first calls together.
+Every answer is checked against the stored counter and payload digest.
 
 All times are nanoseconds. The case totals split the caller's elapsed time
 between obtaining the route, opening the session and completing the transaction.
@@ -46,8 +51,11 @@ failed row still prints its cases. A missing admission, incorrect answer or more
 1% incomplete or over five seconds in a case fails the row. The top-level
 create and wake percentiles describe the 1 KiB case.
 
-For contention the driver opens eight callers on small and 32 on full. Each
-sends eight writes. The first call of each caller shares a scheduled start.
+For contention the driver opens eight callers on small and 32 on full. Each object
+allows one Wire session per full-row caller. Each client asks for credit for
+one encoded request, including the local call header. The object constructs
+the payload in its Store. Each caller sends eight writes. The first call
+of each caller shares a scheduled start.
 One pass targets the same key and another splits callers evenly over four other
 keys. Replies must advance each caller's count in request order. The combined
 answers for a key must be a permutation of the exact range of expected counts.
