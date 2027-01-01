@@ -43,11 +43,12 @@ pub const EFFECT_NOALLOC: u8 = 8
 pub type CalleeEffect: plain + key + codec {
     flags: u8,
     expected_args: u8,
-    mut_arg_mask: u64
+    mut_arg_mask: u64,
+    frame_words: u32
 }
 
 pub fn empty_callee_effect() -> CalleeEffect {
-    CalleeEffect(flags: 0, expected_args: 0, mut_arg_mask: 0)
+    CalleeEffect(flags: 0, expected_args: 0, mut_arg_mask: 0, frame_words: 0)
 }
 
 fn callee_effect_lookup(effects: List[(u32, CalleeEffect)], id: u32) -> CalleeEffect {
@@ -3313,7 +3314,7 @@ fn pr_address_tops(b: ir.Body, mut top: List[u64]) {
 }
 
 // One past the highest slot `inst` lets anything but a whole access of that slot reach.
-fn pr_leak(b: ir.Body, top: List[u64], inst: ir.Inst) -> u64 {
+fn pr_leak(b: ir.Body, top: List[u64], inst: ir.Inst, temporary: bool) -> u64 {
     match inst {
         ir.Place(address: a, ..) | ir.Read(address: a, ..) => pr_leak_at(b, top, a, inst),
         ir.Store(address: a, value: v) => {
@@ -3346,7 +3347,11 @@ fn pr_leak(b: ir.Body, top: List[u64], inst: ir.Inst) -> u64 {
                     most,
                     match b.args[i] {
                         ir.ByValue(v) => top[ir.value_name(v)],
-                        ir.ByAddress(a) => top[ir.address_name(b, a)],
+                        ir.ByAddress(a) => if temporary {
+                            0
+                        } else {
+                            top[ir.address_name(b, a)]
+                        },
                     },
                 )
             }
@@ -3420,7 +3425,7 @@ type PrLeaks {
     known: List[u64]
 }
 
-fn pr_leaked(b: ir.Body, f: PrFlow, top: List[u64], n: u64) -> PrLeaks {
+fn pr_leaked(b: ir.Body, f: PrFlow, top: List[u64], n: u64, loans: List[PrLoan]) -> PrLeaks {
     let blocks = list.len(b.blocks)
     let mut own: List[u64] = []
     let mut known: List[u64] = []
@@ -3434,7 +3439,7 @@ fn pr_leaked(b: ir.Body, f: PrFlow, top: List[u64], n: u64) -> PrLeaks {
         let mut most = pr_leak_end(b, top, t)
         ends[t] = most
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            let leak = pr_leak(b, top, b.insts[i])
+            let leak = pr_leak(b, top, b.insts[i], !list.is_empty(loans) && loans[i].end != 0)
             insts[i] = leak
             most = order.max(most, leak)
         }
@@ -3493,10 +3498,152 @@ fn pr_depths(f: PrFlow, blocks: u64) -> List[u64] {
     depth
 }
 
+fn pr_before_release(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    b: ir.Body,
+) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.is_empty(b.calls) || list.is_empty(b.addresses) {
+        return None
+    }
+    let base = list.len(c.signatures)
+    let mut releases: List[(u32, CalleeEffect)] = []
+    for row in view b.calls {
+        let ir.Direct(id) = row.callee else {
+            continue
+        }
+        let i: u64 = int.widen(id)
+        if i < base || i - base >= list.len(p.helpers) || row.args.len != 1 {
+            continue
+        }
+        let (action, ty) = p.helpers[i - base]
+        if action != RELEASE {
+            continue
+        }
+        let ir.ByAddress(a) = b.args[int.widen(row.args.start)] else {
+            continue
+        }
+        if !pr_plain(b, a) {
+            continue
+        }
+        let width = words(m, c, ty)
+        if width <= 2 || width > PART_SLOTS {
+            continue
+        }
+        let effect = CalleeEffect(
+            flags: EFFECT_NOCAPTURE,
+            expected_args: 1,
+            mut_arg_mask: 0,
+            frame_words: ir.narrow(width),
+        )
+        list.push(mut releases, (id, effect))
+    }
+    if list.is_empty(releases) {
+        return None
+    }
+    let mut k = nothing_known()
+    if !know_flow(b, mut k) {
+        return None
+    }
+    let Some(f) = view k.flow else {
+        return None
+    }
+    if list.is_empty(f.headers) {
+        return None
+    }
+    let depth = pr_depths(f, list.len(b.blocks))
+    let mut repeats = false
+    for t in f.order {
+        if depth[t] == 0 {
+            continue
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ir.Call(call: call) = b.insts[i] else {
+                continue
+            }
+            let row = b.calls[int.widen(call.id)]
+            if let ir.Direct(id) = row.callee && callee_effect_lookup(releases, id).frame_words != 0 {
+                repeats = true
+                break
+            }
+        }
+    }
+    if !repeats {
+        return None
+    }
+    k.effects = body_callee_effects(m, c, b)
+    list.append(mut k.effects, releases)
+    pr_split(b, mut k)
+}
+
+type PrLoan: plain {
+    start: u64,
+    end: u64,
+    writes: bool
+}
+
+fn pr_loans(b: ir.Body, f: PrFlow, effects: List[(u32, CalleeEffect)]) -> List[PrLoan] {
+    let mut loans: List[PrLoan] = []
+    if list.is_empty(effects) || b.task_base != 0 {
+        return loans
+    }
+    for t in f.order {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ir.Call(call: call) = b.insts[k] else {
+                continue
+            }
+            let row = b.calls[int.widen(call.id)]
+            let ir.Direct(id) = row.callee else {
+                continue
+            }
+            let eff = callee_effect_lookup(effects, id)
+            let width: u64 = int.widen(eff.frame_words)
+            if width == 0
+                || row.args.len == 0
+                || row.args.len != int.widen::[u8, u32](eff.expected_args) {
+                continue
+            }
+            let first: u64 = int.widen(row.args.start)
+            let ir.ByAddress(a) = b.args[first] else {
+                continue
+            }
+            if !pr_plain(b, a) || eff.flags == 0 && row.results.len != 0 {
+                continue
+            }
+            let end = pr_slot_base(b, a) + 1
+            if end < width {
+                continue
+            }
+            let mut plain = true
+            for i in first + 1 .. ir.end(row.args) {
+                if let ir.ByAddress(_) = b.args[i] {
+                    plain = false
+                }
+            }
+            for s in end - width .. order.min(end, list.len(b.slot_words)) {
+                if b.slot_words[s] > 1 {
+                    plain = false
+                }
+            }
+            if !plain {
+                continue
+            }
+            if list.is_empty(loans) {
+                ir.fill(mut loans, list.len(b.insts), PrLoan(start: 0, end: 0, writes: false))
+            }
+            let writes = eff.flags == 0 || eff.mut_arg_mask & 1 != 0
+            loans[k] = PrLoan(start: end - width, end, writes)
+        }
+    }
+    loans
+}
+
 type PrParted {
     slots: List[u64],
     bit_of: List[u64],
     leaks: PrLeaks,
+    loans: List[PrLoan],
     cost: List[u64]
 }
 
@@ -3534,6 +3681,17 @@ fn pr_between(p: PrParted, from: u64, to: u64) -> u64 {
     out
 }
 
+fn pr_loan_bits(p: PrParted, k: u64, known: u64, reload: bool) -> u64 {
+    if list.is_empty(p.loans) {
+        return 0
+    }
+    let loan = p.loans[k]
+    if loan.end <= known || reload && !loan.writes {
+        return 0
+    }
+    pr_between(p, order.max(known, loan.start), loan.end)
+}
+
 // The slots whose words in memory each block or one after it may read before storing them.
 fn pr_memory_live(b: ir.Body, f: PrFlow, p: PrParted) -> List[u64] {
     let mut live: List[u64] = []
@@ -3551,6 +3709,7 @@ fn pr_memory_live(b: ir.Body, f: PrFlow, p: PrParted) -> List[u64] {
             if let Some(to) = ir.fail_of(b, inst) {
                 list.push(mut failures, (int.widen(to.id), stored))
             }
+            read = read | pr_loan_bits(p, k, 0, false) & ~stored
             let leak = p.leaks.insts[k]
             if leak != 0 {
                 read = read | pr_between(p, 0, leak) & ~stored
@@ -3616,7 +3775,7 @@ fn pr_flushes(b: ir.Body, f: PrFlow, p: PrParted) -> PrFlushes {
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
             let next = order.max(known, p.leaks.insts[k])
-            let mut due = pr_between(p, known, next)
+            let mut due = pr_between(p, known, next) | pr_loan_bits(p, k, known, false)
             if let Some(to) = ir.fail_of(b, inst) {
                 due = due | live[int.widen(to.id)] & pr_between(p, known, PR_NONE)
             }
@@ -3692,6 +3851,7 @@ fn pr_flush_written(b: ir.Body, f: PrFlow, p: PrParted, mut due: PrFlushes) -> (
                     blank = blank | due.insts[k] & ~held
                 }
                 dirty = dirty & ~due.insts[k]
+                held = held | pr_loan_bits(p, k, known, true)
                 let bit = pr_own(p, inst, known)
                 if let ir.Store(..) = inst {
                     dirty = dirty | bit
@@ -3756,10 +3916,16 @@ fn pr_worth(b: ir.Body, f: PrFlow, p: PrParted, due: PrFlushes, unset: u64) -> (
     ir.fill(mut reads, PART_SLOTS, 0)
     ir.fill(mut stores, PART_SLOTS, 0)
     ir.fill(mut back, PART_SLOTS, 0)
+    let mut guarded = 0u64
     for t in f.order {
         let mut known = p.leaks.known[t]
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[k]
+            if due.insts[k] != 0
+                && list.len(f.preds[t]) == 1
+                && list.len(f.succs[f.preds[t][0]]) > 1 {
+                guarded = guarded | pr_loan_bits(p, k, known, true)
+            }
             pr_weigh(mut back, due.insts[k], p.cost[t])
             let bit = pr_own(p, inst, known)
             if let ir.Store(..) = inst {
@@ -3795,7 +3961,7 @@ fn pr_worth(b: ir.Body, f: PrFlow, p: PrParted, due: PrFlushes, unset: u64) -> (
         }
         let bit = 1u64 << ir.narrow(best)
         taken = taken | bit
-        if stores[best] <= back[best] {
+        if stores[best] <= back[best] && guarded & bit == 0 {
             kept = kept | bit
         }
     }
@@ -3876,7 +4042,11 @@ fn pr_write_back(
 // address reaches and `pr_promote` then takes out of the frame, and the one memory sees, which
 // is stored where something else may first read it. Also gives the number of the first new slot
 // and the name that stands for any word, if there is one.
-fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
+fn pr_part(
+    b: ir.Body,
+    f: PrFlow,
+    effects: List[(u32, CalleeEffect)],
+) -> Option[(ir.Body, u64, u64)] {
     let n = pr_slots(b)
     if n == 0 || b.packed.len != 0 || list.is_empty(f.headers) {
         return None
@@ -3887,8 +4057,9 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
         }
     }
     let PrAddresses(top: take top, ..) = pr_addresses(b, f, [])
-    let leaks = pr_leaked(b, f, top, n)
-    let mut p = PrParted(slots: [], bit_of: [], leaks: take leaks, cost: [])
+    let loans = pr_loans(b, f, effects)
+    let leaks = pr_leaked(b, f, top, n, loans)
+    let mut p = PrParted(slots: [], bit_of: [], leaks: take leaks, loans: take loans, cost: [])
     ir.fill(mut p.bit_of, list.len(b.addresses), 0)
     let mut index: List[u64] = []
     ir.fill(mut index, n, PR_NONE)
@@ -3988,6 +4159,17 @@ fn pr_part(b: ir.Body, f: PrFlow) -> Option[(ir.Body, u64, u64)] {
                 pr_line(mut out, inst, origin)
             }
             known = order.max(known, p.leaks.insts[k])
+            let mut reload = pr_loan_bits(p, k, known, true) & taken
+            while reload != 0 {
+                let i: u64 = int.widen(int.trailing_zeros(reload))
+                let v = fresh_value(mut w)
+                let a = pr_slot_row(mut w, p.slots[i])
+                pr_line(mut out, ir.Place(address: a, fail: None), origin)
+                pr_line(mut out, ir.Read(result: v, address: a), origin)
+                pr_line(mut out, ir.Place(address: fresh[i], fail: None), origin)
+                pr_line(mut out, ir.Store(address: fresh[i], value: v), origin)
+                reload = reload & (reload - 1)
+            }
         }
         pr_write_back(mut w, p, fresh, due.ends[t] & back, origin, mut out)
         w.blocks[t].insts = pk_range(start, list.len(out.insts))
@@ -4258,7 +4440,7 @@ fn pr_follow(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
             f,
             addresses,
             fields,
-            pr_leaked(b, f, addresses.top, pr_slots(b)),
+            pr_leaked(b, f, addresses.top, pr_slots(b), []),
         )
         if late == 0 {
             for v in 0u64 .. list.len(addresses.bits) {
@@ -4589,7 +4771,7 @@ fn pr_take_out(b: ir.Body, mut k: Known) -> Option[ir.Body] {
 
 fn pr_split(b: ir.Body, mut k: Known) -> Option[ir.Body] {
     let parted = match view k.flow {
-        Some(f) => pr_part(b, f),
+        Some(f) => pr_part(b, f, k.effects),
         None => None,
     }
     let Some((take mut w, first, undefined)) = take parted else {
