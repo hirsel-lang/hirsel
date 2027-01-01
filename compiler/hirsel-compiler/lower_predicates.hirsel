@@ -402,7 +402,7 @@ fn predicate_binary(
     origin: ir.Origin,
 ) -> ir.ValueId {
     let r = fresh_value(mut w)
-    let ty = if op == ir.Shr {
+    let ty = if op == ir.Shr || op == ir.Shl {
         ir.U64
     } else {
         ir.I64
@@ -819,18 +819,19 @@ fn series_operand(
     at: List[u64],
     v: ir.ValueId,
     op: ir.BinaryOp,
+    ty: ir.Int,
     x: ir.ValueId,
 ) -> Option[ir.ValueId] {
-    let ir.Binary(op: actual, ty: ir.I64, left: l, right: r, ..) = low_made(b, at, v)? else {
+    let ir.Binary(op: actual, ty: width, left: l, right: r, ..) = low_made(b, at, v)? else {
         return None
     }
-    if op != actual {
+    if op != actual || ty != width {
         return None
     }
     if l == x {
         return Some(r)
     }
-    if r == x && op != ir.Sub {
+    if r == x && op != ir.Sub && op != ir.Shl {
         return Some(l)
     }
     None
@@ -941,6 +942,7 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
         } else {
             ir.Add
         },
+        ir.I64,
         i,
     )?
     if word_const(b, at, one) != Some(1) {
@@ -956,7 +958,7 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
         limit
     }
     let (add, mask) = series_mask(b, at, b.pool[next + 1])
-    let term = series_operand(b, at, add, ir.Add, acc)?
+    let term = series_operand(b, at, add, ir.Add, ir.I64, acc)?
     let (base, cut) = series_mask(b, at, term)
     if cut < mask {
         let mut s = LowBits(need: [], defs: made_at(b), enters: [], from: [], into: [], work: [])
@@ -972,7 +974,7 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
     let scale = if base == i {
         None
     } else {
-        let by = series_operand(b, at, base, ir.Mul, i)?
+        let by = series_operand(b, at, base, ir.Mul, ir.I64, i)?
         if list.contains(inside, sites.home[ir.value_name(by)]) {
             return None
         }
@@ -993,7 +995,7 @@ fn series_plan(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[Wo
             || list.contains(inside, sites.home[ir.value_name(floor)]) {
             return None
         }
-        let cost = series_operand(b, at, b.pool[next + 2], ir.Sub, depth)?
+        let cost = series_operand(b, at, b.pool[next + 2], ir.Sub, ir.I64, depth)?
         if list.contains(inside, sites.home[ir.value_name(cost)])
             || word_const(b, at, cost)? > 4294967295 {
             return None
@@ -1077,6 +1079,265 @@ fn emit_series(b: ir.Body, mut w: ir.Body, s: WordSeries) {
     w.blocks[s.entry].insts = pk_range(start, list.len(w.insts))
 }
 
+type MaskSeries: plain {
+    entry: u64,
+    head: u64,
+    done: ir.EdgeId,
+    x: ir.ValueId,
+    mask: u64,
+    width: u64,
+    deposit: bool,
+}
+
+fn mask_series(b: ir.Body, f: PrFlow, sites: BoundSites, head: u64) -> Option[MaskSeries] {
+    let h = b.blocks[head]
+    if head == 0
+        || f.exc[head]
+        || h.params.len != 3
+        || list.len(f.preds[head]) != 2
+        || !pure_choice_work(b, h) {
+        return None
+    }
+    let at = view sites.defs
+    let mask = ir.param(b, head, 0)
+    let place = ir.param(b, head, 1)
+    let acc = ir.param(b, head, 2)
+    let ir.Branch(condition: more, yes: first, no: done) = h.term else {
+        return None
+    }
+    let i = at[ir.value_name(more)]
+    if i == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: ir.Ne, ty: ty, left: m, right: zero, ..) = b.insts[i] else {
+        return None
+    }
+    if m != mask || rw_signed(ty) || word_const(b, at, zero) != Some(0) {
+        return None
+    }
+    let mut t: u64 = int.widen(b.edges[int.widen(first.id)].target.id)
+    let mut inside: List[u64] = [head]
+    for _ in 0u64 .. 4 {
+        if t == 0
+            || f.exc[t]
+            || b.blocks[t].params.len != 0
+            || list.len(f.preds[t]) != 1
+            || !pure_choice_work(b, b.blocks[t]) {
+            return None
+        }
+        ir.push(mut inside, t)
+        let ir.Jump(e) = b.blocks[t].term else {
+            break
+        }
+        t = int.widen(b.edges[int.widen(e.id)].target.id)
+    }
+    if !list.contains(inside, t) {
+        return None
+    }
+    let ir.Branch(condition: test, yes: yes, no: no) = b.blocks[t].term else {
+        return None
+    }
+    let chosen: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
+    let skip = b.edges[int.widen(no.id)]
+    let join: u64 = int.widen(skip.target.id)
+    if chosen == 0
+        || join == 0
+        || f.exc[chosen]
+        || f.exc[join]
+        || list.len(f.preds[chosen]) != 1
+        || list.len(f.preds[join]) != 2
+        || b.blocks[chosen].params.len != 0
+        || !pure_choice_work(b, b.blocks[chosen])
+        || skip.args.len != 1
+        || b.pool[int.widen(skip.args.start)] != acc {
+        return None
+    }
+    let ir.Jump(changed) = b.blocks[chosen].term else {
+        return None
+    }
+    let row = b.edges[int.widen(changed.id)]
+    if row.target != skip.target {
+        return None
+    }
+    let tail = b.blocks[join]
+    let ir.Jump(again) = tail.term else {
+        return None
+    }
+    let back = b.edges[int.widen(again.id)]
+    if int.widen::[u32, u64](back.target.id) != head {
+        return None
+    }
+    let next: u64 = int.widen(back.args.start)
+    if b.pool[next + 2] != ir.param(b, join, 0) {
+        return None
+    }
+    let rest = series_operand(b, at, b.pool[next], ir.BitAnd, ty, mask)?
+    let sub = series_operand(b, at, rest, ir.Sub, ir.I64, mask)?
+    let shift = series_operand(b, at, b.pool[next + 1], ir.Shl, ty, place)?
+    if word_const(b, at, sub) != Some(1) || word_const(b, at, shift) != Some(1) {
+        return None
+    }
+    for k in int.widen(tail.insts.start) .. ir.end(tail.insts) {
+        let ir.Const(..)
+            | ir.Binary(op: ir.Shl | ir.Sub | ir.BitAnd, fail: None, ..) = b.insts[k] else {
+            return None
+        }
+    }
+    let entry = if f.preds[head][0] == join {
+        f.preds[head][1]
+    } else {
+        f.preds[head][0]
+    }
+    let ir.Jump(start) = b.blocks[entry].term else {
+        return None
+    }
+    let init: u64 = int.widen(b.edges[int.widen(start.id)].args.start)
+    let bits = word_const(b, at, b.pool[init])?
+    if bits == 0
+        || bits > fuse_max(ty)
+        || word_const(b, at, b.pool[init + 1]) != Some(1)
+        || word_const(b, at, b.pool[init + 2]) != Some(0) {
+        return None
+    }
+    let k = at[ir.value_name(test)]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: ir.Ne, ty: cmp, left: check, right: z, ..) = b.insts[k] else {
+        return None
+    }
+    if cmp != ty || word_const(b, at, z) != Some(0) {
+        return None
+    }
+    let output = series_operand(b, at, b.pool[int.widen(row.args.start)], ir.BitOr, ty, acc)?
+    let ir.Binary(op: ir.BitAnd, ty: w, left: x, right: input, ..) = low_made(b, at, check)? else {
+        return None
+    }
+    if w != ty || list.contains(inside, sites.home[ir.value_name(x)]) {
+        return None
+    }
+    let deposit = input == place
+    if !deposit && output != place {
+        return None
+    }
+    let bit = if deposit {
+        output
+    } else {
+        input
+    }
+    let neg = series_operand(b, at, bit, ir.BitAnd, ty, mask)?
+    let (word, cut) = series_mask(b, at, neg)
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64,
+        left: from,
+        right: arg,
+        ..,
+    ) = low_made(b, at, word)? else {
+        return None
+    }
+    if cut < fuse_max(ty) || arg != mask || word_const(b, at, from) != Some(0) {
+        return None
+    }
+    Some(MaskSeries(entry, head, done, x, mask: bits, width: rw_width(ty), deposit))
+}
+
+fn shuffle_shift(x: u64, step: u64, deposit: bool) -> u64 {
+    if deposit {
+        x << step
+    } else {
+        x >> step
+    }
+}
+
+fn emit_mask_series(b: ir.Body, mut w: ir.Body, plan: MaskSeries) {
+    let block = b.blocks[plan.entry]
+    let start = list.len(w.insts)
+    for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+        predicate_push(mut w, b.insts[k], b.origins[k])
+    }
+    let origin = ir.origin(0, false, 0)
+    let count: u64 = int.widen(int.count_ones(plan.mask))
+    let final = if count == plan.width {
+        0u64
+    } else {
+        1u64 << count
+    }
+    let mut active = if plan.deposit {
+        int.wrapping_sub(final, 1) & (int.U64_MAX >> (64 - plan.width))
+    } else {
+        plan.mask
+    }
+    let initial = predicate_const(mut w, active, origin)
+    let mut result = predicate_binary(mut w, ir.BitAnd, plan.x, initial, origin)
+    for round in 0u64 .. 6 {
+        let step = if plan.deposit {
+            32u64 >> round
+        } else {
+            1u64 << round
+        }
+        let mut todo = plan.mask
+        let mut moving = 0u64
+        for index in 0u64 .. count {
+            let pos: u64 = int.widen(int.trailing_zeros(todo))
+            let distance = pos - index
+            if distance & step != 0 {
+                let from = pos - (distance & (step - 1))
+                moving = moving
+                    | (
+                        1u64
+                            << if plan.deposit {
+                                from - step
+                            } else {
+                                from
+                            }
+                    )
+            }
+            todo = todo & (todo - 1)
+        }
+        if moving == 0 {
+            continue
+        }
+        let left = active ^ moving
+        let next = left | shuffle_shift(moving, step, plan.deposit)
+        let overlap = next & (moving | shuffle_shift(left, step, plan.deposit)) != 0
+        let amount = predicate_const(mut w, step, origin)
+        let mut piece = result
+        if overlap {
+            let m = predicate_const(mut w, moving, origin)
+            piece = predicate_binary(mut w, ir.BitAnd, result, m, origin)
+            result = predicate_binary(mut w, ir.BitXor, result, piece, origin)
+        }
+        let shifted = predicate_binary(
+            mut w,
+            if plan.deposit {
+                ir.Shl
+            } else {
+                ir.Shr
+            },
+            piece,
+            amount,
+            origin,
+        )
+        if left == 0 {
+            result = shifted
+        } else {
+            result = predicate_binary(mut w, ir.BitOr, result, shifted, origin)
+            if !overlap {
+                let m = predicate_const(mut w, next, origin)
+                result = predicate_binary(mut w, ir.BitAnd, result, m, origin)
+            }
+        }
+        active = next
+    }
+    let zero = predicate_const(mut w, 0, origin)
+    let end = predicate_const(mut w, final, origin)
+    let go = fresh_edge(mut w, plan.head, [zero, end, result])
+    w.blocks[plan.entry].term = ir.Jump(go)
+    w.blocks[plan.entry].insts = pk_range(start, list.len(w.insts))
+    w.blocks[plan.head].term = ir.Jump(plan.done)
+}
+
 fn summed_series(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !know_flow(b, mut known) {
         return None
@@ -1089,19 +1350,25 @@ fn summed_series(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let sites = bound_sites(b, f)?
     let mut plans: List[WordSeries] = []
+    let mut masks: List[MaskSeries] = []
     for t in f.order {
         if f.headers[t] {
             if let Some(plan) = series_plan(b, f, sites, t) {
                 ir.push(mut plans, plan)
+            } else if let Some(mask) = mask_series(b, f, sites, t) {
+                ir.push(mut masks, mask)
             }
         }
     }
-    if list.is_empty(plans) {
+    if list.is_empty(plans) && list.is_empty(masks) {
         return None
     }
     let mut w = ir.dup(b)
     for plan in plans {
         emit_series(b, mut w, plan)
+    }
+    for mask in masks {
+        emit_mask_series(b, mut w, mask)
     }
     w = keep_reached(w, reached_blocks(w))
     let flow = pr_flow(pr_exits(w))?
