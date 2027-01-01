@@ -3812,3 +3812,238 @@ fn fold_resume(
         close_block(mut w, mut g, ir.Jump(tail))
     }
 }
+
+fn fold_columns(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.Body] {
+    if b.task_base != 0
+        || b.packed.len != 0
+        || list.is_empty(b.calls)
+        || !string.contains(b.spelling, "f32_") && !string.contains(b.spelling, "f64_") {
+        return None
+    }
+    inspect_loops(b, mut known, mut input)
+    let WithLoops(loops, _) = view input else {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.len(loops) < 2 {
+        return None
+    }
+    let s = unroll_sums(b, f)
+    for col in view loops {
+        if b.blocks[col.head].params.len != 1 || !holds_no_loop(f, col.head, col.blocks) {
+            continue
+        }
+        let Some(i) = block_parent(loops, col.head) else {
+            continue
+        }
+        let row = view loops[i]
+        if b.blocks[row.head].params.len != 1
+            || list.len(row.blocks) > 80
+            || loop_size(b, row) > SPLIT_INSTS {
+            continue
+        }
+        let mut nested = false
+        for t in row.blocks {
+            if t != row.head && t != col.head && f.headers[t] || f.exc[t] {
+                nested = true
+            }
+        }
+        if nested {
+            continue
+        }
+        let mut u = empty_turn()
+        scan_turn(b, row, None, mut u)
+        let (Some(x), Some(y)) = (block_axis(b, f, s, col, u), block_axis(b, f, s, row, u)) else {
+            continue
+        }
+        if made_in(u, y.limit)
+            || x.trip < 2
+            || x.trip > 16
+            || x.trip % 2 != 0
+            || !row.inside[f.src[col.into[0]]] {
+            continue
+        }
+        let mut w = ir.dup(b)
+        if fold_rows(b, s, u, row, col, x, y, mut w) != None {
+            if option.is_some(view known.notes) {
+                note_decision(
+                    mut known.notes,
+                    unroll_head_place(b, col),
+                    "direct_vectorize",
+                    "applied",
+                    "loops",
+                    "column_accumulators",
+                    Profitability,
+                    evidence_kv_str("columns", ir.int_text(x.trip)),
+                    0,
+                    0,
+                    0,
+                    "the original loop handles overlap and failed range checks",
+                    "loops.fold_columns",
+                    "fold_columns",
+                )
+            }
+            return Some(take w)
+        }
+    }
+    None
+}
+
+fn fold_rows(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    row: Turning,
+    col: Turning,
+    x: BlockAxis,
+    y: BlockAxis,
+    mut w: ir.Body,
+) -> Option[bool] {
+    let entry = list.len(w.blocks)
+    let mut g = fresh_front(b, row)
+    let start = fresh_value(mut w)
+    g.params = [start]
+    g.opening = pk_pool(mut w, g.params)
+    let zero = front_constant(mut w, mut g, 0)
+    let one = front_constant(mut w, mut g, 1)
+    front_require(mut w, mut g, one, y.limit)
+    let mut rows = block_constant(zero, 0)
+    rows.step = 1
+    rows.last = front_word(mut w, mut g, ir.Sub, y.limit, one)
+    let mut cols = block_constant(zero, 0)
+    cols.column = 1
+    cols.last = front_constant(mut w, mut g, x.trip - 1)
+    let mut p = BlockRange(
+        lines: [(y.count, rows), (x.count, cols)],
+        reads: [],
+        writes: [],
+        headers: [],
+        safe: PR_NONE,
+    )
+    let math = block_scan(b, s, u, row, row, col, false, mut p, mut w, mut g)?
+    if list.len(p.writes) != 1 || list.is_empty(math) || list.len(p.reads) < 2 {
+        return None
+    }
+    let dst = p.writes[0]
+    let row_bytes = dst.width * x.trip
+    if dst.width != 4 && dst.width != 8
+        || row_bytes % 16 != 0
+        || row_bytes > 64
+        || dst.step != 0
+        || dst.column != 1
+        || dst.by != PR_NONE {
+        return None
+    }
+    let ops = block_operations(b, math, p)?
+    let mut carried = PR_NONE
+    let mut safe = p.safe
+    for i in 0u64 .. list.len(p.reads) {
+        let src = p.reads[i]
+        if src.column != 1 {
+            return None
+        }
+        if src.step == 0 {
+            if carried != PR_NONE {
+                return None
+            }
+            carried = i
+            front_less(mut w, mut g, dst.start, src.start, mut safe)
+            front_less(mut w, mut g, src.start, dst.start, mut safe)
+        } else {
+            block_apart(mut w, mut g, dst, src.start, src.end, mut safe)
+        }
+    }
+    if carried == PR_NONE {
+        return None
+    }
+    for (lo, hi) in p.headers {
+        block_apart(mut w, mut g, dst, lo, hi, mut safe)
+    }
+    front_test(mut w, mut g, safe)
+    let pairs = row_bytes / 16
+    let mut initial: List[ir.ValueId] = [value_of(zero)]
+    let mut params: List[ir.ValueId] = [fresh_value(mut w)]
+    for j in 0u64 .. pairs {
+        let pair = lane_pair(mut w)
+        lane_memory(mut w, mut g, dst.start, ir.narrow(j * 16), pair, false)
+        ir.push(mut initial, pair.lo)
+        ir.push(mut initial, pair.hi)
+        ir.push(mut params, fresh_value(mut w))
+        ir.push(mut params, fresh_value(mut w))
+    }
+    let body = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, body, initial)
+    close_block(mut w, mut g, ir.Jump(into))
+    g.opening = pk_pool(mut w, params)
+    let count = ir.value_name(params[0])
+    let mut batch = if y.trip != PR_NONE && y.trip % 4 == 0 && list.len(ops) == 1 {
+        4u64
+    } else {
+        1u64
+    }
+    let mut bases: List[u64] = []
+    for src in p.reads {
+        if src.step > 0 && src.step != row_bytes {
+            batch = 1
+        }
+        ir.push(mut bases, block_base(mut w, mut g, src, count))
+    }
+    let mut sums: List[LanePair] = []
+    for j in 0u64 .. pairs {
+        ir.push(mut sums, LanePair(lo: params[1 + j * 2], hi: params[2 + j * 2]))
+    }
+    for k in 0u64 .. batch {
+        let mut lanes: List[LanePair] = []
+        for i in 0u64 .. list.len(p.reads) {
+            for j in 0u64 .. pairs {
+                let pair = if i == carried {
+                    sums[j]
+                } else {
+                    let v = lane_pair(mut w)
+                    let offset = k * row_bytes + j * 16
+                    lane_memory(mut w, mut g, bases[i], ir.narrow(offset), v, false)
+                    v
+                }
+                ir.push(mut lanes, pair)
+            }
+        }
+        for op in ops {
+            for j in 0u64 .. pairs {
+                let a = lanes[op.left * pairs + j]
+                let d = lanes[op.right * pairs + j]
+                let result = lane_apply(mut w, mut g, op.math, dst.width, a, d)
+                ir.push(mut lanes, result)
+                sums[j] = result
+            }
+        }
+    }
+    let step = front_constant(mut w, mut g, batch)
+    let next = front_word(mut w, mut g, ir.Add, count, step)
+    let mut args: List[ir.ValueId] = [value_of(next)]
+    for j in 0u64 .. pairs {
+        let pair = sums[j]
+        ir.push(mut args, pair.lo)
+        ir.push(mut args, pair.hi)
+    }
+    let mut more = PR_NONE
+    front_below(mut w, mut g, next, y.limit, mut more)
+    let back = fresh_edge(mut w, body, args)
+    let done = fresh_edge(mut w, body + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: back, no: done))
+    for j in 0u64 .. pairs {
+        let pair = sums[j]
+        let canonical = if dst.width == 4 {
+            "canonical_f32"
+        } else {
+            "canonical_f64"
+        }
+        let words = lane_op2(mut w, mut g, canonical, [pair.lo, pair.hi])
+        lane_memory(mut w, mut g, dst.start, ir.narrow(j * 16), words, true)
+    }
+    let tail = fresh_edge(mut w, row.head, [value_of(next)])
+    close_block(mut w, mut g, ir.Jump(tail))
+    w.edges[row.into[0]].target = ir.BlockId(id: ir.narrow(entry))
+    Some(true)
+}
