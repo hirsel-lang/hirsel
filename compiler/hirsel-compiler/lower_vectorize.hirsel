@@ -57,6 +57,7 @@ type LaneNode: plain {
 type LaneMade: plain =
     LoadedLane(LaneStream)
     | HeldLane
+    | SwappedLane(u64)
     | LaneMath(math: LaneMap, left: u64, right: u64, checked: bool)
 
 const TREE_NODES: u64 = 12
@@ -463,8 +464,14 @@ fn lane_stream_at(
             }
         }
         let Some(
-            ir.Binary(op: ir.Mul, ty: ir.I64 | ir.U64, left: x, right: y, ..),
+            ir.Binary(op: op, ty: ir.I64 | ir.U64, left: x, right: y, ..),
         ) = lane_def(b, u, index) else {
+            continue
+        }
+        if op == ir.Add && at.width == 2 && x == y {
+            return lane_index(b, s, u, c, g, ir.value_name(x), base, 2)
+        }
+        if op != ir.Mul {
             continue
         }
         for (elt, size) in [(x, y), (y, x)] {
@@ -2116,6 +2123,41 @@ fn lane_narrowing(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[
     None
 }
 
+fn lane_call(b: ir.Body, k: u64) -> bool {
+    machine.inline_select(b, k)
+        || machine.inline_float(b, k) != None
+        || machine.inline_bit_count(b, k) == Some(machine.SwapBytes)
+}
+
+fn lane_swap(b: ir.Body, s: Sums, u: Turned, v: u64, width: u64) -> Option[u64] {
+    if width == 1 {
+        return None
+    }
+    let mut swapped = v
+    if let ir.Binary(
+        op: ir.Shr,
+        ty: ir.U64,
+        left: x,
+        right: n,
+        fail: None,
+        ..,
+    ) = lane_def(b, u, v)? {
+        if !word_is(words_of(s), ir.value_name(n), 64 - 8 * width) {
+            return None
+        }
+        swapped = ir.value_name(x)
+    } else if width != 8 {
+        return None
+    }
+    let ir.Call(call: id) = lane_def(b, u, swapped)? else {
+        return None
+    }
+    if machine.inline_bit_count(b, def_in(u, swapped)) != Some(machine.SwapBytes) {
+        return None
+    }
+    Some(pk_arg(b, b.calls[int.widen(id.id)], 0))
+}
+
 // Lists the lane operations that compute `v`, each after what it takes, and gives the place of
 // `v` among them. The low bits of every integer operation taken here depend only on the low bits
 // of its operands, so a narrowing inside the expression is left out.
@@ -2163,6 +2205,8 @@ fn lane_tree(
                 }
             }
             LoadedLane(stream)
+        } else if let Some(inner) = lane_swap(b, s, u, v, width) && !float {
+            SwappedLane(lane_tree(b, s, u, c, g, width, false, inner, depth - 1, mut nodes)?)
         } else {
             let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, float)?
             let left = lane_tree(b, s, u, c, g, width, float, l, depth - 1, mut nodes)?
@@ -2235,6 +2279,7 @@ fn uses_output(nodes: List[LaneNode], i: u64, other: LaneStream) -> bool {
     match nodes[i].made {
         LoadedLane(source) => source == other,
         HeldLane => false,
+        SwappedLane(source) => uses_output(nodes, source, other),
         LaneMath(
             left: l,
             right: r,
@@ -2378,7 +2423,7 @@ fn tree_plan(
                     }
                     let value = ir.value_name(x)
                     let floating = if let Some(ir.Call(..)) = lane_def(b, u, value) {
-                        true
+                        machine.inline_float(b, def_in(u, value)) != None
                     } else {
                         false
                     }
@@ -2414,9 +2459,7 @@ fn tree_plan(
                     trailing_read = false
                 }
                 ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
-                ir.Call(
-                    ..,
-                ) => if !machine.inline_select(b, k) && machine.inline_float(b, k) == None {
+                ir.Call(..) => if !lane_call(b, k) {
                     return None
                 },
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
@@ -2436,6 +2479,9 @@ fn tree_plan(
         match node.made {
             LoadedLane(_) => {
                 loads += 1
+            }
+            SwappedLane(_) => {
+                maths += 1
             }
             LaneMath(checked: checked, ..) => {
                 if checked {
@@ -2650,9 +2696,7 @@ fn lane_plan(
                     store = lane_stored(b, bounds, t, x)
                     stream = Some(target)
                 }
-                ir.Call(
-                    ..,
-                ) if machine.inline_select(b, k) || machine.inline_float(b, k) != None => {}
+                ir.Call(..) if lane_call(b, k) => {}
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
                 ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return Error(MissCall),
                 ir.Literal(..) | ir.Locate(..) => return Error(MissInstruction),
@@ -2812,6 +2856,14 @@ fn lane_table(mut w: ir.Body, mut g: Front, lo: u64, hi: u64) -> LanePair {
         lo: value_of(front_constant(mut w, mut g, lo)),
         hi: value_of(front_constant(mut w, mut g, hi)),
     )
+}
+
+fn swap_table(mut w: ir.Body, mut g: Front, width: u64) -> LanePair {
+    match width {
+        2 => lane_table(mut w, mut g, 0x0607040502030001, 0x0e0f0c0d0a0b0809),
+        4 => lane_table(mut w, mut g, 0x0405060700010203, 0x0c0d0e0f08090a0b),
+        _ => lane_table(mut w, mut g, 0x0001020304050607, 0x08090a0b0c0d0e0f),
+    }
 }
 
 const PRODUCT_BIAS: u64 = 0x7fffffff
@@ -3881,6 +3933,7 @@ fn vector_prefix(
     // Two pairs of independently checked halves amortize the overflow
     // branch. Keep larger trees short so their operands fit in registers.
     let mut group_sums = false
+    let mut swap_copy = false
     if let TreeLanes(
         nodes: nodes,
         stores: stores,
@@ -3889,9 +3942,14 @@ fn vector_prefix(
             if let LaneMath(checked: true, ..) = node.made {
                 group_sums = true
             }
+            if let SwappedLane(_) = node.made && list.len(nodes) == 2 {
+                swap_copy = true
+            }
         }
     }
-    let pairs = if group_sums {
+    let pairs = if swap_copy {
+        8u64
+    } else if group_sums {
         4u64
     } else if expand {
         1u64
@@ -4328,6 +4386,11 @@ fn vector_prefix(
                         lanes[at],
                         false,
                     )
+                }
+                SwappedLane(source) => {
+                    let x = lanes[source * pairs + i]
+                    let pick = swap_table(mut w, mut g, stream.width)
+                    lanes[at] = lane_binary(mut w, mut g, "pick_i8", x, pick)
                 }
                 LaneMath(math: math, left: l, right: r, ..) => {
                     let x = lanes[l * pairs + i]
