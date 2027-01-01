@@ -2013,27 +2013,6 @@ def stage_config_export() -> Path:
     return ROOT / json.loads(proc.stdout)["exporter"]
 
 
-def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
-    if not _links_every_shell():
-        return None
-    # An explicitly supplied Linux x86-64 Sim shell wins over the cached kit's.
-    if shell := os.environ.get("HIRSEL_TARGET_SHELL_X86_64"):
-        return _read_regular_nofollow((root / shell).resolve(strict=True), max_bytes=64 << 20)
-    record = dest / "record.json"
-    if not record.is_file():
-        return None
-    digest = json.loads(_read_regular_nofollow(record)).get("tasks_shell_digest")
-    if digest is None:
-        return None
-    data = _read_regular_nofollow(dest / "toolchain/tasks-shell", max_bytes=64 << 20)
-    if sha256_bytes(data) != digest:
-        raise Refused("cached Tasks shell does not match record.json")
-    if build_tasks_shell(dest / "hirsel", root) != data:
-        raise Refused(f"the Tasks shell in {dest} was not linked from this checkout; "
-                      "restage it with `tools/compiler-cycle native`")
-    return data
-
-
 def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool = False, **pins) -> dict:
     stage_kw = {"compiler_kit": True} if compiler_kit else {}
     try:
