@@ -18,8 +18,10 @@ and the reference exchange from
 [`packed.hirsel`](../../../../../runtime/hirsel-serving-linux/tests/packed.hirsel).
 It acts as a fixed launcher for the known births and entries, confirms the
 references, relays `HostPlaceCall` and returns the Runner's `PlaceCalled`.
-The measurement excludes Catalog, placement decisions and the general
-launcher's authority tables.
+The driver seals the complete checked plan once and sends its descriptor
+beside the image for every slot. Both arms share those files and exclude
+setup from timing. The measurement excludes Catalog, placement decisions
+and the general launcher's authority tables.
 
 The same-pack arm also uses the wire. `core/core/places.hirsel` encodes
 `call` through `call_io`. The compiler binds lifecycle operations in

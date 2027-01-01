@@ -8,8 +8,8 @@ typedef struct { int life, places, front; u64 id, serial, count; unsigned char i
 typedef struct { int active, head, size, queue[MAX_CALLERS]; } Window;
 static Window window[MAX_TARGETS];
 static Slot caller[MAX_CALLERS], target[MAX_TARGETS];
-static u64 latency[MAX_CALLERS * CALLS], *plan, image[4];
-static int callers, targets, counter, image_fd = -1;
+static u64 latency[MAX_CALLERS * CALLS], plan_size, image[4];
+static int callers, targets, counter, image_fd = -1, plan_fd = -1;
 static u64 serial, refused, digest;
 
 static void send_bytes(int fd, const void *buf, size_t n) {
@@ -56,8 +56,9 @@ static void launch(Pool *pool, Slot *s) {
         "--hirsel-n-place=1048576\0--hirsel-activation=1\0HIRSEL_CONTROL_FD=4\0HIRSEL_PLACES=8:1";
     int pair[4][2];
     for (int i = 0; i < 4; i++) CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair[i]));
-    int fds[] = {pair[0][1], pair[1][1], open(".", O_DIRECTORY | O_CLOEXEC), pair[2][1], image_fd, pair[3][1]};
-    u64 order[] = {++pool->slots, 0, plan[1], sizeof words, 5 | (2ull << 32), 1, 0};
+    int fds[] = {pair[0][1], pair[1][1], open(".", O_DIRECTORY | O_CLOEXEC), pair[2][1],
+                 image_fd, plan_fd, pair[3][1]};
+    u64 order[] = {++pool->slots, 0, plan_size, sizeof words, 5 | (2ull << 32), 1, 0};
     struct iovec part = {order, sizeof order};
     union { struct cmsghdr align; char data[CMSG_SPACE(sizeof fds)]; } control = {0};
     struct msghdr msg = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = &control,
@@ -68,9 +69,10 @@ static void launch(Pool *pool, Slot *s) {
     c->cmsg_len = CMSG_LEN(sizeof fds);
     memcpy(CMSG_DATA(c), fds, sizeof fds);
     CHECK(sendmsg(pool->fd, &msg, MSG_NOSIGNAL) == sizeof order);
-    for (int i = 0; i < 6; i++) if (i != 4) close(fds[i]);
+    for (size_t i = 0; i < sizeof fds / sizeof *fds; i++) {
+        if (fds[i] != image_fd && fds[i] != plan_fd) close(fds[i]);
+    }
     int fd = pair[0][0];
-    send_bytes(fd, plan + 2, plan[1]);
     send_bytes(fd, image, sizeof image);
     send_bytes(fd, words, sizeof words);
     u64 ack;
@@ -255,8 +257,13 @@ int main(int argc, char **argv) {
     int fd = open("plan", O_RDONLY | O_CLOEXEC);
     off_t size = lseek(fd, 0, SEEK_END);
     CHECK(size > 16);
-    plan = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    const u64 *plan = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
     CHECK(plan != MAP_FAILED && plan[0] == 1048576 && plan[1] == (u64)size - 16);
+    plan_size = plan[1];
+    plan_fd = memfd_create("plan", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    CHECK(plan_fd >= 0 && write(plan_fd, plan, size) == size);
+    CHECK(!fcntl(plan_fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL));
+    CHECK(!munmap((void *)plan, size));
     close(fd);
     fd = open("image", O_RDONLY | O_CLOEXEC);
     CHECK(read(fd, image, sizeof image) == sizeof image);
@@ -294,7 +301,8 @@ int main(int argc, char **argv) {
         confirm(s, "answer", i % targets + 1);
         fds[i] = (struct pollfd){s->places, POLLIN, 0};
     }
-    CHECK(!munmap(plan, size));
+    close(plan_fd);
+    close(image_fd);
     if (probe) {
         relay_probe();
         command(target[0].life, 12);
