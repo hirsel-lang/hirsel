@@ -133,10 +133,6 @@ fn wire_pop_back(mut output: WireOutputQueue) -> WireOutput {
     take item
 }
 
-fn wire_output_at(output: WireOutputQueue, i: u64) -> View[WireOutput] in output noalloc {
-    option.unwrap(deque.get(output.items, i))
-}
-
 fn wire_queue_external(
     mut work: WireWork,
     max_frame: u64,
@@ -632,15 +628,34 @@ fn wire_settle_output(mut output: WireOutputQueue, at: u64, take kept: Option[Wi
     }
 }
 
-fn wire_supersede(mut output: WireOutputQueue, replacing: List[(u32, SubGeneration)]) {
-    let mut at = 0u64
-    while at < deque.len(output.items) {
-        if wire_filter_needed(wire_output_at(output, at).generations, replacing, true) {
-            let queued = wire_lift_output(mut output, at)
-            at = wire_settle_output(mut output, at, wire_superseded(take queued, replacing))
-        } else {
-            at += 1u64
+fn wire_next_filter(
+    output: WireOutputQueue,
+    from: u64,
+    against: List[(u32, SubGeneration)],
+    replacing: bool,
+) -> Option[u64] {
+    let mut items = deque.iter_from(output.items, from)
+    let mut at = from
+    while let Some(item) = deque.next(mut items) {
+        // Ended also depends on id reuse even when it carries no stamps.
+        if !replacing {
+            if let Ended(..) = item.frame {
+                return Some(at)
+            }
         }
+        if wire_filter_needed(item.generations, against, replacing) {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+fn wire_supersede(mut output: WireOutputQueue, replacing: List[(u32, SubGeneration)]) {
+    let mut from = 0u64
+    while let Some(at) = wire_next_filter(output, from, replacing, true) {
+        let queued = wire_lift_output(mut output, at)
+        from = wire_settle_output(mut output, at, wire_superseded(take queued, replacing))
     }
 }
 
@@ -685,15 +700,6 @@ fn wire_superseded(
     take kept
 }
 
-fn wire_prune_needed(item: WireOutput, active: List[(u32, SubGeneration)]) -> bool {
-    // Ended also depends on id reuse even when it carries no stamps.
-    if let Ended(..) = item.frame {
-        true
-    } else {
-        wire_filter_needed(item.generations, active, false)
-    }
-}
-
 fn wire_prune_output_seat(
     mut seat: WireServiceSeat,
     publisher: Option[PublisherPost],
@@ -703,14 +709,10 @@ fn wire_prune_output_seat(
         wire_reset_retired(mut seat, publisher, mut output)
         return
     }
-    let mut at = 0u64
-    while at < deque.len(output.items) {
-        if wire_prune_needed(wire_output_at(output, at), seat.subs) {
-            let queued = wire_lift_output(mut output, at)
-            at = wire_settle_output(mut output, at, wire_current_output(seat.subs, take queued))
-        } else {
-            at += 1u64
-        }
+    let mut from = 0u64
+    while let Some(at) = wire_next_filter(output, from, seat.subs, false) {
+        let queued = wire_lift_output(mut output, at)
+        from = wire_settle_output(mut output, at, wire_current_output(seat.subs, take queued))
     }
 }
 
@@ -756,8 +758,9 @@ fn wire_stamped(item: WireOutput, sub: u32) -> bool noalloc {
 // The first item `sub` holds, and whether any of them is an event round.
 fn wire_first_retired(output: WireOutputQueue, sub: u32) -> Option[(u64, bool)] noalloc {
     let mut first: Option[u64] = None
+    let mut items = deque.iter(output.items)
     for at in 0u64 .. deque.len(output.items) {
-        let item = wire_output_at(output, at)
+        let item = option.unwrap(deque.next(mut items))
         let stamped = wire_stamped(item, sub)
         if stamped && item.external == EventRound {
             return Some((at, true))
@@ -770,6 +773,19 @@ fn wire_first_retired(output: WireOutputQueue, sub: u32) -> Option[(u64, bool)] 
         Some(at) => Some((at, false)),
         None => None,
     }
+}
+
+fn wire_next_retired(output: WireOutputQueue, from: u64, sub: u32) -> Option[(u64, bool)] noalloc {
+    let mut items = deque.iter_from(output.items, from)
+    let mut at = from
+    while let Some(item) = deque.next(mut items) {
+        let ends = wire_ends(item, sub)
+        if ends || wire_stamped(item, sub) {
+            return Some((at, ends))
+        }
+        at += 1
+    }
+    None
 }
 
 // `sub` just left the active list. Every other stamp was settled when its own id left.
@@ -786,20 +802,14 @@ fn wire_retire_output_seat(
         wire_reset_retired(mut seat, publisher, mut output)
         return
     }
-    let mut at = from
-    while at < deque.len(output.items) {
-        let (ends, stamped) = {
-            let item = wire_output_at(output, at)
-            (wire_ends(item, sub), wire_stamped(item, sub))
-        }
+    let mut start = from
+    while let Some((at, ends)) = wire_next_retired(output, start, sub) {
+        let queued = wire_lift_output(mut output, at)
         if ends {
-            let _ = wire_lift_output(mut output, at)
-            at = wire_settle_output(mut output, at, None)
-        } else if stamped {
-            let queued = wire_lift_output(mut output, at)
-            at = wire_settle_output(mut output, at, wire_current_output(seat.subs, take queued))
+            drop(take queued)
+            start = wire_settle_output(mut output, at, None)
         } else {
-            at += 1u64
+            start = wire_settle_output(mut output, at, wire_current_output(seat.subs, take queued))
         }
     }
 }
@@ -1266,8 +1276,8 @@ fn wire_transfer_aborts[G: send](s: WireSession[G], work: WireWork) -> bool {
     if wire_has_stale(t.generations, s.seat.subs) {
         return true
     }
-    for at in 0u64 .. deque.len(work.state.writes.output.items) {
-        let o = wire_output_at(work.state.writes.output, at)
+    let mut queued_items = deque.iter(work.state.writes.output.items)
+    while let Some(o) = deque.next(mut queued_items) {
         if let Reset(..) = o.frame {
             return true
         }
@@ -1277,9 +1287,10 @@ fn wire_transfer_aborts[G: send](s: WireSession[G], work: WireWork) -> bool {
 
 // The head output is an External frame the owner sends itself, not one of an open transfer's Pieces.
 fn wire_external_head(writes: WireWriteProgress) -> bool noalloc {
-    deque.len(writes.output.items) != 0u64
-        && wire_output_at(writes.output, 0).external == External
-        && option.is_none(writes.transfer)
+    let Some(head) = deque.front(writes.output.items) else {
+        return false
+    }
+    head.external == External && option.is_none(writes.transfer)
 }
 
 fn wire_transfer_bytes(writes: WireWriteProgress) -> u64 noalloc {
@@ -1329,11 +1340,13 @@ fn wire_dropped_seat(
     work.state.writes.sending_complete = false
     work.state.writes.transfer = None
     let mut reader_age: Option[u64] = None
-    for at in 0u64 .. deque.len(work.state.writes.output.items) {
-        let item = wire_output_at(work.state.writes.output, at)
-        if let Reset(_, Reader, age, _, _, _) = item.frame {
-            reader_age = Some(age)
-            break
+    {
+        let mut queued_items = deque.iter(work.state.writes.output.items)
+        while let Some(item) = deque.next(mut queued_items) {
+            if let Reset(_, Reader, age, _, _, _) = item.frame {
+                reader_age = Some(age)
+                break
+            }
         }
     }
     let version = seat.last
@@ -2085,8 +2098,8 @@ fn wire_event_matches(
     replacing: bool,
 ) -> bool {
     let mut index: Map[u32, SubGeneration] = map.new()
-    for at in 0u64 .. deque.len(output.items) {
-        let queued = wire_output_at(output, at)
+    let mut queued_items = deque.iter(output.items)
+    while let Some(queued) = deque.next(mut queued_items) {
         if queued.external != EventRound {
             continue
         }
