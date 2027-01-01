@@ -1912,8 +1912,7 @@ type YmmRun {
     end: u64,
     bytes: Bytes,
     insns: List[u64],
-    data: Bytes,
-    records: List[(u64, u64)],
+    pool: List[PoolRead],
 }
 
 const NO_YMM: u64 = int.U64_MAX
@@ -4432,11 +4431,22 @@ fn ymm_dot(mut a: Asm, d: u8, l: u8, r: u8) -> Result[(), EncodeFault] {
     vex_rr(mut a, 5, 3, true, 0x00, d, 0, 0, Some(0xD8))
 }
 
-fn ymm_table(mut a: Asm) -> Result[(), EncodeFault] {
-    insn(mut a, b"\x48\x8d\x05\x00\x00\x00\x00")?
-    insn(mut a, b"\x48\x8d\x80")?
-    ir.push(mut a.records, (list.len(a.bytes), list.len(a.data) + 7))
-    le32(mut a, 0)
+fn pool_vector(mut a: Asm, r: u8, size: u8, take bits_data: Bytes) -> Result[(), EncodeFault] {
+    start(mut a)
+    if a.v3 || size == 4 {
+        byte(mut a, 0xC5)?
+        byte(mut a, (0xFAu8 | size) ^ ((r & 8) << 4))?
+        byte(mut a, 0x6F)?
+    } else {
+        byte(mut a, 0xF3)?
+        if r >= 8 {
+            byte(mut a, 0x44)?
+        }
+        byte(mut a, 0x0F)?
+        byte(mut a, 0x6F)?
+    }
+    byte(mut a, modrm(0, r, machine.RBP))?
+    pool_field(mut a, take bits_data)
 }
 
 // A pair whose NaN lanes are rare, tested by the branch at `field` and repaired out of line.
@@ -4472,8 +4482,6 @@ fn ymm_body(
 ) -> Result[List[YmmMend], EncodeFault] {
     let mut mends: List[YmmMend] = []
     let mut waits: Option[u8] = None
-    let mut masks: Inline[u64, 4] = [NO_YMM; 4]
-    let mut table = false
     for i in 0u64 .. list.len(y.steps) {
         let step = view y.steps[i]
         if !step.emit {
@@ -4551,30 +4559,20 @@ fn ymm_body(
             ComputePair(op, n) => pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, 4)?,
             RotateBytes(n) => {
                 let key: u64 = int.widen(n)
-                if !table {
-                    insn(mut a, b"\x50")?
-                    ymm_table(mut a)?
-                    table = true
-                }
-                if masks[key] == NO_YMM {
-                    masks[key] = list.len(a.data)
-                    for k in 0u64 .. 32 {
-                        ir.push(mut a.data, ir.narrow((k & 12) | ((k + key) & 3)))
-                    }
+                let mut mask: Bytes = []
+                for k in 0u64 .. 32 {
+                    ir.push(mut mask, ir.narrow((k & 12) | ((k + key) & 3)))
                 }
                 start(mut a)
                 byte(mut a, 0xC4)?
                 byte(mut a, 0xE2 ^ ((d & 8) << 4))?
                 byte(mut a, 5 | ((~l & 15) << 3))?
                 byte(mut a, 0)?
-                byte(mut a, modrm(1, d, 0))?
-                byte(mut a, ir.narrow(masks[key]))?
+                byte(mut a, modrm(0, d, machine.RBP))?
+                pool_field(mut a, take mask)?
             }
             DotBytes => ymm_dot(mut a, d, l, r)?,
         }
-    }
-    if table {
-        insn(mut a, b"\x58")?
     }
     for (r, bits) in view y.words {
         mov_imm(mut a, bits > 0xFFFFFFFF, r, bits)?
@@ -4702,12 +4700,16 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
     }
     let saves = reg_bit(machine.RAX) | reg_bit(machine.RCX) | reg_bit(machine.R10)
     stack_words(mut a, saves, true)?
-    ymm_table(mut a)?
+    insn(mut a, b"\x48\x8d\x05\x00\x00\x00\x00")?
+    insn(mut a, b"\x48\x8d\x80")?
+    let mut offsets: Bytes = []
     for step in view y.steps {
         if let Some(x) = pair_address(step.op) {
-            ir.put_word_le(mut a.data, int.truncate::[i32, u32](x.offset))
+            ir.put_word_le(mut offsets, int.truncate::[i32, u32](x.offset))
         }
     }
+    pool_read(mut a, list.len(a.bytes), 7, 4, take offsets)
+    le32(mut a, 0)?
     mov_imm(mut a, false, machine.RCX, list.len(y.groups))?
     let top = list.len(a.bytes)
     let mut stride = 0u32
@@ -4971,8 +4973,7 @@ fn ymm_code(
         end: end,
         bytes: replace(mut a.bytes, []),
         insns: replace(mut a.insns, []),
-        data: replace(mut a.data, []),
-        records: replace(mut a.records, []),
+        pool: replace(mut a.pool, []),
     )))
 }
 
@@ -6332,12 +6333,6 @@ fn starts_const_vec(ops: List[machine.Op], j: u64, to: u64) -> bool {
     false
 }
 
-fn push_const_bytes(mut data: Bytes, bits: u64) {
-    for k in 0u64 .. 8 {
-        ir.push(mut data, int.truncate(bits >> ir.narrow(k * 8)))
-    }
-}
-
 // A load and its only reader, with no intervening access or control edge.
 // Reading a smaller element as a dword could fault at the end of the slice.
 fn packed_load(
@@ -6445,8 +6440,7 @@ fn joined_load(
         end: end,
         bytes: replace(mut a.bytes, []),
         insns: replace(mut a.insns, []),
-        data: [],
-        records: [],
+        pool: [],
     )))
 }
 
@@ -6498,8 +6492,7 @@ fn scan_vector_gaps(
                             end: run.end,
                             bytes: replace(mut a.bytes, []),
                             insns: replace(mut a.insns, []),
-                            data: [],
-                            records: [],
+                            pool: [],
                         ),
                     )
                     j = run.end
@@ -6696,48 +6689,16 @@ fn scan_vector_gaps(
             j = first + 1
             continue
         }
-        let save_rax = live_gpr & reg_bit(machine.RAX) != 0 && best_wg & reg_bit(machine.RAX) == 0
-        let new_insns = 2
-            + list.len(loads)
-            + list.len(imms)
-            + if save_rax {
-                2
-            } else {
-                0
-            }
-        if save_rax && new_insns + 1 >= best_old || !save_rax && new_insns >= best_old {
+        if list.len(loads) + list.len(imms) >= best_old {
             j = first + 1
             continue
         }
         let mut a = assembler(p.frame, Cached, v3)
-        if save_rax {
-            insn(mut a, b"\x50")?
-        }
-        ymm_table(mut a)?
-        let mut table: List[(u64, u64)] = []
         for (r, lo, hi) in view loads {
-            let mut slot = list.len(table)
-            for t in 0u64 .. list.len(table) {
-                if table[t] == (lo, hi) {
-                    slot = t
-                    break
-                }
-            }
-            if slot == list.len(table) {
-                list.push(mut table, (lo, hi))
-                push_const_bytes(mut a.data, lo)
-                push_const_bytes(mut a.data, hi)
-            }
-            let off: i32 = ir.narrow(slot * 16)
-            let x = machine.Sum(base: machine.RAX, index: machine.NO_REG, shift: 0, offset: off)
-            if v3 {
-                ymm_memory(mut a, 1, 0x6F, r, 0x7A, x)?
-            } else {
-                load_at_op(mut a, r + 16, x, 16, false)?
-            }
-        }
-        if save_rax {
-            insn(mut a, b"\x58")?
+            let mut bits: Bytes = []
+            ir.put_word_le(mut bits, lo)
+            ir.put_word_le(mut bits, hi)
+            pool_vector(mut a, r, 0, take bits)?
         }
         let at = At(block: i, op: first)
         for (r, bits) in view imms {
@@ -6746,8 +6707,7 @@ fn scan_vector_gaps(
         let Asm(
             bytes: take code,
             insns: take insns,
-            data: take data,
-            records: take records,
+            pool: take pool,
             ..,
         ) = take a
         ir.push(
@@ -6757,8 +6717,7 @@ fn scan_vector_gaps(
                 end: end,
                 bytes: take code,
                 insns: take insns,
-                data: take data,
-                records: take records,
+                pool: take pool,
             ),
         )
         j = end

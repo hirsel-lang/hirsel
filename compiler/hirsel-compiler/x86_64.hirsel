@@ -60,7 +60,6 @@ type Asm {
     small_frame: SmallFrame,
     lookup: Lookup,
     lookups: List[LookupStub],
-    lookup_mask: Option[u64],
     v3: bool,
     // Whether vector registers are copied and saved with all their thirty-two bytes.
     long: bool,
@@ -69,8 +68,8 @@ type Asm {
     insns: List[u64],
     fixups: List[Fixup],
     data: Bytes,
-    // Where `data` holds each word constant.
-    constants: Map[u64, u64],
+    words: List[(u64, u64)],
+    pool: List[PoolRead],
     sites: Map[u32, u64],
     files: Map[String, u64],
     records: List[(u64, u64)],
@@ -89,14 +88,14 @@ fn assembler(frame: u64, lookup: Lookup, v3: bool) -> Asm {
         small_frame: DefaultFrame,
         lookup: lookup,
         lookups: ir.empty_list(),
-        lookup_mask: None,
         v3: v3,
         long: false,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
         data: ir.empty_list(),
-        constants: map.new(),
+        words: [],
+        pool: [],
         sites: map.new(),
         files: map.new(),
         records: ir.empty_list(),
@@ -7221,10 +7220,9 @@ fn encode_entry_with(
                 for offset in view run.insns {
                     ir.push(mut a.insns, list.len(a.bytes) + offset)
                 }
-                for (field, offset) in view run.records {
-                    ir.push(mut a.records, (list.len(a.bytes) + field, list.len(a.data) + offset))
+                for u in view run.pool {
+                    pool_read(mut a, list.len(a.bytes) + u.field, u.bias, u.width, clone(u.bytes))
                 }
-                ir.extend(mut a.data, run.data)
                 ir.extend(mut a.bytes, run.bytes)
                 resume = run.end
                 run_index += 1
@@ -7890,7 +7888,7 @@ fn encode_entry_with(
                             find_live_ins(p, mut ins, mut scratch)
                         }
                         let at = At(block: i, op: k)
-                        let c = constant_at(mut a, bits)
+                        let c = constant_at(mut a, bits, operand_width(blk.ops[k]))
                         for m in j + 1 .. k {
                             if let machine.Origin(inst: oi) = blk.ops[m] {
                                 member.mark_row(
@@ -9723,7 +9721,6 @@ fn encode_entry_with(
             a.bytes[f.field + j] = int.truncate(bits >> ir.narrow(j * 8))
         }
     }
-    place_jumps(mut a, starts, prefix)
     if a.long {
         if wides_made != cleans.wides || clean_index != list.len(cleans.after) || leaving != 0 {
             return Error(Shape(block: n, op: 0))
@@ -9733,26 +9730,30 @@ fn encode_entry_with(
         }
     }
     let len = list.len(a.bytes)
-    // A small recursive member is itself the target of a hot backedge.
+    let (data, alignment) = place_pool(mut a.bytes, a.pool, prefix)?
+    let records = list.len(a.bytes)
+    place_jumps(mut a, starts, prefix)
     let align = if exits.recursive || list.contains(heads, true) {
         LOOP_ALIGN
+    } else if alignment > 16 {
+        alignment
     } else {
         16
     }
     let mut sections: List[
         member.Section,
     ] = [member.Section(role: member.Code, align: align, start: 0, len: len, zero: 0)]
-    if !list.is_empty(a.data) {
-        let n = list.len(a.data)
-        if len + n > LIMIT {
+    if records != data || !list.is_empty(a.data) {
+        let end = records + list.len(a.data)
+        if end > LIMIT {
             return Error(Full)
         }
         for r in a.records {
-            ir.set_word_le(mut a.bytes, r.0, ir.narrow::[u64, u32](len + r.1 - r.0 - 4))
+            ir.set_word_le(mut a.bytes, r.0, ir.narrow::[u64, u32](records + r.1 - r.0 - 4))
         }
         ir.push(
             mut sections,
-            member.Section(role: member.Data, align: 1, start: len, len: n, zero: 0),
+            member.Section(role: member.Data, align: alignment, start: data, len: end - data, zero: 0),
         )
         ir.extend(mut a.bytes, a.data)
     }
@@ -9762,14 +9763,14 @@ fn encode_entry_with(
         small_frame: _,
         lookup: _,
         lookups: _,
-        lookup_mask: _,
         v3: _,
         long: _,
         bytes: take code,
         insns: take insns,
         fixups: _,
         data: _,
-        constants: _,
+        words: _,
+        pool: _,
         records: _,
         jumps: _,
         sites: take sites,
@@ -9785,7 +9786,7 @@ fn encode_entry_with(
     member.end_rows(mut rows, len)
     let mut source = member.code_source(take rows)
     for (id, offset) in sites {
-        ir.push(mut source.stops, (len + offset, id))
+        ir.push(mut source.stops, (records + offset, id))
     }
     Ok(member.Member(
         header: member.Header(
@@ -10038,8 +10039,7 @@ fn lookup_exit(
     byte(mut a, modrm(2, dst, 4))?
     byte(mut a, (table.shift << 6) | ((index & 7) << 3))?
     let field = list.len(a.bytes)
-    ir.push(mut a.records, (field, list.len(a.data) + field + 4 - base))
-    ir.extend(mut a.data, table.entries)
+    pool_read(mut a, field, field + 4 - base, 1u64 << int.widen(table.shift), clone(table.entries))
     le32(mut a, 0)?
     if let Some(to) = way {
         if to == at.block + 1 {

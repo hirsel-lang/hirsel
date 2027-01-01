@@ -363,11 +363,23 @@ fn xf_mem_word(
     bx: u64,
     regs: List[u64],
     slots: Map[u64, u64],
+    double: bool,
 ) -> (u64, u64) {
     if xf_byte(code, pc) & 0xC7 == 5 {
         let by = xf_le(code, pc + 1, 4)
         let far = int.wrapping_sub(by ^ 0x80000000, 0x80000000)
-        return (xf_le(code, int.wrapping_add(pc + 5, far), 8), pc + 5)
+        return (
+            xf_le(
+                code,
+                int.wrapping_add(pc + 5, far),
+                if double {
+                    8u64
+                } else {
+                    4
+                },
+            ),
+            pc + 5,
+        )
     }
     if list.len(regs) > 32 {
         return xf_mem_read(code, pc, xx, bx, regs)
@@ -470,6 +482,14 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 pc += 5
                 continue
             }
+            if b == 0xC5 && prefix & 0xFB == 0xFA && xf_byte(code, pc + 2) == 0x6F {
+                let m = xf_byte(code, pc + 3)
+                assert(m & 0xC7 == 5)
+                let pos = xf_rel32(code, pc + 4, pc + 8)
+                c.xmm[(m >> 3) & 7] = xf_le(code, pos, 8)
+                pc += 8
+                continue
+            }
             assert(fields & 4 == 0)
             let vw = b == 0xC4 && fields & 0x80 != 0
             let pp = fields & 3
@@ -482,7 +502,19 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             let (from, end) = if modrm >= 0xC0 {
                 (c.xmm[r], pc + 4)
             } else {
-                xf_mem_word(code, pc + 3, xx, bx, regs, slots)
+                xf_mem_word(
+                    code,
+                    pc + 3,
+                    xx,
+                    bx,
+                    regs,
+                    slots,
+                    if b == 0xC4 && prefix & 31 == 2 {
+                        vw
+                    } else {
+                        d || op == 0x7E
+                    },
+                )
             }
             if b == 0xC4 && prefix & 31 == 2 {
                 assert(fields & 3 == 1 && op & 1 == 1)
@@ -621,7 +653,18 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                     pc = end
                     continue
                 }
-                let (from, end) = xf_mem_word(code, pc + 2, xx, bx, regs, slots)
+                let (
+                    from,
+                    end,
+                ) = xf_mem_word(
+                    code,
+                    pc + 2,
+                    xx,
+                    bx,
+                    regs,
+                    slots,
+                    legacy == 0xF2 || legacy == 0x66 || op == 0x7E,
+                )
                 // A move that starts an XMM register clears the rest of it.
                 if legacy == 0xF2 && op == 0x10 || legacy == 0xF3 && op == 0x7E {
                     c.xmm[reg] = from
@@ -6785,4 +6828,115 @@ fn a_float_rounded_before_a_call_is_read_again_after_it() {
         (twice, floor)
             == (float.to_bits64(5.0), float.to_bits64(2.0)), "twice \(twice), floor \(floor)",
     )
+}
+
+fn check_pool_image(pad: u64, prefix: u64) {
+    let mut code: Bytes = [0xEB, ir.narrow(pad)]
+    ir.fill(mut code, pad, 0x90u8)
+    let mut reads: List[x86_64.PoolRead] = []
+    let mut expected: List[u64] = []
+    let dest = [
+        machine.RAX,
+        machine.RCX,
+        machine.RDX,
+        machine.RSI,
+        machine.RDI,
+        machine.R8,
+        machine.R9,
+    ]
+    for width in [4u64, 8u64, 16u64, 32u64, 32u64, 8u64, 4u64] {
+        let i = list.len(reads)
+        let mut data: Bytes = []
+        let word = if i == 5 {
+            0x2468135724681357u64
+        } else if i == 6 {
+            0x40000000u64
+        } else {
+            0x112233443F800000u64
+        }
+        if width == 4 {
+            ir.put_word_le(mut data, int.truncate::[u64, u32](word))
+            ir.extend(mut code, b"\x0f\x57\xc0\xf3\x0f\x58\x05")
+            ir.push(mut expected, word & LOW32)
+        } else {
+            ir.put_word_le(mut data, word)
+            for k in 8u64 .. width {
+                ir.push(mut data, ir.narrow(width + k))
+            }
+            if width == 8 {
+                ir.extend(mut code, b"\xf3\x0f\x7e\x05")
+            } else if width == 16 {
+                ir.extend(mut code, b"\xc5\xfa\x6f\x05")
+            } else {
+                ir.extend(mut code, b"\xc5\xfe\x6f\x05")
+            }
+            ir.push(mut expected, word)
+        }
+        ir.push(mut reads, x86_64.PoolRead(field: list.len(code), bias: 0, width, bytes: take data))
+        ir.put_word_le(mut code, 0u32)
+        ir.push(mut code, 0x66u8)
+        ir.push(mut code, 0x48u8 | (dest[i] >> 3))
+        ir.extend(mut code, b"\x0f\x7e")
+        ir.push(mut code, 0xC0u8 | (dest[i] & 7))
+    }
+    ir.push(mut code, 0xC3u8)
+    let len = prefix + list.len(code)
+    let (start, align) = result.unwrap(x86_64.place_pool(mut code, reads, prefix))
+    let mut body: Bytes = []
+    if prefix != 0 {
+        ir.extend(mut body, b"\xeb\x0d")
+        ir.fill(mut body, 13, 0x90u8)
+    }
+    ir.extend(mut body, code)
+    let mut m = inc_dummy_x86(member.Function(1), list.slice(body, 0, len), [])
+    m.bytes = take body
+    m.header.sections = 2
+    m.exec.returns = [len - 1]
+    m.exec.insns = []
+    m.exec.leaf = true
+    let at = start + prefix
+    ir.push(
+        mut m.sections,
+        member.Section(role: member.Data, align, start: at, len: list.len(m.bytes) - at, zero: 0),
+    )
+    for insn in result.unwrap(direct_check.decode(list.slice(m.bytes, 0, len))) {
+        ir.push(mut m.exec.insns, insn.at)
+    }
+    if pad == 0 {
+        if let Error(f) = checked_with(m, []) {
+            fail(direct_error.ref_fault_text([], f))
+        }
+        m.sections[1].len -= 1
+        assert(
+            checked_with(m, [])
+                == Error(direct_check.Unreferenced(insn: prefix + reads[6].field - 4)),
+        )
+        m.sections[1].len += 1
+    }
+    let first = inc_dummy_x86(member.Function(0), b"\xc3", [])
+    let linked = result.unwrap(layout.link(layout.Plan(cell: 16, fill: 0xCC), [take first, take m]))
+    let base = linked.starts[1]
+    let mut addresses: List[u64] = []
+    for u in view reads {
+        let field = base + prefix + u.field
+        let pos = xf_rel32(linked.image, field, field + 4)
+        assert(pos % u.width == 0)
+        assert(list.slice(linked.image, pos, pos + u.width) == u.bytes)
+        ir.push(mut addresses, pos)
+    }
+    assert(addresses[0] == addresses[1])
+    assert(addresses[1] == addresses[2] || addresses[1] == addresses[3])
+    assert(addresses[3] == addresses[4])
+    let cpu = xf_run(list.slice(linked.image, base, list.len(linked.image)), list.filled(16, 0u64))
+    for i in 0u64 .. list.len(expected) {
+        assert(cpu.regs[int.widen(dest[i])] == expected[i])
+    }
+}
+
+@test
+fn x86_literal_reads_preserve_alignment_and_bits_at_every_code_length() {
+    for pad in 0u64 .. 32 {
+        check_pool_image(pad, 0)
+        check_pool_image(pad, 15)
+    }
 }
