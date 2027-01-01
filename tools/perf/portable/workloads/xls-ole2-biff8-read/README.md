@@ -20,7 +20,7 @@ the workbook and XLS package roots. The archives were packed from
 w=$PWD/tools/perf/portable/workloads/xls-ole2-biff8-read
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
-"$HIRSEL" build "$w/hirsel" --release --frozen --target-cpu x86-64-v3 \
+"$HIRSEL" build "$w/hirsel" --frozen --target-cpu x86-64-v3 \
   --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```

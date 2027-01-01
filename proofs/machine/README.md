@@ -102,7 +102,7 @@ same. [`Consumers.lean`](HirselMachine/Consumers.lean) proves both for the repla
 your own, start from the function's draft:
 
 ```bash
-hirsel optimize extract app member.is_power_of_two --release -o draft
+hirsel optimize extract app member.is_power_of_two -o draft
 cp draft/evidence.json proofs/machine/HirselMachine/is_power_of_two.json
 ```
 
@@ -118,7 +118,7 @@ lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > shared.ndjson
 lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine.admitted > proof.ndjson
 hirsel optimize pack proof.ndjson --shared shared.ndjson -o power.proof
 hirsel optimize select draft --proof power.proof -o power.selection
-hirsel build app --release --selection power.selection --proof power.proof -o app.bin
+hirsel build app --selection power.selection --proof power.proof -o app.bin
 ```
 
 ### What proofs share
@@ -172,7 +172,7 @@ proves that the checked definition returns it too.
 From the repository root, make the draft and put the new code under its label:
 
 ```bash
-hirsel optimize extract proofs/machine/example order.total --release --grant Stdout -o draft
+hirsel optimize extract proofs/machine/example order.total --grant Stdout -o draft
 sed -i '/^order.total:/q' draft/function.s
 grep -v '^\s*\.' proofs/machine/HirselMachine/total.s >> draft/function.s
 hirsel optimize select draft -o total.selection
@@ -191,7 +191,7 @@ lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine
 cd ../..
 hirsel optimize pack total.ndjson --shared shared.ndjson -o total.proof
 hirsel optimize select draft --proof total.proof -o total.selection
-hirsel build proofs/machine/example --release --grant Stdout --selection total.selection \
+hirsel build proofs/machine/example --grant Stdout --selection total.selection \
   --proof total.proof -o total
 ./total 5 3 4 4294967295 2147483647 2147483647
 ```
@@ -233,7 +233,7 @@ the replacement into the draft as bytes. The local assembler accepts this spelli
 memory instructions it cannot encode from text.
 
 ```bash
-hirsel optimize extract proofs/machine/scan scan.first --release --grant Stdout -o draft
+hirsel optimize extract proofs/machine/scan scan.first --grant Stdout -o draft
 as --64 -o scan.o proofs/machine/HirselMachine/scan.s
 objcopy -O binary -j .text scan.o scan.bin
 sed -i '/^scan.first:/q' draft/function.s
@@ -253,7 +253,7 @@ lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine
 cd ../..
 hirsel optimize pack scan.ndjson --shared shared.ndjson -o scan.proof
 hirsel optimize select draft --proof scan.proof -o scan.selection
-hirsel build proofs/machine/scan --release --grant Stdout --selection scan.selection \
+hirsel build proofs/machine/scan --grant Stdout --selection scan.selection \
   --proof scan.proof -o selected
 ./selected
 ```

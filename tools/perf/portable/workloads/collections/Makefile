@@ -8,7 +8,7 @@ export HIRSEL_CACHE_DIR := $(HOME)/.cache/hirsel
 
 .PHONY: check
 check:
-	"$(HIRSEL)" build portable/workloads/collections/hirsel --release --frozen \
+	"$(HIRSEL)" build portable/workloads/collections/hirsel --frozen \
 	    $(store) --target-cpu x86-64-v3 \
 	    --grant Args --grant Clock --grant Stdout --dir "$(SETUP)" -o "$(SETUP)/collections"
 	rustc --edition 2021 -C opt-level=3 -C codegen-units=1 -C target-cpu=x86-64-v3 \

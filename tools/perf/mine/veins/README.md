@@ -30,7 +30,7 @@ The first comment in `main.hirsel` names the workloads where the problem was fou
 native compiler does instead. It has no measurements, since they change with each toolchain.
 
 `vein.hdata` is the manifest of every vein. To build one, copy it as `hirsel.hdata` beside a copy of
-`main.hirsel` and run `hirsel build . --release --grant Args --grant Stdout -o vein`, with `--grant Tasks`
+`main.hirsel` and run `hirsel build . --grant Args --grant Stdout -o vein`, with `--grant Tasks`
 if `main` takes `Tasks` or the source includes `grants: Tasks`, and `--grant "Net=Connect 127.0.0.1/32 1-65535; Listen 127.0.0.1/32 0-65535"` if it
 takes `Net`. Only a program with `Tasks` pays step charges in its loops. Build the twin
 with `-O3 -ffp-contract=off`, and check that a twin with one lane or operand swapped prints another line.

@@ -87,7 +87,7 @@ To repeat the measurement, with an optional older driver at `$out/before`:
 
 ```bash
 mkdir -p "$out"
-hirsel build hirsel --release --package-store vendor --frozen \
+hirsel build hirsel --package-store vendor --frozen \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
   --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure

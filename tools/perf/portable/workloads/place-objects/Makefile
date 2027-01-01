@@ -30,10 +30,10 @@ deploy: recipes
 recipes: recipe-hub recipe-object
 
 recipe-hub recipe-object: recipe-%:
-	@"$(HIRSEL)" build "$*" --frozen --release --emit recipe --code-store code >"$(BUILD)/$*.hash"
+	@"$(HIRSEL)" build "$*" --frozen --emit recipe --code-store code >"$(BUILD)/$*.hash"
 
 driver:
-	@"$(HIRSEL)" build driver --release --frozen --grant Args --grant Tasks --grant Clock --grant Random \
+	@"$(HIRSEL)" build driver --frozen --grant Args --grant Tasks --grant Clock --grant Random \
 	    --grant Stdout --grant Stderr --grant Stdin --grant 'Net=Connect 127.0.0.1/32 1-65535' -o "$(BUILD)/drive"
 
 stage small full:

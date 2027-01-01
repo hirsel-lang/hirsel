@@ -4,7 +4,7 @@ Build from the repository root with the shared kit. The package declares
 `Stdin` and `Stdout`. No directory grant is needed.
 
 ```bash
-"$HIRSEL" build tools/perf/latency --locked --release -o hirsel-latency
+"$HIRSEL" build tools/perf/latency --locked -o hirsel-latency
 ```
 
 Feed **one serial pass in issue order**. Supply the planned count or the

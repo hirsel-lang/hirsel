@@ -4,7 +4,7 @@ Save a release receipt and query the same archive with `prof costs`. Give the
 workload a stable consumer name and supply the source revision you measured.
 
 ```sh
-hirsel prof run "$package" --release --json --out run.hprof \
+hirsel prof run "$package" --json --out run.hprof \
   3>guest.out 4>guest.err >run.json
 hirsel prof costs run.hprof --limit 100000 --json >costs.json
 awk 1 run.json costs.json | hirsel run tools/perf/hotspots -- \
@@ -12,7 +12,7 @@ awk 1 run.json costs.json | hirsel run tools/perf/hotspots -- \
 ```
 
 For an existing executable, save the JSON from
-`hirsel build --release --report-frames --json` as the first line and use
+`hirsel build --report-frames --json` as the first line and use
 `hirsel prof exec` with `--debug` pointing to the build output directory.
 Keep the receipt, archive and debug file together. Hotspots checks the image
 digest against the receipt. If the query drops rows, increase its limit and

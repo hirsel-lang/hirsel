@@ -22,7 +22,7 @@ target/%: %.c Makefile
 
 target/hirsel: main.hirsel sat.hirsel chess.hirsel hirsel.hdata hirsel.lock Makefile
 	mkdir -p target
-	$(HIRSEL) build . --locked --release --dir target --grant Args --grant Clock --grant Stdout -o $@
+	$(HIRSEL) build . --locked --dir target --grant Args --grant Clock --grant Stdout -o $@
 
 measure: target/hirsel target/chess target/mini target/corpus
 	@$(PIN) target/hirsel > target/hirsel.ns

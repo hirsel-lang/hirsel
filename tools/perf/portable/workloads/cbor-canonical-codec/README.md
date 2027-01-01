@@ -30,7 +30,7 @@ Run from the repository root with a release kit and a writable scratch directory
 w=tools/perf/portable/workloads/cbor-canonical-codec
 out=$(mktemp -d)
 trap 'rm -rf -- "${out:?}"' EXIT
-"$HIRSEL" build "$w/hirsel" --release --frozen --package-store core/vendor \
+"$HIRSEL" build "$w/hirsel" --frozen --package-store core/vendor \
     --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/$w/Makefile" check
 ```

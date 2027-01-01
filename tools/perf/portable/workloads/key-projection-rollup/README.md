@@ -5,7 +5,7 @@ direct Hirsel loop in the same executable and a C++20 peer at
 [unordered_dense 4913e027](https://github.com/martinus/unordered_dense/tree/4913e0276e113cd98673f854bc286d53277d4fb2).
 The runner builds against the exact collections content in its vendor store.
 The peer uses G++ with `-std=c++20 -O3 -DNDEBUG -march=x86-64-v3`. Hirsel
-uses `--release --target-cpu x86-64-v3`. Pin the launcher to a free core.
+uses `--target-cpu x86-64-v3`. Pin the launcher to a free core.
 
 ```sh
 taskset -c "$core" bash hirsel-perf/run --rows key-projection-rollup

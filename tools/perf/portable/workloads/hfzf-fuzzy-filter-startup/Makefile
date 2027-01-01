@@ -13,7 +13,7 @@ archive := skim-$(rev).tar.gz
 checksum := 36c7c8e748ffdbeb295294408f1f5d94a7e9622ece2d0358aab97e58b982efc4
 build := cargo build --release --locked --target $(target) -j 6
 HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
-flags := --release --frozen --package-store vendor --target-cpu x86-64-v3
+flags := --frozen --package-store vendor --target-cpu x86-64-v3
 
 .PHONY: check subject fixtures
 check: subject fixtures

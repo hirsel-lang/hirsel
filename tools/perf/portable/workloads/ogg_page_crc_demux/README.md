@@ -72,7 +72,7 @@ I/O, corpus generation, oracle hashing and startup stay outside the window:
 
 ```bash
 mkdir -p "$out"
-"$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel --release \
+"$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel \
   --package-store vendor --frozen --target-cpu x86-64-v3 --grant Args \
   --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure

@@ -15,8 +15,8 @@ that prints start and end as its first two output fields, use Bash as follows.
 
 ```bash
 set -euo pipefail
-hirsel build tools/perf/lifetimes --release -o rank
-hirsel build "$package" --release -o app
+hirsel build tools/perf/lifetimes -o rank
+hirsel build "$package" -o app
 read -r base size < <(readelf -SW app | awk '$2==".text.hirsel" {print "0x"$4, "0x"$6}')
 env -i HIRSEL_PROF_ALLOC_FD=198 HIRSEL_PROF_ALLOC_RATE=1 ./app 198>events >run
 status=$?
@@ -69,5 +69,5 @@ These are observed payload lifetimes. They say nothing about RSS, leaks or
 the CPU cost of freeing. Products and site sums must fit in u64.
 
 ```bash
-hirsel test tools/perf/lifetimes --all --release --exact local/perf_lifetimes@1/main/exact_live_integral
+hirsel test tools/perf/lifetimes --all --exact local/perf_lifetimes@1/main/exact_live_integral
 ```

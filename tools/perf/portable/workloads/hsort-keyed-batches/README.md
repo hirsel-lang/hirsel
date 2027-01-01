@@ -6,7 +6,7 @@ Sub-128-row field-2 keyed TSV batch sorting in pure Hirsel (`hirsel.ai/sort.sort
 
 - **Hirsel subject:** `hirsel-lang/htools` commit `2651fba502c0c14d1aabcf46d2ff4c39da60fa4a`, `packages/sort/sort.hirsel` (`sha256: 065460f93b8dd79821842ca948d1b42eeb7ed33951626fb6e87a51f1b750595c`), vendored verbatim at `hirsel/sort.hirsel` with zero external dependencies beyond `std@1`. For sub-128-row keyed inputs up to 65,535 bytes (`!numeric`, non-full-line keys), `small_field_sorted` packs each row into a stack-resident `Inline[SmallFieldRow, 128]` via a single-pass SIMD scanner (`scan_small_field2` / `scan_small_sep`), sorts on pure 64-bit pre-flipped big-endian prefix keys (`sort_by_key_small`) with zero closure calls, refines only equal-key runs in 8-byte word chunks (`refine_small_run` / `sort_full_line_ties_at`), and renders directly to the output buffer.
 - **Rust peer:** `peer.rs` built with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3` (target spec `rustc 1.94.0` `4a4ef493e3a1488c6e321570238084b38948f6db`; baseline measured on the benchmark host with installed `rustc 1.93.1 (01f6ddf75 2026-02-11)` and cached at `$HOME/.cache/hirsel-bench-peers/hsort-keyed-batches`).
-- **Build flags:** Both Hirsel (`--release --frozen --target-cpu x86-64-v3`) and Rust (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`) target matched `x86-64-v3`.
+- **Build flags:** Both Hirsel (`--frozen --target-cpu x86-64-v3`) and Rust (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`) target matched `x86-64-v3`.
 
 ## Frozen Corpus
 

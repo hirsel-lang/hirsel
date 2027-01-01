@@ -28,7 +28,7 @@ make -sf runtime/tests/Makefile HIRSEL="$H"
 target/runtime-tools/host target/runtime-tools/driver direct runtime target/runtime-tools/rt-build "$d" "$H"
 cat "$d/capabilities.hirsel" tools/tests/crypto-timing/probe.hirsel | target/runtime-tools/rt-build --runtime-build --emit=obj --target=linux-x86_64 > "$d/timing.o"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_timing "$d/timing.o" "$d/kernel.o" "$d/core.o" "$d/platform.o" -pthread -o "$d/timing"
-"$H" build tools/tests/crypto-timing --release --frozen -o "$d/report"
+"$H" build tools/tests/crypto-timing --frozen -o "$d/report"
 "$d/timing" 2 23 100 | "$d/report"
 ```
 

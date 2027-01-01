@@ -50,7 +50,7 @@ From the Hirsel checkout, on an x86-64-v3 Linux host with SHA-NI, with
 
 ```bash
 w=$PWD/tools/perf/portable/workloads/ssh-openssh-sig-verify
-"$HIRSEL" build "$w/hirsel" --release --frozen --target-cpu x86-64-v3 \
+"$HIRSEL" build "$w/hirsel" --frozen --target-cpu x86-64-v3 \
     --package-store core/vendor --grant Args --grant Clock --grant Stdout \
     --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check

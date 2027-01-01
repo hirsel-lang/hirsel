@@ -19,6 +19,6 @@ Generated deterministically by `hirsel/corpus.hirsel` from SplitMix64 seed `0x53
 
 ## Equal-work engines and oracle
 
-- Both engines build with `x86-64-v3` (`hirsel --release --target-cpu x86-64-v3` and `clang -std=c11 -O3 -march=x86-64-v3 -flto`), read the same pre-generated binary corpus files (`sfv-*.bin`), and report identical `/values` and `/checksum` digests inside the `perf` FIFO window.
+- Both engines build with `x86-64-v3` (`hirsel --target-cpu x86-64-v3` and `clang -std=c11 -O3 -march=x86-64-v3 -flto`), read the same pre-generated binary corpus files (`sfv-*.bin`), and report identical `/values` and `/checksum` digests inside the `perf` FIFO window.
 - `peer.c` drives `ngtcp2/sfparse` (`sfparse_parser_init`, `sfparse_parser_dict`, `sfparse_parser_inner_list`, `sfparse_parser_param`) through a minimal RFC 9218 dictionary consumer that validates all inner lists and parameters and falls back to `base` on any syntax error.
 - `make check` runs `hirsel verify` and `peer verify` across all 36,864 entries in the 9 parsed rows, compares the full output byte-for-byte with `cmp hirsel.out peer.out`, and checks `corpus.sha256` and `sources.sha256`.

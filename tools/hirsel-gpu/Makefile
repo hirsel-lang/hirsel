@@ -7,7 +7,7 @@ COMPILER_MEMBERS := hirsel-body-edits hirsel-code-admission hirsel-compiler hirs
 .PHONY: build stage test
 
 build: stage
-	$(HIRSEL) build $(OUT)/program --frozen --release --package-store $(STORE) $(FLAGS) -o $(OUT)/hirsel-gpu
+	$(HIRSEL) build $(OUT)/program --frozen --package-store $(STORE) $(FLAGS) -o $(OUT)/hirsel-gpu
 
 stage:
 	mkdir -p $(OUT)

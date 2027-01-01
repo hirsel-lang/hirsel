@@ -35,7 +35,7 @@ Open the printed address over HTTP. In another terminal in `notes`, run `hirsel 
 
 Create a library with `hirsel new example.com/mylib --lib`. Follow [First day with Hirsel](docs/FIRST-DAY.md) to add a library, develop a Place, and deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)). On `main`, multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`, and package encoding 7 requires `min_hirsel: "0.6.0"`.
 
-- **Native and deterministic.** The compiler emits native code for development and release and always applies its optimizations; compute kits can also target Wasm32. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
+- **Native and deterministic.** The compiler emits native code and always applies its optimizations; compute kits can also target Wasm32. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
 - **Explicit authority and budgets.** Capabilities enter through parameters and grants, byte and step budgets bound execution, and `hirsel audit` reports what each dependency can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli-tools.md#auditing-dependencies)
 - **Simulation and proofs.** Test crash recovery under deterministic simulation. Lean 4 proves properties of the CoreIR ownership model, and TLA+ models check Store, Runner, and Fleet protocol invariants. [Replay](docs/recording.md) · [Proofs and models](proofs/)
 - **Built for humans and agents.** Complete signatures let both read a function on its own. Read the language primer offline with `hirsel docs show guide/primer`. [Signatures](docs/spec/language.md#lang-8-signatures) · [Agent tools](#for-agents)
@@ -66,7 +66,7 @@ pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] {
 }
 ```
 
-`hirsel build --release` compiles a native executable. Optimizations are always on; `--release` selects a separate cache identity and omits the frame of a leaf that cannot fail, calls nothing, and uses no stack. This program can reach only the `Stdout` and `Dir` granted in `hirsel.hdata`.
+`hirsel build` compiles a native executable and keeps the frame of every function, including leaves. It works locally unless you pass `--remote`. This program can reach only the `Stdout` and `Dir` granted in `hirsel.hdata`.
 
 For repeatable tests, use [deterministic simulation](docs/testing-and-simulation.md). On Linux x86-64, [record a supported run](docs/recording.md#recording-builds) with `hirsel run PACKAGE --record PATH` and replay it without program grants via `hirsel tape replay PATH`.
 

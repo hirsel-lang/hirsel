@@ -15,7 +15,7 @@ set -euo pipefail
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 HIRSEL="$HIRSEL_CACHE_DIR/compiler-kit/hirsel"
 for shape in short-batch wide-batch; do
-    "$HIRSEL" build "$shape" --release --locked -o "$RUN/$shape"
+    "$HIRSEL" build "$shape" --locked -o "$RUN/$shape"
 done
 for round in {1..12}; do
     for key in a b c d; do

@@ -21,7 +21,7 @@ output directory and keep it at the same path for the run.
 src=$PWD/tools/perf/portable/workloads/std-omap-cow-btree
 out=$(mktemp -d)
 "$HIRSEL" build tools/perf/portable/workloads/std-omap-cow-btree/hirsel \
-  --release --frozen --package-store core/vendor --target-cpu x86-64-v3 \
+  --frozen --package-store core/vendor --target-cpu x86-64-v3 \
   --grant Args --grant Stdout --grant Clock --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$src/Makefile" check
 (cd "$out" && ./hirsel run bytes snapshot-cow && ./peer run bytes snapshot-cow .)

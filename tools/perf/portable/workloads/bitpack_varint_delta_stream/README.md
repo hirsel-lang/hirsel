@@ -13,7 +13,7 @@ portable bundle. To run just the interoperability check from the repository root
 ```bash
 w=$PWD/tools/perf/portable/workloads/bitpack_varint_delta_stream
 out=$(mktemp -d)
-(cd "$w" && "$HIRSEL" build hirsel --release --frozen --target-cpu x86-64-v3 \
+(cd "$w" && "$HIRSEL" build hirsel --frozen --target-cpu x86-64-v3 \
     --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel")
 make -C "$out" -f "$w/Makefile" check
 ```

@@ -4,7 +4,7 @@ Permanent head-to-head benchmark comparing Hirsel `std.flate` against pinned `li
 (compiled from `third_party/libdeflate/`) and the system `zlib` across both decompression and
 compression. The product target is to beat `libdeflate`.
 
-Hirsel uses `--release --target-cpu x86-64-v3`. libdeflate is built with its own `-O3` and picks its
+Hirsel uses `--target-cpu x86-64-v3`. libdeflate is built with its own `-O3` and picks its
 BMI2 and AVX2 (or VNNI) loops at run time, so both may use those instructions. Building it
 with LTO and `-march=x86-64-v3` too makes it 2 to 5% slower. zlib is the system's.
 
@@ -69,7 +69,7 @@ Run directly from a checkout against a prepared kit:
 
 ```sh
 export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
-"$HIRSEL" run tools/perf/portable --frozen --release --dir / \
+"$HIRSEL" run tools/perf/portable --frozen --dir / \
   --grant Tasks --grant Clock --grant Stdout --grant Stderr \
   --grant 'Exec=tools/perf/portable/exec.policy shell' -- \
   "$BUNDLE_ROOT" "$PATH" "${HOME:-/}" --rows flate

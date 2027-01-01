@@ -1320,6 +1320,9 @@ Three flags set a request's mode, with Cargo's meaning. They combine freely, in 
 | `--frozen` | none for packages | must exist and be current; never written |
 | `--locked --offline` | none | must exist and be current; never written |
 
+A `build` without `--remote` uses no network under any of them, and writes or checks the lock as
+the flags it was given say.
+
 **`--locked`.** Any of those commands refuses a missing or stale lock and writes nothing. It
 may still fetch pinned content that the store lacks, because a fetch only fills the store with
 verified bytes the manifests already pin.
@@ -1341,7 +1344,7 @@ remote cache reads, offers and background uploads; a `file://` remote cache make
 connection and stays in use ([CLI, portable compilation cache](cli.md#portable-compilation-cache)).
 
 **`--frozen`.** Packages resolve exactly as under `--locked --offline`. The request may still use
-the configured Depot and worker pool ([CLI, default offload](cli.md#default-offload)), because
+the configured Depot and worker pool ([CLI, local builds and default test offload](cli.md#local-builds-and-default-test-offload)), because
 neither changes what the lock selects; only `--offline` and `HIRSEL_OFFLINE=1` forbid them. A
 refusal names `--frozen` whenever the request is both locked and offline, however it was spelled.
 
@@ -1417,8 +1420,8 @@ Roots are always written in full.
 | two roots for one version | `hirsel: <id> <version> is two roots:` then `  <path> = sha256:<A>` and `  <path> = sha256:<B>`, in path order |
 | missing lock | `hirsel: hirsel.lock is missing under --locked; run hirsel lock` (or `--frozen`) |
 | stale lock | `hirsel: hirsel.lock is stale under --locked:` (or `--frozen`) then the change lines of section 8 and the command to refresh the lock |
-| offline, absent | `hirsel: <id> sha256:<P> is not in the package store, and --offline does not fetch (source <source>); run hirsel fetch .` |
-| offline, damaged | `hirsel: <id> sha256:<P> is damaged in the package store, and --offline does not fetch (source <source>); run hirsel fetch .` |
+| offline, absent | `hirsel: <id> sha256:<P> is not in the package store, and --offline does not fetch (source <source>); run hirsel fetch .` (or `--frozen`, or `hirsel build` for a build without `--remote`) |
+| offline, damaged | `hirsel: <id> sha256:<P> is damaged in the package store, and --offline does not fetch (source <source>); run hirsel fetch .` (named as above) |
 | offline, missing Git commit record | `hirsel: missing Git commit record for <source> at sha256:<P>; run hirsel fetch .` |
 | bad compressed entry | `hirsel: <id>: <source> is not a package archive: bad compressed entry <i>: <rule>`, the rule one of `not one Zstandard frame`, `no content size`, `content size <n> over <content byte limit>`, `window <n> over <window limit>`, `needs a dictionary`, `checksum mismatch`, `inflates to <n> bytes, not <m>`, `entries inflate past <archive byte limit>` (section 7) |
 | pack, local | `hirsel: <manifest>: <name> is a local name. Offline packing requires a scoped name such as example.com/pkg. Registry enrollment is only required to publish.` |

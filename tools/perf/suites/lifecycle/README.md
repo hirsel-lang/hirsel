@@ -16,7 +16,7 @@ Prepare `DIR` below the ledger's data directory, once per arm for the build:
 ```sh
 arm=DIR/bundle/arms/parent
 mkdir -p "$arm" DIR/bundle/inputs/portable
-(cd tools/perf && hirsel build suites/lifecycle --release --frozen --json \
+(cd tools/perf && hirsel build suites/lifecycle --frozen --json \
   --grant Args --grant Stdin --grant Stdout --grant Stderr --grant Clock --grant Tasks \
   --grant Dir=/proc/self/fd --grant 'Exec=portable/exec.policy shell' \
   -o "$arm/lifecycle") > "$arm/lifecycle.json"

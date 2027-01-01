@@ -22,7 +22,7 @@ curl, tar, rustc with edition 2024 support and OpenSSL libcrypto.
 ```sh
 w="$PWD/tools/perf/portable/workloads/tzif-zone-resolve"
 d=$(mktemp -d)
-hirsel build "$w/hirsel" --release --frozen --package-store core/vendor \
+hirsel build "$w/hirsel" --frozen --package-store core/vendor \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
   --dir "$d" -o "$d/hirsel"
 make -C "$d" -f "$w/Makefile" check

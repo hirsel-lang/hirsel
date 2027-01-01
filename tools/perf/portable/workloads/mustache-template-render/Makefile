@@ -32,7 +32,7 @@ subject:
 	@printf '%s\n' 'pkg_v1.Workspace(members: ["hirsel"])' > "$(work)/driver/hirsel.hdata"
 	@cp "$(root)hirsel/"{hirsel.hdata,*.hirsel} "$(work)/driver/hirsel/"
 	cd "$(work)" && "$(HIRSEL)" lock driver --offline
-	cd "$(work)" && "$(HIRSEL)" build driver/hirsel --release --frozen --target-cpu x86-64-v3 \
+	cd "$(work)" && "$(HIRSEL)" build driver/hirsel --frozen --target-cpu x86-64-v3 \
 		--grant Args --grant Stdout --grant Clock --dir "$(work)" -o "$(work)/hirsel"
 
 check: subject peer

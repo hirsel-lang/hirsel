@@ -5,7 +5,7 @@ connection. It is a research driver for the [mixed traffic cases](../mixed/READM
 not a transport that any product uses.
 
 ```sh
-hirsel build tools/perf/portable/wicket --release -o wicket
+hirsel build tools/perf/portable/wicket -o wicket
 ./wicket --scenario "$PWD/tools/perf/portable/mixed/scenario.json" --case calls --trace "$PWD/trace.json"
 ```
 

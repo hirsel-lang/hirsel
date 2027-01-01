@@ -9,7 +9,7 @@ the repository root to obtain `target/hirsel-gpu/hirsel-gpu` for this benchmark.
 Build from this standalone directory with a release kit. The runner needs `HostExec` to invoke the two compilers. Use trusted executable paths and source trees.
 
 ```sh
-"$HIRSEL" build . --frozen --release --grant Exec=host -o "$RUN/gpu-bench"
+"$HIRSEL" build . --frozen --grant Exec=host -o "$RUN/gpu-bench"
 cd "$RUN"
 taskset -c "$CPU" ./gpu-bench emit 31 ./hirsel-gpu spirv map triple 8 triple.hirsel
 taskset -c "$CPU" ./gpu-bench emit 31 ./hirsel-gpu assets graphics "$VS" "$FS" "$SCENE"
@@ -24,7 +24,7 @@ For ordinary CPU builds, use sibling directories `before` and `after` containing
 
 ```sh
 taskset -c "$CPU" ./gpu-bench cpu 31 "$HIRSEL" before after compiler/hirsel-size-class \
-    --release --frozen --package-store ../vendor
+    --frozen --package-store ../vendor
 ```
 
 The runner supplies `build` and the same temporary output path on both sides. It reads and removes the executable after each timed process exits. Both warmups and every measured build must emit the same bytes. Each round measures both snapshots and reverses the order on alternate rounds. Normal caches remain enabled, so a warm build may reuse compiler work.
@@ -49,7 +49,7 @@ cache hit with identical bytes. Each distinct edit must change the artifact.
 A remote origin includes the client round trip and can include a remote cache
 hit. The benchmark cannot infer worker execution from that origin.
 
-Both series time the public release build from process launch through exit,
+Both series time the public build from process launch through exit,
 including capture, lookup, compilation when needed, output publication and
 JSON delivery. Source writes, reading back and verifying the artifact against
 the reported product, size and digest, and removing it are outside the clock.

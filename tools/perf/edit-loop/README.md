@@ -20,7 +20,7 @@ export HIRSEL="$(readlink -f "${HIRSEL:-$HOME/.cache/hirsel/live/hirsel}")"
 export HIRSEL_CACHE_DIR="${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}"
 mkdir -p "$HOME/.cache/hirsel-scratch"
 RUN="$(mktemp -d "$HOME/.cache/hirsel-scratch/compare.XXXXXXXX")"
-HIRSEL_MAX_JOBS=8 "$HIRSEL" build tools/perf/edit-loop --release --frozen \
+HIRSEL_MAX_JOBS=8 "$HIRSEL" build tools/perf/edit-loop --frozen \
   --package-store core/vendor --grant Exec=host -o "$RUN/edit-loop"
 cd "$RUN"
 ```
@@ -43,25 +43,25 @@ taskset -c "$CPU" ./edit-loop compare "$HIRSEL" tariff --workload producer --car
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" windows --workload generic --cargo
 
 # Compare two ways to split 256 arithmetic steps in Hirsel.
-taskset -c "$CPU" ./edit-loop compare "$HIRSEL" split-report --workload split --mode release
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" split-report --workload split --mode build
 
 # Measure extra work in one helper with alternating program order.
-taskset -c "$CPU" ./edit-loop compare "$HIRSEL" slope-report --workload slope --mode release --rounds 6
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" slope-report --workload slope --mode build --rounds 6
 
 # Compare three edits independently on each of the nine data structures.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" edits \
   --benchmarks "$BENCHMARKS" --workload editkind --rounds 1
 
-# Five release rounds for one of the paired workloads.
-taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-release \
-  --benchmarks "$BENCHMARKS" --workload heap --mode release
+# Five build rounds for one of the paired workloads.
+taskset -c "$CPU" ./edit-loop compare "$HIRSEL" heap-build \
+  --benchmarks "$BENCHMARKS" --workload heap --mode build
 
 # Include Cargo beside the direct rustc invocations in all three modes.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" tiny-cargo --workload tiny --cargo
 
-# Add Silk and Cargo for one pass through all generated release builds.
+# Add Silk and Cargo for one pass through all generated builds.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated-silk \
-  --mode release --rounds 1 --silk --cargo
+  --mode build --rounds 1 --silk --cargo
 
 # A single pass through the large Hirsel workspace.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" compiler-only \
@@ -78,7 +78,7 @@ HIRSEL_RESIDENT_MAX=0 HIRSEL_RESIDENT_IDLE_MS=100 \
   --compiler "$REPO" --workload compiler --rounds 1
 ```
 
-The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `release`, `dev` or `check`. `--workload` selects a single name from the rows below. With no workload or repository arguments the runner selects the seven generated peer workloads. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
+The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `build` or `check`. `--workload` selects a single name from the rows below. With no workload or repository arguments the runner selects the seven generated peer workloads. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
 
 **Generated peer programs use fresh inputs.** Each workload, mode and round gets its own trial ID, module names, helper names and eight-digit literal. All compilers in that trial share the ID, literal, argument lists and expected answers. The six commands keep the same names. The edit increments the literal by one, and undo restores the original file. This keeps repeated runs from submitting identical source modules and identical edits to a shared compiler cache. Public data structures and the compiler keep their pinned inputs.
 
@@ -86,7 +86,7 @@ Each generated peer trial records `arm.id`, `generated.rate`, the template hashe
 
 With `--cargo`, every paired workload includes a project build. Each trial wraps the same Rust files in a dependency-free 2024 edition crate with its own target directory. An offline lockfile is prepared before timing. The timed commands use one job and Cargo's normal profiles with `cargo build --release`, `cargo build` or `cargo check`. The Hirsel compiler workspace has no peer implementation.
 
-With `--silk`, put [Silk](https://github.com/silk-lang/silk) on `PATH` and keep the same `SILK_HOME` across rounds and runs. The generated programs use a dependency-free `silk.toml` and one `.silk` file per module under `src/`. The runner invokes `silk build --release --offline --jobs 1` for release and `silk build --debug --offline --jobs 1` for dev. You can combine `--silk` with `--cargo` or use either flag alone. A mixed run adds Silk only for generated executables. A check-only, data-structure-only or compiler-only selection rejects `--silk`.
+With `--silk`, put [Silk](https://github.com/silk-lang/silk) on `PATH` and keep the same `SILK_HOME` across rounds and runs. The generated programs use a dependency-free `silk.toml` and one `.silk` file per module under `src/`. The runner invokes `silk build --release --offline --jobs 1`. You can combine `--silk` with `--cargo` or use either flag alone. A mixed run adds Silk only for generated executables. A check-only, data-structure-only or compiler-only selection rejects `--silk`.
 
 | Workload | Source and purpose |
 |---|---|
@@ -140,7 +140,7 @@ The two trials keep `generated.rate` at 17 and record separate template hashes. 
 
 Use `--workload slope` for a pair of single-helper programs. Each uses the split diagnostic’s arithmetic, salts starting at 10000 and XOR edit from 17 to 18. The two sizes have different answers. For each size, the runner checks five argument counts against that size’s reference outputs before and after the edit and again after undo. Fresh identities and alternating order keep the trials separate. Both arithmetic diagnostics stay outside the seven default workloads.
 
-Choose **One helper · Both sizes** in release or dev mode. The viewer pairs first builds and edits separately within each round. It checks the source templates, answers, compiler, flags, route and outer phases. Both commands must emit the same number of members. Each edit must recheck the changed helper alone and emit one member. The member cache misses, inline and encode body counts and direct encoding count must agree.
+Choose **One helper · Both sizes** in build mode. The viewer pairs first builds and edits separately within each round. It checks the source templates, answers, compiler, flags, route and outer phases. Both commands must emit the same number of members. Each edit must recheck the changed helper alone and emit one member. The member cache misses, inline and encode body counts and direct encoding count must agree.
 
 Each rate is `(reading at 512 steps − reading at 32 steps) / 4800`. The difference in measured IR operations before inlining must be exactly 4,800. User instructions and CPU ns each cover the outer back-end stages once. The viewer keeps signed differences and marks missing readings independently with a dash. The median and p95 controls leave these per-round rates unchanged. Inspect individual commands for actual clocks, including any front-end work that varied across first builds.
 
@@ -148,7 +148,7 @@ The January 1 service budget uses measured incoming operations `I` and emissions
 
 ### Compare changes to the same drivers
 
-Use `--workload editkind` to measure how much work a small source change triggers. It uses the same pinned Hirsel drivers and implementations as the data structure comparison. The default is release. Use `--mode dev` for a separate dev run. This diagnostic needs executable output and rejects `--mode check`, `--cargo` and `--silk`. The edits have only been verified for Hirsel.
+Use `--workload editkind` to measure how much work a small source change triggers. It uses the same pinned Hirsel drivers and implementations as the data structure comparison. This diagnostic needs executable output and rejects `--mode check`, `--cargo` and `--silk`. The edits have only been verified for Hirsel.
 
 Each round runs 27 trials. Each driver gets three separate package IDs and directories. Reusing an executable after undo can leave the previous edit in saved body history, so every trial starts from the original files in a new package. Shared caches stay available. Compare **Repeat 2** with **Edit** inside each trial. The six commands build the original, repeat it twice, edit, repeat the edited build and undo. Timing covers each command through exit. An earlier save can still be settling.
 
@@ -185,11 +185,11 @@ Use `--against` to compare two installed compilers on the same inputs. Set `OTHE
 
 ```bash
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" control \
-  --against "$HIRSEL" --workload slope --mode release --rounds 4
+  --against "$HIRSEL" --workload slope --mode build --rounds 4
 
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" paired \
   --against "${OTHER:?set the second installed hirsel path}" \
-  --compiler "$REPO" --workload compiler --mode release --rounds 2
+  --compiler "$REPO" --workload compiler --mode build --rounds 2
 ```
 
 A is the first path and B is the path after `--against`. The runner resolves both paths once, records each version, revision and executable SHA-256, then checks them again after measurement. It invokes only Hirsel. All workload selectors remain available, including `--benchmarks "$BENCHMARKS" --workload editkind`. Omit `--cargo` and `--silk`.
@@ -212,7 +212,7 @@ Open the [local viewer](viewer.html) in a browser and choose `full/report.json`.
 
 Open the earlier report as run A. Choose **Compare runs**, then **Open second report** for run B. Both files stay in the browser. The other tabs continue to show A. Choose a different second file to replace B, or **Open report** to start over.
 
-The comparison starts with Hirsel body edits, preferring release builds. Choose a workload, mode, compiler or step to narrow the rows. **Slower first** and **Faster first** sort by relative change in command median. A positive percentage means B took longer. Expand a row to inspect the source expression and digest, individual round times, p95 and available compiler clocks and phases. Phase times can overlap.
+The comparison starts with Hirsel body edits, preferring builds. Choose a workload, mode, compiler or step to narrow the rows. **Slower first** and **Faster first** sort by relative change in command median. A positive percentage means B took longer. Expand a row to inspect the source expression and digest, individual round times, p95 and available compiler clocks and phases. Phase times can overlap.
 
 A median can hide one slow round. Choose **Widest spread** to bring the largest within-run time ratios to the top, with excluded groups kept separate. The viewer uses the larger of the two runs’ spreads for the same work group. Each column gives its own minimum and maximum wall time and the range of available peak RSS readings. The fraction counts recorded peaks. Open a peer row, then a round under A or B, to see the individual command. Round numbers are local to each report. Even for matching generated programs, round 3 can use different inputs in A and B.
 
@@ -274,7 +274,7 @@ Expand **Wall breakdown** to see where a single resident command spent its time.
 
 A measured zero stays visible. Checks omit image writing. Artifact hits omit the stages skipped by reuse. Direct commands and reports without a recorded route have no breakdown. A resident command needs all four clocks, intact metrics and one complete set of recognized outer stages. Missing, duplicated or inconsistent intervals leave the breakdown unavailable. The original stage rows remain available independently.
 
-For a matching **first release build** or **body edit**, the January 1 forecast compares that command with the estimate for its own program. The four signed differences add up to measured wall minus forecast.
+For a matching **first build** or **body edit**, the January 1 forecast compares that command with the estimate for its own program. The four signed differences add up to measured wall minus forecast.
 
 | Difference | Calculation |
 | --- | --- |
@@ -352,13 +352,9 @@ Choose **Hirsel compiler workspace** to see both edits in each round below the c
 
 The next edit still requires exactly one rechecked body. If reopening a checkpoint causes additional rechecks, the run stops before writing a comparison. Inspect `resume_edit.metrics.json` and `edit.metrics.json` in the failed trial's directory with `hirsel prof builds`. The stage counts are in each file's `stages` array.
 
-**Dev vs release** compares Hirsel's default and release builds on a new app or a body edit. Choose **Build phases** for the whole compiler or **Backend passes** for individual optimizations and emission. Both columns use the same scale. The viewer takes the median across rounds for each program, then the median across programs. It combines separate lowering and code generation clocks within each command. A missing reading in any selected round gives a dash. Pass times can overlap, so their sum cannot predict the savings from disabling passes.
-
-The runner carries `--metrics` pass rows into `trials[].samples[].metrics.passes`. The viewer pairs dev and release by program, step and round. It counts a match when every reported optimizer pass has the same body visits, changed bodies and instruction counts before and after the pass. Equal counts do not prove identical code. Pairs without optimizer counts are excluded. Reports with only phase readings still support the phase view.
-
 ### Compare commands within one run
 
-Choose **Hirsel vs peers**, then a mode, compiler and program group. Release typically offers Go, direct rustc, incremental rustc, optional Cargo and GCC for the public data structures. Dev and check offer incremental rustc and optional Cargo. With `--silk`, **vs Silk** covers all seven generated programs in release and dev. Check commands have different semantics. Only tools present in the selected mode appear.
+Choose **Hirsel vs peers**, then a mode, compiler and program group. Build typically offers Go, direct rustc, incremental rustc, optional Cargo and GCC for the public data structures. Check offers incremental rustc and optional Cargo. With `--silk`, **vs Silk** covers all seven generated programs in build mode. Check commands have different semantics. Only tools present in the selected mode appear.
 
 Both tools must have the same trial ID and output probes for each program, mode and round in the open report. The viewer lists missing peers and mismatches. The compiler workspace has two edits and no peer, so it stays in **All compilers**. Opening run B in **Compare runs** leaves this view on run A.
 
@@ -382,7 +378,7 @@ Open `full/README.md` for milliseconds by workload and `full/report.json` for th
 - **First check** requires evidence of new bodies or an unavailable saved revision. When a different compiler saved the previous state, Hirsel reports `compiler_changed` in place of `no_saved_revision`. Both require actual rechecking. The raw metrics retain that distinction so you can identify the first run after changing toolchains.
 - **Unchanged 1 and 2** keep the exact argument vector and output paths. The first call may wait for cache publication. Either can encounter work from the previous request, so keep both. Direct `rustc -O` and GCC compile again even when the file has not changed.
 - **One body** changes an expression with an observable result. A normal Hirsel edit must recheck the named body alone. The generic weight edit rechecks several instances of one function. For the compiler workspace the first edit after exact hits can restore less state. It has its own measurement before the steady edit. **Changed repeat** checks the new result again. **Undo** must recover the original source and, in executable modes, the original binary digest.
-- **Release** runs Hirsel with `--release`, Go with `go build -v`, rustc with `-O` both directly and with a per-trial incremental directory, and GCC with `-O3` on the data structures. **Dev** pairs Hirsel's default build with incremental rustc and `-Cdebuginfo=2`. **Check** pairs `hirsel check` with incremental `rustc --emit=metadata`. These check modes have different semantics.
+- **Build** runs `hirsel build`, Go with `go build -v`, rustc with `-O` both directly and with a per-trial incremental directory, and GCC with `-O3` on the data structures. **Check** pairs `hirsel check` with incremental `rustc --emit=metadata`. These check modes have different semantics.
 - **Cargo** times the whole project command, including its decision to reuse an unchanged crate. Each `cargo_fresh` value in the sample records Cargo's JSON artifact flag. The runner requires reuse on both unchanged builds and the changed repeat, and new work on the first build, edit and undo. The Cargo row appears in **All compilers** when selected. Both rustc rows always invoke rustc directly.
 - **Silk** times the whole project command. Each trial gets a fresh package name and project directory. The six commands share that project's `.silk-cache/` and verify the image at `.silk-cache/out/<package-name>` against all four probes. Silk can reuse compiler artifacts across projects through `$SILK_HOME/cache/v1` (default `~/.silk/cache/v1`). The report includes `silk --version`, command arguments, manifest and source hashes, image hashes and stdout. Build logs retain Silk's stderr. The runner makes no cache-hit inference from elapsed time.
 - **Validation** checks the program at every executable step. Generated programs use four argument counts. Data structures compare the ten unique rows with pinned answers after removing only the variable execution time. The compiler checks a one-function source and verifies its edited response. Go's verbose package list distinguishes new builds, hits and edits. Invalid runs exit with an error. Use only a complete `report.json` with `status` equal to `ok`.
@@ -402,9 +398,9 @@ Each Hirsel sample retains the reported `metrics.stages[]` rows in order. The vi
 The runner keeps a separate log for each command under the trial directory. Cargo logs contain the JSON event stream from stdout. Other compilers' logs contain stderr. The runner also moves each original Hirsel `--metrics` file there after timing so the destination stays constant across invocations. Inspect a sequence with the built-in profiler. Set `READER` to a compatible version such as `ca19bb4c4e00` if the measured kit predates support for reading saved metrics.
 
 ```bash
-trial=full/heap-release-hirsel-1
+trial=full/heap-build-hirsel-1
 "${READER:-$HIRSEL}" prof builds "$trial"/{first,noop,settled,edit,repeat,undo}.metrics.json
-trial=full/compiler-release-hirsel-1
+trial=full/compiler-build-hirsel-1
 "${READER:-$HIRSEL}" prof builds "$trial"/{first,noop,settled,resume_edit,edit,repeat,undo}.metrics.json
 ```
 
@@ -412,7 +408,7 @@ The profiler reports phase and cache evidence. End-to-end wall time in the compa
 
 ## Edit to running result
 
-Measure a release build and the resulting program through exit on Linux. Each command must exit successfully and produce its exact expected stdout, including newlines. The [cases](targets.hirsel) exercise hjq rounding, Codebase history formatting against a local empty project, and the headless Ramshoot simulation with 254 bots. The simulation checks the full state, packet and combined digests along with the edited statistics.
+Measure a build and the resulting program through exit on Linux. Each command must exit successfully and produce its exact expected stdout, including newlines. The [cases](targets.hirsel) exercise hjq rounding, Codebase history formatting against a local empty project, and the headless Ramshoot simulation with 254 bots. The simulation checks the full state, packet and combined digests along with the edited statistics.
 
 ### Run the archived projects
 
@@ -434,7 +430,7 @@ On that Linux host, start at the Hirsel repository root with the same `RUN` and 
 ```bash
 export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
-"$HIRSEL" build tools/perf/edit-loop --release --locked --grant Exec=host -o "$RUN/edit-loop"
+"$HIRSEL" build tools/perf/edit-loop --locked --grant Exec=host -o "$RUN/edit-loop"
 cd "$RUN"
 taskset -c "$CPUS" ./edit-loop --json "$HIRSEL" hjq ramshoot > edit-loop.json
 ```
@@ -453,7 +449,7 @@ Codebase initializes its data directory once, outside measurement. Each pair sta
 
 The `hirsel-perf-live/v1` rows compare the median edited wall time in ms with the median no-op wall time. Each row carries the commit and lock digest, the exact source fragments and oracles in execution order, the warm sample, and separate `noop` and `edit` distributions and samples. File and stdout digests are SHA-256. A changed kit, failed command or wrong answer aborts the batch.
 
-- One `hirsel build --release --locked --json --report-phases` per turn supplies both the executable and the instrumentation. These diagnostic wall times include reporting overhead. No separate check, link, daemon or second diagnostic build runs.
+- One `hirsel build --locked --json --report-phases` per turn supplies both the executable and the instrumentation. These diagnostic wall times include reporting overhead. No separate check, link, daemon or second diagnostic build runs.
 - Monotonic `total_ns` adds build and start through stdout drain and process exit. Patch writes, JSON decoding and verification are outside timing. The median and nearest-rank p95 use paired totals. With five samples the p95 is the largest observation.
 - `check_ns`, `lower_ns`, `emit_ns` and `link_ns` use the reported phases, with `codegen` mapped to emit. `unattributed_ns` is computed for every sample as `build_ns - sum(ns for every phase reported by the compiler)`. It therefore includes report overhead and any phase the JSON did not name, while `total_ns = build_ns + start_ns` still reconciles exactly. The per-sample value is computed before either median or p95 is taken. An absent named phase stays absent and is never fabricated as zero. Never derive unattributed time by subtracting independent phase medians.
 - Body checks use `result.reused` and `rechecked`. Native units use `native.reused` and `compiled`. `lowering_hits` counts reused lowerings and `counters.relinked` counts rewritten link members. The CLI reports a whole executable hit separately and supplies no count of retained link members. A cached executable can skip all four phases.

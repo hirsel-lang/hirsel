@@ -73,7 +73,7 @@ A default job gets three. `hirsel test` runs at most that many tests at once, wh
 asks for. A job too small for one gets none, and its tests share the scratch space.
 
 ```bash
-hirsel build hirsel-compute-worker --release \
+hirsel build hirsel-compute-worker \
     --grant Args --grant Stderr --grant Clock --grant Random --grant Tasks \
     --grant ReadOnlyDir=config --grant Dir=feed --grant Dir=outbox \
     --grant "Net=Listen $IP/32 $PORT-$PORT;Connect $DEPOT_IP/32 $DPORT-$DPORT;Tls $DEPOT $DPORT-$DPORT Roots=sha256:$ROOTS" \

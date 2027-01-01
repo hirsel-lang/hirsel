@@ -4,10 +4,10 @@ Prepares the Store and std.omap bench binaries that `hirsel-perf` samples for th
 `store/` rows (`bench/perf-sr.md` in the hirsel-benchmarks repository):
 
 ```text
-store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]
-store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
-store_bench read   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
-store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--benchmarks DIR]
+store_bench memory --host DIR [--store-source FILE]
+store_bench disk   --host DIR [--runtime ARCHIVE]
+store_bench read   --host DIR [--runtime ARCHIVE]
+store_bench omap   --host DIR [--runtime ARCHIVE] [--benchmarks DIR]
 store_bench head-turn --host DIR --kit HIRSEL --source-rev REV
 ```
 
@@ -15,16 +15,16 @@ store_bench head-turn --host DIR --kit HIRSEL --source-rev REV
   `store@1/bench/main`). `--store-source` freezes another `store.hirsel` in its place.
 - `disk` builds R4-R8, RB and BL15 with `disk_bench.hirsel` appended to the store module and the
   store's test sources as ordinary sources (entry `store@1/store/disk_bench_main`).
-  `store/r5/release` uses workload `r5/v2`. Earlier R5 samples are invalid. Create
+  `store/r5` uses workload `r5/v2`. Earlier R5 samples are invalid. Create
   `r5.ctl` and `r5.ack` with `mkfifo` beside the two-byte `gate` and run the disk image
   with `R5` under `perf stat -D -1 --control=fifo:r5.ctl,r5.ack`. The image waits for
   both acknowledgements and reports the checked version and balances after reopen.
   Divide gated user instructions by `DONE`. `COMMITS` includes 64 additional commits.
-  `store/bl15r-sweep/v1/release` runs `BL15R-SWEEP cross 4 disjoint 16 64 64 -`.
+  `store/bl15r-sweep/v1` runs `BL15R-SWEEP cross 4 disjoint 16 64 64 -`.
   It reports clean and crash reopen and verification times from one run. The two
   scans must match the harness's schedule-dependent digests over all 4,096 rows,
   at heads 129 and 145 respectively. The crash phase adds 16 durable commits.
-  `--runtime` builds the allocation-counting `hirsel-<profile>-allocations`.
+  `--runtime` builds the allocation-counting `hirsel-allocations`.
 - `read` builds the `store/read/` rows with `read_bench.hirsel` appended to the store module
   and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
   versioned workload (`fetch-many/v1`, `membership/v1`, `long-key/v1`, `index-last/v1`,
@@ -48,7 +48,7 @@ store_bench head-turn --host DIR --kit HIRSEL --source-rev REV
 - `omap` builds `bench/programs/omap` (entry `local/omap_bench@1/main/main`) after checking
   that `resource_refused.hirsel` is refused under LANG-12. The checkout comes from
   `--benchmarks DIR`, then `../hirsel-benchmarks`. Relative paths start at the repository root. The read-only filesystem grant supplies both files.
-- `head-turn` builds the two release images that `tools/perf/head-turn` measures:
+- `head-turn` builds the two images that `tools/perf/head-turn` measures:
   `head-turn/runner` (entry `runner@1/runner/ordered_turn_main`, the `send-once` and `recovered`
   modes) and `head-turn/store` (entry `store@1/store/turn_transfer_main`, the `transfer` and
   `transfer-journal` modes). Each package's test sources become ordinary sources of a copy, and
@@ -60,7 +60,7 @@ store_bench head-turn --host DIR --kit HIRSEL --source-rev REV
 
 `DIR` is the absolute directory grant the binaries are built with; mount the same directory on
 the target. Each arm works in `target/store-bench/ARM`, a locked workspace (the Store arms use a
-copy of `core/vendor` as the package store), and leaves `hirsel-dev` and `hirsel-release` there.
+copy of `core/vendor` as the package store), and leaves `hirsel` there.
 It prints each binary's sha256 for the row's `pins.image`.
 
 A `read` binary prints `READY`, then blocks on one byte from the FIFO `DIR/gate` before each
@@ -90,9 +90,9 @@ store_bench() {
     target/store-bench/prepare "--hirsel-exec=target/store-bench.exec.hdata hirsel" "$@"
 }
 
-store_bench memory --profile release --host "$PWD/target/store-bench/host"
-store_bench read --profile release --host /tmp/store-bench-host
-store_bench omap --profile dev --host "$PWD/target/store-bench/host" --benchmarks ../hirsel-benchmarks
+store_bench memory --host "$PWD/target/store-bench/host"
+store_bench read --host /tmp/store-bench-host
+store_bench omap --host "$PWD/target/store-bench/host" --benchmarks ../hirsel-benchmarks
 store_bench head-turn --host /tmp --kit "$HOME/.cache/hirsel/self-host/hirsel" \
     --source-rev "$(git rev-parse HEAD)"
 ```

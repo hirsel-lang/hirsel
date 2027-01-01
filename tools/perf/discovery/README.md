@@ -41,7 +41,7 @@ The [differential driver](differential/main.hirsel) compares builds with the
 [reference meaning](../programs/meaning.hirsel). Six seeds in each eight compare
 Hirsel, Clang, GCC and Rust. The other two compare equivalent Hirsel trees. One
 reuses a map lookup and the other moves a list at its last use. The driver
-checks both release builds against the same answer and effects, then counts
+checks both builds against the same answer and effects, then counts
 user instructions twice each in alternating order with Linux `perf stat`.
 A finding requires the lower count of the slower build to exceed the higher
 count of the faster build by more than 10%. The shrinker rebuilds the rewrite
@@ -49,7 +49,7 @@ and checks its meaning after every edit. Both sources are saved as `mine_v1`
 cases. Run the driver from a scratch directory holding `cases/`.
 
 ```sh
-"$HIRSEL" build tools/perf/discovery/differential --release --grant Exec=host -o DIR/differential
+"$HIRSEL" build tools/perf/discovery/differential --grant Exec=host -o DIR/differential
 cd DIR
 ./differential "$HIRSEL" "$(command -v rustc)" mine 0 48
 ./differential "$HIRSEL" "$(command -v rustc)" replay bounds_slices arith_overflow

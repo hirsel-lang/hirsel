@@ -11,7 +11,7 @@ repository root, use a temporary output directory on the build host.
     out=$(mktemp -d)
     trap 'rm -rf -- "$out"' EXIT
     cd "$w"
-    "$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel --release --frozen \
+    "$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel --frozen \
         --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
         --dir "$out" -o "$out/hirsel"
     make -C "$out" -f "$w/Makefile" check

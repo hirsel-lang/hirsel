@@ -5,7 +5,7 @@ On Linux x86-64-v3 with taskset and GNU binutils, build the runner and pass the 
 ```sh
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 h="$HIRSEL_CACHE_DIR/live/hirsel"
-"$h" build tools/perf/corpus/run --release -o /tmp/corpus-run
+"$h" build tools/perf/corpus/run -o /tmp/corpus-run
 /tmp/corpus-run "$h" "$(command -v rustc)" 8 "$PWD/results" "$PWD/tools/perf/corpus/tsvc"
 ```
 

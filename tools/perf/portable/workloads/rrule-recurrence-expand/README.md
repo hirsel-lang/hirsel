@@ -68,7 +68,7 @@ w="$PWD/tools/perf/portable/workloads/rrule-recurrence-expand"
 d=$(mktemp -d)
 cp -R "$w/hirsel" "$d/driver"
 hirsel lock "$d/driver" --offline --package-store core/vendor
-hirsel build "$d/driver" --release --frozen --target-cpu x86-64-v3 \
+hirsel build "$d/driver" --frozen --target-cpu x86-64-v3 \
     --package-store core/vendor --grant Args --grant Stdout --grant Clock \
     --dir "$d" -o "$d/hirsel"
 make -C "$d" -f "$w/Makefile" CPU="$CPU" measure

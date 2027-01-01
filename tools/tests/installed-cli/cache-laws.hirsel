@@ -1,6 +1,6 @@
 // Runs one command with a build cache no other law uses.
 pub fn cached(s: cli.Site, root: Dir, line: String) -> cli.Ran {
-    saved(s, root, "user-cache", "", line)
+    saved(s, cli.image_path(root), "user-cache", "", line)
 }
 
 pub fn accepted(s: cli.Site, root: Dir, line: String) -> String {
@@ -50,14 +50,14 @@ fn configure_url(s: cli.Site, user: String, url: String, trusted: String, extra:
 }
 
 fn as_user(s: cli.Site, root: Dir, user: String, line: String) -> cli.Ran {
-    saved(s, root, "\(user)/cache", "XDG_CONFIG_HOME=\"$PWD/\(user)/config\"", line)
+    saved(s, cli.image_path(root), "\(user)/cache", "XDG_CONFIG_HOME=\"$PWD/\(user)/config\"", line)
 }
 
 // Runs one command on the cache at `cache` until everything it saves is there. A build leaves the
 // save to a process that outlives it, which EXEC-6 kills once the command started here has ended.
-fn saved(s: cli.Site, root: Dir, cache: String, settings: String, line: String) -> cli.Ran {
+fn saved(s: cli.Site, program: String, cache: String, settings: String, line: String) -> cli.Ran {
     let place = "HIRSEL_CACHE_DIR=\"$PWD/\(cache)\""
-    let run = "\(settings) \(place) HIRSEL_RESIDENT_MAX=0 HIRSEL_RESIDENT_IDLE_MS=100 \(cli.image_path(root)) \(line)"
+    let run = "\(settings) \(place) HIRSEL_RESIDENT_MAX=0 HIRSEL_RESIDENT_IDLE_MS=100 \(program) \(line)"
     settled(s, place, run, line)
 }
 
@@ -88,7 +88,9 @@ fn a_build_saves_what_no_publisher_takes(root: Dir, x: Exec) {
     for user in ["direct", "resident"] {
         // The first build makes the cache's key in a process of its own.
         cli.put(s, "app/main.hirsel", package_files.MAIN)
-        assert(saved(s, root, "\(user)-cache", "", "build app -o first").status == 0)
+        assert(
+            saved(s, cli.image_path(root), "\(user)-cache", "", "build app -o first").status == 0,
+        )
         cli.put(s, "app/main.hirsel", "fn two() -> u64 { 2 }\n\(package_files.MAIN)")
         let mode = if user == "direct" {
             "HIRSEL_RESIDENT_MAX=0"
@@ -108,31 +110,12 @@ fn a_build_saves_what_no_publisher_takes(root: Dir, x: Exec) {
     }
 }
 
-// Builds `app` as `user` and answers how many members the build compiled.
-fn built_by(s: cli.Site, root: Dir, user: String, trusted: String, extra: String) -> u64 {
-    configure(s, root, user, trusted, extra)
-    compiled(s, root, user)
-}
-
-fn compiled(s: cli.Site, root: Dir, user: String) -> u64 {
-    let line = "build app -o \(user)-app --json"
-    let ran = as_user(s, root, user, line)
-    if ran.status != 0 {
-        fail("\(user): \(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
-    }
-    region r {
-        let Ok(doc) = std.json.parse(r, ran.out) else {
-            fail("not one JSON document: \(ran.out)")
-        }
-        option.unwrap(cli.u64_at(doc, "/result/native/compiled"))
-    }
-}
-
 // Runs the kit at `kit` as `user` and requires success.
 fn with_kit(s: cli.Site, user: String, kit: String, line: String) -> String {
-    let script = "XDG_CONFIG_HOME=\"$PWD/\(user)/config\" HIRSEL_CACHE_DIR=\"$PWD/\(user)/cache\" exec \(kit)/hirsel \(line)"
-    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]
-    let ran = cli.finish(line, cli.start_words(s, "shell", take words))
+    let ran = saved(
+        s, "\(kit)/hirsel", "\(user)/cache", "XDG_CONFIG_HOME=\"$PWD/\(user)/config\"",
+        line,
+    )
     if ran.status != 0 {
         fail("\(kit) as \(user): \(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
     }
@@ -209,7 +192,7 @@ fn kits_with_different_command_line_programs_share_nothing(root: Dir, x: Exec) {
         shared,
     ) in [
         ("writer", "one", false),
-        ("same", "one", true),
+        ("same", "one", false),
         ("other", "two", false),
         ("writer", "two", false),
         ("writer", "one", true),
@@ -336,7 +319,6 @@ fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_sy
     let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
     configure(s, root, "writer", BUILDER, signing)
     configure(s, root, "reader", BUILDER, "")
-    configure(s, root, "stranger", OTHER, "")
     let absent = Some("absent")
 
     // Nothing holds anything, so this build compiles every member.
@@ -346,36 +328,16 @@ fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_sy
     assert(tier(cold, "executable", "disk") == disk(0, 1, absent))
     assert(tier(cold, "members", "disk") == disk(0, made, absent))
 
-    // The remote alone holds them, then only this user's disk does.
+    // A configured depot never participates in a plain build.
     let fetched = build_json(s, root, "reader", "-o fetched")
-    let Some(served) = tier(fetched, "members", "remote") else {
-        fail("no remote tier in \(fetched)")
-    }
-    assert(served.hits == Some(made) && served.misses == Some(0) && served.reason == None)
-    assert(option.unwrap(served.requests) > 0)
+    assert(tier(fetched, "members", "remote") == None)
+    assert(number(fetched, "/result/native/compiled") == Some(made))
+    cli.absent(s, "depot")
     assert(tier(fetched, "members", "disk") == disk(0, made, absent))
-
-    // One that may also upload reads what it received only once.
-    configure(s, root, "signer", BUILDER, signing)
-    let Some(
-        offered,
-    ) = tier(build_json(s, root, "signer", "-o offered"), "members", "remote") else {
-        fail("no remote tier for signer")
-    }
-    let once = option.unwrap(served.received)
-    assert(offered.hits == Some(made))
-    let twice = option.unwrap(offered.received)
-    assert(twice < once + once / 2, "\(twice) bytes read where a reader needs \(once)")
     let warm = build_json(s, root, "reader", "-o warm")
     assert(tier(warm, "executable", "disk") == disk(1, 0, None))
     assert(tier(warm, "members", "disk") == None && tier(warm, "members", "remote") == None)
     assert(number(warm, "/result/checked_definitions") == None)
-
-    let refused = build_json(s, root, "stranger", "-o refused")
-    let Some(foreign) = tier(refused, "members", "remote") else {
-        fail("no remote tier in \(refused)")
-    }
-    assert(foreign.hits == Some(0) && foreign.misses == Some(made) && foreign.reason == absent)
 
     // Every member keeps its symbols and remarks wherever its code came from, and so does an
     // executable that is restored whole.
@@ -387,7 +349,7 @@ fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_sy
     let received = build_json(s, root, "reader", "--prof-markers -o remote/app")
     let restored = build_json(s, root, "reader", "--report-frames -o local/app")
     let whole = build_json(s, root, "reader", "--report-frames -o whole/app")
-    assert(option.unwrap(option.unwrap(tier(received, "members", "remote")).hits) > 0)
+    assert(tier(received, "members", "remote") == None)
     assert(option.unwrap(option.unwrap(tier(restored, "members", "disk")).hits) > 0)
     assert(number(restored, "/result/native/compiled") == Some(0))
     assert(tier(restored, "executable", "disk") == disk(0, 1, absent))
@@ -414,8 +376,6 @@ fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_sy
     assert(tier(edit, "executable", "disk") == disk(0, 1, absent))
     assert(tier(edit, "members", "disk") == disk(kept, again, Some("changed")))
 
-    // Without a request to the remote, a copy still opens what `reader` received under a key it
-    // trusts. Nothing opens under other trust or without the cache's own key.
     let config = "config/hirsel/config.hdata"
     for (
         user,
@@ -425,9 +385,9 @@ fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_sy
     ) in [
         ("unasked", "true", QUIET, kept),
         ("offline", "sed -i 's|file://[^\"]*|https://127.0.0.1:9|' \(config)", "--offline", kept),
-        ("withdrawn", "sed -i 's/\"\(BUILDER)\"//' \(config)", QUIET, 0u64),
-        ("replaced", "sed -i 's/\(BUILDER)/\(OTHER)/' \(config)", QUIET, 0u64),
-        ("unreadable", "echo '(' > \(config)", QUIET, 0u64),
+        ("withdrawn", "sed -i 's/\"\(BUILDER)\"//' \(config)", QUIET, kept),
+        ("replaced", "sed -i 's/\(BUILDER)/\(OTHER)/' \(config)", QUIET, kept),
+        ("unreadable", "echo '(' > \(config)", QUIET, kept),
         ("keyless", "rm cache/*.key", QUIET, 0u64),
     ] {
         copy_cache(s, user, change)
@@ -457,33 +417,27 @@ fn the_counters_tell_a_cold_build_from_an_unchanged_and_a_comment_only_one(root:
     cli.put(s, "app/main.hirsel", COUNTED)
     cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
     let _ = cli.pass(s, "lock app")
-    for profile in ["", "--release "] {
-        cli.put(s, "app/main.hirsel", COUNTED)
-        let user = if string.is_empty(profile) {
-            "dev"
-        } else {
-            "release"
-        }
-        let cold = build_json(s, root, user, "\(profile)-o cold")
-        let made = option.unwrap(counter(cold, "compiled"))
-        assert(made > 0 && counter(cold, "reused") == Some(0) && !prelowered(cold))
-        assert(option.unwrap(counter(cold, "relinked")) >= made)
+    cli.put(s, "app/main.hirsel", COUNTED)
+    let user = "local"
+    let cold = build_json(s, root, user, "-o cold")
+    let made = option.unwrap(counter(cold, "compiled"))
+    assert(made > 0 && counter(cold, "reused") == Some(0) && !prelowered(cold))
+    assert(option.unwrap(counter(cold, "relinked")) >= made)
 
-        let noop = build_json(s, root, user, "\(profile)-o noop")
-        assert(counter(noop, "compiled") == Some(0) && counter(noop, "rechecked") == Some(0))
-        assert(counter(noop, "relinked") == Some(0) && counter(noop, "definitions") == None)
+    let noop = build_json(s, root, user, "-o noop")
+    assert(counter(noop, "compiled") == Some(0) && counter(noop, "rechecked") == Some(0))
+    assert(counter(noop, "relinked") == Some(0) && counter(noop, "definitions") == None)
 
-        // A failure's line number is compiled in, so this comment moves no line.
-        cli.put(s, "app/main.hirsel", "\(COUNTED)// The end.\n")
-        let comment = build_json(s, root, user, "\(profile)-o comment")
-        cli.same("compiled \(comment)", "\(option.unwrap(counter(comment, "compiled")))", "0")
-        assert(option.unwrap(counter(comment, "reused")) > 0 && prelowered(comment))
-        assert(option.unwrap(counter(comment, "definitions")) > 0)
-    }
+    // A failure's line number is compiled in, so this comment moves no line.
+    cli.put(s, "app/main.hirsel", "\(COUNTED)// The end.\n")
+    let comment = build_json(s, root, user, "-o comment")
+    cli.same("compiled \(comment)", "\(option.unwrap(counter(comment, "compiled")))", "0")
+    assert(option.unwrap(counter(comment, "reused")) > 0 && prelowered(comment))
+    assert(option.unwrap(counter(comment, "definitions")) > 0)
 }
 
 fn forced(s: cli.Site, root: Dir, user: String, id: String, line: String) -> cli.Ran {
-    saved(s, root, user, "HIRSEL_FORCE_BUILD_ID=\"\(id)\"", line)
+    saved(s, cli.image_path(root), user, "HIRSEL_FORCE_BUILD_ID=\"\(id)\"", line)
 }
 
 fn resident_output(s: cli.Site, step: String, digest: String, reused: bool) {
@@ -539,7 +493,7 @@ fn resident_member_reuse_checks_the_capture_grants_and_output(root: Dir, x: Exec
         #|cp -R ../cache/packages cache/packages
         #|export HIRSEL_CACHE_DIR="$PWD/cache" HIRSEL_RESIDENT_IDLE_MS=5000 HIRSEL_RESIDENT_TRACE=1
         #|build() {
-        #|    "$compiler" build app --release --locked --json --report-phases --grant "$2" -o server > "$1.json" 2> "$1.err"
+        #|    "$compiler" build app --locked --json --report-phases --grant "$2" -o server > "$1.json" 2> "$1.err"
         #|}
         #|pair() {
         #|    build "$1" Stdout
@@ -648,14 +602,12 @@ fn a_seeded_order_changes_neither_the_executable_nor_the_first_refusal(root: Dir
     cli.put(s, "app/main.hirsel", wide([]))
     cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
     let _ = cli.pass(s, "lock app")
-    for profile in ["", "--release "] {
-        for seed in ["1", "7919"] {
-            let _ = build_json(s, root, "plain\(seed)\(string.trim(profile))", "\(profile)-o plain")
-            let user = "seed\(seed)\(string.trim(profile))"
-            let made = build_json(s, root, user, "\(profile)--randomize \(seed) -o seeded")
-            assert(counter(made, "reused") == Some(0))
-            assert(cli.get_bytes(s, "seeded") == cli.get_bytes(s, "plain"))
-        }
+    for seed in ["1", "7919"] {
+        let _ = build_json(s, root, "plain\(seed)", "-o plain")
+        let user = "seed\(seed)"
+        let made = build_json(s, root, user, "--randomize \(seed) -o seeded")
+        assert(counter(made, "reused") == Some(0))
+        assert(cli.get_bytes(s, "seeded") == cli.get_bytes(s, "plain"))
     }
     let mistyped = "\"no\""
     let moved = "    let ys = [xs[0]]\n    let zs = take ys\n    list.len(ys) + list.len(zs)"
@@ -779,7 +731,11 @@ fn gpu_products_reuse_only_intact_matching_jobs_and_report_the_work(root: Dir, x
     cli.put(s, "scene/triple.hirsel", source)
     assert(gpu_product(s, "original", "", "cache") == image)
     cli.put(s, "scene/triple.hirsel", "pub fn triple(i: u32) -> u32 { unknown(i) }")
-    let failed = cli.run_as(s, "hirsel", "build scene --gpu map.json --store products --json -o rejected")
+    let failed = cli.run_as(
+        s,
+        "hirsel",
+        "build scene --gpu map.json --store products --json -o rejected",
+    )
     assert(failed.status == 1)
     cli.absent(s, "rejected")
     region r {
@@ -848,7 +804,7 @@ fn a_compile_trace_names_a_reached_limit_and_leaves_the_executable_alone(root: D
 
 pub fn with_jobs(s: cli.Site, root: Dir, user: String, jobs: u64, line: String) -> cli.Ran {
     let settings = "HIRSEL_JOBS=\(jobs) HIRSEL_MAX_JOBS=\(jobs)"
-    saved(s, root, "\(user)-cache", settings, line)
+    saved(s, cli.image_path(root), "\(user)-cache", settings, line)
 }
 
 fn counted(doc: std.json.Json, path: String) -> String {
@@ -1310,7 +1266,7 @@ fn a_build_a_check_or_a_test_run_opens_the_saved_compiles_once(root: Dir, x: Exe
     for body in ["4", "2 + 2", "3 + 1"] {
         for line in [
             "check app --json --report-phases",
-            "build app --release --json --report-phases -o image",
+            "build app --json --report-phases -o image",
             "test app --all --json --report-phases",
         ] {
             // Each command finds an edit that no other has saved.
@@ -1361,7 +1317,7 @@ fn a_reopened_build_keeps_the_columns_loaded_for_an_edit(root: Dir, x: Exec) {
     for step in 0u64 .. 3 {
         let text = cli.replace_all(source, "100256", "\(200000 + step)")
         cli.put(s, "app/main.hirsel", text)
-        let report = build_json(s, root, "saved", "--release -o image")
+        let report = build_json(s, root, "saved", "-o image")
         assert(box_status(s, "image") == int.narrow(step % 2))
         let encoded = region r {
             let doc = result.unwrap(std.json.parse(r, report))
@@ -1379,7 +1335,7 @@ fn a_reopened_build_keeps_the_columns_loaded_for_an_edit(root: Dir, x: Exec) {
             assert(encoded > 0 && 2 * encoded < all, "\(encoded) objects of \(all)")
         }
     }
-    let _ = build_json(s, root, "independent", "--release -o other")
+    let _ = build_json(s, root, "independent", "-o other")
     assert(cli.get_bytes(s, "image") == cli.get_bytes(s, "other"))
 }
 
@@ -1403,7 +1359,7 @@ fn resident_check_and_build_share_proofs_across_edits_and_refusals(root: Dir, x:
         #|    "$compiler" check app --locked --offline --json --report-phases > "$1.json" 2> "$1.err"
         #|}
         #|build() {
-        #|    "$compiler" build app --locked --offline --release --json --report-phases -o image > "$1.json" 2> "$1.err"
+        #|    "$compiler" build app --locked --offline --json --report-phases -o image > "$1.json" 2> "$1.err"
         #|    ./image
         #|}
         #|measured() {
@@ -1423,10 +1379,10 @@ fn resident_check_and_build_share_proofs_across_edits_and_refusals(root: Dir, x:
         #|check repaired
         #|build fixed
         #|measured both-check check --report-phases
-        #|measured both-build build "--release --report-phases"
+        #|measured both-build build "--report-phases"
         #|cp unseen app/main.hirsel
         #|measured metrics-check check
-        #|measured metrics-build build --release
+        #|measured metrics-build build
     let script = "compiler=\"\(cli.image_path(root))\"\n\(sequence)"
     let words: List[Bytes] = [clone(b"-c"), clone(string.as_bytes(script))]
     let ran = cli.finish(script, cli.start_words(s, "shell", take words))
@@ -1687,7 +1643,7 @@ fn an_app_build_accounts_for_each_program(root: Dir, x: Exec) {
         cli.put(s, "ws/\(name)/main.hirsel", "pub fn main() -> Result[(), Exit] { Ok(()) }\n")
     }
     let _ = cli.pass(s, "lock ws")
-    let ran = with_jobs(s, root, "app", 2, "build ws --release --self-profile --json -o out")
+    let ran = with_jobs(s, root, "app", 2, "build ws --self-profile --json -o out")
     if ran.status != 0 {
         fail("build: \(ran.err)")
     }
@@ -1715,15 +1671,9 @@ fn an_app_build_accounts_for_each_program(root: Dir, x: Exec) {
         root,
         "app",
         2,
-        "build ws --member one --release --report-frames --generate-trace trace.json --metrics one.json --json -o solo",
+        "build ws --member one --report-frames --generate-trace trace.json --metrics one.json --json -o solo",
     )
-    let alone = with_jobs(
-        s,
-        root,
-        "app",
-        2,
-        "build ws/one --release --report-frames --json -o alone",
-    )
+    let alone = with_jobs(s, root, "app", 2, "build ws/one --report-frames --json -o alone")
     if member.status != 0 || alone.status != 0 {
         fail("build: \(member.out)\(member.err)\(alone.err)")
     }
@@ -1752,7 +1702,7 @@ fn an_app_build_accounts_for_each_program(root: Dir, x: Exec) {
         ("--logical-charge-report refused.json", "an App build takes no --logical-charge-report"),
         ("--set place.n_place=4", "an App build takes no --set place.n_place=4"),
     ] {
-        let refused = with_jobs(s, root, "app", 2, "build ws --release \(option) -o refused")
+        let refused = with_jobs(s, root, "app", 2, "build ws \(option) -o refused")
         assert(refused.status == 2)
         cli.contains(option, refused.err, why)
         assert(!cli.exists(s, "refused") && !cli.exists(s, "refused.json"))
@@ -1939,17 +1889,16 @@ fn a_profiled_run_never_uses_the_configured_remote_cache(root: Dir, x: Exec) {
     let text = at_home(s, root, run)
     assert(option.unwrap(number(text, "/result/build/native/compiled")) > 0)
     cli.absent(s, "depot")
-    // The same user's own build does upload, so the depot was within reach.
     cli.put(s, "app/main.hirsel", EDITED)
     let _ = at_home(s, root, "build app -o built")
-    assert(cli.exists(s, "depot"))
+    cli.absent(s, "depot")
 }
 
 @test
 fn a_profiled_run_forwards_frozen_and_grant_to_its_build(root: Dir, x: Exec) {
     let s = cli.site(root, x, "prof-build-flags")
     kind_package(s, "app")
-    let run = "prof run app --frozen --release --no-cpu --out capture.hprof"
+    let run = "prof run app --frozen --no-cpu --out capture.hprof"
     let grant = "--grant Exec=host"
     // A plain local build can approve HostExec from the manifest. An explicit grant
     // list containing only Stdout leaves HostExec unapproved.
@@ -1973,13 +1922,7 @@ fn a_profiled_run_forwards_frozen_and_grant_to_its_build(root: Dir, x: Exec) {
     assert(!list.is_empty(cli.get_bytes(s, "capture.hprof")))
 }
 
-type Drained {
-    status: Option[u8],
-    ran: cli.Ran,
-    elapsed_ms: u64,
-}
-
-fn drain_site(root: Dir, x: Exec, name: String) -> cli.Site {
+fn configured_site(root: Dir, x: Exec, name: String) -> cli.Site {
     let s = cli.site(root, x, name)
     cli.put(s, "app/main.hirsel", package_files.MAIN)
     cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
@@ -1990,315 +1933,48 @@ fn drain_site(root: Dir, x: Exec, name: String) -> cli.Site {
     s
 }
 
-fn start_remote_build(s: cli.Site, root: Dir) -> Spawned {
-    let env =
-        "HIRSEL_OFFLINE=0 HIRSEL_RESIDENT_MAX=0 XDG_CONFIG_HOME=\"$PWD/reader/config\" HIRSEL_CACHE_DIR=\"$PWD/reader/cache\""
-    let run = "\(env) exec \(cli.image_path(root)) build app -o built --json --report-phases"
-    cli.start_words(s, "shell", [clone(b"-c"), clone(string.as_bytes(run))])
-}
-
-fn remote_result(take child: Spawned) -> cli.Ran {
-    let ran = cli.finish("build app", take child)
-    assert(ran.status == 0, "\(ran.out)\n\(ran.err)")
-    take ran
-}
-
-fn within_ms(c: Clock, ms: u64) -> Until {
-    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
-}
-
-fn depot_connection(mut listener: Listener, c: Clock) -> (ReadHalf, WriteHalf) {
-    let Ok((take socket, _)) = host.accept(mut listener, within_ms(c, 15000)) else {
-        fail("the build did not connect to its depot")
-    }
-    net.split(take socket)
-}
-
-fn no_connection(mut listener: Listener, c: Clock, ms: u64) {
-    let Error(TimedOut) = host.accept(mut listener, within_ms(c, ms)) else {
-        fail("the build retried the paused depot")
-    }
-}
-
-fn expect_disconnect(mut input: ReadHalf, c: Clock) {
-    let mut byte: Bytes = list.with_capacity(1)
-    let Ok(0) = host.recv_bounded(mut input, mut byte, 1, within_ms(c, 9000)) else {
-        fail("the build did not give up its silent connection within 9 s")
-    }
-}
-
-fn depot_get(mut input: ReadHalf, c: Clock) -> Option[(String, std.http_range.Want)] {
-    let mut q = std.http.request_reader(
-        std.http.ReadLimits(head_max: 32768, fields_max: 64, body_max: 0),
-        b"",
-    )
-    match std.http.read_request_head(mut q, mut input, within_ms(c, 10000)) {
-        Ok(()) => {},
-        Error(PeerClosed) => return None,
-        Error(Network(..) | Refused(..)) => fail("invalid depot request"),
-    }
-    let head = std.http.reader_head(q)
-    let data = std.http.reader_wire(q)
-    assert(list.slice(data, head.method.start, head.method.end) == b"GET")
-    let path = option.unwrap(string.view_utf8(list.slice(data, head.target.start, head.target.end)))
-    let mut range = std.http_range.Whole
-    let mut fields = std.http1.fields()
-    while let Some(h) = std.http1.next_field(data, head, mut fields) {
-        if std.http1.equal_ascii(list.slice(data, h.name.start, h.name.end), b"range") {
-            range = option
-                .unwrap(std.http_range.parse_range(list.slice(data, h.value.start, h.value.end)))
-        }
-    }
-    Some((clone(path), range))
-}
-
 @test
-fn a_silent_depot_costs_one_wait_across_reads_uploads_and_builds(
-    root: Dir,
-    x: Exec,
-    c: Clock,
-    n: Net,
-) {
-    for reused in [false, true] {
-        let s = drain_site(
-            root,
-            x,
-            if reused {
-                "silent-reused"
-            } else {
-                "silent"
-            },
-        )
-        let (take open, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-        let mut listener = take open
-        let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
-        let keys = "\(OTHER)\", \"\(BUILDER)"
-        configure_url(s, "reader", "http://127.0.0.1:\(addr.port)", keys, signing)
-        let child = start_remote_build(s, root)
-        let (mut input, mut output) = depot_connection(mut listener, c)
-        let (first, _) = option.unwrap(depot_get(mut input, c))
-        assert(string.starts_with(first, "/m/c/"))
-        if reused {
-            let miss = b"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n"
-            result.unwrap(std.net.send_all(mut output, miss, b"", Never))
-            assert(option.unwrap(depot_get(mut input, c)).0 != first)
-        }
-        expect_disconnect(mut input, c)
-        let ran = remote_result(take child)
-        cli.contains("timeout", ran.err, "first byte")
-        cli.contains("timeout", ran.err, "continuing locally")
-        assert(option.unwrap(number(ran.out, "/result/native/compiled")) > 0)
-        // Cross the pause for a 5xx without letting a retry or the signed upload go unnoticed.
-        no_connection(
-            mut listener,
-            c,
-            if reused {
-                100
-            } else {
-                16000
-            },
-        )
-        cli.put(s, "app/main.hirsel", EDITED)
-        let again = remote_result(start_remote_build(s, root))
-        assert(option.unwrap(tier(again.out, "members", "remote")).reason == Some("paused"))
-        no_connection(mut listener, c, 100)
-    }
-}
-
-@test
-fn a_slow_depot_serves_signed_members_on_the_first_build_after_a_503(
-    root: Dir,
-    x: Exec,
-    c: Clock,
-    n: Net,
-) {
-    let s = drain_site(root, x, "slow-depot")
-    let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
-    let made = built_by(s, root, "writer", BUILDER, signing)
-    assert(made > 0)
+fn plain_builds_never_connect_to_a_configured_depot(root: Dir, x: Exec, c: Clock, n: Net) {
+    let s = configured_site(root, x, "local-build")
     let (take open, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
     let mut listener = take open
-    configure_url(s, "reader", "http://127.0.0.1:\(addr.port)", BUILDER, "")
-    cli.put(s, "app/main.hirsel", EDITED)
-    let cold = start_remote_build(s, root)
-    let (mut input, mut output) = depot_connection(mut listener, c)
-    let _ = option.unwrap(depot_get(mut input, c))
-    let busy = b"HTTP/1.1 503 Busy\r\nContent-Length: 1\r\n\r\n"
-    result.unwrap(std.net.send_all(mut output, busy, b"", Never))
-    expect_disconnect(mut input, c)
-    cli.contains("busy", remote_result(take cold).err, "HTTP 503")
-    cli.put(s, "app/main.hirsel", cli.replace_all(EDITED, "x * 3 + 1", "x * 4 - 2"))
-    let paused = remote_result(start_remote_build(s, root))
-    assert(option.unwrap(tier(paused.out, "members", "remote")).reason == Some("paused"))
-    no_connection(mut listener, c, 16000)
-    cli.put(s, "app/main.hirsel", package_files.MAIN)
-    let child = start_remote_build(s, root)
-    let (mut reader, mut writer) = depot_connection(mut listener, c)
-    let mut requests = 0u64
-    while let Some((path, range)) = depot_get(mut reader, c) {
-        let data = cli.get_bytes(s, "depot\(path)")
-        let (lo, end) = option.unwrap(std.http_range.range_span(range, list.len(data)))
-        let status = if range == Whole {
-            "200 OK"
-        } else {
-            "206 Partial Content"
-        }
-        let head = "HTTP/1.1 \(status)\r\nContent-Length: \(end-lo)\r\n\r\n"
-        let mut at = 0u64
-        if requests == 0 {
-            assert(string.starts_with(path, "/m/c/"))
-            std.clock.sleep_ns(c, 2000000000)
-            result.unwrap(std.net.send_all(mut writer, b"H", b"", Never))
-            std.clock.sleep_ns(c, 5000000000)
-            at = 1
-        }
-        result
-            .unwrap(std.net.send_all(
-            mut writer,
-            list.slice(string.as_bytes(head), at, string.byte_len(head)),
-            list.slice(data, lo, end),
-            Never,
-        ))
-        requests += 1
-    }
-    let ran = remote_result(take child)
-    let served = option.unwrap(tier(ran.out, "members", "remote"))
-    assert(requests > 1 && served.requests == Some(requests))
-    assert(
-        option.unwrap(served.hits) > 0
-            && served.misses == Some(0)
-            && number(ran.out, "/result/native/compiled") == Some(0),
-        ran.out,
-    )
-}
-
-// Builds as `user` while another process holds the depot `user` publishes to. `status` is the
-// build's exit within `hold_ms`, if it had one. The depot is free again after that long.
-fn build_against_held_depot(
-    s: cli.Site,
-    root: Dir,
-    c: Clock,
-    user: String,
-    signs: bool,
-    drain_s: u64,
-    hold_ms: u64,
-) -> Drained {
-    let signing = if signs {
-        " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
-    } else {
-        ""
-    }
-    configure_depot(s, root, user, "\(user)-depot", BUILDER, signing)
-    let config = "\(user)/config/hirsel/config.hdata"
-    let limits = "RemoteSettings(drain_s: Some(\(drain_s)), "
-    cli.put(s, config, cli.replace_all(cli.get(s, config), "RemoteSettings(", limits))
-    cli.put(s, "\(user)-depot/.lock", "")
-    let held = result.unwrap(host.open(s.home, "\(user)-depot/.lock", ReadWrite))
-    let Ok(take lock) = std.file.try_lock(take held) else {
-        fail("the depot is taken")
-    }
-    let mode = if user == "direct" {
-        "HIRSEL_RESIDENT_MAX=0"
-    } else {
-        "HIRSEL_RESIDENT_TRACE=1"
-    }
-    let line = "build app -o \(user)-app --json"
-    let script = "export \(mode) HIRSEL_RESIDENT_IDLE_MS=5000 XDG_CONFIG_HOME=\"$PWD/\(user)/config\" HIRSEL_CACHE_DIR=\"$PWD/\(user)/cache\"; exec \(cli.image_path(root)) \(line)"
-    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]
-    let start = host.mono_ns(c)
-    let Spawned(
-        take child,
-        _,
-        Some(take stdout),
-        Some(take stderr),
-    ) = cli.start_words(s, "shell", take words) else {
-        fail("missing child pipes")
-    }
-    let mut p = take child
-    let status = match exec.wait(mut p, At(c, std.clock.deadline_after_ms(start, hold_ms))) {
-        Ok(Exited(status)) => Some(status),
-        Error(TimedOut) => None,
-        Ok(Signalled(_)) | Error(Denied | Aborted | Other(_)) => fail("\(user): cannot wait"),
-    }
-    let elapsed_ms = (host.mono_ns(c) - start) / 1000000
-    if status == None {
-        cli.absent(s, "\(user)-depot/m")
-    }
-    assert(result.is_ok(std.file.unlock(take lock)))
-    let ran = cli.finish(line, Spawned(take p, None, Some(take stdout), Some(take stderr)))
-    if ran.status != 0 {
-        fail("\(user): \(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
-    }
-    assert(string.contains(ran.err, "hirsel: resident pid ") == (user == "resident"), ran.err)
-    Drained(status: status, ran: take ran, elapsed_ms: elapsed_ms)
-}
-
-@test
-fn a_build_returns_only_once_its_remote_writes_are_complete(root: Dir, x: Exec, c: Clock) {
-    let s = drain_site(root, x, "drain-complete")
-    for user in ["direct", "resident"] {
-        let built = build_against_held_depot(s, root, c, user, true, 60, 8000)
-        assert(built.status == None, "\(user) returned in \(built.elapsed_ms) ms")
-        configure_depot(s, root, "\(user)-reader", "\(user)-depot", BUILDER, "")
-        assert(compiled(s, root, "\(user)-reader") == 0, user)
-    }
-}
-
-@test
-fn a_build_gives_up_its_remote_writes_after_the_drain(root: Dir, x: Exec, c: Clock) {
-    let s = drain_site(root, x, "drain-expires")
-    for user in ["direct", "resident"] {
-        let built = build_against_held_depot(s, root, c, user, true, 3, 25000)
-        assert(built.status == Some(0u8), "\(user) outlived its drain\n\(built.ran.err)")
-        assert(built.elapsed_ms >= 3000, "\(user) returned in \(built.elapsed_ms) ms")
-        // A resident has answered by then, and tells the next command.
-        if user == "direct" {
-            cli.contains(user, built.ran.err, "hirsel: nothing was uploaded: ")
-        }
-    }
-}
-
-@test
-fn a_build_without_a_signing_key_never_waits_for_the_remote(root: Dir, x: Exec, c: Clock) {
-    let s = drain_site(root, x, "drain-unsigned")
-    for user in ["direct", "resident"] {
-        let built = build_against_held_depot(s, root, c, user, false, 60, 25000)
-        assert(built.status == Some(0u8), "\(user) waited for a depot it cannot write")
-    }
-}
-
-@test
-fn an_exported_cache_serves_a_trusting_reader_and_never_carries_a_changed_pack(root: Dir, x: Exec) {
-    let s = cli.site(root, x, "cache-export")
-    cli.put(s, "app/main.hirsel", package_files.MAIN)
-    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
-    let _ = cli.pass(s, "lock app")
-    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
-    list.append(mut der, std.list.filled(32, 0u8))
-    cli.put_bytes(s, "builder.pk8", der)
     let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
-    assert(built_by(s, root, "writer", BUILDER, signing) > 0)
-
-    let ran = as_user(s, root, "writer", "cache export carried")
-    if ran.status != 0 {
-        fail("cache export exited \(ran.status)\n\(ran.err)")
+    configure_url(s, "reader", "http://127.0.0.1:\(addr.port)", BUILDER, signing)
+    for source in [package_files.MAIN, EDITED] {
+        cli.put(s, "app/main.hirsel", source)
+        let ran = saved(
+            s,
+            cli.image_path(root),
+            "reader/cache",
+            "HIRSEL_OFFLINE=0 HIRSEL_REMOTE=1 XDG_CONFIG_HOME=\"$PWD/reader/config\"",
+            "build app -o built --json --report-phases",
+        )
+        assert(ran.status == 0, ran.err)
+        assert(tier(ran.out, "members", "remote") == None)
+        let Error(
+            TimedOut,
+        ) = host.accept(
+            mut listener,
+            At(c, std.clock.deadline_after_ms(host.mono_ns(c), 100)),
+        ) else {
+            fail("a local build contacted the depot")
+        }
     }
-    configure_depot(s, root, "reader", "carried", BUILDER, "")
-    assert(compiled(s, root, "reader") == 0)
-    // A limit below one pack carries none, so its reader compiles.
-    assert(as_user(s, root, "writer", "cache export none --max-bytes 1").status == 0)
-    configure_depot(s, root, "bare", "none", BUILDER, "")
-    assert(compiled(s, root, "bare") > 0)
-    assert(as_user(s, root, "writer", "cache export carried").status == 1)
+}
 
-    let pack = first_pack(s)
-    let mut data = cli.get_bytes(s, pack)
-    data[30] = data[30] ^ 1
-    cli.remove(s, pack)
-    cli.put_bytes(s, pack, data)
-    let refused = as_user(s, root, "writer", "cache export changed")
-    assert(refused.status == 1)
-    cli.contains("changed pack", refused.err, pack)
+@test
+fn cache_export_requires_a_depot_and_an_empty_destination(root: Dir, x: Exec) {
+    let s = cli.site(root, x, "cache-export")
+    cli.put(s, "depot/.keep", "")
+    let line = "cache export carried"
+    assert(as_user(s, root, "writer", line).status == 1)
+    configure(s, root, "writer", BUILDER, "")
+    let ran = as_user(s, root, "writer", line)
+    assert(ran.status == 0, ran.err)
+    assert(string.contains(ran.out, "exported 0 packs"))
+    cli.put(s, "carried/existing", "keep")
+    assert(as_user(s, root, "writer", line).status == 1)
+    assert(cli.get(s, "carried/existing") == "keep")
 }
 
 @test
@@ -2388,7 +2064,7 @@ fn a_refused_selection_changes_nothing_that_is_saved(root: Dir, x: Exec) {
     cli.put(s, "app/main.hirsel", package_files.MAIN)
     cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
     let _ = cli.pass(s, "lock app")
-    let _ = accepted(s, root, "build app --release -o first")
+    let _ = accepted(s, root, "build app -o first")
     let nothing = std.sha256.hex(b"nothing")
     cli.put(
         s,
@@ -2397,7 +2073,7 @@ fn a_refused_selection_changes_nothing_that_is_saved(root: Dir, x: Exec) {
     cli.put(s, "app/main.hirsel", EDITED)
     let before = stored_digests(s)
     assert(!list.is_empty(before))
-    let line = "build app --release --selection chosen.selection -o refused"
+    let line = "build app --selection chosen.selection -o refused"
     let refused = cached(s, root, line)
     assert(refused.status != 0)
     cli.contains(line, refused.err, "main.leaf")
@@ -2442,17 +2118,6 @@ fn a_recorded_verdict_answers_only_its_own_key_and_epoch(root: Dir, x: Exec) {
         " verdict_epochs: [VerdictEpoch(domain: \"tool:lean-v1\", epoch: 1)],",
     )
     assert(as_user(s, root, "ci", get).status == 1)
-}
-
-fn first_pack(s: cli.Site) -> String {
-    let mut names: List[std.dir.Entry] = list.new()
-    let Ok(packs) = host.open_dir(s.home, "depot/m/p") else {
-        fail("the depot holds no pack")
-    }
-    let Ok(_) = std.dir.list(packs, mut names, None) else {
-        fail("cannot list the depot's packs")
-    }
-    "depot/m/p/\(names[0].name)"
 }
 
 fn key_of(s: cli.Site, root: Dir, user: String, line: String) -> Option[String] {
@@ -2587,43 +2252,36 @@ fn a_program_built_with_other_secret_sources_equals_a_clean_build(root: Dir, x: 
     let declared = scoped fn(policy: String) -> String {
         "Some([Secret(parameter: \"key\", source: File(\"keys/none\"), policy: \"\(policy)\")])"
     }
-    for mode in ["dev", "release"] {
-        let release = if mode == "release" {
-            "--release"
-        } else {
-            ""
-        }
-        for (
-            step,
-            grants,
-            options,
-            status,
-        ) in [
-            ("first", "None", clone(given), 0u8),
-            ("unbound", declared("mac"), "", 103u8),
-            ("narrowed", declared("kdf"), "", 103u8),
-            ("other", "None", clone(wrong), 10u8),
-            ("again", "None", clone(given), 0u8),
-        ] {
-            cli.put(
-                s,
-                "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(grants: \(grants))))\n",
-            )
-            let _ = cli.pass(s, "lock app")
-            let image = "\(mode)-\(step)"
-            let _ = build_json(s, root, "writer", "\(release) \(options) -o \(image)")
-            let _ = build_json(s, root, "fresh-\(image)", "\(release) \(options) -o clean-\(image)")
-            if cli.get_bytes(s, image) != cli.get_bytes(s, "clean-\(image)") {
-                fail("\(image) is not the image of a clean build")
-            }
-            cli.same(image, "\(box_status(s, image))", "\(status)")
-        }
-        cli.contains(
-            mode,
-            as_user(s, root, "writer", "inspect --binary \(mode)-unbound").out,
-            "Secret:key=unbound mac",
+    for (
+        step,
+        grants,
+        options,
+        status,
+    ) in [
+        ("first", "None", clone(given), 0u8),
+        ("unbound", declared("mac"), "", 103u8),
+        ("narrowed", declared("kdf"), "", 103u8),
+        ("other", "None", clone(wrong), 10u8),
+        ("again", "None", clone(given), 0u8),
+    ] {
+        cli.put(
+            s,
+            "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(grants: \(grants))))\n",
         )
+        let _ = cli.pass(s, "lock app")
+        let image = clone(step)
+        let _ = build_json(s, root, "writer", "\(options) -o \(image)")
+        let _ = build_json(s, root, "fresh-\(image)", "\(options) -o clean-\(image)")
+        if cli.get_bytes(s, image) != cli.get_bytes(s, "clean-\(image)") {
+            fail("\(image) is not the image of a clean build")
+        }
+        cli.same(image, "\(box_status(s, image))", "\(status)")
     }
+    cli.contains(
+        "unbound",
+        as_user(s, root, "writer", "inspect --binary unbound").out,
+        "Secret:key=unbound mac",
+    )
 }
 
 // One page of memory and `fx_seven: () -> i64`, which returns 7.
@@ -2706,7 +2364,7 @@ fn warm_native_decode_follows_validator_and_helper_edits(root: Dir, x: Exec) {
         edited,
     ) in [(consumer, 0u8, false), (validator, 7u8, true), (helper, 0u8, true)] {
         cli.put(s, "app/main.hirsel", text)
-        let build = build_json(s, root, "writer", "--release -o consumer")
+        let build = build_json(s, root, "writer", "-o consumer")
         if edited {
             assert(option.unwrap(number(build, "/result/native/lowering_hits")) > 0)
             assert(option.unwrap(number(build, "/result/native/compiled")) > 0)
@@ -2780,17 +2438,13 @@ fn an_edit_replays_its_own_lowerings_whatever_was_built_since(root: Dir, x: Exec
         for after in ["alone", "shared"] {
             let user = "\(kind)-\(after)"
             cli.put(s, "app/main.hirsel", COUNTED)
-            let _ = build_json(s, root, user, "--release \(reports)-o base-\(user)")
+            let _ = build_json(s, root, user, "\(reports)-o base-\(user)")
             if after == "shared" {
-                let ran = as_user(
-                    s,
-                    root,
-                    user, "build other --json --release \(reports)-o other-\(user)",
-                )
+                let ran = as_user(s, root, user, "build other --json \(reports)-o other-\(user)")
                 assert(ran.status == 0, ran.err)
             }
             cli.put(s, "app/main.hirsel", edited)
-            let edit = build_json(s, root, user, "--release \(reports)-o edit-\(user)")
+            let edit = build_json(s, root, user, "\(reports)-o edit-\(user)")
             let hits = option.unwrap(number(edit, "/result/native/lowering_hits"))
             let reused = option.unwrap(number(edit, "/result/native/reused"))
             let compiled = option.unwrap(number(edit, "/result/native/compiled"))
@@ -2879,8 +2533,8 @@ fn an_edit_that_calls_another_library_function_builds_in_a_warm_cache(root: Dir,
         edit,
         edit_prints,
     ) in [
-        ("dev", "", KIND_BOOL, "true\n", KIND_TEXT, "false\n"),
-        ("release", " --release", KIND_TEXT, "false\n", KIND_BOOL, "true\n"),
+        ("bool-first", "", KIND_BOOL, "true\n", KIND_TEXT, "false\n"),
+        ("text-first", "", KIND_TEXT, "false\n", KIND_BOOL, "true\n"),
     ] {
         kind_prints(s, root, user, "app", base, rest, base_prints)
         kind_prints(s, root, user, "app", edit, rest, edit_prints)
@@ -2914,8 +2568,8 @@ fn two_projects_with_one_package_name_build_in_one_warm_cache(root: Dir, x: Exec
 }
 
 fn built_with(s: cli.Site, root: Dir, user: String, jobs: u64, image: String) -> String {
-    let line = "build app --json --release -o \(image)"
-    let ran = saved(s, root, "\(user)/cache", "HIRSEL_MAX_JOBS=\(jobs)", line)
+    let line = "build app --json -o \(image)"
+    let ran = saved(s, cli.image_path(root), "\(user)/cache", "HIRSEL_MAX_JOBS=\(jobs)", line)
     if ran.status != 0 {
         fail("\(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
     }
@@ -2923,14 +2577,14 @@ fn built_with(s: cli.Site, root: Dir, user: String, jobs: u64, image: String) ->
 }
 
 fn matches_a_clean_build(s: cli.Site, root: Dir, image: String) {
-    let clean = build_json(s, root, "fresh-\(image)", "--release -o clean-\(image)")
+    let clean = build_json(s, root, "fresh-\(image)", "-o clean-\(image)")
     assert(tier(clean, "checks", "disk") == disk(0, 1, Some("absent")))
     assert(cli.get_bytes(s, image) == cli.get_bytes(s, "clean-\(image)"))
 }
 
 @test
-fn a_release_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x: Exec) {
-    let s = cli.site(root, x, "native-release-edit")
+fn an_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x: Exec) {
+    let s = cli.site(root, x, "native-archive-edit")
     let row =
         "Native(symbols: \"fx_\", archives: [ArchiveFile(target: \"x86_64-unknown-linux-gnu\", file: \"libbox.a\", sha256: \"PIN\")])"
     let base_main =
@@ -2954,7 +2608,7 @@ fn a_release_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x
     write_box(s, "libbox.a", package_files.seven_archive("stack"), row)
     let _ = cli.pass(s, "lock app")
 
-    let cold = build_json(s, root, "writer", "--release -o cold")
+    let cold = build_json(s, root, "writer", "-o cold")
     assert(tier(cold, "executable", "disk") == disk(0, 1, Some("absent")))
     let cold_checked = option.unwrap(counter(cold, "rechecked"))
     assert(cold_checked >= 9)
@@ -2962,19 +2616,19 @@ fn a_release_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x
 
     package_files.links_each_library_once(cli.get_bytes(s, "cold"))
 
-    let warm = build_json(s, root, "writer", "--release -o warm")
+    let warm = build_json(s, root, "writer", "-o warm")
     assert(tier(warm, "executable", "disk") == disk(1, 0, None))
     assert(cli.get_bytes(s, "warm") == cli.get_bytes(s, "cold"))
 
     // Editing one ordinary body must hit the foreign-linking check checkpoint and replay
-    // unchanged members in `--release`.
+    // unchanged members.
     let edited_main = cli.replace_all(
         cli.replace_all(base_main, "x + 10", "x + 11"),
         "total == 368",
         "total == 369",
     )
     cli.put(s, "app/main.hirsel", edited_main)
-    let edit = build_json(s, root, "writer", "--release -o edit")
+    let edit = build_json(s, root, "writer", "-o edit")
     assert(tier(edit, "executable", "disk") == disk(0, 1, Some("absent")))
     assert(tier(edit, "checks", "disk") == disk(1, 0, None))
     let edit_checked = option.unwrap(counter(edit, "rechecked"))
@@ -2991,21 +2645,21 @@ fn a_release_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x
         "symbols: \"fx_\", thread: Some(Initial),",
     )
     write_box(s, "libbox.a", package_files.seven_archive("initial"), initial_row)
-    let refused = as_user(s, root, "writer", "build app --release -o refused")
+    let refused = as_user(s, root, "writer", "build app -o refused")
     assert(refused.status != 0)
     cli.contains("pinned thread policy refuses nowait", "\(refused.out)\(refused.err)", "FFI-7")
     cli.absent(s, "refused")
 
     // Without the promise, Initial and Own link and run with distinct artifact keys.
     cli.put(s, "app/host.hirsel", "pub fn seven(f: Foreign[box.Box]) -> u64\n")
-    let initial = build_json(s, root, "writer", "--release -o initial")
+    let initial = build_json(s, root, "writer", "-o initial")
     assert(tier(initial, "executable", "disk") == disk(0, 1, Some("absent")))
     assert(box_status(s, "initial") == 0)
     matches_a_clean_build(s, root, "initial")
 
     let own_row = cli.replace_all(row, "symbols: \"fx_\",", "symbols: \"fx_\", thread: Some(Own),")
     write_box(s, "libbox.a", package_files.seven_archive("own"), own_row)
-    let own = build_json(s, root, "writer", "--release -o own")
+    let own = build_json(s, root, "writer", "-o own")
     assert(tier(own, "executable", "disk") == disk(0, 1, Some("absent")))
     assert(box_status(s, "own") == 0)
     matches_a_clean_build(s, root, "own")
@@ -3015,7 +2669,7 @@ fn a_release_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x
     let mut sized = package_files.seven_archive("own")
     sized[258] = 5
     write_box(s, "libbox.a", sized, own_row)
-    let _ = build_json(s, root, "writer", "--release -o sized")
+    let _ = build_json(s, root, "writer", "-o sized")
     matches_a_clean_build(s, root, "sized")
     let image = cli.get_bytes(s, "sized")
     assert(package_files.function_range(image, "fx_seven") == Some(5))

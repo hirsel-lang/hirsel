@@ -28,7 +28,7 @@ The portable runner alternates engines after one warmup. Each engine runs five m
 
 ```sh
 export HIRSEL="$HOME/.cache/hirsel/live/hirsel"
-"$HIRSEL" run tools/perf/portable --frozen --release --dir / \
+"$HIRSEL" run tools/perf/portable --frozen --dir / \
   --grant Tasks --grant Clock --grant Stdout --grant Stderr \
   --grant 'Exec=tools/perf/portable/exec.policy shell' -- \
   "$BUNDLE_ROOT" "$PATH" "${HOME:-/}" --rows collections

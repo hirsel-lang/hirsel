@@ -46,11 +46,11 @@ file descriptors.
 set -euo pipefail
 export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
 pkg=tools/perf/reader-discovery
-"$HIRSEL" test "$pkg" --all --release --locked --test-timeout 300 -j 4 \
+"$HIRSEL" test "$pkg" --all --locked --test-timeout 300 -j 4 \
   --exact local/reader_discovery@1/main/ready_order_allowance_payload_and_retired_keys \
   --grant Net --grant Clock --grant Tasks
 mkdir -p "$RUN"
-(cd "$pkg" && "$HIRSEL" build . --release --locked -o "$RUN/readers")
+(cd "$pkg" && "$HIRSEL" build . --locked -o "$RUN/readers")
 cd "$RUN"
 ulimit -Sn 16384
 for ready in 64 512 4096; do

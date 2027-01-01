@@ -4,7 +4,7 @@ Raw LZ4 blocks and dependent 64 KiB blocks with [`hirsel.ai/lz4`](https://github
 
 ## Equal work
 
-- The peer is `lib/lz4.c`, `lib/lz4hc.c` and `peer.c`, built with `cc -O3 -DNDEBUG -march=x86-64-v3`. liblz4 chooses no code at run time. Hirsel is built with `--release --target-cpu x86-64-v3`.
+- The peer is `lib/lz4.c`, `lib/lz4hc.c` and `peer.c`, built with `cc -O3 -DNDEBUG -march=x86-64-v3`. liblz4 chooses no code at run time. Hirsel is built with `--target-cpu x86-64-v3`.
 - Inputs, one output buffer per block (one for all dependent blocks when decoding) and all states exist before the window. Each round of a dependent stream has its own fresh state. At level 12 both sides reuse one state: liblz4 through `LZ4_compress_HC_extStateHC_fastReset`, whose reset is inside the window, like that of `compress_hc_to`.
 - Both decoders read liblz4's streams.
 

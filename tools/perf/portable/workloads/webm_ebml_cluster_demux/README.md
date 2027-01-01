@@ -56,7 +56,7 @@ corpus generation, oracle hashing and process startup sit outside the window.
 
 ```bash
 mkdir -p "$out"
-"$HOME/.cache/hirsel/self-host/hirsel" build hirsel --release \
+"$HOME/.cache/hirsel/self-host/hirsel" build hirsel \
   --package-store vendor --frozen --target-cpu x86-64-v3 --grant Args \
   --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure

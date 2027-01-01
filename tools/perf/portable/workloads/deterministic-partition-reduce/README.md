@@ -41,7 +41,7 @@ verified content from `core/vendor`. Setup builds with the frozen lock and
 uses the bundle's package store. The Makefile builds
 oneTBB at `5a6bcec8168f94b8b7974398bc3cd4776ed94e31` in Release. The driver
 uses C++20 with `-O3 -DNDEBUG -march=x86-64-v3 -ffp-contract=off`. Hirsel uses
-`--release --target-cpu x86-64-v3`. Setup needs Git access to the pinned
+`--target-cpu x86-64-v3`. Setup needs Git access to the pinned
 source or the checked Git archive in the mine peer cache.
 
 Setup compares both complete column streams, then checks the digests in

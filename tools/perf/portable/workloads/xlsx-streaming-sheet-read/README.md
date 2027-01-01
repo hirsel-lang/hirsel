@@ -18,7 +18,7 @@ peer is built directly from the codeload archive of calamine commit
 w=$PWD/tools/perf/portable/workloads/xlsx-streaming-sheet-read
 out=$(mktemp -d)
 trap 'rm -rf -- "$out"' EXIT
-"$HIRSEL" build "$w/hirsel" --release --frozen --target-cpu x86-64-v3 \
+"$HIRSEL" build "$w/hirsel" --frozen --target-cpu x86-64-v3 \
   --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```

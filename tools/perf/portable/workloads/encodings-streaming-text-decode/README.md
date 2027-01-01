@@ -51,7 +51,7 @@ In the extracted bundle, run
 `bash hirsel-perf/run --prepare --rows encodings-streaming-text-decode`
 and then `bash hirsel-perf/run --measure --rows encodings-streaming-text-decode`.
 Both engines target x86-64-v3. The build uses
-`hirsel build --release --target-cpu x86-64-v3` and
+`hirsel build --target-cpu x86-64-v3` and
 `rustc --edition 2024 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`.
 
 Each invocation reads the immutable input, computes chunk boundaries and

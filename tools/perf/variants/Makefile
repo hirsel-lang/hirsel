@@ -16,7 +16,7 @@ prepare:
 	mkdir "$(RUN)/limits"
 	cp -R $(PROBES) tools/perf/mine/veins/vein.hdata tools/perf/mine/veins/enum-field-widens-record "$(RUN)/"
 	cp "$(dir $(HIRSEL))revision" "$(RUN)/kit-revision"
-	"$(HIRSEL)" build $(PACKAGE) --release --locked --grant Exec=host -o "$(RUN)/variants"
+	"$(HIRSEL)" build $(PACKAGE) --locked --grant Exec=host -o "$(RUN)/variants"
 	$(MAKE) -C "$(RUN)/limits" -f "$(PLACE)/Makefile" WORKLOAD="$(PLACE)" HIRSEL="$(HIRSEL)" PROBE="$(GUEST)"
 
 mine: prepare
@@ -40,7 +40,7 @@ POOL := dense-linalg-f64 dns-message-codec h264_nal_rbsp_parse http-router-match
 variants:
 	test -n "$(RUN)" && test -n "$(CPU)"
 	mkdir -p "$(RUN)"
-	taskset -c "$(CPU)" "$(LIVE)" build $(PACKAGE) --release --locked --package-store core/vendor --grant Exec=host -o "$(RUN)/variants"
+	taskset -c "$(CPU)" "$(LIVE)" build $(PACKAGE) --locked --package-store core/vendor --grant Exec=host -o "$(RUN)/variants"
 
 score-inputs:
 	@test -n "$(RUN)" && test -x "$(PREV)" && test -x "$(CURR)" && test -n "$(CPU)"
@@ -62,7 +62,7 @@ score-inputs:
 	  set -- --dir "$$d"; if test "$$name" = speedtest; then set --; fi; \
 	  for arm in prev curr; do \
 	    kit="$(PREV)"; if test "$$arm" = curr; then kit="$(CURR)"; fi; \
-	    (cd "$$w"; taskset -c "$(CPU)" "$$kit" build hirsel --release --offline --package-store "$$store" --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout "$$@" -o "$$d/$$arm") >build.log; \
+	    (cd "$$w"; taskset -c "$(CPU)" "$$kit" build hirsel --offline --package-store "$$store" --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout "$$@" -o "$$d/$$arm") >build.log; \
 	  done; \
 	  case "$$name" in \
 	    speedtest) gcc -O3 -march=x86-64-v3 "$$w/peer.c" -o c -lm; rustc --edition 2024 -O -C target-cpu=x86-64-v3 "$$w/peer.rs" -o rust;; \
@@ -85,7 +85,7 @@ score-inputs:
 	  cp "$$src/ledger.tsv" "$$d/"; echo "$$name" >> "$(RUN)/shards"; \
 	  cp "$$src/"*.hirsel "$$src/hirsel.hdata" "$$d/"; \
 	  (cd "$$d"; for arm in prev curr; do kit="$(PREV)"; if test "$$arm" = curr; then kit="$(CURR)"; fi; \
-	    taskset -c "$(CPU)" "$$kit" build . --release --target-cpu x86-64-v3 -o "$$d/$$arm" > "$$d/build.log"; done; \
+	    taskset -c "$(CPU)" "$$kit" build . --target-cpu x86-64-v3 -o "$$d/$$arm" > "$$d/build.log"; done; \
 	    { rustc -Vv; sha256sum "$(RECIPE)" "$$src/"*.rs; } > peer.key; \
 	    if ! cmp -s peer.key peer.done || ! test -x peer; then \
 	      cd "$$src"; taskset -c "$(CPU)" rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3 peer.rs -o "$$d/peer"; mv "$$d/peer.key" "$$d/peer.done"; fi); \
@@ -111,5 +111,5 @@ coverage:
 	  cp "$$src/ledger.tsv" "$$d/"; \
 	  if test -n "$(RANKED)" && test -f "$(RANKED)/$$name/ranked.tsv"; then cp "$(RANKED)/$$name/ranked.tsv" "$$d/"; fi; \
 	done
-	"$(LIVE)" build tools/perf/discovery --release --locked --package-store core/vendor -o "$(RUN)/discover"
+	"$(LIVE)" build tools/perf/discovery --locked --package-store core/vendor -o "$(RUN)/discover"
 	cd "$(RUN)" && ./discover

@@ -60,8 +60,7 @@ the verified package from `core/vendor`. Setup uses the bundle's package
 store and the frozen lock.
 The two MIT headers in `third_party/ankerl` come unmodified from
 [unordered_dense 4913e027](https://github.com/martinus/unordered_dense/tree/4913e0276e113cd98673f854bc286d53277d4fb2/include/ankerl).
-Setup checks [their digests](sources.sha256). Hirsel builds with `--release
---target-cpu x86-64-v3 --frozen` and C++ with `-std=c++20 -O3 -DNDEBUG
+Setup checks [their digests](sources.sha256). Hirsel builds with `--target-cpu x86-64-v3 --frozen` and C++ with `-std=c++20 -O3 -DNDEBUG
 -march=x86-64-v3`.
 
 For allocation diagnostics in the prepared directory, run the engines

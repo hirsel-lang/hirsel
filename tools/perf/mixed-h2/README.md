@@ -6,7 +6,7 @@ Runner comes from the compiler's own packages, so the result describes the kit
 that built the driver.
 
 ```sh
-hirsel build tools/perf/mixed-h2 --release --package-store core/vendor -o mixed-h2
+hirsel build tools/perf/mixed-h2 --package-store core/vendor -o mixed-h2
 ./mixed-h2 --scenario "$PWD/tools/perf/portable/mixed/scenario.json" --case virtual-asymmetric \
   --trace /tmp/trace.json --revision "$(git rev-parse HEAD)"
 ```

@@ -44,7 +44,7 @@ driver:
 	mkdir -p driver
 	cp "$(root)"hirsel/* driver/
 	"$(HIRSEL)" lock driver --offline
-	"$(HIRSEL)" build driver --release --frozen --target-cpu x86-64-v3 \
+	"$(HIRSEL)" build driver --frozen --target-cpu x86-64-v3 \
 	    --grant Args --grant Clock --grant Stdout --dir "$$PWD" -o "$$PWD/hirsel"
 
 check: peer inputs driver

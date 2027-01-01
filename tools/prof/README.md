@@ -65,7 +65,7 @@ package, entry and target for both commands.
 
 ```sh
 hirsel debug bundle bench --frozen --package-store vendor --out bench.hdb
-hirsel prof run bench --frozen --release --package-store vendor --source-root bench.hdb --out run.hprof
+hirsel prof run bench --frozen --package-store vendor --source-root bench.hdb --out run.hprof
 ```
 
 `run`, `exec` and `attach` take a single copy of the file for all snapshots
@@ -88,7 +88,7 @@ From the repository root on Linux, use a fresh output directory for each capture
 
 ```sh
 out=$(mktemp -d)
-"$HIRSEL" build tools/ci/check --release -o "$out/check"
+"$HIRSEL" build tools/ci/check -o "$out/check"
 "$HIRSEL" prof exec "$out/check" --out "$out/reach.hprof" -- reach
 "$HIRSEL" prof top "$out/reach.hprof" --limit 80 --json
 perf stat -e instructions:u -- "$out/check" reach
@@ -121,7 +121,7 @@ target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD"
 
 `workloads` builds a program for each release target, so `SHELL_KITS` needs
 the `empty-shell` and its descriptor from all three kits. For `targets`,
-capture `spin.hprof` from `tools/tests/prof-gate/spin` built with `--release`,
+capture `spin.hprof` from `tools/tests/prof-gate/spin`,
 and `memory.hprof` from `target/prof-workloads/linux-x86_64` with
 `--mem --set host.prof.mem_rate=1`, which records every allocation.
 
@@ -266,7 +266,7 @@ shared memory, seals its size and gives the child its path in `HIRSEL_PROFILE`, 
 `HIRSEL_PROFILE_TASKS=1`. The child checks the size, layout and seals before it runs its
 own code and exits with 103 if one is wrong. Ambient
 settings cannot redirect the file, and a host command that the program starts
-inherits neither. `hirsel build PACKAGE --release --prof-markers -o app` links
+inherits neither. `hirsel build PACKAGE --prof-markers -o app` links
 this shell for a local x86-64 Linux Tasks program. `hirsel prof exec ./app --tasks`
 starts a capture and refuses an ordinary build before it starts. Guard marker
 calls with `if prof.enabled()`. `PACKAGE` must take

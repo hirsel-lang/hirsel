@@ -18,7 +18,7 @@ check: peer rust
 	mkdir -p driver
 	cp -R "$(root)hirsel/." driver/
 	"$(HIRSEL)" lock driver --offline --package-store "$(STORE)"
-	"$(HIRSEL)" build driver --release --frozen --package-store "$(STORE)" \
+	"$(HIRSEL)" build driver --frozen --package-store "$(STORE)" \
 	  --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout -o hirsel
 	for fixture in $(cases); do
 		op=$${fixture%.*}

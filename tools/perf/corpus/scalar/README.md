@@ -58,7 +58,7 @@ classifications only. Sparse rules may be absent from a sample.
 Build both binaries in this directory.
 
 ```sh
-hirsel build . --release --target-cpu x86-64-v3 --report-frames -o /tmp/scalar-hi
+hirsel build . --target-cpu x86-64-v3 --report-frames -o /tmp/scalar-hi
 rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3 peer.rs -o /tmp/scalar-rs
 /tmp/scalar-hi list
 /tmp/scalar-rs list

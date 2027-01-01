@@ -10,7 +10,7 @@ Copy `store`, `claim_rule` and `store-history` from `core/programs` into a scrat
 
 ```sh
 hirsel lock . --offline --package-store vendor
-hirsel build store --entry store@1/journal_bench/main --release --dir DIR \
+hirsel build store --entry store@1/journal_bench/main --dir DIR \
   --grant Clock --grant Tasks --grant Stdout --grant Args \
   --set build.root_limit=1073741824 --frozen --package-store vendor -o journal-bench
 ```

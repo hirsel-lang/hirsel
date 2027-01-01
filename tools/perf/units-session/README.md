@@ -11,7 +11,7 @@ set -eu
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
 "$HIRSEL" test . --all --exact local/units_session@1/main/arrivals_survive_reordering_loss_and_deadlines
 mkdir -p "$R/bin" "$R/api/toolsrv" "$R/gen"
-"$HIRSEL" build . --release --grant Exec=host -o "$R/bin/units-session"
+"$HIRSEL" build . --grant Exec=host -o "$R/bin/units-session"
 cp trace.hirsel client.hirsel "$R/gen/"
 cp loadgen.hdata "$R/gen/hirsel.hdata"
 awk '/^type TurnSpec |^fn connect_client\(/ { emit = 1 }
@@ -22,12 +22,12 @@ cp "$U"/toolsrv/hirsel.hdata "$U"/toolsrv/hirsel.lock "$R/api/toolsrv/"
 for file in session_u.hirsel toolsrv/main.hirsel; do
     sed 's/task\.spawn_unit(/task.try_spawn_unit(/g' "$U/$file" > "$R/api/$file"
 done
-(cd "$R/api" && "$HIRSEL" build . --release --dir . --grant Tasks --grant Clock \
+(cd "$R/api" && "$HIRSEL" build . --dir . --grant Tasks --grant Clock \
     --grant Stderr --grant Args --grant 'Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535' \
     -o "$R/bin/session")
-(cd "$R/api/toolsrv" && "$HIRSEL" build . --release --set build.root_limit=1073741824 \
+(cd "$R/api/toolsrv" && "$HIRSEL" build . --set build.root_limit=1073741824 \
     -o "$R/bin/toolsrv")
-(cd "$R/gen" && "$HIRSEL" build . --release \
+(cd "$R/gen" && "$HIRSEL" build . \
     -o "$R/bin/loadgen")
 for rate in 250 1000 2500 5000; do
     mkdir "$R/$rate"

@@ -45,8 +45,6 @@ fn recipe_admission(emit: String) -> Option[RecipeAdmission] {
 
 pub type NativeTarget: key = LinuxX64 | LinuxArm64 | DarwinArm64 | WindowsX64
 
-pub type BuildProfile: key = Development | Release | Recipe
-
 pub type LinkerKind: key = Direct | DirectDarwin | DirectWindows | Deferred
 
 pub type RuntimePolicy: key =
@@ -86,13 +84,12 @@ pub type AppBuildConfig {
 /// instructions of the `x86-64-v3` level.
 pub type TargetCpu: key = Baseline | X64V3
 
-// The profile changes only which leaves open a frame. A target shell supplies
-// the runtime ABI. Only checked program reach can pick the final host shell.
+// A target shell supplies the runtime ABI. Checked reach selects the final host shell.
 pub type NativePlan {
     build_request: String,
     write_cache: bool,
     requested_target: Option[String],
-    profile: BuildProfile,
+    from_recipe: bool,
     emit_evidence: bool,
     assembly: Option[AssemblyAsk],
     prof_markers: bool,
@@ -331,18 +328,8 @@ pub fn native_page(plan: NativePlan) -> u64 {
     }
 }
 
-pub fn native_is_release(plan: NativePlan) -> bool {
-    match plan.profile {
-        Development | Recipe => false,
-        Release => true,
-    }
-}
-
 pub fn native_is_recipe(plan: NativePlan) -> bool {
-    match plan.profile {
-        Development | Release => false,
-        Recipe => true,
-    }
+    plan.from_recipe
 }
 
 pub fn native_linker(plan: NativePlan) -> String {
@@ -475,20 +462,7 @@ pub fn resolve_runtime_paths[E](
     Ok(())
 }
 
-/// Whether `plan` is a plain x86-64 Linux release build eligible for remote release lookup.
-pub fn plain_release_lookup(plan: NativePlan) -> bool {
-    plan.profile == Release
-        && plan.target == LinuxX64
-        && !native_selected_runtime(plan)
-        && !native_recording(plan)
-        && plan.workers == None
-        && plan.cpu == Baseline
-        && list.is_empty(plan.disabled_passes)
-        && own_program(plan)
-}
-
-/// Whether `plan` is a plain direct executable build, in either profile, whose checks and
-/// component a later build may resume.
+/// Whether a later build may resume this executable's checks and component.
 pub fn plain_resumable_build(plan: NativePlan) -> bool {
     !native_is_recipe(plan)
         && !plan.emit_evidence
@@ -679,7 +653,6 @@ pub fn native_plan(
     let mut workers: Option[u64] = None
     let mut withheld: List[(u32, String)] = []
     let mut instance_limit: Option[u64] = None
-    let mut release = false
     let mut emit_recipe = false
     let mut replay = false
     let mut entry = false
@@ -730,9 +703,6 @@ pub fn native_plan(
     }
     for opt in request.options {
         let flag = table.option_name(cmd, opt.option)
-        if flag == "--release" {
-            release = true
-        }
         if flag == "--recipe" {
             replay = true
         }
@@ -838,8 +808,8 @@ pub fn native_plan(
     if runtime != None && parse.has_option(commands, request, "--remote") {
         return Error(InvalidNative("--runtime cannot be combined with --remote"))
     }
-    if replay && (release || requested != None) {
-        return Error(InvalidNative("--recipe supplies its target and takes no profile override"))
+    if replay && requested != None {
+        return Error(InvalidNative("--recipe supplies its target"))
     }
     let triple = option.unwrap_or(clone(requested), clone(host))
     let emit_evidence = cmd.name == "build"
@@ -870,7 +840,7 @@ pub fn native_plan(
             }
         }
     }
-    let selections = selected_files(commands, request, release, triple)?
+    let selections = selected_files(commands, request, triple)?
     let prof_markers = cmd.name == "build" && parse.has_option(commands, request, "--prof-markers")
     evaluator.remote_build_plan.admit_target(triple, evaluator.remote_build_plan.Executable)
         ?=> BadTarget
@@ -983,13 +953,6 @@ pub fn native_plan(
     } else {
         Direct
     }
-    let profile = if replay {
-        Recipe
-    } else if release {
-        Release
-    } else {
-        Development
-    }
     let policy = if capture {
         Recording(take record_path)
     } else if emit_recipe {
@@ -1024,7 +987,7 @@ pub fn native_plan(
         build_request: "",
         write_cache,
         requested_target: take requested,
-        profile,
+        from_recipe: replay,
         emit_evidence,
         assembly: take selections,
         prof_markers,
@@ -1040,13 +1003,12 @@ pub fn native_plan(
     ))
 }
 
-// The files of `--selection` and `--proof`. Only a local release build of a package or a build of a
+// The files of `--selection` and `--proof`. Only a local build of a package or a build of a
 // recipe reads them, and no option that hands the build to something else or saves its functions
 // goes with them.
 fn selected_files(
     commands: List[table.Command],
     request: parse.Request,
-    release: bool,
     triple: String,
 ) -> Result[Option[AssemblyAsk], NativeRefusal] {
     let mut files: List[(String, String)] = []
@@ -1073,10 +1035,9 @@ fn selected_files(
     }
     let path = option.unwrap_or(clone(request.positional), ".")
     let recipe = parse.has_option(commands, request, "--recipe")
-    if !recipe
-        && (!release || triple != "x86_64-unknown-linux-gnu" || string.ends_with(path, ".hirsel")) {
+    if !recipe && (triple != "x86_64-unknown-linux-gnu" || string.ends_with(path, ".hirsel")) {
         return Error(InvalidNative(
-            "--selection requires a --release build of a package for x86-64 Linux, or --recipe",
+            "--selection requires a build of a package for x86-64 Linux, or --recipe",
         ))
     }
     if recipe && !list.is_empty(proofs) {
@@ -1129,18 +1090,10 @@ pub fn require_native(
     Ok(native_plan(commands, request, host) ?=> native_message)
 }
 
-pub fn native_profile(plan: NativePlan) -> String {
-    match plan.profile {
-        Development => "development",
-        Release => "release",
-        Recipe => "recipe",
-    }
-}
-
 // Only effective choices and content identities enter cache keys. Spelling
 // the default explicitly or moving the same runtime does not change it.
 pub fn native_identity(plan: NativePlan) -> String {
-    let code = profile_identity(plan, native_profile(plan))
+    let code = code_identity(plan)
     let Some(app) = view plan.app else {
         return take code
     }
@@ -1175,16 +1128,12 @@ pub fn native_identity(plan: NativePlan) -> String {
     std.sha256.hex(framed)
 }
 
-/// What the code of a build's functions depends on. Profiles are separate because recipe checks
-/// carry software operations that development checks lower as native operations.
 pub fn code_identity(plan: NativePlan) -> String {
-    profile_identity(plan, native_profile(plan))
-}
-
-fn profile_identity(plan: NativePlan, profile: String) -> String {
-    let mut framed = b"hirsel.native.build.v3"
+    let mut framed = b"hirsel.native.build.v4"
+    if plan.from_recipe {
+        put_str(mut framed, "recipe")
+    }
     for field in [
-        clone(profile),
         "direct",
         native_triple(plan),
         native_abi(plan),
@@ -1235,13 +1184,8 @@ pub fn native_json(plan: NativePlan) -> String {
     } else {
         "null"
     }
-    let profile = if native_is_recipe(plan) {
-        "null"
-    } else {
-        std.json.quote(native_profile(plan))
-    }
     let requested = "{\"target\":\(selected(plan.requested_target)),\"runtime\":\(selected(requested_runtime_label(plan)))}"
-    "{\"requested\":\(requested),\"profile\":\(profile),\"codegen\":\"direct\",\"target\":\"\(native_triple(plan))\",\"abi\":\"\(native_abi(plan))\",\"linker\":\"\(native_linker(plan))\",\"runtime\":\"\(native_runtime(plan))\",\"workers\":\(workers),\"tools\":\(pins),\"key\":\"\(native_identity(plan))\"}"
+    "{\"requested\":\(requested),\"codegen\":\"direct\",\"target\":\"\(native_triple(plan))\",\"abi\":\"\(native_abi(plan))\",\"linker\":\"\(native_linker(plan))\",\"runtime\":\"\(native_runtime(plan))\",\"workers\":\(workers),\"tools\":\(pins),\"key\":\"\(native_identity(plan))\"}"
 }
 
 // A normalized recipe supplies its target at admission. Only assembly
@@ -1254,7 +1198,7 @@ pub fn recipe_target(
 ) -> Result[(), String] {
     let target = target_kind(clone(triple)) ?=> native_message
     evaluator.remote_build_plan.admit_target(triple, evaluator.remote_build_plan.Executable)?
-    plan.profile = Recipe
+    plan.from_recipe = true
     plan.target = target
     if target == WindowsX64 && shell != None {
         return Error("target x86_64-pc-windows-msvc does not support a target shell")
@@ -1435,12 +1379,7 @@ fn flight_slot(identity: Bytes, key: Bytes) -> u64 {
     (int.widen(digest[0]) : u64) * 256 + int.widen(digest[1])
 }
 
-fn claim_slot(
-    d: Dir,
-    cache: String,
-    slot: u64,
-    pause: scoped fn(i64) -> (),
-) -> Option[HostFile] {
+fn claim_slot(d: Dir, cache: String, slot: u64, pause: scoped fn(i64) -> ()) -> Option[HostFile] {
     let Ok(take opened) = host.open(d, "\(cache)/tmp/direct-\(slot).lock", ReadWrite) else {
         return None
     }

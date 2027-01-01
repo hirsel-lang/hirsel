@@ -41,7 +41,7 @@ portable runner on `workload.json`):
 
 ```bash
 hirsel build tools/perf/portable/workloads/sse-event-stream/hirsel \
-  --release --frozen --package-store core/vendor --target-cpu x86-64-v3 \
+  --frozen --package-store core/vendor --target-cpu x86-64-v3 \
   --grant Args --grant Clock --grant Stdout --dir "$PWD" -o ./hirsel
 make -f tools/perf/portable/workloads/sse-event-stream/Makefile all check
 ./hirsel time tokens-1460 16 <sample_dir>

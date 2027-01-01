@@ -11,9 +11,9 @@ ifneq ($(strip $(PROBE)),)
 	cat $(PROBE) > guest/call.hirsel
 endif
 	$(HIRSEL) lock prepare --offline
-	$(HIRSEL) build prepare --release --frozen -o encoder
+	$(HIRSEL) build prepare --frozen -o encoder
 	$(HIRSEL) lock guest --offline
-	$(HIRSEL) build guest --release --frozen --emit recipe --code-store objects > root
+	$(HIRSEL) build guest --frozen --emit recipe --code-store objects > root
 	./encoder "$$(head -1 root)"
 	$(HOST)/packed-place assemble-packed < request > reply 2> assembly.log || { tail assembly.log >&2; exit 1; }
 	./encoder > digest

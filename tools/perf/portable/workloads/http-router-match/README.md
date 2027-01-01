@@ -5,7 +5,7 @@ The driver uses the bundle's `std.router`. Setup checks the crate digest and
 the Git revision of [matchit 0.9.2](https://github.com/ibraheemdev/matchit/tree/4b5a2c356022f544187d6e67325d8e98dd7f11ca)
 (MIT and BSD-3-Clause). The library and driver use rustc, edition 2021,
 `-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`.
-Hirsel uses `--release --target-cpu x86-64-v3`. Both use their regular release
+Hirsel uses `--target-cpu x86-64-v3`. Both use their regular release
 bounds checks. Neither driver dispatches to CPU-specific implementations.
 
 ## Inputs and comparison

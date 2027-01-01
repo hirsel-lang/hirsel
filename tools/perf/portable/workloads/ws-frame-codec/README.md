@@ -7,7 +7,7 @@ Run `bash hirsel-perf/run --rows ws-frame-codec` from an unpacked bundle.
 ## Peer and build
 
 - **Peer:** `tungstenite 0.30.0` (`7f4aeaf0944992c5664c8fb8e0d54577c7e18020`, `default-features = false`), pinned via `Cargo.lock` and verified by `crates.sha256` plus `.cargo_vcs_info.json`.
-- **Flags:** Both sides build for `x86-64-v3`: Rust with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `RUSTFLAGS="-C target-cpu=x86-64-v3"`; Hirsel with `--release --frozen --target-cpu x86-64-v3`.
+- **Flags:** Both sides build for `x86-64-v3`: Rust with `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `RUSTFLAGS="-C target-cpu=x86-64-v3"`; Hirsel with `--frozen --target-cpu x86-64-v3`.
 - **Public API:** The peer drives `protocol::WebSocket::from_raw_socket(stream, Role::Server | Role::Client, Some(cfg))` with `read()` and `write()`/`flush()` (matching the same `MAX_FRAME = 2 MiB` frame and message limits and `128 KiB` write flush threshold).
 
 ## Equal-work contract

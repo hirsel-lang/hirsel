@@ -6,7 +6,7 @@ outbox frame commit together. A credit commits with its transfer ID, so a repeat
 nothing.
 
 ```sh
-hirsel build tools/perf/multicut --release --package-store core/vendor --frozen \
+hirsel build tools/perf/multicut --package-store core/vendor --frozen \
   --grant Exec=host -o multicut
 ./multicut faults
 ./multicut bench 100

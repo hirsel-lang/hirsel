@@ -18,7 +18,7 @@ test:
 
 build:
 	mkdir -p "$(OUT)"
-	"$(HIRSEL)" build "$(ROOT)/hirsel" --release --target-cpu "$(TARGET_CPU)" --locked --offline --local -o "$(OUT)/hirsel"
+	"$(HIRSEL)" build "$(ROOT)/hirsel" --target-cpu "$(TARGET_CPU)" --locked --offline --local -o "$(OUT)/hirsel"
 
 build-peers:
 	mkdir -p "$(OUT)"

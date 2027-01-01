@@ -92,7 +92,7 @@ its digest, expected ordered partition keys and lengths or per-definition
 execution and configuration keys. Use the installed compiler identity,
 frozen selection and seed. Take the signer, tier, disputes and epoch from
 current local trust policy. A worker cannot supply any of those expectations.
-Only release builds and selected test or simulation plans can run here.
+Only remote builds and selected test or simulation plans can run here.
 
 Call `advance` with the same plan, current authority and trust policy, a monotonic timestamp, the
 cancellation flag and two scoped functions. It performs at most one exchange.

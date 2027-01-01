@@ -8,8 +8,7 @@ The Rust driver calls [radix_trie 0.3.1](https://github.com/michaelsproul/rust_r
 (MIT) directly. Setup checks the archive's Git commit and the SHA-256 of every
 archive in `sources.sha256`. It builds the library with its upstream Rust 2024
 edition and links the Rust 2021 driver with `-C opt-level=3 -C lto=fat
--C codegen-units=1 -C target-cpu=x86-64-v3`. Hirsel uses `--release
---target-cpu x86-64-v3`. Both use normal release bounds checks. No target is
+-C codegen-units=1 -C target-cpu=x86-64-v3`. Hirsel uses `--target-cpu x86-64-v3`. Both use normal release bounds checks. No target is
 selected at run time. Run the portable runner with `--rows radix-trie-prefix-scan`
 on one x86-64-v3 core.
 

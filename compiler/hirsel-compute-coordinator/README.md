@@ -26,7 +26,7 @@ generation.
 `compute`, `verify` and `drain` summaries are not measured and stay zero.
 
 ```bash
-hirsel build hirsel-compute-coordinator --release \
+hirsel build hirsel-compute-coordinator \
     --grant Args --grant Stderr --grant Clock --grant Random --grant Tasks \
     --grant ReadOnlyDir=config --grant Dir=feed \
     --grant "Net=Listen $IP/32 $PORT-$PORT;Connect $WORKER_IP/32 $WPORT-$WPORT;Tls $WORKER $WPORT-$WPORT Roots=sha256:$ROOTS" \

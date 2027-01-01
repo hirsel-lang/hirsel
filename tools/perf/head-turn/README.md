@@ -13,7 +13,7 @@ experiment can be read side by side. The program is pure Hirsel.
 
 ```bash
 store_bench head-turn --host /tmp --kit "$HIRSEL" --source-rev "$(git rev-parse HEAD)"
-"$HIRSEL" build tools/perf/head-turn --release --package-store core/vendor -o "$RUN/head-turn"
+"$HIRSEL" build tools/perf/head-turn --package-store core/vendor -o "$RUN/head-turn"
 ```
 
 `store_bench` is the shell function in `core/tools/store_bench/README.md`. Its `head-turn` arm leaves the `runner` and `store`

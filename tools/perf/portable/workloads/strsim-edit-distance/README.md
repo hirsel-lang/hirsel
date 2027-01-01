@@ -219,7 +219,7 @@ coverage and `cpu_atom` as `<not counted>`.
 ## P-core baseline at `1ebd48c9`
 
 Run `bash hirsel-perf/run --rows strsim-edit-distance` from a portable bundle.
-The setup builds Hirsel with `--release --frozen --target-cpu x86-64-v3`.
+The setup builds Hirsel with `--frozen --target-cpu x86-64-v3`.
 Both drivers preload their inputs and allocate an output slot per comparison
 before opening the `perf stat -D -1 --control=fifo` window. The monotonic clock
 covers only the sweeps. Startup, generation, input decoding by the harness,

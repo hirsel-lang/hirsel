@@ -1,7 +1,7 @@
 # Installed optimization checks
 
 This program follows one kernel through an installed `hirsel`, the way a consumer would: find the
-hotspot, check a rewrite of it, then compare release builds. Run the verification checks explicitly.
+hotspot, check a rewrite of it, then compare builds. Run the verification checks explicitly.
 
 Run from the checkout root. The host must let you sample your own processes
 (`kernel.perf_event_paranoid` of 2 or less).

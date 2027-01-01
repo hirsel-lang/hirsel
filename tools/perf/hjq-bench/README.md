@@ -9,7 +9,7 @@ Build from this directory. The package has its own workspace and requires the st
 ```sh
 export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 "$HIRSEL" test . --all
-"$HIRSEL" build . --release --grant Exec=host -o "$RUN/hjq-bench"
+"$HIRSEL" build . --grant Exec=host -o "$RUN/hjq-bench"
 cd "$RUN"
 taskset -c "$CPU" ./hjq-bench --json "$HJQ_SHA" > receipts.json
 ```

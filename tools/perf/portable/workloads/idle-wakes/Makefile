@@ -4,7 +4,7 @@ server: $(WORKLOAD)/hirsel/main.hirsel $(WORKLOAD)/hirsel/hirsel.hdata
 	mkdir -p src
 	cp $^ src/
 	$(HIRSEL) lock src --offline --package-store $(STORE)
-	$(HIRSEL) build src --release --frozen --package-store $(STORE) \
+	$(HIRSEL) build src --frozen --package-store $(STORE) \
 		--grant Args --grant Tasks --grant Clock --grant Stdout \
 		--grant 'Net=Listen 127.0.0.1/32 0-65535' -o $@
 

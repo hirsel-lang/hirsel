@@ -12,7 +12,7 @@ if [[ "$HIRSEL_CACHE_DIR/compiler-kit/hirsel" -nt "$HIRSEL" ]]; then
 fi
 run=$(mktemp -d "$HOME/.cache/hirsel-scratch/variants.XXXXXXXX")
 revision=$(head -1 "$(dirname "$HIRSEL")/revision")
-"$HIRSEL" build tools/perf/variants --release --locked --grant Exec=host -o "$run/variants"
+"$HIRSEL" build tools/perf/variants --locked --grant Exec=host -o "$run/variants"
 git rev-parse HEAD > "$run/revision"
 ```
 
@@ -199,7 +199,7 @@ The differential law covers empty and short inputs, unsigned boundaries,
 ties, vector tails, unaligned reads, trailing bytes and truncation.
 
 ```bash
-"$HIRSEL" test tools/perf/variants --release --locked --test-timeout 300
+"$HIRSEL" test tools/perf/variants --locked --test-timeout 300
 ```
 
 ## Continuous representation mining

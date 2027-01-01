@@ -18,7 +18,7 @@ cover the whole process, checkpoint load included, on every thread.
 
 | Engine | Build |
 |---|---|
-| `hirsel` | `--release`; `gpt2.prepare` gets 1 worker, or 4 in the `-4` rows |
+| `hirsel` | `hirsel build`; `gpt2.prepare` gets 1 worker, or 4 in the `-4` rows |
 | `llmc-strict` | `gcc -O3 -fno-fast-math -ffp-contract=off -march=x86-64 -fno-tree-vectorize -static` |
 | `llmc-omp-1`, `llmc-omp-4` | `gcc -O3 -fno-fast-math -ffp-contract=off -march=x86-64-v3 -DOMP -fopenmp -static`, with 1 and 4 OpenMP threads |
 

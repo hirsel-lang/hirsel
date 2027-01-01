@@ -12,7 +12,7 @@ hirsel test tools/tests/wire-finish --all --filter wire_finish_ --frozen -j 2 \
   --grant Tasks --grant Clock --grant Net --test-timeout 10
 hirsel test tools/ci/wire_autobahn --all --frozen -j 2
 hirsel build core/programs/wire --entry hirsel.ai/wire@1/echo/main \
-  --package-store core/vendor --frozen --release --set build.root_limit=268435456 \
+  --package-store core/vendor --frozen --set build.root_limit=268435456 \
   --grant Clock --grant Tasks --grant Stdout --grant 'Net=Listen 127.0.0.1/32 0-65535' -o echo
 ```
 

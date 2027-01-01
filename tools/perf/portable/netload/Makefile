@@ -23,6 +23,6 @@ hirsel: exec.hdata
 	cp -R $(WORKLOAD)/hirsel $(PACKAGE)
 	printf 'pkg_v1.Workspace(members: ["portable/netload", "%s"])\n' $(PACKAGE:src/%=%) > src/hirsel.hdata
 	$(HIRSEL) lock src --offline --package-store $(STORE)
-	$(HIRSEL) build $(PACKAGE) --release --frozen --package-store $(STORE) \
+	$(HIRSEL) build $(PACKAGE) --frozen --package-store $(STORE) \
 		--target-cpu x86-64-v3 --grant Args --grant Clock --grant Tasks --grant Stdout \
 		--grant Stderr --grant 'Net=$(NET)' --grant 'InstalledExec=exec.hdata load' -o $@

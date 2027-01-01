@@ -6,7 +6,7 @@ measured against `Cyan4973/xxHash` `v0.8.4` (`c87183a77d67f7d37e3d2d1b7eaac5e7c6
 
 ## Peer and build
 
-- **Hirsel**: `hirsel build tools/perf/portable/workloads/public_crypto_xxhash64/hirsel --release --frozen --package-store core/vendor --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir <setup> -o <setup>/hirsel`.
+- **Hirsel**: `hirsel build tools/perf/portable/workloads/public_crypto_xxhash64/hirsel --frozen --package-store core/vendor --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir <setup> -o <setup>/hirsel`.
   Package `hirsel.ai/public_crypto@0.1.0` is pinned locally in `package/public_crypto.hpkg` (`min_hirsel: 0.5.1`); its transitive dependency `hirsel.ai/encodings@1` resolves from `core/vendor`.
 - **Peer (`xxhash-c`)**: `Cyan4973/xxHash` `v0.8.4` (`xxhash.c`, `xxhash.h`) built with `clang -std=c11 -O3 -march=x86-64-v3 -flto` (`Ubuntu clang version 21.1.8 (6ubuntu1)`). `twox128` calls `XXH64` with seeds `0` and `1`; `twox256` calls `XXH64` with seeds `0..3` and packs little-endian 64-bit lanes.
 

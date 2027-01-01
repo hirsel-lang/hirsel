@@ -63,7 +63,7 @@ Build the standalone release binary from `tools/perf`:
 
 ```sh
 cd tools/perf
-hirsel build portable/workloads/runtime/async_stress --release --frozen \
+hirsel build portable/workloads/runtime/async_stress --frozen \
   --grant Tasks --grant Clock --grant Stdout -o /tmp/async_stress
 ```
 

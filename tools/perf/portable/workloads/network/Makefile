@@ -42,7 +42,7 @@ systems:
 	printf ', "%s"' $(notdir $(members)) >> hirsel.hdata
 	printf '])\n' >> hirsel.hdata
 	"$(HIRSEL)" lock . --offline --package-store vendor
-	build_load=("$(HIRSEL)" build place-load --package-store vendor --release --frozen \
+	build_load=("$(HIRSEL)" build place-load --package-store vendor --frozen \
 	    --set build.root_limit=536870912 --grant Args --grant Clock --grant Random \
 	    --grant Tasks --grant Stdout --grant '$(net)')
 	"$${build_load[@]}" --grant Telemetry --entry local/place_load@1/main/place_serve -o "$$out/place-serve"

@@ -7,7 +7,7 @@ the checkout require a kit containing those changes.
 ```sh
 pkg=runtime/hirsel-rt-tls/bench
 hirsel test "$pkg" --all --grant Clock --exact local/tls_primitives@1/main/published_vectors
-hirsel build --release "$pkg" -o ./primitives
+hirsel build "$pkg" -o ./primitives
 ./primitives vectors
 ./primitives runtime aes-128-gcm seal 1200 500000
 ./primitives control aes-128-gcm seal 1200 10000

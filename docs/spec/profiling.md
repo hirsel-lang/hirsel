@@ -17,9 +17,7 @@ The compiler always applies its optimizations.
 The compiler describes the frame of every compiled function that keeps the standard frame:
 `.eh_frame` records in x86-64 and AArch64 ELF executables, and `__TEXT,__eh_frame`
 records in the arm64 macOS object it hands to the linker. Each record holds from the
-first instruction to the last, including the prologue and every return. A `--release` leaf
-without a frame has a record too: its caller's frame is intact and its return address is in
-`[rsp]` or `lr` throughout. The process entry
+first instruction to the last, including the prologue and every return. The process entry
 marks its return address undefined, so an unwinder stops there. A routine with any other
 frame shape has no record.
 
@@ -44,10 +42,8 @@ equivalents:
 
 | | ELF | Mach-O |
 |---|---|---|
-| release link identity | GNU build ID | `LC_UUID`, which the linker derives from the image's content |
-| release link detached file | `.build-id/XX/REST.debug` | `NAME.dSYM/Contents/Resources/DWARF/NAME`, a Mach-O file with a `__DWARF` segment and the same UUID, where `lldb` looks with no configuration |
-| dev link identity | none, so the image digest | `LC_UUID`, as a release link's: dyld refuses an arm64 executable without one, so a resident link that patches a dev image in place writes the patched image's UUID |
-| dev link detached file | `.hirsel-debug/DIGEST.debug` | `NAME.dSYM`, as a release link's |
+| link identity | GNU build ID | `LC_UUID`, which the linker derives from the image's content |
+| link detached file | `.build-id/XX/REST.debug` | `NAME.dSYM/Contents/Resources/DWARF/NAME`, a Mach-O file with a `__DWARF` segment and the same UUID, where `lldb` looks with no configuration |
 
 The driver writes the Mach-O debug file itself, as it writes the ELF one, so no `dsymutil`
 and no debug map are involved. In a `.hprof`, the `build_id` column and key hold the
@@ -201,7 +197,7 @@ native Linux execution and cannot be used with `--runner`, `prof run` or
 
 `hirsel prof run PACKAGE` builds a package and forwards arguments after
 `--` to the executable. Use `--out FILE.hprof` for the profile. The profiler
-passes `--package-store DIR`, `--frozen`, `--release`, `--entry DEFINITION`
+passes `--package-store DIR`, `--frozen`, `--entry DEFINITION`
 and each `--grant KIND` to `hirsel build`. With `--frozen`, the build requires
 a current lock, leaves it unchanged and fetches no packages.
 The build passes `--no-remote-cache`: it reuses the disk caches but never waits
@@ -215,10 +211,10 @@ with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
 
 For a package that declares `HostExec`, pass `--grant Exec=host` to authorize
-the build. For example, to profile a locked release build, run
+the build. For example, to profile a locked build, run
 
 ```sh
-hirsel prof run PACKAGE --frozen --release --grant Exec=host --out FILE.hprof
+hirsel prof run PACKAGE --frozen --grant Exec=host --out FILE.hprof
 ```
 
 With `prof run`, the executable gets the environment that [`hirsel run`](launch.md#child-environments) would
@@ -2340,7 +2336,7 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 On Linux x86-64, `hirsel prof run --tasks PACKAGE` records tasks with a separate
 runtime from the installed kit. To record the same program in several runs, build it
-once with `hirsel build PACKAGE --release --prof-markers -o app` and run
+once with `hirsel build PACKAGE --prof-markers -o app` and run
 `hirsel prof exec ./app --tasks --out run.hprof` with a new output file each time.
 `prof summary`, `prof tail`, `prof units` and `prof stages` read the records. The
 recorder stays idle without `--tasks`. The package's entry must take `Tasks`.

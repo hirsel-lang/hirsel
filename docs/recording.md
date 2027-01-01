@@ -122,8 +122,8 @@ and exits 0 on a match. The rest of this chapter also describes the broader
 contract for recording-capable runtimes.
 
 The compiler always applies its
-optimizations. Neither `--release` nor selecting a target or
-runtime archive enables capture. The compiler accepts `--set build.recording=false`
+optimizations. Selecting a target or
+runtime archive does not enable capture. The compiler accepts `--set build.recording=false`
 on local source builds and runs. A manifest cannot select a recording build:
 `Build` has no such field.
 

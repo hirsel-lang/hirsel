@@ -83,7 +83,7 @@ decoded and joined (`join_modules`) before the first partition is lowered.
    platform's `test_local_creates_to_max_places` on Linux ELF, peak resident memory fell from
    1.93 GiB (refused) to 1.59 GiB, and assembly now runs at 1.2 GiB resident. The data limit
    still refuses it at 2 GiB committed: the checker's high-water (about 1.85 GB) plus about
-   250 MB that assembly commits beyond it. `hirsel build --release` and `run --release` already
+   250 MB that assembly commits beyond it. `hirsel build` and `hirsel run` already
    hand off (commit 5b680336).
 2. **Decode by partition.** Std selection checks prebuilt owners against the encoded
    publication. Without a prebuilt match it decodes one unit at a time to collect the selection

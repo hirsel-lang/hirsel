@@ -63,7 +63,7 @@ directory. It checks every completion report and full counter coverage.
 Latency uses nearest ranks. Process controls use medians over launches.
 
 ```console
-hirsel build tools/perf/suites/runtime --release --entry local/perf_runtime@1/report/report --grant Stdout --dir . --set build.root_limit=67108864 -o target/runtime-report
+hirsel build tools/perf/suites/runtime --entry local/perf_runtime@1/report/report --grant Stdout --dir . --set build.root_limit=67108864 -o target/runtime-report
 ```
 
 ## Four-worker burst comparison

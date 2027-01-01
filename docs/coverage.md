@@ -60,7 +60,7 @@ These options add to the run. Each one turns coverage on by itself.
 If one of these files can't be read or written, the command says so on stderr. The results and
 the exit status stay the same.
 
-`--coverage` works with the options that select tests, and with `--workspace`, `--release`,
+`--coverage` works with the options that select tests, and with `--workspace`,
 `--sim`, `--laws`, `--json` and `--watch`. Every selected test runs: coverage neither uses nor
 records cached passes.
 
@@ -219,7 +219,7 @@ A refused profile is named in the error.
 
 - hold the same run twice, meaning the same test at the same seed;
 - come from different sources of one function;
-- were built for different targets, or one with `--release` and one without.
+- were built for different targets.
 
 These commands exit 0 when they report, 1 when they refuse an input and 2 on a usage error.
 
@@ -232,7 +232,7 @@ A profile is one JSON document. `--coverage-out` and `hirsel coverage merge -o` 
 | Field | Holds |
 |---|---|
 | `hirsel_coverage` | the format version, 5. Other versions are refused, so save an older profile again |
-| `builds`, `scope` | the target and whether it was a release build; the packages that count |
+| `builds`, `scope` | the engine and target, and the packages that count |
 | `selection` | the number of tests and runs, and a digest of their names and seeds |
 | `runs`, `failed_runs`, `unobserved_runs` | how many runs were counted, how many of those failed, and how many were lost |
 | `totals` | `reached` and `total` for `functions` and `arms` |

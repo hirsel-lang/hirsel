@@ -14,7 +14,7 @@ git -C target/ranges/analytics checkout --detach cdcc806968cba7390cc4ad98ed4ec88
 cp target/ranges/analytics/fixtures/events.parquet target/ranges/
 hirsel test "$p" --all -j 2 --rerun --frozen --package-store core/vendor \
   --grant Clock --test-timeout 300
-hirsel build "$p" --release --frozen --package-store core/vendor \
+hirsel build "$p" --frozen --package-store core/vendor \
   --grant Stdout --grant Clock --grant Random --grant Tasks \
   --grant 'Net=Connect 127.0.0.1/32 19074-19074;Resolve 127.0.0.1' \
   --dir . --grant ReadOnlyDir=/proc/self -o target/ranges/read

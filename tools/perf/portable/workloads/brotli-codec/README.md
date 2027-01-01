@@ -5,7 +5,7 @@ RFC 7932 Brotli decode and encode (`lgwin = 22`, generic mode, qualities 1, 4, a
 ## Build and equal work
 
 - **Peer (`brotli`)**: static `libbrotlicommon.a`, `libbrotlidec.a`, `libbrotlienc.a` and `peer.c` compiled with `cc -O3 -DNDEBUG -march=x86-64-v3`. No runtime CPU dispatch (`google/brotli` uses compile-time ISA flags only).
-- **Hirsel (`hirsel`)**: `hirsel.ai/brotli` built with `--release --target-cpu x86-64-v3`.
+- **Hirsel (`hirsel`)**: `hirsel.ai/brotli` built with `--target-cpu x86-64-v3`.
 - **Equal work**: input buffers are loaded and output buffers are preallocated before the timed window on both sides. Decode rows feed identical peer-generated bitstreams to `BrotliDecoderDecompress` and `brotli.decode`. Encode rows call one-shot `BrotliEncoderCompress(..., lgwin=22, BROTLI_MODE_GENERIC)` and `brotli.encode` directly into the caller's preallocated buffer and report `compressed_bytes` alongside instructions, cycles, and wall time.
 - **Verification**: setup checks `corpus.sha256` over all four raw inputs and six peer streams, cross-decodes every peer stream with Hirsel and every Hirsel stream with peer, enforces `ours_bytes <= 1.03 * peer_bytes` across every encode row, and confirms both decoders reject truncated, bit-flipped, trailing-byte, bad-padding, and large-window streams.
 

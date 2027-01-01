@@ -9,7 +9,7 @@ To run only that comparison, start here with a release kit.
 
 ```bash
 out=$(mktemp -d)
-"$HIRSEL" build hirsel --release --frozen --target-cpu x86-64-v3 \
+"$HIRSEL" build hirsel --frozen --target-cpu x86-64-v3 \
     --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" check
 make -C "$out" -f "$PWD/Makefile" asan

@@ -108,7 +108,7 @@ mkdir -p "$1"
 cp runner/portable/exec.policy "$1/"
 cd runner
 export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel HIRSEL_MAX_JOBS=8
-"$H/hirsel" build portable/workloads/fleet-deploy --release --frozen --package-store vendor --grant Tasks --grant Clock --grant Args --grant Stdout --grant Stderr --grant "Exec=portable/exec.policy shell" -o "$PWD/../$1/fleet-deploy" >../"$1"/build.log
+"$H/hirsel" build portable/workloads/fleet-deploy --frozen --package-store vendor --grant Tasks --grant Clock --grant Args --grant Stdout --grant Stderr --grant "Exec=portable/exec.policy shell" -o "$PWD/../$1/fleet-deploy" >../"$1"/build.log
 cd "../$1"
 for v in 1 2 3; do
     cp -R ../runner/portable/workloads/fleet-deploy/fixture "v$v"

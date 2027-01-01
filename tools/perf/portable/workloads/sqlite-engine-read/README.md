@@ -16,7 +16,7 @@ OpenSSL development headers, build into a separate directory.
 ```sh
 w="$PWD/tools/perf/portable/workloads/sqlite-engine-read"
 d=$(mktemp -d)
-hirsel build "$w/hirsel" --release --target-cpu x86-64-v3 --frozen \
+hirsel build "$w/hirsel" --target-cpu x86-64-v3 --frozen \
   --package-store core/vendor --grant Args --grant Stdout --grant Clock \
   --dir "$d" -o "$d/hirsel"
 make -C "$d" -f "$w/Makefile" check

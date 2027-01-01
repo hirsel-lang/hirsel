@@ -235,12 +235,12 @@ with `hirsel op decide @rollback.json [--wait]`.
 
 ## Optimize commands
 
-These read and replace the machine code of one compiled function, for x86-64 Linux release
+These read and replace the machine code of one compiled function, for x86-64 Linux
 builds.
 
 | Command | Result |
 |---|---|
-| `hirsel optimize extract PACKAGE MODULE.FUNCTION[@INSTANCE] --release -o DRAFT [--json]` | Compiles the program as `hirsel build --release` does, and writes the function's code to the new directory `DRAFT`. It takes the build's `--entry`, `--grant`, `--dir`, `--package-store`, `--locked`, `--offline` and `--frozen`. It reads and writes no cache. |
+| `hirsel optimize extract PACKAGE MODULE.FUNCTION[@INSTANCE] -o DRAFT [--json]` | Compiles the program as `hirsel build` does, and writes the function's code to the new directory `DRAFT`. It takes the build's `--entry`, `--grant`, `--dir`, `--package-store`, `--locked`, `--offline` and `--frozen`. It reads and writes no cache. |
 | `hirsel optimize extract --recipe HASH MODULE.FUNCTION[@INSTANCE] --code-store DIR -o DRAFT [--runtime FILE] [--json]` | Does the same for a published recipe, built as `hirsel build --recipe` builds it, and says which [plan](cli.md#selected-assembly-for-a-recipe) that was. |
 | `hirsel optimize inspect DRAFT [--json]` | Shows which function the draft is of, and whether its edited code can be used. It writes nothing. |
 | `hirsel optimize select DRAFT [--proof FILE] -o SELECTION [--json]` | Writes the edited code to `SELECTION`, for [`hirsel build --selection`](cli.md#selected-assembly). An unchanged draft and code that can't be used exit 1 and write no file. |
@@ -291,12 +291,12 @@ The built-in equivalence check has these limits.
 Code that the compiler can't decide may still be used with a proof from Lean.
 
 ```console
-$ hirsel optimize extract app bits.is_power_of_two --release -o draft
+$ hirsel optimize extract app bits.is_power_of_two -o draft
 $ $EDITOR draft/function.s
 $ hirsel optimize inspect draft
 bits.is_power_of_two: 34 bytes to 19 (x86-64 translation validation v1: every argument and every register at entry)
 $ hirsel optimize select draft -o power.selection
-$ hirsel build app --release --selection power.selection -o app.bin
+$ hirsel build app --selection power.selection -o app.bin
 ```
 
 ### Code with a Lean proof
@@ -331,7 +331,7 @@ target.
 ```console
 $ hirsel optimize pack proof.ndjson --shared shared.ndjson -o power.proof
 $ hirsel optimize select draft --proof power.proof -o power.selection
-$ hirsel build app --release --selection power.selection --proof power.proof -o app.bin
+$ hirsel build app --selection power.selection --proof power.proof -o app.bin
 ```
 
 This needs [Doppio](https://github.com/leanprover/doppio), the proof checker, in the toolchain.
@@ -870,8 +870,7 @@ because it first refuses the parameters it cannot simulate.
 
 ### Test engines
 
-Native tests run the same code in both profiles and keep every frame pointer. `--release`
-selects a separate cache identity.
+Native tests keep every frame pointer.
 
 Use `--laws` to observe settled law outcomes without a tape. Use
 `--replay` to record and replay a qualified scoped test, or
@@ -1708,7 +1707,7 @@ of them. The program is the package in `consumer/`, so it needs a `main`. Write 
 source and a file as a selection.
 
 ```sh
-hirsel optimize extract consumer render.low --release -o ../low-draft
+hirsel optimize extract consumer render.low -o ../low-draft
 $EDITOR ../low-draft/function.s
 hirsel optimize select ../low-draft -o ../low.selection
 hirsel update --try --optimize ../low.selection -o ../low-review
@@ -1723,7 +1722,7 @@ in each build that should use it:
 
 ```sh
 cd ../tuned
-hirsel build consumer --release --selection selections/example.test/render@1/render.low -o ../app
+hirsel build consumer --selection selections/example.test/render@1/render.low -o ../app
 ```
 
 At the next release, every trial also builds your program and proves each selection for the
@@ -1755,7 +1754,7 @@ takes the selection and the proof by name:
 
 ```sh
 cd ../tuned
-hirsel build consumer --release --selection selections/example.test/bits@1/bits.is_power_of_two \
+hirsel build consumer --selection selections/example.test/bits@1/bits.is_power_of_two \
     --proof selections/proofs/SHA256 -o ../app
 ```
 
@@ -1856,7 +1855,7 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--release] [--entry DEFINITION] [--grant KIND]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
+hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--entry DEFINITION] [--grant KIND]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
 hirsel prof exec BINARY [--library-path DIR]... [--vulkan-icd FILE]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--out FILE.hprof]
 hirsel prof budget <FILE.hprof|BINARY> [--budget RULE]... [--budget-file FILE] [--json]
@@ -1890,7 +1889,7 @@ periods by source line and purpose. Record with `--pmu instructions`.
 Either bound selects a window for CPU samples. Machine code (`--code` and `--debug`)
 and allocation totals require the whole capture.
 
-`prof run` passes `--release`, `--entry DEFINITION`, `--package-store DIR`,
+`prof run` passes `--entry DEFINITION`, `--package-store DIR`,
 `--frozen` and each `--grant KIND` to `hirsel build`. It applies capture options
 (`--out`, `--tasks`, `--mem`, `--budget`, `--budget-file`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,

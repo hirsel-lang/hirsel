@@ -25,10 +25,10 @@ echo 'pkg_v1.Workspace(members:["tests/fleet-transport","tests/network_lab","lib
 "$HIRSEL" lock . --offline --package-store "$store"
 "$HIRSEL" test tests/fleet-transport --all --frozen --package-store "$store" \
   --grant Random -j 2 --test-timeout 300 --rerun
-"$HIRSEL" build tests/fleet-transport --release --frozen --package-store "$store" \
+"$HIRSEL" build tests/fleet-transport --frozen --package-store "$store" \
   --grant ReadOnlyDir=/keys --dir /quota --grant Args --grant Clock --grant Stdout \
   --grant 'Net=UdpBind 0.0.0.0/0 38223-38223;UdpSend 10.77.0.0/16 38222-38222' -o transit
-"$HIRSEL" build tests/fleet-transport --release --frozen --package-store "$store" \
+"$HIRSEL" build tests/fleet-transport --frozen --package-store "$store" \
   --entry local/fleet_transport@1/main/endpoint --grant ReadOnlyDir=/keys \
   --grant 'Net=UdpBind 10.77.0.0/16 38222-38222;UdpSend 10.77.0.0/16 38223-38223;UdpBind 10.77.0.0/24 38224-38224;UdpSend 10.77.0.0/24 38224-38224' \
   --grant Clock --grant Random --grant Args --grant Stdout -o endpoint

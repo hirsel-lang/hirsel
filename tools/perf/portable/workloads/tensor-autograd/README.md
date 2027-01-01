@@ -9,8 +9,8 @@ Its local workspace locks the matching math root independently of GPT-2.
 
 | Engine | Arithmetic and build | Scope |
 |---|---|---|
-| `hirsel` | Strict FP32, `--release --target-cpu x86-64-v3` | All rows |
-| `hirsel-strict-baseline` | Strict FP32, plain `--release` | Separate `baseline-` rows |
+| `hirsel` | Strict FP32, `--target-cpu x86-64-v3` | All rows |
+| `hirsel-strict-baseline` | Strict FP32, baseline CPU | Separate `baseline-` rows |
 | `torchnim-strict`, `torchnim-fast` | [TorchNim](https://github.com/kbelludoo/torchnim) ee9d40856117, Nim 2.4.4 ORC, GCC -O3 x86-64-v3, respectively -ffp-contract=off and -ffast-math -mfma | Views, products, training |
 | `openblas-fast-1t`, `openblas-fast-4t` | [OpenBLAS](https://github.com/OpenMathLib/OpenBLAS) 993fad6aebbc, static Haswell kernels with FMA, pthreads, no dynamic dispatch | Products including both gradients |
 | `c-strict` | Explicit C loops, GCC -O3 -march=x86-64-v3 -ffp-contract=off | Reductions |
@@ -117,7 +117,7 @@ work=$(mktemp -d)
 cd "$work"
 mkdir src
 cp -R "$src"/hirsel* src/
-flags=(--release --frozen --package-store "$store" --dir "$work" --grant Args --grant Clock --grant Stdout)
+flags=(--frozen --package-store "$store" --dir "$work" --grant Args --grant Clock --grant Stdout)
 "$HIRSEL" build src/hirsel "${flags[@]}" --target-cpu x86-64-v3 -o hirsel
 "$HIRSEL" build src/hirsel "${flags[@]}" -o baseline
 make -s -f "$src/Makefile" setup

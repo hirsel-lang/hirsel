@@ -190,7 +190,7 @@ A package can use a [`verify_v1.Properties` document](../tools/tests/optimizatio
 as its `verify.hdata`. Each property binds a subject function to one boolean
 predicate or one independent reference implementation. The document format is
 `hirsel.verify.properties.v1`. Set `rule_body_sha256` to `None` before compilation.
-Ordinary release builds produce byte-identical images.
+Ordinary builds produce byte-identical images.
 
 For each claim, `--build-package` writes `<claim-id>.property.hdata` with the
 compiled rule digest in `Some("…")`. Supply this file to `--property` and the

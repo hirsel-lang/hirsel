@@ -440,7 +440,7 @@ The x86-64 loader is `/lib64/ld-linux-x86-64.so.2`. The arm64 loader is
 `/lib/ld-linux-aarch64.so.1`. These paths and SONAMEs are part of the signed inventory.
 
 Every packaged build renames the prefix and uses the compiler there to create
-a project, compile a std-using program in development and release modes, and check
+a project, compile a std-using program, and check
 both executables' stdout. It restores the prefix after both runs pass and
 removes the bundle on failure.
 
@@ -509,7 +509,7 @@ The host inventory names every file `toolchain/` holds. A missing or extra one s
 The check then packs the bundle,
 unpacks it into an empty read-only prefix and runs the fresh-machine sequence above
 under `env -i` (PATH holding only the prefix, `/usr/bin` and `/bin`), then builds
-the relocation program in development and release modes and checks every program it built.
+the relocation program and checks every program it built.
 
 `tools/toolchain-dist/check-repro --tag TAG --archive hirsel-TAG-x86_64-unknown-linux-gnu.tar.gz
 --output DIR` rebuilds the tag in a fresh local checkout and keeps the bundle

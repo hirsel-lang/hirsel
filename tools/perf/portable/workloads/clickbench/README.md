@@ -37,7 +37,7 @@ driver in that scratch directory. Keep the executable and its debug data with
 the profile. Adjust the round count to capture a useful number of samples.
 
 ```sh
-hirsel build "$W/hirsel" --release --frozen --package-store "$W/vendor" \
+hirsel build "$W/hirsel" --frozen --package-store "$W/vendor" \
   --target-cpu x86-64-v3 --grant Args --grant Tasks --grant Clock \
   --grant Stdout --dir "$scratch" -o "$scratch/hirsel"
 cd "$scratch"

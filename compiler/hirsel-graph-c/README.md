@@ -6,7 +6,7 @@ It uses the compiler's canonical parser, IR validator, liveness analysis and
 native operation definitions. The compiler does not depend on this package.
 
 ```sh
-hirsel build compiler/hirsel-graph-c --release -o graph-c
+hirsel build compiler/hirsel-graph-c -o graph-c
 ./graph-c < kernel.graph > kernel.c
 clang -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -c kernel.c
 ```
@@ -75,7 +75,7 @@ floating-point results, memory contents, cleanup effects and native statuses.
 
 ```sh
 hirsel test compiler/hirsel-graph-c --all
-hirsel run compiler/hirsel-graph-c/parity --release > "$work/parity.c"
+hirsel run compiler/hirsel-graph-c/parity > "$work/parity.c"
 for cc in clang gcc; do
     "$cc" -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -Werror=uninitialized \
         "$work/parity.c" -lm -o "$work/parity-$cc" && "$work/parity-$cc" || exit 1
@@ -125,7 +125,7 @@ comparison. Treat the split as an estimate.
 
 `matrix/runner/` is a self-contained Hirsel runner that compiles a 61-cell
 matrix of scalar, aggregate and SIMD primitives (`matrix/main.hirsel`) in one
-Hirsel release build and one `hirsel-graph-c` → `clang -O3` build, verifies
+Hirsel build and one `hirsel-graph-c` → `clang -O3` build, verifies
 exact output parity on every cell, disassembles both binaries with `objdump`,
 and flags instruction-count gaps, un-inlined calls, remaining bounds checks,
 and missing hardware instructions (`rol`/`ror`, BMI2 shifts, `f32` 4-byte
@@ -136,7 +136,7 @@ packing, `cmov`/SIMD `minps`/`maxps`, baseline SSE2 shuffles without
 ```sh
 hirsel build compiler/hirsel-graph-c/matrix/runner \
   --workspace-root compiler/hirsel-graph-c/matrix/runner \
-  --release --grant Exec=host -o /tmp/hirsel-matrix-runner
+  --grant Exec=host -o /tmp/hirsel-matrix-runner
 /tmp/hirsel-matrix-runner
 /tmp/hirsel-matrix-runner --target-cpu x86-64-v3
 /tmp/hirsel-matrix-runner --compiler head
@@ -145,7 +145,7 @@ hirsel build compiler/hirsel-graph-c/matrix/runner \
 ```
 
 By default (`--compiler auto`), `--target-cpu baseline` disassembles the
-release binary built by `$HIRSEL build --release` and `--target-cpu x86-64-v3`
+binary built by `$HIRSEL build` and `--target-cpu x86-64-v3`
 disassembles the `x86_v3` machine code emitted by the workspace's
 `hirsel-compiler` via `hirsel-graph-c`. Use `--compiler head` to inspect
 workspace `hirsel-compiler` baseline codegen before a kit roll.

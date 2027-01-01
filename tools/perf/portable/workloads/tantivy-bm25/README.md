@@ -32,7 +32,7 @@ each word of the corpus alone. A row then compares a digest of its timed answers
 - Tantivy's documents are cloned and its queries parsed before the time starts.
   Ours include reading the query's text.
 - One thread each. The peer is built with `target-cpu=x86-64-v3` and
-  `opt-level=3`, ours with `--release`.
+  `opt-level=3`, ours with `hirsel build`.
 
 A row counts one unit per page built or query answered.
 

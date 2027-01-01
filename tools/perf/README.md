@@ -3,7 +3,7 @@
 For the [pass checklist and corpus join](discovery/README.md#optimization-checklist-and-port-coverage) and the [two-kit score](variants/README.md#two-kit-score), use the existing discovery and variants tools.
 
 For an on-demand [compilation speed comparison](edit-loop/README.md), use
-`edit-loop compare`. It runs release, dev and check workloads on one CPU and
+`edit-loop compare`. It runs build and check workloads on one CPU and
 keeps per-invocation results for Hirsel, rustc, Go and GCC. It works independently
 of the miner and its published dashboards.
 
@@ -17,7 +17,7 @@ PERF_SITE=/path/to/hirsel-perf-site
 INSTALL=/path/to/hirsel-perf-native
 STAGE=/path/to/staged-hirsel-perf-native
 $HIRSEL lock tools/perf --offline --package-store core/vendor
-$HIRSEL build tools/perf/cli --frozen --package-store core/vendor --release \
+$HIRSEL build tools/perf/cli --frozen --package-store core/vendor \
   --dir "$WORKSPACE" --dir "$PERF_SITE" \
   --dir /path/to/briefs --grant Args --grant Stdout --grant Stderr \
   --grant Clock --grant Tasks --grant Process \
@@ -96,7 +96,7 @@ Install the driver beside `hirsel-perf` with this command.
 
 ```sh
 $HIRSEL build tools/perf/discovery/differential --frozen --package-store core/vendor \
-  --release --grant Exec=host -o "$STAGE/bin/differential"
+  --grant Exec=host -o "$STAGE/bin/differential"
 (cd "$INSTALL" && bin/hirsel-perf "$POLICY" mine programs --budget-seconds 1200)
 ```
 

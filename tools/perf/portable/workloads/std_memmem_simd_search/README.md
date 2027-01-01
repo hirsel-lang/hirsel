@@ -24,7 +24,7 @@ first-match `find_bytes`/`find_prepared`, and full `byte_hits`/`next_hit` hit it
 
 - Immutable haystacks and needles are loaded into memory before enabling `perf` counters via `perf_ctl`.
 - `list.byte_hits` matchers (`hits_iter`) are preloaded into a `List[list.ByteHits]` before timing. Because `list.prepare_bytes` returns `scoped ByteSearch in needle`, `find_prose`, `find_pathological`, and `find_short` prepare each needle once in the outer needle loop (14–24 calls total across millions of bytes/searches), matching `memmem::Finder::new` once per needle.
-- Both engines compile for `x86-64-v3`: Hirsel with `--release --frozen --target-cpu x86-64-v3`, and `memchr` with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`.
+- Both engines compile for `x86-64-v3`: Hirsel with `--frozen --target-cpu x86-64-v3`, and `memchr` with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`.
 - Measurements use paired P-core ABAB ordering (alternating `hirsel`/`memchr` order on each pair; pair 0 warms up, pairs 1..6 are recorded in `measurements.tsv`) with `cpu_atom` verified `<not counted>` and `cpu_core` at `100.00%` running on every sample.
 
 ## Paired P-core ABAB Medians (`x86-64-v3`, `cpu_atom=<not counted>`)

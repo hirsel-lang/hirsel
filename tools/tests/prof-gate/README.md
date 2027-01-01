@@ -87,8 +87,8 @@ cp "$d/residue/inputs.json" "$work/residue.json"
 cp -R core/vendor "$work/vendor"
 (
   cd "$work"
-  "$h" build known --frozen --release --prof-markers -o known.bin
-  "$h" build stored --frozen --release --report-frames --package-store vendor -o stored.bin
+  "$h" build known --frozen --prof-markers -o known.bin
+  "$h" build stored --frozen --report-frames --package-store vendor -o stored.bin
   id=$(readelf -n known.bin | awk '/Build ID/ { print $3 }')
   cp ".build-id/${id:0:2}/${id:2}.debug" known.debug
   # A copy of the program with the debug file of another one where its own belongs.
@@ -243,7 +243,7 @@ if [ -n "${LINUX:-}" ]; then
 fi
 (
   cd "$work"
-  "$h" build known --frozen --release -o known.bin
+  "$h" build known --frozen -o known.bin
   cp known.bin.dSYM/Contents/Resources/DWARF/known.bin known.sym
   # macOS samples a program only when it is signed for that.
   echo '<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>' > allow.plist

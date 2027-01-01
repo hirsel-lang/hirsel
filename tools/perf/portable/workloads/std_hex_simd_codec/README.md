@@ -1,6 +1,6 @@
 # Standard SIMD Hex Codec (`std_hex_simd_codec`)
 
-Measures Hirsel's pure-Hirsel standard library hexadecimal encoder and validating decoder (`core/std/hex.hirsel`) against `nervosnetwork/faster-hex` `v2.2.0` (`4faf3e65811acb25cacba75a70a9400e2c936d03`) compiled with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`, matching Hirsel's `--release --target-cpu x86-64-v3` build.
+Measures Hirsel's pure-Hirsel standard library hexadecimal encoder and validating decoder (`core/std/hex.hirsel`) against `nervosnetwork/faster-hex` `v2.2.0` (`4faf3e65811acb25cacba75a70a9400e2c936d03`) compiled with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`, matching Hirsel's `--target-cpu x86-64-v3` build.
 
 ## Corpus and Oracle
 

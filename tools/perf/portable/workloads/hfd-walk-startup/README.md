@@ -33,7 +33,7 @@ S=$(mktemp -d)
 mkdir -p "$P"
 make -C "$P" -f "$W/Makefile" peer
 cp -p "$P/fd" "$P/fd.tar.gz" "$P/driver" "$S/"
-(cd "$W" && hirsel build hirsel --release --frozen --package-store vendor \
+(cd "$W" && hirsel build hirsel --frozen --package-store vendor \
     --target-cpu x86-64-v3 --rebind-dir root="$S" -o "$S/hfd")
 make -C "$S" -f "$W/Makefile" check
 make -C "$S" -f "$W/Makefile" measure CPU=2

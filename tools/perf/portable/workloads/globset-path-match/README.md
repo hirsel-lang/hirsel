@@ -13,7 +13,7 @@ does not apply ignore-file precedence or negation.
   [set matcher](hirsel/globset.hirsel), with their [MIT license](hirsel/LICENSE).
   Their SHA-256 digests are `edf9f7574c227eaf5b2656e04d309425f8b7b42785bd2d1907a4f17f66fe5964`
   and `1fcb3861bf33377b7f2719a68b60b6249df5b3e795cd4fd70d315a2e5cfae4ea`.
-  Build flags are `--release --frozen --target-cpu x86-64-v3`.
+  Build flags are `--frozen --target-cpu x86-64-v3`.
 * [ripgrep globset 0.4.21](https://github.com/BurntSushi/ripgrep/tree/55f2f69ab9f07eeca80b483668e9d7d4beca8e10/crates/globset)
   supplies `GlobBuilder`, `GlobSetBuilder` and `GlobSet`. The [Makefile](Makefile)
   verifies the published crate's Git revision and [archive hashes](crates.sha256),
@@ -57,7 +57,7 @@ directory on the build host.
 export HIRSEL_RESIDENT_MAX=0
 w=$PWD/tools/perf/portable/workloads/globset-path-match
 out=$(mktemp -d)
-"$HIRSEL_BIN" build "$w/hirsel" --release --frozen --package-store core/vendor \
+"$HIRSEL_BIN" build "$w/hirsel" --frozen --package-store core/vendor \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```

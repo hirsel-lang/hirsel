@@ -22,7 +22,7 @@ alone to run the oracle without collecting counters.
 export HIRSEL_BIN="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_RESIDENT_MAX=0
 w="$PWD/tools/perf/portable/workloads/semver-req-resolve"
 d=$(mktemp -d)
-"$HIRSEL_BIN" build "$w/hirsel" --release --frozen --package-store core/vendor \
+"$HIRSEL_BIN" build "$w/hirsel" --frozen --package-store core/vendor \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
   --dir "$d" -o "$d/hirsel"
 make -C "$d" -f "$w/Makefile" measure CPU=2

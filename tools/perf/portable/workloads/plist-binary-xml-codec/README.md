@@ -25,7 +25,7 @@ For a standalone check, use a scratch directory outside the checkout.
 ```bash
 w=$PWD/tools/perf/portable/workloads/plist-binary-xml-codec
 out=$(mktemp -d)
-"$HIRSEL" build "$w/hirsel" --release --frozen --target-cpu x86-64-v3 \
+"$HIRSEL" build "$w/hirsel" --frozen --target-cpu x86-64-v3 \
     --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```

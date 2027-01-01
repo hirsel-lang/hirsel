@@ -47,7 +47,7 @@ tree, choose an idle P-core for `CPU`:
 ```bash
 w="$PWD/tools/perf/portable/workloads/cron-schedule-next-iter"
 d=$(mktemp -d)
-hirsel build "$w/hirsel" --release --frozen --target-cpu x86-64-v3 \
+hirsel build "$w/hirsel" --frozen --target-cpu x86-64-v3 \
     --package-store core/vendor --grant Args --grant Clock --grant Stdout \
     --dir "$d" -o "$d/hirsel"
 make -C "$d" -f "$w/Makefile" CPU="$CPU" measure

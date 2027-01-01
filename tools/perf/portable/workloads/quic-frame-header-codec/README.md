@@ -12,7 +12,7 @@ Use the shared release kit and put the outputs outside the checkout.
 ```bash
 w=$PWD/tools/perf/portable/workloads/quic-frame-header-codec
 out=$(mktemp -d)
-"$HIRSEL" build "$w/hirsel" --release --frozen --target-cpu x86-64-v3 \
+"$HIRSEL" build "$w/hirsel" --frozen --target-cpu x86-64-v3 \
     --package-store "$PWD/core/vendor" --rebind-dir "d=$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```
@@ -87,7 +87,7 @@ output buffer. Both engines use the same pass counts and checksums.
 Acknowledged perf FIFO commands surround the computation. Monotonic time
 is read inside that window. Startup, file I/O for fixtures, hashing, oracle
 comparisons, checking the final output buffer and sampling occur separately.
-Hirsel uses `--release --target-cpu x86-64-v3`. The peer uses
+Hirsel uses `--target-cpu x86-64-v3`. The peer uses
 `cc -std=c11 -O3 -DNDEBUG -march=x86-64-v3` with section garbage collection.
 One operation is a header, an ordered frame including its ranges, or a control.
 

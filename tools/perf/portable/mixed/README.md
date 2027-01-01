@@ -121,7 +121,7 @@ the four fields of `link`. Build it once, start `serve` at the server's address,
 then `probe` from the client:
 
 ```sh
-hirsel build tools/perf/portable/link --release --grant Args --grant Stdout --grant Stderr \
+hirsel build tools/perf/portable/link --grant Args --grant Stdout --grant Stderr \
   --grant Tasks --grant Clock \
   --grant 'Net=Listen 0.0.0.0/0 1-65535;Connect 0.0.0.0/0 1-65535' -o link
 ./link serve 127.0.0.2:47811 &

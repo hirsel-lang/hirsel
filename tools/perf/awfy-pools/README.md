@@ -14,10 +14,10 @@ Build the standalone runner from this directory. Set `AWFY` to the absolute AWFY
 ```sh
 mkdir -p "$RUN"
 "$HIRSEL" test . --all --exact local/awfy_pools@1/main/only_matched_pool_pairs_contribute_per_document_counts
-"$HIRSEL" build . --release --grant Exec=host -o "$RUN/awfy-pools"
+"$HIRSEL" build . --grant Exec=host -o "$RUN/awfy-pools"
 cp -R "$AWFY" "$RUN/source"
 sed -i 's/module: Some("harness")/module: Some("pools")/' "$RUN/source/hirsel/hirsel.hdata"
-(cd "$RUN/source" && "$HIRSEL" build hirsel --release --set build.root_limit=67108864 -o "$RUN/hirsel-pools")
+(cd "$RUN/source" && "$HIRSEL" build hirsel --set build.root_limit=67108864 -o "$RUN/hirsel-pools")
 "$GOOSE" -O2 --standalone -o "$RUN/goose-pools.c" "$AWFY/goose/pools.goose"
 clang -O2 -w -ffp-contract=off -gline-tables-only "$RUN/goose-pools.c" -o "$RUN/goose-pools" -lm -pthread -ldl
 cp "$UPSTREAM/test.conf" "$UPSTREAM/rebench.conf" "$RUN/"
@@ -52,7 +52,7 @@ for name in JsonPool StoragePool; do
     else
         args=(StoragePool 45 1000 7)
     fi
-    (cd source && taskset -c "$CPU" "$HIRSEL" prof run hirsel --release \
+    (cd source && taskset -c "$CPU" "$HIRSEL" prof run hirsel \
         --pmu instructions --set host.prof.cpu_hz=199 \
         --out "$RUN/$name/profile.hprof" --json -- "${args[@]}") \
         3>"$name/guest.out" 4>"$name/guest.err" >"$name/run.json"

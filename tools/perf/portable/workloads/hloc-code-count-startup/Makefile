@@ -49,7 +49,7 @@ corpus: $(root)corpus.cpp
 	$(CXX) $(flags) $< -o $@
 
 subject:
-	cd "$(root)" && "$(HIRSEL)" build hirsel --release --frozen --target-cpu x86-64-v3 \
+	cd "$(root)" && "$(HIRSEL)" build hirsel --frozen --target-cpu x86-64-v3 \
 		--package-store "$(root)vendor" --rebind-dir root="$(CURDIR)" -o "$(CURDIR)/hloc"
 
 fixtures: corpus

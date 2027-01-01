@@ -1,8 +1,7 @@
 # Building and running Hirsel programs
 
-The compiler always applies its optimizations. Release builds differ only in
-omitting the frames of the smallest leaf functions. See the [language specification](spec/index.md)
-for language and capability rules.
+The compiler always applies its optimizations and keeps frame pointers even in leaf functions.
+See the [language specification](spec/index.md) for language and capability rules.
 
 ## The installation
 
@@ -204,28 +203,26 @@ version. [Workspace resolution](spec/packages.md#5-resolution)
 `main` reaches. `hirsel run DIR [-- arguments...]` builds and runs it. What follows
 `--` reaches the program byte for byte, so it need not be UTF-8 when `main` takes `RawArgs`
 ([PROG-3](spec/programs.md#prog-3-entry)).
-Use `--release` to omit the stack frame of a leaf function that cannot fail, calls
-nothing and uses no stack. Profilers and debuggers unwind through such a leaf with its
-call frame information. Release and development builds share the saved code of every other
-function, and each profile keeps its own finished executable. You can omit the root limit in either profile. To set a budget
+A plain build works locally and needs its dependencies on disk.
+The root limit is optional. To set a budget
 on a source build, pass `--set build.root_limit=BYTES` or specify it in the
 manifest. The command line wins when both are set. A limit below the entry charge fails with `build root limit below entry charge`.
 
 See the [output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
 
 ```sh
-hirsel build app --release --set build.root_limit=1048576 -o hello
+hirsel build app --set build.root_limit=1048576 -o hello
 hirsel run app --dir . --grant Stdout -- input.txt normal
 ```
 
-Remote builds require `--release` and one grant-free x86-64 Linux executable
+Remote builds require one x86-64 Linux executable
 without foreign code. Configure [one trusted builder](spec/cli.md#remote-compilation)
 and its HTTPS Depot. Supply the runner token through `HIRSEL_BUILD_REMOTE_TOKEN`.
 The builder can see the checked program, including literals and names. Keep the
 [builder and Depot](remote-build-runner.md) private to the people who may read it.
 
 ```sh
-hirsel build app --release --set build.root_limit=1048576 --remote https://builder.example -o hello
+hirsel build app --set build.root_limit=1048576 --remote https://builder.example -o hello
 ```
 
 The client sends a checked recipe closure to the builder. Omit `--remote`
@@ -307,7 +304,7 @@ On Linux x86-64, `hirsel run PACKAGE --record PATH` captures a tape of a qualifi
 standalone program, `hirsel test … --record PATH` one selected test, and
 `hirsel tape replay PATH` replays either. On a local build or run,
 `--set build.recording=true` selects the recording shell with capture initially off.
-Neither `--release` nor a runtime path enables recording. See
+A runtime path does not enable recording. See
 [recording builds](recording.md#recording-builds) for supported programs, exit codes
 and diagnostics. Use `hirsel test --all app --laws` to
 observe law outcomes without a tape.

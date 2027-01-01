@@ -39,7 +39,7 @@ Inside each comparison, both sides perform the same work:
   that every round matches the checked pass.
 
 Both sides target `x86-64-v3`: Hirsel is built with
-`--release --frozen --target-cpu x86-64-v3`, and `peer.c` is built with GCC
+`--frozen --target-cpu x86-64-v3`, and `peer.c` is built with GCC
 `-O3 -march=x86-64-v3 -Wall -Wextra -Werror`.
 
 ## Inputs

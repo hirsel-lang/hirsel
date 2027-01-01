@@ -51,7 +51,7 @@ writable build directory, with `CPU` set to an available P-core:
 
 ```bash
 mkdir -p "$out"
-"$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel --release --frozen \
+"$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel --frozen \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
   --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" check

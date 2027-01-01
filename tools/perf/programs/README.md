@@ -31,18 +31,18 @@ compares each run with its meaning. It shrinks a program that disagrees and writ
 to `WORK/found`. `packed` ships each program as a recipe and links it with
 `hirsel build --recipe`.
 
-On `dev`, `release` and `packed` the driver also reads the memory record
+On `build` and `packed` the driver also reads the memory record
 (`HIRSEL_MEMORY_REPORT`), so a program that gives the right answer and keeps bytes
 fails too. Half of the programs run again under a step limit: the limit has to stop
 them and everything they own still has to be cleaned up. The kit needs its `prof`
 program for this.
 
 ```sh
-"$HIRSEL" build tools/perf/programs/cli --release --grant Exec=host -o DIR/programs
+"$HIRSEL" build tools/perf/programs/cli --grant Exec=host -o DIR/programs
 cp -r tools/perf/programs/saved DIR
 cd DIR
-./programs "$HIRSEL" work dev,release,packed,sim,wasm32,clang,gcc,rustc draw 0 64
-./programs "$HIRSEL" work dev,release,packed,sim,wasm32 replay saved
+./programs "$HIRSEL" work build,packed,sim,wasm32,clang,gcc,rustc draw 0 64
+./programs "$HIRSEL" work build,packed,sim,wasm32 replay saved
 ```
 
 `draw FROM COUNT MINUTES LEAST` stops after `MINUTES` and fails if it compared fewer

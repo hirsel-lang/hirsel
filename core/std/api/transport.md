@@ -44,5 +44,5 @@ or Node host bridge. Native socket helpers that may wait (`flush_tcp`, `recv_tcp
   stream IDs, frame/message boundaries, backpressure/window updates, stream limits,
   close codes and UTF-8 reasons, reset/stop codes, cancellation, and terminal
   error latching.
-- **Zero dev-vs-release drift.** Behavior is deterministic across debug, release,
-  native, and freestanding `wasm32-unknown-unknown` builds.
+- **Determinism.** Behavior is deterministic across
+  native and freestanding `wasm32-unknown-unknown` builds.

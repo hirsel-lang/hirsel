@@ -17,7 +17,7 @@ ELF reader. The files are synthetic parser inputs. No command executes them.
 The [Hirsel driver](hirsel/main.hirsel) depends on the [MIT-licensed](hirsel/LICENSE)
 [object package](https://github.com/hirsel-lang/object/tree/1f1f638129d606b8d107524d7bfa872ebdcbdeb5)
 pinned in [hirsel.hdata](hirsel/hirsel.hdata). The build uses
-`--release --target-cpu x86-64-v3`. In config epoch 2, `symbols` and `full` use
+`--target-cpu x86-64-v3`. In config epoch 2, `symbols` and `full` use
 `object.elf.visit_symbols`. Each symbol borrows a validated name for the
 callback. The `-owned` rows use `object.elf.parse_symbols` and include
 allocation and release of its list and names, as the original rows did.
@@ -79,7 +79,7 @@ the oracle alone from the repository root, use a scratch directory.
 ```bash
 w=$PWD/tools/perf/portable/workloads/object-elf-parse
 out=$(mktemp -d)
-"$HIRSEL" build "$w/hirsel" --release --frozen --package-store core/vendor \
+"$HIRSEL" build "$w/hirsel" --frozen --package-store core/vendor \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check
 ```

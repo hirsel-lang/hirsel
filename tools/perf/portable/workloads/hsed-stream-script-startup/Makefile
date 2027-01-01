@@ -12,7 +12,7 @@ uutils_url := https://codeload.github.com/uutils/sed/tar.gz/$(rev)
 cache := $(HOME)/.cache/hirsel-bench-peers/hsed-stream-script-startup
 flags := -std=c++17 -O3 -march=x86-64-v3 -Wall -Wextra -Werror -pthread
 HIRSEL ?= $(HOME)/.cache/hirsel/live/hirsel
-build_flags := --release --frozen --package-store vendor --target-cpu x86-64-v3
+build_flags := --frozen --package-store vendor --target-cpu x86-64-v3
 
 .PHONY: all subject bench peer driver check
 all: check

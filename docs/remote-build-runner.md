@@ -19,7 +19,7 @@ Run a [shader plan](spec/gpu.md) with the same build principal and pool
 selection as a native batch.
 
 ```sh
-hirsel build shaders --gpu triple.gpu.json --release --remote -o triple.spv --json
+hirsel build shaders --gpu triple.gpu.json --remote -o triple.spv --json
 ```
 
 An intact local GPU cache hit skips transport. On a miss the driver sends the

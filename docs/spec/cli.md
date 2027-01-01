@@ -1359,23 +1359,20 @@ behind the generated bindings to `FILE` from the same build; see
 file there in one step. A relative `PATH` stays under the working directory: one that
 leaves it through `..` is refused with `hirsel: cannot write PATH`. An absolute `PATH`
 may name any directory you can write.
-Only a `--release` build to a path outside the working directory waits until the disk holds
-the file. After a power cut any other output may be empty or incomplete. The next build
+A build waits until the disk holds the file only when the output lies outside the working
+directory. After a power cut an output inside the working directory may be incomplete. The next build
 writes it again.
 
 ## Output kinds
 
-The compiler always applies its
-optimizations in development and release builds, and there is no optimization level to choose. `--release` keeps a
-separate finished executable and omits the frame of a leaf that cannot fail, calls nothing and uses
-no stack ([PACK-9](packing.md#pack-9-frame-information-and-the-pc-table)). It changes no other
-code, which both profiles share in the cache, does not change the linker and does not require an explicit root limit.
+The compiler always applies its optimizations. Every native function keeps its stack frame,
+including leaves ([PACK-9](packing.md#pack-9-frame-information-and-the-pc-table)).
+The root limit is optional.
 
 `hirsel build` emits an executable by default (`--emit exe`). To publish a
 recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with
-`--recipe HASH` takes its target from the recipe and reports a null source
-profile. Combining it with `--target` or `--release` fails with
-`--recipe supplies its target and takes no profile override`.
+`--recipe HASH` takes its target from the recipe. Combining it with `--target` fails with
+`--recipe supplies its target`.
 With `--json`, it writes a `hirsel-progress packed N` line to standard error each time a part of the
 build is complete, and N only rises.
 For ordinary native builds, the standalone compiler refuses `--emit staticlib`
@@ -1408,7 +1405,7 @@ external compiler or linker. Under `--product compute`, it also encodes
 `aarch64-unknown-linux-gnu`. A compute build accepts only `--target`,
 `--emit` (`wasm` for Wasm32, `staticlib` for native), `--product`, `-o`,
 `--entry`, `--state`, `--package-store`, `--locked`, `--frozen`, `--offline`
-and, for a Wasm32 module, `--json`; any other option, including `--release`,
+and, for a Wasm32 module, `--json`; any other option
 exits 2 with `OPTION is unavailable for compute`. A Wasm32 module takes exports of
 every [role](#compute-export-roles) with any codec types. A native library
 takes stateless scalar call exports (immutable `u64` parameters and a `u64`
@@ -1846,13 +1843,13 @@ a grant it leaves out. It needs `--emit recipe`. An App narrows its members with
 it. `hirsel build --replay-request FILE` makes that build again:
 
 ```sh
-hirsel build app --release --locked -o app.bin --replay-request-out app.replay
+hirsel build app --locked -o app.bin --replay-request-out app.replay
 hirsel build --replay-request app.replay -o again.bin
 ```
 
 The request holds every byte that the compile reads: the manifests, `hirsel.lock`, the source of each
 package and the grants. It also states the contract those bytes give: the compiler, target, CPU,
-profile, build options, packages, grants, and the path and SHA-256 of each file. A replay reads no
+build options, packages, grants, and the path and SHA-256 of each file. A replay reads no
 workspace file, runs no workspace task and fetches nothing. Later edits to the workspace do not
 change its output.
 
@@ -1868,7 +1865,7 @@ request cannot carry, writes no request.
 
 ### Selected assembly
 
-`hirsel build PACKAGE --release --selection FILE` uses the machine code in a selection from
+`hirsel build PACKAGE --selection FILE` uses the machine code in a selection from
 [`hirsel optimize select`](cli-tools.md#optimize-commands) in place of the code the compiler
 makes for that function. Repeat `--selection` for more functions. Nothing else activates a
 selection: no manifest, dependency, directory or environment variable does.
@@ -1896,7 +1893,7 @@ and keeps no verdict, so it proves everything again each time, and a later build
 - a proof or a part of it is missing or damaged, or Doppio gives no verdict on it. The build then
   exits 3, and the selection may still be good
 
-`--selection` needs a `--release` build of a package for x86-64 Linux, or a
+`--selection` needs a build of a package for x86-64 Linux, or a
 [recipe](#selected-assembly-for-a-recipe). It goes with none of `--emit`, `--remote`,
 `--workspace`, `--member`, `--product`, `--image`, `--inputs`, `--show-settings`, `--manifest`,
 `--store`, `--emit-evidence`, `--prof-markers`, `--disable-pass` and `--target-cpu x86-64-v3`, and
@@ -2171,7 +2168,7 @@ build's recipe records it as the toolchain package it is.
 `hirsel check`, `hirsel build`, `hirsel test` and `hirsel run` take
 `--show-settings`. The command prints its decoded settings and exits before
 reading package sources, resolving dependencies, or opening the stores. The
-preview includes the target, engines, profile, explicit grants, lock mode,
+preview includes the target, engines, explicit grants, lock mode,
 paths and launch settings selected by the command line and user configuration.
 Settings determined by the package or the selected entry are resolved when the
 command runs. `--json` puts the same settings in the CLI envelope's `result`.
@@ -2201,7 +2198,7 @@ valid. `test` compares the typed grants with what each test declares, so it read
 here and prints no `identity`.
 
 The native preview reports `result.native_build` in JSON. Compare its
-profile, engine, target, ABI, runtime policy, linker and tools
+engine, target, ABI, runtime policy, linker and tools
 with the build's `result.native.plan` ([native selection](programs.md#prog-10-code-addresses)).
 
 ## Native build options
@@ -2714,7 +2711,7 @@ The reasons are:
 | Reason | The body was checked because |
 | --- | --- |
 | `unrecorded` | This check keeps no proofs, as in a `hirsel run`, or a `hirsel test` with a fixture, a seed or a directory bound with `--dir`. |
-| `no_saved_revision` | No saved check of this program, or of another member it could start from, could be used. There was none, or it was made by another compiler or for another kind of build: a `build` after only a `check`, or a release build after only a dev build. |
+| `no_saved_revision` | No saved check of this program, or of another member it could start from, could be used. There was none, or it was made by another compiler or for another kind of build: a `build` after only a `check`. |
 | `environment_changed` | One running compiler checked it before under other conditions. A command that starts afresh gives `no_saved_revision` instead. |
 | `new_body` | A saved check could be used but did not have it, as when the function was just added, the last check chose other tests or the check was another member's. |
 | `body_changed`, `signature_changed` | Its own text changed. |
@@ -2839,7 +2836,7 @@ debug file.
 
 `--generate-trace FILE` and `--metrics FILE` hold one compile, so an App build takes them only when
 it compiles one program, such as one `--member` that bundles none. An App build passes the package,
-profile, cache and worker options to every member's build. It refuses any other build option by
+cache and worker options to every member's build. It refuses any other build option by
 name before it writes anything.
 
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
@@ -3094,21 +3091,16 @@ and pack index. All three are positive and `work_bytes` is at least
 `blob_bytes`. The same limits apply to reads and uploads. A size refusal does
 not mark the endpoint down.
 
-In the self-hosted toolchain only `hirsel build` uses the remote cache, for the checked and
-compiled members of its program, and only `cache info` reports it. `run`, `test` and `check`
-neither read nor write it, and no command there shares std sides, package images or test passes
-yet. A build sends its requests one after another, and it uploads before it exits.
-`hirsel build --no-remote-cache` skips the remote cache for one build. The disk caches, package
-fetches and registry routes stay as configured, and the build identity does not change.
-The build sends the remote no request, but it may reuse members on disk that an earlier build
-received under a key that `trusted` still lists, as it may with `--offline` and `--frozen`. A
-build without any received member needs an empty cache.
+A plain `hirsel build` uses local inputs and the local cache, even when a remote
+cache or a worker pool is configured. Only `build --remote` asks the builder for a
+cached executable or sends it work. See [remote compilation](#remote-compilation).
+The `test` command has its own [offload rules](#local-builds-and-default-test-offload).
+`hirsel cache info` reports the configured Depot.
 
 `signing_key` is the absolute path of an unencrypted PKCS#8 Ed25519 key in DER form.
 Verified catalogs and pack indexes are kept in `packs/depots` of the user's build
-cache. A configuration error ends the build with exit 1 before it compiles. A cache that
-cannot be reached only costs a local build, which says so on standard error. An answer that
-fails a check is a miss.
+cache. A request using that cache reports a configuration error before compiling.
+An answer that fails a check is a miss.
 
 An unknown field in the `Remote` record is an error. The remote is a depot of
 `.hpack` packs in their signed form, in namespaces: `m/`, the main one, and
@@ -3148,9 +3140,9 @@ The following trust rules apply.
   request, and a request whose catalogs are unchanged asks only for them. A hit
   fetches its entries by ranged `GET`s, those of one pack close together in one
   range.
-- The Depot carries release std sides (the side's records and blobs, in
-  one pack), signed release partitions, object records (release program parts and the unit objects of a
-  development build), package images and signed test
+- The Depot carries standard library records and blobs in one pack,
+  signed partitions, object records for program parts and unit objects,
+  package images and signed test
   passes. No kind exists for an executable, coverage or a `.hirsel-mod`
   ([PACK-1](packing.md#pack-1-trust));
   a coverage build and a program with foreign grants (FFI-8) neither read nor
@@ -3229,20 +3221,20 @@ The following trust rules apply.
 - A transport failure pauses reads and uploads to that URL for
   [`host.remote.down_s`](../launch-settings.md#host-remote-down-s). A 5xx answer
   starts a shorter pause capped at 15 seconds. No other answer starts a pause.
-  The build reports the failure and continues locally. The user cache remembers
+  A cache client reports the failure and continues locally. The user cache remembers
   the pause across commands. The first request after it expires tries again.
 - [`host.remote.connect_s`](../launch-settings.md#host-remote-connect-s) bounds connection setup.
   [`host.remote.read_s`](../launch-settings.md#host-remote-read-s) bounds each read,
   with a shorter limit for the first byte after the client finishes sending each request.
   A lookup can revalidate a catalog and fetch a pack from object storage, while
   a PUT can also verify referenced packs and commit a conditional write.
-  The request binds these settings before connecting. `hirsel build --set host.remote.NAME=VALUE`
+  The request binds these settings before connecting. `hirsel build --remote --set host.remote.NAME=VALUE`
   supplies a field omitted in the file. `run` and `check` refuse these names.
 
 #### Portable compilation cache
 
 A CI job can set the private user configuration's `cache.url` to
-`file:///absolute/path` under a job-private parent directory. The build reads
+`file:///absolute/path` under a job-private parent directory. A Depot client reads
 and writes the same packs and catalogs there as at an HTTP endpoint, reading
 ranges by `pread`; a write holds the directory's `.lock`. A file endpoint
 makes no connection, so an `--offline` or `--frozen` request still reads and
@@ -3360,8 +3352,8 @@ sorted builder IDs (trusted keys plus the signer), sorted trusted checker IDs, c
 host triple, installed receipt's archive SHA-256 (null for a local compiler),
 sorted target set, build-settings fingerprint, and SHA-256 of the exact
 workspace lock bytes. The default target is the host. Pass repeatable
-`--target TRIPLE`, `--release` and build `--set KEY=VALUE`
-choices to describe the job. Settings cover the backend, release mode,
+`--target TRIPLE` and build `--set KEY=VALUE`
+choices to describe the job. Settings cover the backend,
 root limit, native instance limit, stack reservation, Place allowance and recording, including
 the workspace members' declared launch settings. An ordinary source edit
 with unchanged lock and settings preserves the lookup key. Each record's
@@ -3396,16 +3388,18 @@ lookup and no endpoint marked down. A `file://` remote cache needs no transport 
 in any other request. The Depot and worker pool below are separate: `--frozen` may use them and
 `--offline` may not.
 
-### Default offload
+### Local builds and default test offload
+
+`hirsel build` uses only local resources. It never contacts a registry, the Depot or a
+worker pool. Fetch missing packages before building. Use `hirsel build --remote` to look
+up an executable in the Depot and submit a miss to the trusted builder, which publishes
+the result.
 
 When the kit carries a remote client and the user's configuration names a
 worker pool (`hirsel/native-build/client/depot.addr` under `$XDG_CONFIG_HOME`,
-or `~/.config`), `build --release` and `test` use it without a flag:
+or `~/.config`), `test` uses it without a flag.
 
-- `build --release` looks its executable up in the Depot before compiling. On a
-  miss it submits the captured package to the trusted builder, which publishes
-  the result to the Depot.
-- `test` without coverage sends the captured member to the pool. Only a pass is reported from
+`test` without coverage sends the captured member to the pool. Only a pass is reported from
   there. A repeated request with the same inputs reuses the recorded pass
   unless it uses `--rerun`, `--grant` or `--sim`.
 
@@ -3417,30 +3411,24 @@ counts the requests that fell back because the pool did not answer or runs
 another compiler.
 
 Identical requests that start together on one build cache ask the pool once. This holds for
-`build --release` and for a `test` without coverage, `--rerun`, `--grant` or `--sim`, with or without
+`build --remote` and for a `test` without coverage, `--rerun`, `--grant` or `--sim`, with or without
 `--remote`. The first request asks, and the others wait up to ten minutes, then check and use the
 result it recorded. If it fails, is refused or is stopped, it records nothing and the waiting
 requests ask for themselves. `test --remote` runs its tests even when an earlier run recorded a
 pass; it uses only a pass recorded while it waited, and reports it as `cached`.
 
-`build --release` and `build --release --remote` with the same options send the pool the same
-request when the default build can offload the program. The two then share the executable the trusted builder published:
-whichever asks first, the other waits for it or restores it from the build cache. `--remote` still
-checks the package and reports its own refusals first. These are never shared:
-
-- the result of a build with an explicit origin, which only another build with that origin uses;
-- an executable that `--remote` links from a compiled batch after the builder declines the request;
-- an executable the default build compiled on this machine, or found in the Depot while offload
-  was off.
+Only remote builds with the same origin share an executable. A local build does not use a
+remote result. The cache does not share executables linked from a compiled batch after
+the builder declines a request.
 
 A build cache does not record which pool configuration received an executable. Give users who
 trust different pools separate caches.
 
-The pool must run this compiler: `client/compiler` records its digest, and a
-different digest turns offload off, leaving Depot lookups on. `hirsel cache info` then
+For automatic test offload, `client/compiler` must match this compiler’s digest.
+A mismatch disables automatic offload and leaves test Depot lookups on. `hirsel cache info` then
 shows `other-compiler` in place of `ready`, and the pool's digest. `HIRSEL_REMOTE=0`
-also turns offload off. `HIRSEL_REMOTE=1` turns offload on without a configured
-`client` directory.
+also turns offload off. `HIRSEL_REMOTE=1` enables automatic test offload without a configured
+`client` directory. Neither value enables remote builds.
 
 `--local` compiles and runs one request on this machine, contacting neither the
 pool nor the Depot. Use it for timings. It cannot be combined with `--remote`.
@@ -3448,7 +3436,7 @@ pool nor the Depot. Use it for timings. It cannot be combined with `--remote`.
 
 ### Remote compilation
 
-Bare `--remote` on `build --release` or `test` selects the trusted kit's
+Bare `--remote` on `build` or `test` selects the trusted kit's
 configured coordinator. An explicit HTTPS origin must match the configured
 origin. The client declares each action once in a single authenticated
 coordinator session, and uploads source only to the worker run the
@@ -3458,9 +3446,9 @@ The trusted client reads its coordinator and credentials from one directory, who
 its own image and which no environment variable moves. When this machine has no such directory,
 `--remote` sends nothing, names the path it looked for and exits 75.
 
-`hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
+`hirsel build --remote [HTTPS_URL] [package-dir]` requires one
 x86-64 Linux executable. A remote build accepts the same launch grants as a
-local release build, including `HostExec` when the client is given
+local build, including `HostExec` when the client is given
 `--grant Exec=host`. That approval is bound into preparation and reuse keys,
 then the client attaches the host capability at the local standalone link.
 When the program needs an `Exec`
@@ -3712,7 +3700,7 @@ positive whole number followed by `ms`, `s`, `m` or `h`, or `none` for no limit.
 | Limit | Bounds | Default |
 |---|---|---|
 | `--timeout DURATION` | The whole command, including the tests it runs. | `none` |
-| `--compile-timeout DURATION` | Parsing, checking, lowering, code generation and linking of one package. | The manifest's budget, else `5m`, or `15m` with `--release`. |
+| `--compile-timeout DURATION` | Parsing, checking, lowering, code generation and linking of one package. | The manifest's budget, else `15m`. |
 
 A package sets its own compile budget for each command with
 [`Build.compile_timeout`](hdata.md#build-and-place). The flag replaces the manifest's

@@ -97,16 +97,16 @@ On the controller, from the repository root:
 ```
 k=~/.cache/hirsel/self-host
 cp deploy/box-lease/exec.policy exec.policy
-"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/boxlease/main \
+"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --entry local/perf_cli@1/boxlease/main \
   --dir /var/lib/hirsel-perf-lease --grant ReadOnlyDir=/proc \
   --grant ReadOnlyDir=/sys/devices/system/cpu \
   --grant Stdout --grant Stderr --grant Tasks --grant Clock \
   --grant "Exec=exec.policy systemctl,chmod" -o target/hirsel-perf-lease
 rm exec.policy
-"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/entry/main \
+"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --entry local/perf_cli@1/entry/main \
   --grant Stdin --grant Stdout --grant Stderr \
   --dir /var/lib/hirsel-perf-lease/spool --grant Clock -o target/hirsel-perf-entry
-"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/boxclock/main \
+"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --entry local/perf_cli@1/boxclock/main \
   --grant Stderr --dir /sys/devices/system/cpu --dir /run/hirsel-perf-clock -o target/hirsel-perf-clock
 ```
 

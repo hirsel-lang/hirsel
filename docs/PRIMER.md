@@ -371,7 +371,7 @@ hirsel fmt . # format
 hirsel test --list
 hirsel test --exact local/app@1/tests/test_twice
 hirsel run # prints Hello, Hirsel!
-hirsel build --release --set build.root_limit=1048576 -o program # native binary
+hirsel build --set build.root_limit=1048576 -o program # native binary
 ```
 
 Read rule IDs in the v2 envelope's top-level `diagnostics`. Use `hirsel help <command> --json`

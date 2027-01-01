@@ -14,7 +14,7 @@ From the repository root, use a fresh output directory and a release kit.
 ```bash
 w="$PWD/tools/perf/portable/workloads/xz_lzma2_decode"
 out=$(mktemp -d)
-"$HIRSEL" build "$w/hirsel" --release --frozen --package-store "$w/vendor" \
+"$HIRSEL" build "$w/hirsel" --frozen --package-store "$w/vendor" \
     --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
     --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check

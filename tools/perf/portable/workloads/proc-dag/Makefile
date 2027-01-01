@@ -38,7 +38,7 @@ measure: target/dag target/posix target/rust
 
 target/dag: main.hirsel hirsel.hdata hirsel.lock target/node
 	printf 'exec_v1.Policy(profiles: [("node", Profile(image: "%s/target/node", argv0: "node", args: [[]], env: [], dirs: [("root", "%s")]))])\n' "$$PWD" "$$PWD" >target/node.policy
-	$(HIRSEL) build . --locked --release --grant Tasks --grant Cores=8 --grant Clock --grant Args --grant Stdout --grant 'Exec=$(POLICY)' -o $@
+	$(HIRSEL) build . --locked --grant Tasks --grant Cores=8 --grant Clock --grant Args --grant Stdout --grant 'Exec=$(POLICY)' -o $@
 
 target/node: node.c
 	mkdir -p target

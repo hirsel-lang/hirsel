@@ -37,7 +37,7 @@ To run the oracle from the repository root:
 ```bash
 src=$PWD/tools/perf/portable/workloads/tls-chacha20-poly1305
 out=$(mktemp -d)
-"$HIRSEL" build "$src/hirsel" --release --frozen --package-store core/vendor \
+"$HIRSEL" build "$src/hirsel" --frozen --package-store core/vendor \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
   --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$src/Makefile" check

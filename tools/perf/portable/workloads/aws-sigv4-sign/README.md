@@ -46,7 +46,7 @@ length-and-last-byte fold.
   unsorted header list per round inside the window so both sides sort and emit
   identical signed header lists.
 - **ISA and SHA-256.** Both sides target `x86-64-v3`: Hirsel builds with
-  `--release --frozen --target-cpu x86-64-v3`, and `aws-c-auth` plus `peer.c`
+  `--frozen --target-cpu x86-64-v3`, and `aws-c-auth` plus `peer.c`
   build with Clang `-O3 -DNDEBUG -march=x86-64-v3 -flto` linked against the
   system OpenSSL `libcrypto.so.3` (runtime SHA-NI `sha256rnds2` on capable
   x86-64 hosts, matching Hirsel's runtime `sha256rnds2` block compression).
