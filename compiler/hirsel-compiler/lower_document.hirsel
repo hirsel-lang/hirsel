@@ -148,12 +148,13 @@ fn compact_load_le(mut l: Lower, ptr: ir.ValueId, offset: u64, width: u64) -> ir
     load(mut l, addr)
 }
 
-// Validate a compact IndexedSpan header, body length, and offset table once before a walk.
+// Validate a compact span's header, body and optional offset table once before a walk.
 fn compact_header(
     mut l: Lower,
     data: ir.ValueId,
     pos: ir.ValueId,
     width: u64,
+    indexed: bool,
 ) -> (ir.ValueId, ir.ValueId, ir.ValueId, ir.ValueId) {
     let header_bytes = constant(mut l, 2 * width)
     range_within(mut l, data, pos, header_bytes)
@@ -166,6 +167,11 @@ fn compact_header(
     let avail = wrap(mut l, ir.Sub, data_len, body_start)
     let body_ok = compare(mut l, ir.Le, types.U64, body_bytes, avail)
     bounds_unless(mut l, body_ok, data)
+    if !indexed {
+        let count_ok = compare(mut l, ir.Le, types.U64, count, body_bytes)
+        bounds_unless(mut l, count_ok, data)
+        return (count, body_start, body_bytes, constant(mut l, 0))
+    }
     let rem = wrap(mut l, ir.Sub, avail, body_bytes)
     let shift = constant(mut l, int.widen(int.trailing_zeros(width)))
     let max_count = unchecked_shift(mut l, ir.Shr, types.U64, rem, shift)
@@ -194,33 +200,19 @@ fn compact_row_at(
     wrap(mut l, ir.Add, body_start, offset)
 }
 
-fn compact_element(
-    mut l: Lower,
-    data: ir.ValueId,
-    pos: ir.ValueId,
-    i: ir.ValueId,
-    width: u64,
-) -> ir.ValueId {
-    let length = compact_add(mut l, pos, width)
-    let size = compact_word(mut l, data, length, width)
-    let start = compact_add(mut l, pos, 2 * width)
-    let table = binary_op(mut l, ir.Add, types.U64, start, size)
-    let stride = constant(mut l, width)
-    let index = binary_op(mut l, ir.Mul, types.U64, i, stride)
-    let entry = binary_op(mut l, ir.Add, types.U64, table, index)
-    let offset = compact_word(mut l, data, entry, width)
-    binary_op(mut l, ir.Add, types.U64, start, offset)
-}
-
 fn compact_get(
+    m: source.syntax.Module,
+    c: check.Checked,
     mut l: Lower,
+    span: u32,
     data: ir.ValueId,
     pos: ir.ValueId,
     arena: ir.ValueId,
     i: ir.ValueId,
     width: u64,
-) -> List[ir.ValueId] {
-    let n = compact_word(mut l, data, pos, width)
+) -> Result[List[ir.ValueId], String] {
+    let sequential = check.seq_compact_item(c.tys, span)
+    let (n, start, size, table) = compact_header(mut l, data, pos, width, sequential == None)
     let present = compare(mut l, ir.Lt, types.U64, i, n)
     let found = block(mut l, 0)
     let missing = block(mut l, 0)
@@ -230,10 +222,33 @@ fn compact_get(
     let zero = constant(mut l, 0)
     jump(mut l, done, [zero, zero, zero, zero])
     l.cur = Some(found)
-    let offset = compact_element(mut l, data, pos, i, width)
+    let offset = if let Some(item) = sequential {
+        let types.CompactRef(name: name, ..) = c.tys[int.widen(item)] else {
+            return Error("missing sequence element")
+        }
+        let stop = wrap(mut l, ir.Add, start, size)
+        let head = block(mut l, 2)
+        let step = block(mut l, 0)
+        let end = block(mut l, 0)
+        jump(mut l, head, [start, i])
+        l.cur = Some(head)
+        let cursor = params_of(l, head)
+        branch(mut l, cursor[1], step, end)
+        l.cur = Some(step)
+        let next = compact_end(m, mut l, name, data, cursor[0])?
+        let one = constant(mut l, 1)
+        let left = wrap(mut l, ir.Sub, cursor[1], one)
+        jump(mut l, head, [next, left])
+        l.cur = Some(end)
+        let inside = compare(mut l, ir.Lt, types.U64, cursor[0], stop)
+        bounds_unless(mut l, inside, data)
+        cursor[0]
+    } else {
+        compact_row_at(mut l, start, size, table, i, width)
+    }
     jump(mut l, done, [present, data, offset, arena])
     l.cur = Some(done)
-    params_of(l, done)
+    Ok(params_of(l, done))
 }
 
 fn task_region(l: Lower) -> bool {
@@ -431,6 +446,8 @@ fn compact_field(
             pos = binary_op(mut l, ir.Add, types.U64, body, len)
         } else if j == k {
             return Ok([v[0], pos, v[2]])
+        } else if check.seq_compact_field(m, unit, field, unit) != None {
+            pos = seq_end(mut l, v[0], pos, width)
         } else {
             return Error("unsupported variable compact field offset")
         }
@@ -1008,10 +1025,7 @@ fn clone_in_region(
     let zero = constant(mut l, 0)
     if let types.Stream(role: k, item: item, ..) = c.tys[int.widen(t)] {
         if k == types.SEQ_SPAN {
-            let second = compact_add(mut l, v[2], 8)
-            let size = compact_word(mut l, v[1], second, 8)
-            let start = compact_add(mut l, second, 8)
-            let end = wrap(mut l, ir.Add, start, size)
+            let end = seq_end(mut l, v[1], v[2], check.span_width(m, c, t)?)
             let n = wrap(mut l, ir.Sub, end, v[2])
             return Ok([
                 copy_in_region(mut l, v[0], v[1], v[2], n, packed_list(1), false),
@@ -1047,13 +1061,17 @@ fn clone_in_region(
     Ok([copy_in_region(mut l, v[0], v[1], v[2], n, packed_list(1), false), zero, v[0]])
 }
 
-// MEM-12: a count, the byte length of the elements, the elements and one offset for each.
-fn indexed_end(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: u64) -> ir.ValueId {
-    let count = compact_word(mut l, data, pos, width)
+fn seq_end(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: u64) -> ir.ValueId {
     let second = compact_add(mut l, pos, width)
     let size = compact_word(mut l, data, second, width)
     let start = compact_add(mut l, second, width)
-    let table = wrap(mut l, ir.Add, start, size)
+    binary_op(mut l, ir.Add, types.U64, start, size)
+}
+
+// MEM-12: a count, the byte length of the elements, the elements and one offset for each.
+fn indexed_end(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: u64) -> ir.ValueId {
+    let count = compact_word(mut l, data, pos, width)
+    let table = seq_end(mut l, data, pos, width)
     let each = constant(mut l, width)
     let offsets = wrap(mut l, ir.Mul, count, each)
     wrap(mut l, ir.Add, table, offsets)
@@ -1131,6 +1149,10 @@ fn compact_fields_end(
         let field = m.fields[j].ty
         if let Some(sc) = check.compact_scalar_type(m, unit, field) {
             pos = compact_add(mut l, pos, check.compact_scalar_bytes(sc))
+            continue
+        }
+        if check.seq_compact_field(m, unit, field, unit) != None {
+            pos = seq_end(mut l, data, pos, width)
             continue
         }
         pos = match check.compact_projection(m, unit, field, unit) {

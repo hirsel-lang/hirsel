@@ -1823,6 +1823,68 @@ fn seq_span_type(
     ))
 }
 
+pub fn seq_compact_field(
+    m: source.syntax.Module,
+    unit: u32,
+    id: source.syntax.TypeId,
+    from: u32,
+) -> Option[u32] {
+    let args = stream_args(m, unit, id, "SeqSpan")?
+    if args.len != 1 {
+        return None
+    }
+    let item = m.type_args[low(args)]
+    if item.anchor != source.syntax.NO_TOKEN {
+        return None
+    }
+    compact_item(m, unit, item, from)
+}
+
+pub fn compact_field_ref(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    field: source.syntax.TypeId,
+    root: u32,
+) -> Option[u32] {
+    if let Some(name) = seq_compact_field(m, unit, field, c.session.unit) {
+        let item = intern(
+            mut c,
+            types.CompactRef(name: name, indexed: false, region: source.syntax.NO_TOKEN),
+        )
+        return Some(intern(mut c, types.Stream(role: types.SEQ_SPAN, item: item, region: root)))
+    }
+    let (
+        name,
+        element,
+    ): (u32, Option[u32]) = if let Some(target) = link_target(m, unit, field, c.session.unit) {
+        (target, None)
+    } else {
+        compact_projection(m, unit, field, c.session.unit)?
+    }
+    Some(intern(mut c, types.CompactRef(name: name, indexed: element != None, region: root)))
+}
+
+pub fn seq_compact_item(tys: List[types.TypeRow], t: u32) -> Option[u32] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let types.Stream(role: sk, item: item, ..) = tys[int.widen(t)] else {
+        return None
+    }
+    if sk != types.SEQ_SPAN || int.widen(item) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let types.CompactRef(name: name, indexed: false, ..) = tys[int.widen(item)] else {
+        return None
+    }
+    if name == source.syntax.NO_TOKEN {
+        None
+    } else {
+        Some(item)
+    }
+}
+
 fn seq_span_item(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -2543,6 +2605,11 @@ fn stream_build(
         expect(m, c, x, ft, want_cb)?
         item
     }
+    // A bare sequence always has u64 words. The same view cannot describe
+    // both a narrow field and a standalone sequence of its element.
+    if seq_span_width(m, c.tys, item) != Ok(8) {
+        return Error(refuse(m, n, "MEM-12", "a compact span element is held at two compact widths"))
+    }
     disjoint(m, c, args)?
     c.item.kind[at] = BUILD_STREAM
     let builder = intern(mut c, types.Stream(role: types.BUILDER, item: item, region: root))
@@ -3088,7 +3155,8 @@ fn stream_operand(
                 "emit requires declaration order",
             ))
         }
-        let ty = if compact_name(m, c.session.unit, f.ty) != None {
+        let ty = if compact_name(m, c.session.unit, f.ty) != None
+            || seq_compact_field(m, c.session.unit, f.ty, c.session.unit) != None {
             stream_item(m, mut c, c.session.unit, f.ty)?
         } else {
             resolve_type(m, mut c, c.session.unit, f.ty)?
@@ -3260,6 +3328,9 @@ fn streamable_field(
     if link_target(m, unit, id, unit) != None {
         return false
     }
+    if let Some(args) = seq_span_args(m, unit, id) && args.len == 1 {
+        return streamable_field(m, unit, m.type_args[low(args)], mut seen)
+    }
     if let Some((target, _)) = compact_name(m, unit, id) {
         return streamable_name(m, target, mut seen)
     }
@@ -3363,10 +3434,14 @@ fn substituted_result(
 // MEM-9 encodes a sequence with its holder's W and a standalone one with u64. A span
 // view does not carry W, so every holder of one element type must agree on it.
 pub fn indexed_width(m: source.syntax.Module, name: u32) -> Result[u64, String] {
+    compact_span_width(m, name, true)
+}
+
+fn compact_span_width(m: source.syntax.Module, name: u32, indexed: bool) -> Result[u64, String] {
     let mut found = 0u64
     for r in m.records {
         if r.compact != source.syntax.NO_TOKEN {
-            held_width(m, r.unit, r.fields, compact_width(m, r.compact), name, mut found)?
+            held_width(m, r.unit, r.fields, compact_width(m, r.compact), name, indexed, mut found)?
         }
     }
     for s in m.sums {
@@ -3380,6 +3455,7 @@ pub fn indexed_width(m: source.syntax.Module, name: u32) -> Result[u64, String] 
                 m.variants[i].fields,
                 compact_width(m, s.compact),
                 name,
+                indexed,
                 mut found,
             )?
         }
@@ -3399,26 +3475,49 @@ fn held_width(
     fields: source.syntax.Range,
     width: u64,
     name: u32,
+    indexed: bool,
     mut found: u64,
 ) -> Result[(), String] {
     for i in low(fields) .. high(fields) {
-        let Some((held, Some(_))) = compact_projection(m, unit, m.fields[i].ty, unit) else {
-            continue
+        let held = if indexed {
+            let Some((target, Some(_))) = compact_projection(m, unit, m.fields[i].ty, unit) else {
+                continue
+            }
+            target
+        } else {
+            let Some(target) = seq_compact_field(m, unit, m.fields[i].ty, unit) else {
+                continue
+            }
+            target
         }
         if held != name {
             continue
         }
         if found != 0 && found != width {
-            return Error("an indexed span element is held at two compact widths")
+            return Error("a compact span element is held at two compact widths")
         }
         found = width
     }
     Ok(())
 }
 
+fn seq_span_width(
+    m: source.syntax.Module,
+    tys: List[types.TypeRow],
+    t: u32,
+) -> Result[u64, String] {
+    let Some(item) = seq_compact_item(tys, t) else {
+        return Ok(8)
+    }
+    let types.CompactRef(name: name, ..) = tys[int.widen(item)] else {
+        return Error("missing sequence element")
+    }
+    compact_span_width(m, name, false)
+}
+
 pub fn span_width(m: source.syntax.Module, c: Checked, t: u32) -> Result[u64, String] {
     if let types.Stream(role: sk, ..) = c.tys[int.widen(t)] && sk == types.SEQ_SPAN {
-        return Ok(8)
+        return seq_span_width(m, c.tys, t)
     }
     let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(t)] else {
         return Error("expected an indexed compact span")
