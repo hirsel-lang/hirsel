@@ -35,6 +35,8 @@ type FoldCheck: plain + key =
     | CheckHigh
     | CheckFactors
 
+type FoldOrder: plain + key = IntegerFold | OrderedFold | NumberFold
+
 type FoldTotal: plain {
     at: u64,
     op: ir.BinaryOp,
@@ -44,7 +46,7 @@ type FoldTotal: plain {
     check: FoldCheck,
     scale: u64,
     count: bool,
-    float: bool,
+    order: FoldOrder,
     last: bool,
     bias: u64,
     search: Option[bool]
@@ -71,7 +73,7 @@ fn fold_reason(plan: FoldPlan) -> String {
             "first_matching_lane"
         }
     }
-    if f.float {
+    if f.order != IntegerFold {
         return "ordered_extremum"
     }
     if f.count {
@@ -721,7 +723,7 @@ fn fold_initial(pos: u64) -> FoldTotal {
         check: FoldSafe,
         scale: 1,
         count: false,
-        float: false,
+        order: IntegerFold,
         last: false,
         bias: PR_NONE,
         search: None,
@@ -989,6 +991,32 @@ fn fold_step(
     let mut taken = choice.1
     let mut out = choice.2
     let mut f = fold_initial(pos)
+    if test == PR_NONE {
+        if let Some((maximum, wide, l, r)) = number_lane(b, s, u, out) {
+            let left = word_before(tree.aliases, l)
+            let right = word_before(tree.aliases, r)
+            if (left == acc) != (right == acc) {
+                f.order = NumberFold
+                f.op = if maximum {
+                    ir.Max
+                } else {
+                    ir.Min
+                }
+                f.ty = if wide {
+                    ir.I64
+                } else {
+                    ir.I32
+                }
+                let value = if left == acc {
+                    right
+                } else {
+                    left
+                }
+                f.term = fold_expr(b, s, u, c, g, value, f.ty, TREE_DEPTH, mut tree)?
+                return Some(f)
+            }
+        }
+    }
     if choice.3 != PR_NONE {
         let (ty, a) = fold_delta(b, s, u, acc, out)?
         let (other, d) = fold_delta(b, s, u, acc, choice.3)?
@@ -1045,9 +1073,9 @@ fn fold_step(
                     ir.Min
                 }
                 f.ty = ty
-                f.float = float
                 f.last = (op == ir.Ge || op == ir.Le) == taken
                 if float {
+                    f.order = OrderedFold
                     if let Some(
                         ir.Call(call: id),
                     ) = lane_def(
@@ -2124,6 +2152,39 @@ fn fold_scalar(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, ty: ir.Int, x: u64
     ir.value_name(result)
 }
 
+fn fold_float_key(mut w: ir.Body, mut g: Front, ty: ir.Int, x: LanePair) -> LanePair {
+    let mask = if ty == ir.I32 {
+        let signs = width_shifted(mut w, mut g, "sar_i32", x, 31)
+        width_shifted(mut w, mut g, "shr_i32", signs, 1)
+    } else {
+        let zero = lane_op2(mut w, mut g, "zero", [])
+        let signs = lane_binary(mut w, mut g, "gt_i64", zero, x)
+        width_shifted(mut w, mut g, "shr_i64", signs, 1)
+    }
+    lane_binary(mut w, mut g, "xor", x, mask)
+}
+
+fn fold_float_value(mut w: ir.Body, mut g: Front, ty: ir.Int, key: u64) -> u64 {
+    let zero = front_constant(mut w, mut g, 0)
+    let top = front_constant(mut w, mut g, rw_width(ty) - 1)
+    let sign = fold_scalar(mut w, mut g, ir.Shr, ty, key, top)
+    let low = front_constant(mut w, mut g, greatest(ty))
+    let flip = front_word(mut w, mut g, ir.BitAnd, sign, low)
+    let raw = front_word(mut w, mut g, ir.BitXor, key, flip)
+    let mag = front_word(mut w, mut g, ir.BitAnd, raw, low)
+    let inf = front_constant(
+        mut w,
+        mut g,
+        if ty == ir.I32 {
+            0x7f800000
+        } else {
+            0x7ff0000000000000
+        },
+    )
+    front_require(mut w, mut g, mag, inf)
+    fold_scalar(mut w, mut g, ir.Shl, fold_kind(rw_width(ty) / 8, false), raw, zero)
+}
+
 fn fold_join(
     mut w: ir.Body,
     mut g: Front,
@@ -2197,10 +2258,10 @@ fn fold_finish(
     let mut a = running[0]
     let mut d = running[1]
     if list.len(running) == 4 {
-        a = fold_join(mut w, mut g, op, ty, f.float, a, running[2])
-        d = fold_join(mut w, mut g, op, ty, f.float, d, running[3])
+        a = fold_join(mut w, mut g, op, ty, f.order == OrderedFold, a, running[2])
+        d = fold_join(mut w, mut g, op, ty, f.order == OrderedFold, d, running[3])
     }
-    let mut pair = fold_join(mut w, mut g, op, ty, f.float, a, d)
+    let mut pair = fold_join(mut w, mut g, op, ty, f.order == OrderedFold, a, d)
     let mut bits = rw_width(ty)
     if bits == 8 && op == ir.Add {
         let zero = lane_op2(mut w, mut g, "zero", [])
@@ -2209,8 +2270,11 @@ fn fold_finish(
     }
     let zero = front_constant(mut w, mut g, 0)
     if op == ir.Min || op == ir.Max {
-        let lane = fold_extreme(mut w, mut g, op, ty, f.float, pair)
-        if f.float {
+        let lane = fold_extreme(mut w, mut g, op, ty, f.order == OrderedFold, pair)
+        if f.order == NumberFold {
+            return fold_float_value(mut w, mut g, ty, lane)
+        }
+        if f.order == OrderedFold {
             return lane
         }
         let value = if f.ty != ty {
@@ -2548,7 +2612,9 @@ fn fold_pieces(
     let width = rw_width(plan.nodes[root].ty) / 8
     for i in 0u64 .. list.len(data[root]) {
         let mut x = data[root][i]
-        if f.ty != rule.ty && (f.op == ir.Min || f.op == ir.Max) {
+        if f.order == NumberFold {
+            x = fold_float_key(mut w, mut g, f.ty, x)
+        } else if f.ty != rule.ty && (f.op == ir.Min || f.op == ir.Max) {
             let flip = fold_splat(mut w, mut g, 1u64 << 63, 8)
             x = lane_binary(mut w, mut g, "xor", x, flip)
         }
@@ -2651,7 +2717,15 @@ fn fold_position(
     let data = fold_values(mut w, mut g, plan, bases, inputs, used, k)
     let mut hits = front_constant(mut w, mut g, 0)
     for i in 0u64 .. list.len(data[f.term]) {
-        let mask = fold_test(mut w, mut g, ir.Eq, f.ty, f.float, data[f.term][i], target)
+        let mask = fold_test(
+            mut w,
+            mut g,
+            ir.Eq,
+            f.ty,
+            f.order == OrderedFold,
+            data[f.term][i],
+            target,
+        )
         let bits = fold_mask_word(mut w, mut g, mask)
         let shift = front_constant(mut w, mut g, i * 16)
         let part = front_word(mut w, mut g, ir.Shl, bits, shift)
@@ -2824,9 +2898,14 @@ fn fold_prefix(
             }
         }
         let identity = rule.identity
-        let id = if f.float {
+        let id = if f.order != IntegerFold {
             let seed = ir.value_name(g.params[f.at])
-            lane_broadcast(mut w, mut g, seed, rw_width(ty) / 8)
+            let value = lane_broadcast(mut w, mut g, seed, rw_width(ty) / 8)
+            if f.order == NumberFold {
+                fold_float_key(mut w, mut g, ty, value)
+            } else {
+                value
+            }
         } else if identity == 0 || identity == PK_ONES {
             let word = value_of(front_constant(mut w, mut g, identity))
             LanePair(lo: word, hi: word)
@@ -2947,7 +3026,17 @@ fn fold_prefix(
             }
             let op = rules[j].lane
             let lane = i % slots
-            running[lane] = fold_join(mut w, mut g, op, rules[j].ty, f.float, running[lane], part)
+            running[
+                lane
+            ] = fold_join(
+                mut w,
+                mut g,
+                op,
+                rules[j].ty,
+                f.order == OrderedFold,
+                running[lane],
+                part,
+            )
         }
         for pair in running {
             ir.push(mut args, pair.lo)
