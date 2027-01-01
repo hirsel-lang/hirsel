@@ -4,7 +4,16 @@ type PolyCall: plain + key {
     wrapped: bool
 }
 
+type PolyTable: plain {
+    literal: u32,
+    placed: u32,
+    at: u64,
+    pos: u64,
+    index: u64
+}
+
 type Polynomial {
+    gathers: List[PolyTable],
     call: PolyCall,
     nodes: List[LaneNode],
     guards: List[(u64, bool)],
@@ -51,12 +60,18 @@ fn poly_step(
             let l = poly_data(nodes, names, ir.value_name(x))?
             let r = poly_data(nodes, names, ir.value_name(y))?
             if op == ir.Shl || op == ir.Shr {
-                if ty != uint || nodes[r].made != HeldLane || nodes[r].value >= width * 8 {
+                if (ty != uint && !(op == ir.Shr && width == 8 && ty == ir.I64))
+                    || nodes[r].made != HeldLane || nodes[r].value >= width * 8 {
                     return None
                 }
                 ShiftedLane(op, ty, l, nodes[r].value)
+            } else if op == ir.Mul && width == 8 && (ty == ir.I64 || ty == ir.U64)
+                && nodes[r].made == HeldLane && nodes[r].value > 1
+                && nodes[r].value & (nodes[r].value - 1) == 0 {
+                ShiftedLane(ir.Shl, ir.U64, l, int.widen(int.trailing_zeros(nodes[r].value)))
             } else {
-                if op != ir.BitAnd && op != ir.BitOr && op != ir.BitXor {
+                if op != ir.BitAnd && op != ir.BitOr && op != ir.BitXor
+                    && !(width == 8 && (op == ir.Sub || op == ir.Add)) {
                     return None
                 }
                 if rw_width(ty) != width * 8 && !(ty == ir.U32 && width == 8 && op == ir.BitAnd
@@ -103,7 +118,11 @@ fn poly_step(
                 if wide != (width == 8) {
                     return None
                 }
-                if op == machine.FSqrt || op == machine.FCanonical {
+                if op == machine.FFromI64 && width == 8 {
+                    let ShiftedLane(ir.Shr, ir.I64, _, shift) = nodes[l].made else { return None }
+                    if shift < 32 { return None }
+                    UnaryLane(op, l)
+                } else if op == machine.FSqrt || op == machine.FCanonical {
                     UnaryLane(op, l)
                 } else {
                     if row.args.len != 2 {
@@ -214,6 +233,22 @@ fn poly_nested(
     }
 }
 
+fn poly_offset(nodes: List[LaneNode], i: u64) -> Option[u64] {
+    if i == PR_NONE { return None }
+    let (x, shift) = if let ShiftedLane(ir.Shl, ir.U64, a, n) = nodes[i].made {
+        (a, n)
+    } else {
+        (i, 0u64)
+    }
+    let LaneMath(math: IntegerMap(op: ir.BitAnd, ty: ir.U64), right: r, ..) = nodes[x].made else {
+        return None
+    }
+    if nodes[r].made != HeldLane || nodes[r].value > int.U64_MAX >> shift {
+        return None
+    }
+    Some(nodes[r].value << shift)
+}
+
 fn poly_walk(
     m: source.syntax.Module,
     c: check.Checked,
@@ -231,7 +266,7 @@ fn poly_walk(
     for i in 0u64 .. list.len(inputs) {
         names[ir.value_name(ir.param(b, 0, i))] = inputs[i]
     }
-    let mut tables: List[(u64, u64)] = []
+    let mut tables: List[Option[PolyTable]] = []
     let mut t = 0u64
     let mut narrowed = PR_NONE
     while trace.steps < 160 {
@@ -245,12 +280,14 @@ fn poly_walk(
                 names[ir.value_name(v)] = poly_constant(mut trace, bits)
                 continue
             }
-            if let ir.Literal(result: v, literal: id, ..) = b.insts[k] {
+            if let ir.Literal(result: v, literal: id, placed: placed) = b.insts[k] {
                 if !fixed_room(p) { return None }
                 if list.is_empty(tables) {
-                    ir.fill(mut tables, list.len(names), (PR_NONE, PR_NONE))
+                    ir.fill(mut tables, list.len(names), None)
                 }
-                tables[ir.value_name(v)] = (static_byte_offset(c, id)?, PR_NONE)
+                tables[ir.value_name(v)] = Some(PolyTable(
+                    literal: id, placed: placed, at: static_byte_offset(c, id)?, pos: PR_NONE, index: PR_NONE,
+                ))
                 continue
             }
             if let ir.Place(fail: None, ..) = b.insts[k] {
@@ -259,18 +296,31 @@ fn poly_walk(
             if let ir.Read(result: v, address: a) = b.insts[k] {
                 if list.is_empty(tables) { return None }
                 let (base, offset, width, signed) = addr_access_step(b, a)?
-                let (at, pos) = tables[base]
-                if at == PR_NONE || width != 8 || signed { return None }
-                if pos == PR_NONE {
+                let mut tab = tables[base]?
+                if width != 8 || signed { return None }
+                if tab.pos == PR_NONE {
                     if offset != 0 { return None }
-                    tables[ir.value_name(v)] = (at, 0)
+                    tab.pos = 0
+                    tables[ir.value_name(v)] = Some(tab)
                 } else {
-                    let data = check.pooled(c, at)
-                    if pos > list.len(data) || offset > list.len(data) - pos || list.len(data) - pos - offset < 8 {
+                    let data = check.pooled(c, tab.at)
+                    if offset > list.len(data) - tab.pos || list.len(data) - tab.pos - offset < 8 {
                         return None
                     }
-                    let word = literal_word_bits(data, pos + offset, 8)
-                    names[ir.value_name(v)] = poly_constant(mut trace, word)
+                    tab.pos += offset
+                    if tab.index == PR_NONE {
+                        let word = literal_word_bits(data, tab.pos, 8)
+                        names[ir.value_name(v)] = poly_constant(mut trace, word)
+                    } else {
+                        if list.len(trace.plan.gathers) >= 4
+                            || poly_offset(trace.plan.nodes, tab.index)? > list.len(data) - tab.pos - 8 {
+                            return None
+                        }
+                        let node = LaneNode(value: list.len(trace.plan.gathers), made: IndexLane)
+                        names[ir.value_name(v)] = list.len(trace.plan.nodes)
+                        ir.push(mut trace.plan.gathers, tab)
+                        ir.push(mut trace.plan.nodes, node)
+                    }
                 }
                 continue
             }
@@ -284,11 +334,21 @@ fn poly_walk(
                         names[ir.value_name(v)] = poly_constant(mut trace, bits)
                         continue
                     }
-                    if !list.is_empty(tables) && tables[l].1 != PR_NONE
-                        && op == ir.Add && fail == None && (ty == ir.I64 || ty == ir.U64) {
-                        let (at, pos) = tables[l]
-                        if r > list.len(check.pooled(c, at)) - pos { return None }
-                        tables[ir.value_name(v)] = (at, pos + r)
+                }
+                if !list.is_empty(tables) && op == ir.Add && fail == None && (ty == ir.I64 || ty == ir.U64) {
+                    if let Some(previous) = tables[l] && previous.pos != PR_NONE {
+                        let mut tab = previous
+                        let index = names[ir.value_name(y)]
+                        if let Some(r) = poly_known(trace, index) {
+                            if r > list.len(check.pooled(c, tab.at)) - tab.pos { return None }
+                            tab.pos += r
+                        } else {
+                            if tab.index != PR_NONE || trace.plan.call.width != 8 || index == PR_NONE {
+                                return None
+                            }
+                            tab.index = index
+                        }
+                        tables[ir.value_name(v)] = Some(tab)
                         continue
                     }
                 }
@@ -296,6 +356,12 @@ fn poly_walk(
             if let ir.Compare(op: op, result: v, ty: ty, left: x, right: y) = b.insts[k] {
                 let left = poly_known(trace, names[ir.value_name(x)])
                 let right = poly_known(trace, names[ir.value_name(y)])
+                if let Some(r) = right && ty == ir.U64 && op == ir.Lt {
+                    if let Some(high) = poly_offset(trace.plan.nodes, names[ir.value_name(x)]) && high < r {
+                        names[ir.value_name(v)] = poly_constant(mut trace, 1)
+                        continue
+                    }
+                }
                 if let (Some(l), Some(r)) = (left, right) {
                     let Ok(yes) = rw_compare(op, ty, l, r) else { return None }
                     names[ir.value_name(v)] = poly_constant(mut trace, if yes { 1 } else { 0 })
@@ -351,7 +417,15 @@ fn poly_walk(
                     if bits != 0 { a } else { d }
                 } else {
                     if list.len(trace.plan.guards) >= 6 { return None }
-                    let yes = poly_arm(trace.plan.nodes, at, trace.plan.call.width)?
+                    let mut yes = poly_arm(trace.plan.nodes, at, trace.plan.call.width)?
+                    if root && trace.plan.call.wrapped && trace.ops == 0 {
+                        let chosen = b.blocks[lane_target(b, if yes { a } else { d })]
+                        if let ir.Return(..) = chosen.term && chosen.insts.len == 1 {
+                            if let ir.Const(..) = b.insts[int.widen(chosen.insts.start)] {
+                                yes = !yes
+                            }
+                        }
+                    }
                     list.push(mut trace.plan.guards, (at, yes))
                     if yes { a } else { d }
                 }
@@ -381,11 +455,11 @@ fn poly_trace(
     call: PolyCall,
 ) -> Option[Polynomial] {
     let mut trace = PolyTrace(
-        plan: Polynomial(call: call, nodes: [LaneNode(value: 0, made: IndexLane)], guards: [], result: 0),
+        plan: Polynomial(gathers: [], call: call, nodes: [LaneNode(value: 0, made: IndexLane)], guards: [], result: 0),
         ops: 0, calls: 0, steps: 0,
     )
     let result = poly_walk(m, c, mut p, b, [0u64], true, mut trace)?
-    if trace.ops < 3 { return None }
+    if trace.ops < 3 + 3 * list.len(trace.plan.gathers) { return None }
     let PolyTrace(plan: take mut plan, ..) = take trace
     plan.result = result
     Some(take plan)
@@ -502,6 +576,21 @@ fn poly_eval(
             let x = fold_splat(mut w, mut g, node.value, width)
             for _ in 0u64 .. pairs {
                 list.push(mut data, x)
+            }
+            continue
+        }
+        if node.made == IndexLane {
+            let tab = poly.gathers[node.value]
+            let header = fresh_value(mut w)
+            ir.push(mut g.insts, ir.Literal(result: header, literal: tab.literal, placed: tab.placed))
+            let base = fresh_read(mut w, ir.value_name(header), 0, mut g.insts)
+            for i in 0u64 .. pairs {
+                let x = data[tab.index * pairs + i]
+                let a = front_word(mut w, mut g, ir.Add, base, ir.value_name(x.lo))
+                let d = front_word(mut w, mut g, ir.Add, base, ir.value_name(x.hi))
+                let lo = straight_load(mut w, mut g, a, tab.pos, 8)
+                let hi = straight_load(mut w, mut g, d, tab.pos, 8)
+                ir.push(mut data, LanePair(lo: lo, hi: hi))
             }
             continue
         }
