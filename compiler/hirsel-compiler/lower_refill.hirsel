@@ -1,0 +1,266 @@
+// Specialize a short path on length one. Its successful pop proves both
+// length zero and room for one until the matching store. The old path still
+// owns every other length, including the first allocation and its failure.
+type Refill {
+    header: u64,
+    length: u64,
+    values: List[Stock],
+    emptied: bool,
+    stored: Option[ir.ValueId],
+}
+
+fn refill_word(b: ir.Body, def: List[u64], r: Refill, value: ir.ValueId) -> Stock {
+    let v = ir.value_name(value)
+    if r.values[v] == Unknown {
+        if let Some(bits) = bits_made(b, def, v) {
+            return Number(bits)
+        }
+    }
+    r.values[v]
+}
+
+fn refill_step(b: ir.Body, def: List[u64], mut r: Refill, inst: ir.Inst) -> bool {
+    match inst {
+        ir.Place(fail: None, ..) | ir.Const(..) => {}
+        ir.Read(address: a, result: v) => {
+            let Some((base, field)) = stock_field(b, a) else {
+                return false
+            }
+            if base != r.header || field > 2 {
+                return false
+            }
+            r.values[ir.value_name(v)] = if field == 0 {
+                Elements
+            } else if field == 1 {
+                Number(r.length)
+            } else {
+                // Capacity is at least the original length, independent of the pop.
+                Spare(0)
+            }
+        }
+        ir.Binary(
+            op: op,
+            left: x,
+            right: y,
+            ty: ty,
+            fail: None,
+            result: v,
+        ) if ty == ir.I64 || ty == ir.U64 => {
+            let a = refill_word(b, def, r, x)
+            let Number(d) = refill_word(b, def, r, y) else {
+                return false
+            }
+            let z = if a == Elements && op == ir.Add && d == 0 {
+                Elements
+            } else if let Number(n) = a {
+                match op {
+                    ir.Add => Number(int.wrapping_add(n, d)),
+                    ir.Sub => Number(int.wrapping_sub(n, d)),
+                    ir.Mul => Number(int.wrapping_mul(n, d)),
+                    ir.Div
+                        | ir.Rem
+                        | ir.Shl
+                        | ir.Shr
+                        | ir.BitAnd
+                        | ir.BitOr
+                        | ir.BitXor
+                        | ir.Min
+                        | ir.Max => return false,
+                }
+            } else {
+                return false
+            }
+            r.values[ir.value_name(v)] = z
+        }
+        ir.Compare(
+            op: op,
+            left: x,
+            right: y,
+            ty: ty,
+            result: v,
+        ) if ty == ir.U64 || (ty == ir.I64 && (op == ir.Eq || op == ir.Ne)) => {
+            let a = refill_word(b, def, r, x)
+            let d = refill_word(b, def, r, y)
+            r.values[ir.value_name(v)] = stock_compared(1, op, a, d)
+        }
+        ir.Store(address: a, value: v) => {
+            let Some((base, field)) = stock_field(b, a) else {
+                return false
+            }
+            if base == r.header && field == 1 {
+                let Number(n) = refill_word(b, def, r, v) else {
+                    return false
+                }
+                if n > 1 || r.stored != None {
+                    return false
+                }
+                r.emptied = r.emptied || n == 0
+                r.length = n
+            } else if r.values[base] == Elements && field == 0 && r.stored == None && r.emptied {
+                r.stored = Some(v)
+            } else {
+                return false
+            }
+        }
+        ir.Place(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Literal(..)
+            | ir.Locate(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => return false,
+    }
+    true
+}
+
+fn refill_path(
+    b: ir.Body,
+    def: List[u64],
+    from: u64,
+    header: u64,
+    length: ir.ValueId,
+    start: ir.EdgeId,
+) -> Option[(ir.ValueId, u64)] {
+    let mut r = Refill(header, length: 1, values: [], emptied: false, stored: None)
+    ir.fill(mut r.values, int.widen(b.values), Unknown)
+    r.values[ir.value_name(length)] = Number(1)
+    let mut seen: List[u64] = [from]
+    let mut way = start
+    while list.len(seen) < 16 {
+        let edge = b.edges[int.widen(way.id)]
+        let t: u64 = int.widen(edge.target.id)
+        if list.contains(seen, t) {
+            return None
+        }
+        if let Some(x) = r.stored && r.length == 1 && edge.args.len == 0 {
+            return Some((x, t))
+        }
+        ir.push(mut seen, t)
+        let block = b.blocks[t]
+        if block.params.len > 1 {
+            return None
+        }
+        if block.params.len == 1 {
+            let arg = b.pool[int.widen(edge.args.start)]
+            let value = refill_word(b, def, r, arg)
+            r.values[ir.value_name(b.pool[int.widen(block.params.start)])] = value
+        }
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if !refill_step(b, def, mut r, b.insts[k]) {
+                return None
+            }
+        }
+        way = match block.term {
+            ir.Jump(e) => e,
+            ir.Branch(condition: v, yes: y, no: n) => match r.values[ir.value_name(v)] {
+                Number(1) => y,
+                Number(0) => n,
+                Number(_)
+                    | Unknown
+                    | Header
+                    | Elements
+                    | Capacity
+                    | Length(_)
+                    | Spare(_) => return None,
+            },
+            ir.Switch(..)
+                | ir.Raise(..)
+                | ir.Return(_)
+                | ir.Propagate
+                | ir.Unreachable => return None,
+        }
+    }
+    None
+}
+
+fn refill_case(b: ir.Body, def: List[u64], t: u64) -> Option[ir.Body] {
+    let ir.Branch(condition: test, yes: y, ..) = b.blocks[t].term else {
+        return None
+    }
+    let k = def[ir.value_name(test)]
+    if k == PR_NONE || !room_inside(b, t, k) || k + 1 != ir.end(b.blocks[t].insts) {
+        return None
+    }
+    let ir.Compare(op: ir.Le, left: n, right: one, ty: ir.U64, ..) = b.insts[k] else {
+        return None
+    }
+    if bits_made(b, def, ir.value_name(one)) != Some(1) {
+        return None
+    }
+    let (read, header) = stock_read(b, def, n, 1)?
+    if !room_inside(b, t, read)
+        || !room_quiet(b, read, k)
+        || !runtime_named(b, def[header], "list_new") {
+        return None
+    }
+    let (x, target) = refill_path(b, def, t, header, n, y)?
+    let mut w = clone(b)
+    let start = list.len(w.insts)
+    let exit = fresh_edge(mut w, target, [])
+    let slow = fresh_edge(mut w, list.len(b.blocks), [])
+    let quick = fresh_edge(mut w, list.len(b.blocks) + 1, [])
+    let yes = fresh_value(mut w)
+    w.insts[k] = ir.Compare(op: ir.Eq, ty: ir.U64, left: n, right: one, result: yes)
+    w.blocks[t].term = ir.Branch(condition: yes, yes: quick, no: slow)
+    let origin = b.origins[k]
+    let empty = pk_range(0, 0)
+    fuse_push_inst(mut w, b.insts[k], origin, true)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: empty, insts: pk_range(start, start + 1), term: b.blocks[t].term),
+    )
+    ir.push(mut w.raises, 0)
+    let word = PromotedField(field_off: 0, width: 8, signed: false, is_rmw: false)
+    let data = fresh_value(mut w)
+    let at = fresh_field_address(mut w, value_of(header), word)
+    let row = fresh_field_address(mut w, data, word)
+    fuse_push_inst(mut w, ir.Place(address: at, fail: None), origin, true)
+    fuse_push_inst(mut w, ir.Read(address: at, result: data), origin, true)
+    fuse_push_inst(mut w, ir.Place(address: row, fail: None), origin, true)
+    fuse_push_inst(mut w, ir.Store(address: row, value: x), origin, true)
+    let insts = pk_range(start + 1, list.len(w.insts))
+    ir.push(mut w.blocks, ir.Block(params: empty, insts, term: ir.Jump(exit)))
+    ir.push(mut w.raises, 0)
+    // The new store must get its value before the pop, and no skipped
+    // definition (including the old payload) may be needed after the join.
+    let mut paths = nothing_known()
+    if !know_flow(w, mut paths) {
+        return None
+    }
+    let Some(f) = view paths.flow else {
+        return None
+    }
+    let _ = bound_defs(w, f)?
+    Some(take w)
+}
+
+fn singleton_refill(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0
+        || b.packed.len != 0
+        || list.len(b.origins) != list.len(b.insts)
+        || list.len(b.raises) != list.len(b.blocks) {
+        return None
+    }
+    let mut creates = false
+    let mut grows = false
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee {
+            creates = creates || ir.spelled(b, r, "list_new")
+            grows = grows || ir.spelled(b, r, "list_reserve")
+        }
+    }
+    if !creates || !grows || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = bound_defs(b, f)?
+    for t in f.order {
+        if let Some(take w) = refill_case(b, defs, t) {
+            return Some(take w)
+        }
+    }
+    None
+}
