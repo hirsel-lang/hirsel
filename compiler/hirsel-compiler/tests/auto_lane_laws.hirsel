@@ -1055,6 +1055,11 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
         } else {
             ("32", "0x7fffffffu32", "0x7f800000u32", "0x7fc00000u32")
         }
+        let suffix = if width == 8 {
+            ""
+        } else {
+            "_f32"
+        }
         let magnitude = "(float.to_bits\(bits)(y) & \(abs))"
         let lesser = "if \(magnitude) > \(inf) || float.lt(x,y) {x} else if float.eq(x,0.0) && float.eq(y,0.0) {float.from_bits\(bits)(float.to_bits\(bits)(x) | float.to_bits\(bits)(y))} else {y}"
         let signed = "float.to_bits\(bits)(-0.75\(ty)) & float.to_bits\(bits)(x)"
@@ -1081,6 +1086,7 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
             ),
             (clone(clamp), false, true),
             ("{ let y = \(clamp)\nlet x = 0.25\(ty)\n\(lesser) }", false, true),
+            ("float.min\(suffix)(1.5\(ty), float.max\(suffix)(-0.5\(ty), x))", false, true),
             ("float.sqrt(x)", false, false),
             ("float.sqrt(x) * a[i]", false, false),
             ("{ let y = a[i]\n\(lesser) }", false, true),
@@ -6013,9 +6019,17 @@ fn mixed_width_stores_truncate_only_after_the_wide_calculation() {
         #|        dst[2 * i + 1] = int.truncate(y - z)
         #|    }
         #|}
+        #|fn relative(mut dst: Bytes, src: Bytes) {
+        #|    for i in 0u64 .. list.len(dst) {
+        #|        let a: i32 = int.widen(src[i])
+        #|        let b: i32 = int.widen(src[i + 2])
+        #|        let rank = if a < b { 5i32 } else if a == b { 1i32 } else { 0i32 }
+        #|        dst[i] = int.truncate(3 + rank)
+        #|    }
+        #|}
         #|
     let raw = placed_loops(src)
-    for i in 0u64 .. 6 {
+    for i in 0u64 .. 7 {
         let slow = lane_image(raw[i])
         let fast = lane_image(auto_body(raw[i]))
         for n in [0u64, 1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64, 33u64] {
@@ -6146,6 +6160,114 @@ fn paired_streams_preserve_neighbors_bounds_and_checked_gain_order() {
                         let got = width_run_at(fast, len, room, starts, arg)
                         assert(got == want, "op \(i) n \(n) extra \(extra) by \(by)")
                     }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn masked_pairs_keep_lane_order_and_only_fault_in_active_arms() {
+    let source =
+        #|fn clip(x: i32) -> u8 {
+        #|    if x < 0 { 0u8 } else if x > 255 { 255u8 } else { int.truncate(x) }
+        #|}
+        #|fn mix(mut dst: Bytes, src: Bytes, n: u64, gain: i32) {
+        #|    for i in 0u64 .. n {
+        #|        let x: i32 = int.widen(src[i])
+        #|        let y: i32 = int.widen(src[i + 40])
+        #|        let gate: i32 = int.widen(src[i + 80])
+        #|        let change = if gate != 0 && x <= 251 && y > 1 { (x - y) * gain } else { 0i32 }
+        #|        dst[2 * i] = if (i & 4) == 0 { clip(x + change) } else { int.truncate(x) }
+        #|        dst[2 * i + 1] = clip(y - change)
+        #|    }
+        #|}
+        #|fn adjust(mut dst: Bytes, src: Bytes, n: u64, gain: i32) {
+        #|    for i in 0u64 .. n {
+        #|        let x: i32 = int.widen(dst[2 * i])
+        #|        let y: i32 = int.widen(dst[2 * i + 1])
+        #|        let gate: i32 = int.widen(src[i + 80])
+        #|        if gate != 0 && x <= 251 && y > 1 {
+        #|            dst[2 * i] = clip(4 * x - 3 * y)
+        #|            dst[2 * i + 1] = clip(y + (y - x) * gain)
+        #|        }
+        #|    }
+        #|}
+        #|
+    let raw = placed_loops(source)
+    let fixed = placed_loops(swap(source, "* gain", "* 3"))
+    for which in [1u64, 2u64] {
+        let packed = lane_image(auto_body(fixed[which]))
+        let slow = lane_image(raw[which])
+        let fast = lane_image(auto_body(raw[which]))
+        let base = STACK_TOP - 8192
+        let dst = base + 144
+        let samples: List[u64] = [0, 3, 250, 251, 252, 255, 1, 128]
+        for n in 0u64 .. 34 {
+            for lane in 0u64 .. 32 {
+                let heap: List[u64] = [HEAP + 8, dst, 2 * n, 2 * n, base, n + 80, n + 80]
+                let mut c = cpu(
+                    packed.image,
+                    heap,
+                    [],
+                    packed.starts[0],
+                    [HEAP, HEAP + 32, n, 3],
+                    1000,
+                    2048,
+                )
+                let mut expected: List[u64] = []
+                for i in 0u64 .. n {
+                    let x = samples[(i + lane + n) % 8]
+                    let y = samples[(i + lane + n + 3) % 8]
+                    let active = (i % 16 == lane % 16) == (lane < 16)
+                    store_at(mut c, base + i, 1, x)
+                    store_at(mut c, base + i + 40, 1, y)
+                    store_at(
+                        mut c,
+                        base + i + 80,
+                        1,
+                        if active {
+                            1
+                        } else {
+                            0
+                        },
+                    )
+                    if which == 2 {
+                        store_at(mut c, dst + 2 * i, 1, x)
+                        store_at(mut c, dst + 2 * i + 1, 1, y)
+                    }
+                    let mut a = x
+                    let mut b = y
+                    if active && x < 252 && y >= 2 {
+                        if which == 2 || i % 8 < 4 {
+                            a = order.min(255u64, 4 * x - order.min(4 * x, 3 * y))
+                        }
+                        b = order.min(255u64, 4 * y - order.min(4 * y, 3 * x))
+                    }
+                    ir.push(mut expected, a)
+                    ir.push(mut expected, b)
+                }
+                store_at(mut c, dst + 2 * n, 1, 93)
+                ir.push(mut expected, 93)
+                assert(returned(execute_cpu(mut c))[1] == 0)
+                for i in 0u64 .. list.len(expected) {
+                    assert(load_at(c, dst + i, 1) == expected[i], "n \(n) lane \(lane) byte \(i)")
+                }
+            }
+            for gain in [3u64, 2147483647u64] {
+                for (
+                    len,
+                    room,
+                    gap,
+                ) in [
+                    (n + 80, 2 * n, 156u64),
+                    (n + 79, 2 * n, 156u64),
+                    (n + 80, 2 * n - order.min(n, 1u64), 156u64),
+                    (n + 80, 2 * n, 81u64),
+                ] {
+                    let starts = (0u64, gap)
+                    let want = width_run_at(slow, len, room, starts, [n, gain])
+                    assert(width_run_at(fast, len, room, starts, [n, gain]) == want)
                 }
             }
         }
