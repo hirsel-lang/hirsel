@@ -749,10 +749,12 @@ native address or specify a dispatch slot. The C column below describes the arch
 | Hirsel | C (System V for the target) | rule |
 |---|---|---|
 | `u8` `u16` `u32` `u64` `i8` `i16` `i32` `i64` | `uint8_t` .. `int64_t` | by value |
+| `bf16` | `__bf16` | same 16-bit floating register class as `_Float16` |
+| `f8e4m3`, `f8e5m2` | `uint8_t` | unsigned raw encoding, with canonical NaNs on return |
 | `f16`, `f32`, `f64` | `_Float16`, `float`, `double` | by value; a NaN result becomes SEM-2's one NaN |
 | result `()` or no result | `void` | |
-| `b: List[T]`, `T` a type of the first two rows | `const C *b_ptr, uint64_t b_len`, `C` the C type of `T` | an **immutable loan** |
-| `mut b: List[T]`, `T` a type of the first two rows | `C *b_ptr, uint64_t b_len` | an **exclusive loan** |
+| `b: List[T]`, `T` an integer or float type | `const C *b_ptr, uint64_t b_len`, `C` the C type of `T` | an **immutable loan** |
+| `mut b: List[T]`, `T` an integer or float type | `C *b_ptr, uint64_t b_len` | an **exclusive loan** |
 | `p: foreign.Ptr[K]` | `void *p` | a handle of kind `K` in use for the call (FFI-6) |
 | `take p: foreign.Ptr[K]` | `void *p` | a **release** of the handle (FFI-6) |
 | `d: Dir`, in a `Native` module | `int d_fd, uint32_t d_flags` | a directory descriptor the callee owns |
@@ -777,7 +779,7 @@ run can call it itself (FFI-6). A release that also has a handle result, a secon
 any other parameter is refused here, at the function, so no call both ends and makes an owner.
 Each kind `K` that a function of the module makes, by an `Option[foreign.Ptr[K]]` result, has
 exactly one release; a made kind with none, or a kind with two, is refused at the kind's first
-use in the module. Each `f16`, `f32` or `f64` result that is a NaN is replaced by the one NaN bit pattern of
+use in the module. Each floating-point result that is a NaN is replaced by the one NaN bit pattern of
 [SEM-2](semantics.md#sem-2-floats) on both backends, and the run restores Hirsel's
 floating-point environment (round to nearest, no traps, no flush to zero) on the thread before
 Hirsel code runs on it again, after every foreign call on the host stack or on a helper.
@@ -799,8 +801,7 @@ element type, and the callee may neither read nor write through it. So `(ptr, 0)
 means an empty range, never an absent one. This keeps, for example, SQLite's empty blob
 apart from SQL `NULL`.
 
-**Float elements.** A callee may leave any bit pattern in an exclusive loan of `f16`, `f32` or
-`f64`. At delivery, before the task resumes, the run replaces each NaN in such a loan with
+**Float elements.** A callee may leave any bit pattern in an exclusive loan of a float type. At delivery, before the task resumes, the run replaces each NaN in such a loan with
 SEM-2's one NaN, as it does a NaN result. This is part of the call's one step. An immutable
 loan needs no pass, because the callee does not write it.
 
@@ -1485,7 +1486,7 @@ pointer is a 32-bit address in the instance's linear memory.
 | `u8` `u16` `u32` | `i32` | `uint8_t` .. `uint32_t` | passed zero-extended; a result takes the low bits, as the C ABI does |
 | `i8` `i16` `i32` | `i32` | `int8_t` .. `int32_t` | passed sign-extended; a result takes the low bits |
 | `u64` `i64` | `i64` | `uint64_t`, `int64_t` | by value |
-| `f16` | `f32` | `float` | widened exactly on entry to Wasm, rounded once on return |
+| `f16`, `bf16`, `f8e4m3`, `f8e5m2` | `f32` | `float` | widened exactly on entry to Wasm, rounded once on return |
 | `f32` `f64` | `f32` `f64` | `float`, `double` | by value; every NaN on either side is SEM-2's one NaN (FFI-14) |
 | declared result `Bytes` | `i64` | `uint64_t` | unsigned offset and length, 32 bits each |
 | result `()` | no result | `void` | |
@@ -1495,11 +1496,13 @@ pointer is a 32-bit address in the instance's linear memory.
 | `take p: foreign.Ptr[K]` | `i32` | `void *p` | a release (FFI-6) |
 | result `Option[foreign.Ptr[K]]` | `i32` | `void *` | 0 is `None` |
 
-The Wasm signature of an `f16` scalar uses `f32`, including for host imports.
-Conversion from `f32` to `f16` rounds to nearest with ties to even. A NaN becomes
-`0x7e00` in Hirsel and `0x7fc00000` in Wasm. A loan of `List[f16]` uses two
-little-endian bytes per element in linear memory. Its length counts elements.
-On copy-back each NaN becomes `0x7e00`. No Wasm half-precision extension is required.
+The Wasm signature of any narrow float scalar uses `f32`, including for
+host imports. Conversion back rounds once to nearest with ties to even.
+A NaN becomes the canonical word of the receiving format under SEM-2.
+A loan uses the element's storage width in linear memory, two little-endian
+bytes for `f16` and `bf16` and one byte for either OFP8 format. Its length
+counts elements. Mutable loans canonicalize NaNs on copy-back. No Wasm
+half-precision extension is required.
 
 `Dir` is refused in a Wasm module, at the parameter: `FFI-12: a Wasm function takes
 no Dir`. Each header may promise `nowait`. A waiting import requires
