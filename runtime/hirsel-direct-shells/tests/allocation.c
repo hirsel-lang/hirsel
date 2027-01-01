@@ -735,11 +735,11 @@ static void *free_one_remote(void *arg) {
     return NULL;
 }
 
-// The largest block kept for reuse after its free. The system places any larger one anew.
+// The largest block kept for reuse after its first free. The system places any larger one anew.
 #ifdef NO_EMITTERS
 enum { LARGEST_KEPT = 224 };
 #else
-enum { LARGEST_KEPT = 2097152 };
+enum { LARGEST_KEPT = 131072 };
 #endif
 
 static bool observed = true;
@@ -771,7 +771,7 @@ static Allocation alloc_wiped(Context *ctx, size_t n) {
     return a;
 }
 
-static void verify_extended_bins_and_slabs(void) {
+static void verify_slab_classes(void) {
     Context *ctx = block_context(32UL << 20);
     hirsel_core_task_bind(ctx);
 
@@ -844,48 +844,6 @@ static void verify_extended_bins_and_slabs(void) {
     for (size_t i = 0; i < HELD; ++i) {
         for (size_t k = 0; k < SMALL; ++k) assert(held[i][k] == i + 1);
         hirsel_core_free(held[i], SMALL);
-    }
-
-    // 2. Extended page classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (+1 page slop).
-    // Each bin caches at most 4 mappings; the 5th free must unmap immediately.
-    const size_t bin_sizes[] = {262144, 524288, 1048576, 2097152};
-    for (size_t b = 0; b < sizeof(bin_sizes) / sizeof(bin_sizes[0]); ++b) {
-        size_t n = bin_sizes[b];
-        void *ptrs[5];
-        for (int i = 0; i < 5; ++i) {
-            Allocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
-            assert(a.pointer && !((uintptr_t)a.pointer & 15));
-            ((unsigned char *)a.pointer)[0] = 0x5a;
-            ((unsigned char *)a.pointer)[5000] = 0x5a;
-            ((unsigned char *)a.pointer)[n - 1] = 0x5a;
-            ptrs[i] = a.pointer;
-        }
-        for (int i = 0; i < 5; ++i) hirsel_core_free(ptrs[i], n);
-#ifdef __x86_64__
-        assert(block_gone(ptrs[4]));
-#endif
-        void *reused[4];
-        for (int i = 0; i < 4; ++i) {
-            Allocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
-            assert(a.pointer);
-            int matched = 0;
-            for (int j = 0; j < 4; ++j) {
-                if (a.pointer == ptrs[j]) { matched = 1; ptrs[j] = NULL; break; }
-            }
-            assert(n > LARGEST_KEPT || matched);
-            assert(((unsigned char *)a.pointer)[0] == 0);
-            assert(((unsigned char *)a.pointer)[5000] == 0);
-            assert(((unsigned char *)a.pointer)[n - 1] == 0);
-            reused[i] = a.pointer;
-        }
-        for (int i = 0; i < 4; ++i) hirsel_core_free(reused[i], n);
-
-        // Mapping wipe-on-free + reuse.
-        Allocation sec = alloc_wiped(ctx, n);
-        assert(sec.pointer);
-        ((unsigned char *)sec.pointer)[0] = 0x99;
-        ((unsigned char *)sec.pointer)[n - 1] = 0x99;
-        hirsel_core_free(sec.pointer, n);
     }
 
     // Verify full charge refund (exact 32 MiB limit intact).
@@ -1634,9 +1592,9 @@ static void verify_slab_reuse(void) {
 }
 
 #if defined __x86_64__ && !defined NO_EMITTERS
-// A run keeps freed blocks over 2 MiB up to the bytes it freed and then asked for again, and
-// never over an eighth of its limit.
-enum { EXTENT_PAGE = 4096, LARGE_CAP = 8 << 20 };
+// A run keeps freed blocks over 128 KiB up to the bytes it freed and then asked for again, and
+// never over an eighth of its limit, or 8 MiB if that is more.
+enum { EXTENT_PAGE = 4096, LEAST_LARGE = 33 * EXTENT_PAGE, LARGE_CAP = 8 << 20 };
 
 // A block that fills a mapping of `extent` bytes. Its header takes 48 and its alignment 16.
 static unsigned char *map_block(Context *ctx, size_t extent) {
@@ -1653,9 +1611,9 @@ static bool kept_when_freed(unsigned char *p, size_t extent) {
     return block_held(p);
 }
 
-static void verify_large_block_bounds(void) {
+static void verify_large_block_bounds(uint64_t limit) {
     const size_t mib = 1 << 20;
-    Context *ctx = block_context(8UL * LARGE_CAP);
+    Context *ctx = block_context(limit);
     hirsel_core_task_bind(ctx);
     for (int round = 0; round < 3; ++round) {
         size_t over = LARGE_CAP + EXTENT_PAGE;
@@ -1697,7 +1655,7 @@ static void verify_large_block_bounds(void) {
             hirsel_core_free(live[i].p, 0);
             freed[frees++] = live[i];
         }
-        live[i].extent = 2 * mib + (1 + seed / LIVE % 1200) * EXTENT_PAGE;
+        live[i].extent = LEAST_LARGE + seed / LIVE % 1700 * EXTENT_PAGE;
         live[i].p = map_block(ctx, live[i].extent);
         size_t kept = 0;
         for (size_t f = 0; f < frees; ++f) {
@@ -1717,7 +1675,7 @@ static void verify_large_block_bounds(void) {
 // its oldest mapping, also for a block that is too big to keep itself.
 static void verify_full_block_table(void) {
     enum { ROWS = 64, MORE = 70 };
-    const size_t mib = 1 << 20, small = 2 * mib + 2 * EXTENT_PAGE;
+    const size_t mib = 1 << 20, small = LEAST_LARGE;
     Context *ctx = block_context(4096 * mib);
     hirsel_core_task_bind(ctx);
     unsigned char *p[MORE];
@@ -1750,13 +1708,13 @@ static void *swap_blocks(void *arg) {
     Context *own = swappers[id];
     hirsel_core_task_bind(own);
     for (size_t i = 0; i < MAPPED; ++i) {
-        size_t n = (2UL << 20) + (1 + (id * 31 + i * 17) % 300) * EXTENT_PAGE - 64;
+        size_t n = LEAST_LARGE + (id * 31 + i * 17) % 300 * EXTENT_PAGE - 64;
         unsigned char *p = map_block(own, n + 64);
         swapped[id][i] = p;
         memset(p, (int)(id * MAPPED + i) % 255 + 1, n);
         unsigned char *old = atomic_exchange(&mailbox[(id + i) % WORKERS], p);
         if (old) {
-            assert(old[0] && !memcmp(old, old + 1, (2UL << 20) - 1));
+            assert(old[0] && !memcmp(old, old + 1, LEAST_LARGE - 65));
             hirsel_core_free(old, 0);
         }
     }
@@ -1815,12 +1773,13 @@ static void verify_refused_mapping_is_retried(void) {
 #endif
 
 static void verify_blocks(void) {
-    verify_extended_bins_and_slabs();
+    verify_slab_classes();
 #ifndef NO_EMITTERS
     verify_class_edges();
 #endif
 #if defined __x86_64__ && !defined NO_EMITTERS
-    verify_large_block_bounds();
+    verify_large_block_bounds(8UL * LARGE_CAP);
+    verify_large_block_bounds(1UL * LARGE_CAP);
     verify_full_block_table();
     verify_large_blocks_across_threads();
     verify_refused_mapping_is_retried();

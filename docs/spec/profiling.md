@@ -1147,11 +1147,11 @@ If Linux refuses the request or the request and first write take at least 1 ms,
 the runtime skips huge pages for the rest of the block and pauses requests for
 one second. One worker then tries again. A slow retry starts another pause.
 
-The `free_pages` cache includes freed blocks over 2 MiB. A run keeps no more bytes of
-them than it has freed and then asked for again, and at most 64 blocks or an eighth of
-its root limit, whichever is less. So a block that is used once is not kept. After a
-second in which the run kept no further block, a worker with nothing to do unmaps
-them all.
+The `free_pages` cache includes freed blocks over 128 KiB. A run keeps no more bytes of
+them than it has freed and then asked for again. It keeps at most 64 of them, and at most
+an eighth of its root limit or 8 MiB, whichever is more. So a block that is used once
+is not kept. After a second in which the run kept no further block, a worker with
+nothing to do unmaps them all.
 
 A program without `Tasks` counts less, and its report leaves out what it does not
 count. It has `charged_bytes`, `region_slack_bytes`, `resident_bytes`, the
