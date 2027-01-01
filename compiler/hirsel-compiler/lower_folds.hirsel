@@ -1142,6 +1142,30 @@ fn fold_step(
             (op, kind, ir.value_name(x), ir.value_name(y))
         }
     }
+    if unloaded && f.mask == PR_NONE {
+        let left = word_before(tree.aliases, l)
+        let right = word_before(tree.aliases, r)
+        if left == acc && op == ir.Rem && !rw_signed(ty) && steady(b, s, u, g, right, LOOP_DEPTH) {
+            f.ty = ty
+            f.op = op
+            f.check = FoldSafe
+            ir.push(mut tree.proofs, out)
+            f.term = fold_node(mut tree, ty, FoldWord(right))
+            return Some(f)
+        }
+        if f.check == FoldSafe
+            && left == acc
+            && (
+                op == ir.Add && right == acc
+                    || op == ir.Shl && word_is(words_of(s), right, 1)
+                    || op == ir.Mul && word_is(words_of(s), right, 2)
+            ) {
+            f.ty = ty
+            f.op = ir.Mul
+            f.term = fold_node(mut tree, ty, FoldBits(2))
+            return Some(f)
+        }
+    }
     if op != ir.Add
         && op != ir.Sub
         && op != ir.Mul
@@ -1465,7 +1489,8 @@ fn fold_body(
                 ir.Binary(op: ir.Div, result: x, ..) if !first => {
                     ir.push(mut divisions, ir.value_name(x))
                 }
-                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Binary(op: ir.Div, ..) => return None,
+                ir.Binary(op: ir.Rem, result: x, ..) => ir.push(mut checks, ir.value_name(x)),
                 ir.Call(..) if lane_call(b, k) => {}
                 ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
                 ir.Call(..)
@@ -1683,8 +1708,13 @@ fn fold_body(
                 || f.mask != PR_NONE
                 || f.check != FoldSafe
                 || f.bias != PR_NONE
-                || f.op != ir.Add && f.op != ir.Sub {
+                || f.op != ir.Add && f.op != ir.Sub && f.op != ir.Mul && f.op != ir.Rem {
                 return None
+            }
+            if f.op == ir.Mul && !(tree.nodes[f.term].atom == FoldBits(2)) {
+                let FoldWord(_) = tree.nodes[f.term].atom else {
+                    return None
+                }
             }
         }
         let FoldTree(nodes: take nodes, ..) = take tree
@@ -2121,7 +2151,6 @@ fn fold_rule(nodes: List[FoldNode], f: FoldTotal) -> FoldRule {
 }
 
 fn fold_scalar(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> u64 {
-    let result = fresh_value(mut w)
     if op == ir.Min || op == ir.Max {
         let cmp = if op == ir.Min {
             ir.Lt
@@ -2133,11 +2162,9 @@ fn fold_scalar(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, ty: ir.Int, x: u64
             mut g.insts,
             ir.Compare(op: cmp, ty: ty, result: test, left: value_of(x), right: value_of(y)),
         )
-        let name = intrinsic_name(mut w, machine.SELECT_WORD)
-        let pick = pk_call(mut w, name, [test, value_of(x), value_of(y)], result)
-        ir.push(mut g.insts, pick)
-        return ir.value_name(result)
+        return fold_select(mut w, mut g, ir.value_name(test), x, y)
     }
+    let result = fresh_value(mut w)
     ir.push(
         mut g.insts,
         ir.Binary(
@@ -2815,6 +2842,34 @@ fn fold_series_sum(
     front_word(mut w, mut g, op, x, y)
 }
 
+fn fold_select(mut w: ir.Body, mut g: Front, test: u64, yes: u64, no: u64) -> u64 {
+    let name = intrinsic_name(mut w, machine.SELECT_WORD)
+    let result = fresh_value(mut w)
+    let pick = pk_call(mut w, name, [value_of(test), value_of(yes), value_of(no)], result)
+    ir.push(mut g.insts, pick)
+    ir.value_name(result)
+}
+
+fn fold_power(mut w: ir.Body, mut g: Front, seed: u64, factor: u64, span: u64) -> u64 {
+    let one = front_constant(mut w, mut g, 1)
+    let head = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, head, [value_of(span), value_of(seed), value_of(factor)])
+    close_block(mut w, mut g, ir.Jump(into))
+    let exponent = fresh_value(mut w)
+    let total = fresh_value(mut w)
+    let base = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [exponent, total, base])
+    let odd = front_word(mut w, mut g, ir.BitAnd, ir.value_name(exponent), one)
+    let half = front_word(mut w, mut g, ir.Shr, ir.value_name(exponent), one)
+    let next = front_word(mut w, mut g, ir.Mul, ir.value_name(total), ir.value_name(base))
+    let square = front_word(mut w, mut g, ir.Mul, ir.value_name(base), ir.value_name(base))
+    let result = fold_select(mut w, mut g, odd, next, ir.value_name(total))
+    let again = fresh_edge(mut w, head, [value_of(half), value_of(result), value_of(square)])
+    let done = fresh_edge(mut w, head + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(half), yes: again, no: done))
+    result
+}
+
 fn fold_prefix(
     b: ir.Body,
     s: Sums,
@@ -2842,9 +2897,31 @@ fn fold_prefix(
         let mut left = clone(g.params)
         left[c.at] = value_of(next)
         for f in plan.totals {
-            let delta = fold_series_sum(b, s, u, c, plan.nodes, f.term, span, mut g, mut w)
-            let total = front_word(mut w, mut g, f.op, ir.value_name(left[f.at]), delta)
+            let seed = ir.value_name(left[f.at])
             let zero = front_constant(mut w, mut g, 0)
+            let total = if f.op == ir.Add || f.op == ir.Sub {
+                let delta = fold_series_sum(b, s, u, c, plan.nodes, f.term, span, mut g, mut w)
+                front_word(mut w, mut g, f.op, seed, delta)
+            } else if plan.nodes[f.term].atom == FoldBits(2) {
+                let width = front_constant(mut w, mut g, rw_width(f.ty))
+                let mut inside = PR_NONE
+                front_below(mut w, mut g, span, width, mut inside)
+                let mask = front_constant(mut w, mut g, 63)
+                let shift = front_word(mut w, mut g, ir.BitAnd, span, mask)
+                let product = front_word(mut w, mut g, ir.Shl, seed, shift)
+                fold_select(mut w, mut g, inside, product, zero)
+            } else {
+                let FoldWord(v) = plan.nodes[f.term].atom else {
+                    fail("varying multiplier")
+                }
+                let term = carry(b, s, u, mut g, mut w, v)
+                if f.op == ir.Rem {
+                    front_require(mut w, mut g, one, term)
+                    front_word(mut w, mut g, ir.Rem, seed, term)
+                } else {
+                    fold_power(mut w, mut g, seed, term, span)
+                }
+            }
             left[f.at] = value_of(
                 if rw_width(f.ty) == 64 {
                     total
