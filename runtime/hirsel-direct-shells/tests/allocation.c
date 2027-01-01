@@ -922,8 +922,47 @@ static void verify_new_blocks_are_zero(void) {
 }
 
 #ifndef NO_EMITTERS
-// Fill two slabs on both sides of each wide-class boundary.
+static void verify_slot_charges(Context *ctx, size_t n, unsigned char **blocks, size_t count) {
+    const size_t charge = n + 3;
+    assert(hirsel_core_limit_enter(ctx, charge * count).pointer);
+    for (size_t i = 0; i < count; ++i) {
+        blocks[i] = hirsel_core_alloc_dirty(ctx, NULL, n, 32, charge, false, 0).pointer;
+        assert(blocks[i] && !((uintptr_t)blocks[i] & 31));
+        memset(blocks[i], (int)i + 1, n);
+    }
+    Allocation refused = hirsel_core_alloc_dirty(ctx, NULL, n, 32, 1, false, 0);
+    assert(!refused.pointer && refused.capacity.requested == 1 && !refused.capacity.available);
+    for (size_t i = 0; i < count; i += 2) {
+        for (size_t k = 0; k < n; ++k) assert(blocks[i][k] == i + 1);
+        release_charge(ctx, blocks[i], charge);
+    }
+    assert_room(ctx, charge * (count / 2));
+    for (size_t i = 0; i < count; i += 2) {
+        blocks[i] = hirsel_core_alloc(ctx, NULL, n, 32, charge, false, 0).pointer;
+        assert(blocks[i]);
+        for (size_t k = 0; k < n; ++k) assert(!blocks[i][k]);
+        memset(blocks[i], (int)i + 1, n);
+    }
+    assert_room(ctx, 0);
+    hirsel_core_limit_exit(ctx);
+    for (size_t i = 0; i < count; ++i) {
+        for (size_t k = 0; k < n; ++k) assert(blocks[i][k] == i + 1);
+        release_charge(ctx, blocks[i], charge);
+    }
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, 1UL << 20);
+}
+
+// Cross the first slab of each small class and fill two on each wide-class boundary.
 static void verify_class_edges(void) {
+    const size_t small[] = {1, 32, 33, 96, 97, 224};
+    for (size_t j = 0; j < sizeof(small) / sizeof(small[0]); ++j) {
+        unsigned char *blocks[96];
+        Context *ctx = block_context(1UL << 20);
+        hirsel_core_task_bind(ctx);
+        verify_slot_charges(ctx, small[j], blocks, sizeof(blocks) / sizeof(blocks[0]));
+        hirsel_core_context_free(ctx);
+    }
     static const struct { size_t last, stride; } classes[] = {
         {256, 288}, {320, 352}, {384, 416}, {448, 480}, {512, 544},
         {544, 608}, {608, 672}, {672, 736}, {736, 800}, {800, 864}, {928, 992}, {1088, 1152},
@@ -961,6 +1000,8 @@ static void verify_class_edges(void) {
             for (size_t k = 0; k < n; ++k) assert(blocks[i][k] == i + 1);
             hirsel_core_free(blocks[i], n);
         }
+
+        verify_slot_charges(ctx, n, blocks, count);
 
         // Freeing a marked block wipes it to its last byte. The slab stays mapped.
         unsigned char *secret = alloc_wiped(ctx, n).pointer;

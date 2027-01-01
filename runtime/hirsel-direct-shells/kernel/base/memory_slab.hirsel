@@ -171,11 +171,6 @@ fn wide_class(n: u64) -> u64 noalloc {
     }
 }
 
-@private_kernel
-fn wide_head(ctx: u64, n: u64) -> u64 noalloc {
-    slab_heads(ctx) + wide_class(n) * 8
-}
-
 // The head for a payload of at most 224 bytes.
 @private_kernel
 fn small_head(ctx: u64, n: u64) -> u64 noalloc {
@@ -593,23 +588,6 @@ fn bump_slot(s: u64) -> u64 noalloc {
     }
 }
 
-// A free slot of the active slab's class, or 0 if the class needs a refill.
-@private_kernel
-fn next_slot(unit: u64, s: u64) -> u64 noalloc {
-    let head = slab_cache(unit, s)
-    let mut slot = 0
-    if head != 0 {
-        slot = pop_cached(head)
-    }
-    if slot == 0 {
-        slot = pop_slot(s)
-    }
-    if slot == 0 {
-        slot = bump_slot(s)
-    }
-    slot
-}
-
 // The slot names its slab. The caller writes the rest of the header and clears
 // the payload.
 @private_kernel
@@ -618,12 +596,21 @@ fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
     let head = if n <= 224 {
         small_head(owner, n)
     } else {
-        wide_head(owner, n)
+        slab_heads(owner) + wide_class(n) * 8
     }
     let s = rt.load64(head)
     let mut slot = 0
     if s != 0 {
-        slot = next_slot(owner, s)
+        let cache = slab_cache(owner, s)
+        if cache != 0 {
+            slot = pop_cached(cache)
+        }
+        if slot == 0 {
+            slot = pop_slot(s)
+        }
+        if slot == 0 {
+            slot = bump_slot(s)
+        }
     }
     if slot == 0 {
         refill_slot(owner, head, n)
@@ -662,38 +649,40 @@ fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
     take_slot(ctx, n)
 }
 
+@private_kernel
+fn recycle_slot(s: u64, slot: u64) noalloc {
+    recycle_for(bound_unit(), s, slot)
+}
+
 // A full slab names unit_root + 2. A closed slab and an unbound thread
 // both use zero, so only a nonzero match proves local ownership.
 @private_kernel
-fn recycle_slot(s: u64, slot: u64) noalloc {
-    let unit = bound_unit()
+fn recycle_for(unit: u64, s: u64, slot: u64) noalloc {
     let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
     if unit != 0 && unit == owner {
         rt.store64(slot, rt.borrow(DirectSlab, s).local_free)
         rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
-    } else {
-        // Only this unit reopens or closes its full slab, and this slot keeps the slab here.
-        // A return that brings no visit needs only its place in the inbox.
-        let mut head = 0
-        let mut done = false
-        if unit != 0 && unit + 2 == owner {
-            let addr = s + rt.offset_of(DirectSlab, inbox)
-            let inbox = rt.atomic_load64(addr, Acquire)
-            let fresh = rt.borrow(DirectSlab, s).fresh
-            let counted = inbox + (1 << 56)
-            if nearly_empty(counted, fresh) {
-                head = slab_cache(unit, s)
-            } else if counted >> 56 != reuse_point(256 - fresh) {
-                rt.store64(slot, inbox_first(inbox))
-                done = rt.atomic_cas64(addr, inbox, push_inbox(counted, slot), AcqRel) == inbox
+    } else if unit != 0 && unit + 2 == owner {
+        let addr = s + rt.offset_of(DirectSlab, inbox)
+        let inbox = rt.atomic_load64(addr, Acquire)
+        let fresh = rt.borrow(DirectSlab, s).fresh
+        let counted = inbox + (1 << 56)
+        if nearly_empty(counted, fresh) {
+            let head = slab_cache(unit, s)
+            return_slots(s, slot, slot, 1)
+            if head != 0 {
+                uncache(head)
+            }
+        } else {
+            rt.store64(slot, inbox_first(inbox))
+            if rt.atomic_cas64(addr, inbox, push_inbox(counted, slot), AcqRel) != inbox {
+                return_slots(s, slot, slot, 1)
+            } else if counted >> 56 == reuse_point(256 - fresh) {
+                visit_slab(s)
             }
         }
-        if !done {
-            return_slots(s, slot, slot, 1)
-        }
-        if head != 0 {
-            uncache(head)
-        }
+    } else {
+        return_slots(s, slot, slot, 1)
     }
 }
 

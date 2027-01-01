@@ -116,9 +116,20 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
         }
         let tls = rt.tls_get()
         let quiet = tls != 0 && (tls & 1) == 0 && (plain(tls) || learns_plain(tls))
+        let unit = if quiet {
+            rt.borrow(DirectContext, tls).unit_root
+        } else {
+            0
+        }
         if charge != 0 {
             let payer = rt.borrow(BlockHeader, p - bytes[BlockHeader]).payer
-            if quiet {
+            if unit != 0
+                && payer != 0
+                && unit == rt.atomic_load64(payer + rt.offset_of(DirectPayer, unit), Acquire)
+                && charge <= rt.borrow(DirectPayer, payer).outstanding {
+                credit_balance(payer, charge)
+                memory_payer(payer)
+            } else if quiet {
                 credit_running(tls, payer, charge)
             } else {
                 hirsel_core_refund(payer, charge)
@@ -144,12 +155,7 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
         if !direct {
             discard(p)
         } else {
-            let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
-            if owner >> 2 << 2 == rt.borrow(DirectContext, tls).unit_root {
-                recycle_slot(s, slot)
-            } else {
-                return_slots(s, slot, slot, 1)
-            }
+            recycle_for(unit, s, slot)
         }
     }
 }
@@ -200,15 +206,12 @@ fn returns_afar(ctx: u64, p: u64) -> bool noalloc {
 
 // A plain block whose slab names no cache.
 @private_kernel
-fn free_to_slab(ctx: u64, p: u64, charge: u64) -> bool noalloc {
-    let slot = p - bytes[BlockHeader]
+fn free_to_slab(ctx: u64, slot: u64, charge: u64) -> bool noalloc {
     let mut freed = false
     let s = rt.load64(slot + rt.offset_of(BlockHeader, base))
     let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
     let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
-    if unit != 0
-        && (owner == unit || owner == unit + 2)
-        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
+    if unit != 0 && (owner == unit || owner == unit + 2) {
         let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
         if owner == unit {
             rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
@@ -236,6 +239,33 @@ fn free_to_slab(ctx: u64, p: u64, charge: u64) -> bool noalloc {
     freed
 }
 
+// A stored slot needs only its refund. Otherwise the cache was full and
+// the slab inactive, or there was no cache and nothing changed yet.
+@private_kernel
+fn finish_cached(ctx: u64, slot: u64, head: u64, charge: u64, stored: bool) -> bool noalloc {
+    if head == 0 {
+        free_to_slab(ctx, slot, charge)
+    } else {
+        if !stored {
+            uncache(head)
+            rt.store64(slot + rt.offset_of(BlockHeader, charge), 0)
+            rt.store64(head, slot + 1)
+        }
+        if charge != 0 {
+            let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
+            if payer == rt.load64(ctx + rt.offset_of(DirectContext, payer)) {
+                if charge > rt.load64(payer + rt.offset_of(DirectPayer, outstanding)) {
+                    stop(102)
+                }
+                credit_balance(payer, charge)
+            } else {
+                credit_running(ctx, payer, charge)
+            }
+        }
+        true
+    }
+}
+
 // On a miss nothing changed. The paired caller handles lent frames and
 // releases without repeating the fast test. A slab names a cache only while
 // it belongs to an open unit, so finding this unit's proves ownership. Another
@@ -247,31 +277,40 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
         || rt.load64(slot + rt.offset_of(BlockHeader, flags)) != 0 {
         false
     } else {
-        let head = rt.atomic_load64(rt.load64(slot) + rt.offset_of(DirectSlab, cache), Relaxed)
-        // The distance back from the unit's last cache.
-        if rt.load64(ctx + rt.offset_of(DirectContext, unit_root)) + rt.offset_of(DirectContext, cached) + 56 - head
-            >= bytes[Inline[u64, 8]] {
-            // A name of another unit's cache leaves nothing to try here.
-            head == 0 && free_to_slab(ctx, slot + bytes[BlockHeader], charge)
-        } else if rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
-            if (rt.load64(head) & 8) != 0 {
-                uncache(head)
-            }
-            let first = rt.load64(head)
-            rt.store64(slot + rt.offset_of(BlockHeader, charge), first)
-            rt.store64(head, (first & 31) + slot + 1)
-            let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
-            if payer == rt.load64(ctx + rt.offset_of(DirectContext, payer)) {
-                if charge > rt.load64(payer + rt.offset_of(DirectPayer, outstanding)) {
-                    stop(102)
-                }
-                credit_balance(payer, charge)
-            } else if charge != 0 {
-                credit_running(ctx, payer, charge)
-            }
-            true
-        } else {
+        let slab = rt.load64(slot)
+        let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+        let head = rt.atomic_load64(slab + rt.offset_of(DirectSlab, cache), Relaxed)
+        if (head != 0
+            && unit + rt.offset_of(DirectContext, cached) + 56 - head >= bytes[Inline[u64, 8]])
+            || rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) == 0 {
             false
+        } else {
+            let mut stored = false
+            if head != 0 {
+                let first = rt.load64(head)
+                if (first & 8) == 0 {
+                    rt.store64(slot + rt.offset_of(BlockHeader, charge), first)
+                    rt.store64(head, (first & 31) + slot + 1)
+                    stored = true
+                } else if unit != 0
+                    && unit == rt.atomic_load64(slab + rt.offset_of(DirectSlab, owner), Acquire) {
+                    rt.store64(slot, rt.load64(slab + rt.offset_of(DirectSlab, local_free)))
+                    rt.store64(slab + rt.offset_of(DirectSlab, local_free), slot)
+                    stored = true
+                }
+            }
+            let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
+            if stored
+                && charge != 0
+                && payer == rt.load64(ctx + rt.offset_of(DirectContext, payer))
+                && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding)) {
+                credit_balance(payer, charge)
+                true
+            } else if stored && charge == 0 {
+                true
+            } else {
+                finish_cached(ctx, slot, head, charge, stored)
+            }
         }
     }
 }
