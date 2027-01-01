@@ -1,6 +1,6 @@
 # XZ decoding with LZMA2
 
-Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/c43abb9f3bba8a4a949866ff6e70e436d50b559f/xz.hirsel)
+Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/76ae7abbc223f03a367600398b1bdc111ab70db5/xz.hirsel)
 with [liblzma 5.8.5](https://github.com/tukaani-project/xz/tree/4ff438ec456af147cd881dc2e168c7d555ef5b51).
 The workload has its own lock and vendor directory because its archive revision
 adds a per-block dictionary cap. Both engines target x86-64-v3. The static
@@ -70,6 +70,7 @@ of decoded output per sample. A sample with a mismatched byte fails.
 
 ## Smoke measurements on 2026-12-29
 
+These figures use archive [`f1caab73d114`](https://github.com/hirsel-lang/archive/commit/f1caab73d114709d186c75e4e416dff65ecfebfe).
 The two engines used P-core CPU 14 on the same Core i9-13900. The portable
 rows select one CPU with `taskset -c {cpu}`. These manual runs used Hirsel
 compiler `6356fe711a`, GCC 13.3.0 and `setarch x86_64 -R`. Each row has
