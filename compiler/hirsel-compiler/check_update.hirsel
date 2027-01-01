@@ -271,8 +271,10 @@ type HeaderPass {
     // Bound headers did not check any body. Only constant initializers and
     // the changed bodies in resume_copies can have written the node tables.
     bound: bool,
-    // Only the saved initializer rows remain. Instantiation can append new nodes.
+    // Only initializers and the roots below can have written the spare columns.
+    // Instantiation can append nodes. Starting over discards this whole pass.
     reuse_nodes: bool,
+    discard: List[source.syntax.ExprId],
     spare: NodeTables,
     // `Ctx.function_names` over the functions parsed before the first round.
     function_names: List[u64],
@@ -600,6 +602,62 @@ fn init_column[T: plain](reuse: bool, mut xs: List[T], n: u64, x: T) {
     }
 }
 
+// Reset a sparse write set in the next context, after the old round's last
+// consumer. A dense set still takes the ordinary whole-column refill.
+fn clear_root(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut nodes: BodyNodes,
+    mut budget: u64,
+    e: source.syntax.ExprId,
+) -> bool {
+    if e.index == source.syntax.NO_BODY {
+        return true
+    }
+    if source.syntax.form(m, e) == source.syntax.LITERAL_TAG
+        && source.syntax.ascription(m, e) == None {
+        if budget == 0 {
+            return false
+        }
+        budget -= 1
+        clear_expression_row(mut c.item, e.index)
+        return true
+    }
+    let cost: u64 = int.widen(source.syntax.expr_span(m, e).len)
+    if cost > budget {
+        return false
+    }
+    budget -= cost
+    card_clear(mut nodes)
+    walk_expr_nodes(m, mut nodes, e)
+    clear_node_rows(mut c, nodes)
+    true
+}
+
+fn reuse_columns(m: source.syntax.Module, mut c: Ctx, mut headers: HeaderPass) -> bool {
+    let discard = replace(mut headers.discard, [])
+    if !replace(mut headers.reuse_nodes, false) || !list.is_empty(m.faults) {
+        return false
+    }
+    let mut budget = list.len(c.item.types)
+    let mut nodes = bare_nodes(0)
+    // Settled constants are restored with their transplanted types. Pending
+    // initializers must instead see the defaults before any header reads them.
+    if option.is_none(headers.constants) {
+        for def in m.constants {
+            if !clear_root(m, mut c, mut nodes, mut budget, def.value) {
+                return false
+            }
+        }
+    }
+    for root in discard {
+        if !clear_root(m, mut c, mut nodes, mut budget, root) {
+            return false
+        }
+    }
+    true
+}
+
 fn refill[T: plain](mut xs: List[T], n: u64, x: T) {
     ir.clear(mut xs)
     ir.fill(mut xs, n, x)
@@ -628,6 +686,7 @@ fn no_headers() -> HeaderPass {
         counts: None,
         bound: false,
         reuse_nodes: false,
+        discard: [],
         spare: no_node_tables(),
         function_names: ir.empty_list(),
         prelude_resource: NONE,
@@ -840,6 +899,16 @@ fn next_round(
         && !requested(c)
         && list.is_empty(c.item.inspection.refusals)
         && option.is_some(headers.constants)
+    if !accepted
+        || !list.is_empty(c.item.inspection.refusals)
+        || !map.is_empty(c.item.inspection.unresolved)
+        || c.item.inspection.declined {
+        headers.reuse_nodes = false
+    } else if !settle && option.is_some(headers.again) {
+        // A successful header pass consumes its repeats and sets them again
+        // only when it requested copies. Neither open nor ordinary bodies ran.
+        headers.reuse_nodes = true
+    }
     save_headers(mut headers, mut c)
     entered = replace(mut c.entered, ir.empty_list())
     tys = replace(mut c.tys, ir.empty_list())
@@ -1791,8 +1860,27 @@ fn finish_discovery(
     // A finalizer can request another copy. Discover it before the complete round.
     if !requested(c) {
         leave_items(mut c)
-        let _ = finalizers(m, mut c)
+        let done = finalizers(m, mut c)
         leave_items(mut c)
+        // This sparse round can be followed by another wait pass or by
+        // settlement. Finalizers also wrote rows. Include every concrete
+        // cleanup body and keep the columns intact for the rest of this round.
+        if let Some(
+            rows,
+        ) = view dirty && result.is_ok(done)
+            && headers.settled
+            && option.is_some(headers.constants)
+            && list.is_empty(c.item.inspection.refusals) {
+            for i in rows {
+                ir.push(mut headers.discard, m.functions[i].body)
+            }
+            for r in m.records {
+                if let Some(dropper) = r.finalizer && r.generics.len == 0 {
+                    ir.push(mut headers.discard, dropper.body)
+                }
+            }
+            headers.reuse_nodes = true
+        }
         return
     }
     if let Some(rows) = view dirty && headers.settled && option.is_some(headers.constants) {
