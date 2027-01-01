@@ -2857,6 +2857,14 @@ The guarded arm cannot return, leave through `?`, break or continue past the
 guard, wait, call `task`, or open a step bound. Without an else arm it cannot
 move a value. Its steps are not charged to the task's step account.
 
+For frame-pointer sampling with an external profiler, build with
+`hirsel build PACKAGE --release --prof-markers -o app`. The diagnostic
+build keeps a frame while `move_bytes` runs on x86-64 Linux and AArch64,
+and while `fill_bytes` runs on x86-64 Linux. The next frame identifies
+the calling function. Ordinary builds keep these helpers frameless.
+For an existing Linux binary, use `hirsel prof exec` and
+`hirsel prof callers FILE.hprof move_bytes` to inspect the call sites.
+
 For transient IDs use `prof.Word` in a field or variant payload. Initialize it
 with `prof.word(id)` and read it with `prof.value(word)`. It holds one `u64`
 when observed and occupies zero bytes otherwise, when reads return zero.
