@@ -70,6 +70,61 @@ whose guard must stay. A kept guard is a lead, not a measured gain, so its statu
 so [swarm.hirsel](swarm.hirsel) supplies the rest of both programs and their answers.
 It lists any row it has no program for as deferred.
 
+## Finding slow loops
+
+The six external [guard probes](../programs/mechanism.hirsel) compare answers
+and check which guards survive. Only the two Hirsel rewrites above get instruction
+counts. Their 512–591 iterations exercise a map or clone a 3–8 element list.
+The guard probes can write indexed cells, but their lists hold four `u64`s.
+Neither path measures a long loop writing a separate output against Rust.
+
+Use the [loop generator](../programs/kernel.hirsel) and the same driver built
+above. Start in an empty scratch directory. Set `CPU` to an allowed P-core.
+Use absolute compiler paths and Linux with `perf`, `taskset`, `objcopy`,
+Clang and GCC. The target is x86-64-v3.
+
+```sh
+./differential "$HIRSEL" "$(command -v rustc)" loops "$CPU" 0 64 > trials.jsonl
+./differential "$HIRSEL" "$(command -v rustc)" loop-rank "$CPU" 12 trials.jsonl
+./differential "$HIRSEL" "$(command -v rustc)" loop-replay "$CPU" loops/0/loop.json
+```
+
+`loops CPU FROM COUNT [SECONDS]` explores new shapes and mutates one dimension
+of a high-ratio shape on two turns in three when it can. For a half-hour run
+use `loops "$CPU" 0 10000 1800`. Run independent searches with different starting
+seeds in separate directories, then pass all the logs to one `loop-rank`.
+Use `check` in place of the CPU for a correctness-only run. Each JSON line
+records the concrete input and any mutation parent. A seed alone cannot replay
+a choice that depended on earlier measurements.
+
+Each shape runs on the reference evaluator, Hirsel, Rust, Clang and GCC.
+The driver checks the reduction and a digest over every output element at
+0, 1, 15, 16, 17, 31, 33 and a drawn length of 4,096–16,384. For each of three
+alternating pairs it subtracts one pass from many passes over the same lists.
+This removes process startup, initialization and the final digest. Small deltas
+below 50,000 instructions get a longer measurement. The lowest Hirsel delta
+must exceed the highest Rust delta by over 10% to qualify as slower. Ranking uses
+the ratio of the two minima. These are user instructions. A bulk copy that
+Rust lowers to `memcpy` can have a particularly large ratio with little bearing
+on elapsed time.
+
+`loop-rank CPU KEEP LOG...` writes every disagreement first and retains the
+highest `KEEP` distinct gaps. It groups by the vectorizer's remarks, operation,
+width change, access family, control and sink. Equivalent bulk copies share
+one group. `leaders.json` holds all the group winners. `coverage.tsv` shows
+the full legal grid with counts for stores, reductions and scans. A zero is
+untried and a dash is inapplicable.
+
+`ranked.tsv` gives the original counts, both reductions and ratios scaled by
+10,000. Each `loops/N/` has the simplest reproducer, three sources, manifest
+and raw samples, with the original witness in `original/`. The reducer first
+shortens just the trip count. Then it simplifies the shape to a fixed point
+and shortens the result. If the body changes, `same-shape/` preserves the
+shorter input for the original operation. Edits must keep the same failing
+engine or the same vectorizer reason and at least 95% of the original ratio.
+Trip counts are bracketed and bisected, so the minimum can be local when
+vector and tail boundaries produce several peaks.
+
 ## Reading the result
 
 Join `coverage.mechanism_queue[].case_ids` to `coverage.ledger[].case_id`.
