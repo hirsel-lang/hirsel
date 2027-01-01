@@ -6,7 +6,7 @@ const UNROLL_MAX_INSTS: u64 = 192
 
 const UNROLL_MAX_RAW_INSTS: u64 = 1152
 
-type UnrollMode: plain + key = FixedTurns | DivideCount(u64) | GroupTurns | RelativeTurns
+type UnrollMode: plain + key = FixedTurns | DivideCount(u64) | GroupTurns | RelativeTurns | GuardedTurns
 
 type UnrollPlan: plain {
     at: u64,
@@ -414,6 +414,61 @@ fn shrinking_turns(
     ))
 }
 
+fn growing_turns(b: ir.Body, s: Sums, q: Turning, u: Turned) -> Option[u64] {
+    let args = b.edges[q.back[0]].args
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let inside = q.inside[lane_target(b, y)]
+        if inside == q.inside[lane_target(b, n)] {
+            continue
+        }
+        let test = def_in(u, ir.value_name(v))
+        if test == PR_NONE {
+            continue
+        }
+        let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
+            continue
+        }
+        let Some((next, limit, strict)) = ordered(op, ir.value_name(l), ir.value_name(r), !inside) else {
+            continue
+        }
+        let at = def_in(u, next)
+        if s.root[limit] != PR_NONE || at == PR_NONE {
+            continue
+        }
+        let ir.Binary(op: math, ty: ir.U64 | ir.I64, left: x, right: y, ..) = b.insts[at] else {
+            continue
+        }
+        let slot = pr_param_index(b, q.head, x)
+        if slot == PR_NONE || ir.value_name(b.pool[int.widen(args.start) + slot]) != next {
+            continue
+        }
+        let factor = if math == ir.Add && x == y {
+            2u64
+        } else if math == ir.Mul && s.root[ir.value_name(y)] == PR_NONE {
+            s.offset[ir.value_name(y)]
+        } else {
+            continue
+        }
+        let mut word = entry_word(b, s, q, x)?
+        if word == 0 || factor < 2 {
+            continue
+        }
+        for trip in 1u64 .. UNROLL_GENERAL_TRIP + 1 {
+            word = int.checked_mul(word, factor)?
+            if word > s.offset[limit] || strict && word == s.offset[limit] {
+                return if trip >= 2 { Some(trip) } else { None }
+            }
+        }
+    }
+    None
+}
+
 fn scalar_turns(b: ir.Body, q: Turning, u: Turned, trip: u64) -> u64 {
     if b.task_base != 0 || list.len(q.back) != 1 || list.len(q.blocks) > 16 {
         return 0
@@ -611,6 +666,23 @@ fn plan_turns(
                     stay: stay,
                     leave: leave,
                 ))
+            }
+            if ps.len > 1 && ps.len <= 4 && list.len(q.blocks) <= 8 && s.root[first] == PR_NONE {
+                if let Some(trip) = growing_turns(b, s, q, u) {
+                    return Some(UnrollPlan(
+                        at: at,
+                        count: count,
+                        step: step,
+                        room: None,
+                        mode: GuardedTurns,
+                        start: 0,
+                        trip: trip,
+                        cap: UNROLL_GENERAL_TRIP,
+                        folded_adds: (PR_NONE, PR_NONE),
+                        stay: stay,
+                        leave: leave,
+                    ))
+                }
             }
         }
         return None
@@ -1470,14 +1542,15 @@ fn unroll_one(
             let old_v = ir.value_name(b.pool[int.widen(head_ps.start) + p_idx])
             let fresh = fresh_value(mut w)
             ir.push(mut head_params, fresh)
-            if p_idx == plan.at && plan.mode != GroupTurns && plan.mode != RelativeTurns {
+            if p_idx == plan.at && plan.mode != GroupTurns && plan.mode != RelativeTurns
+                && plan.mode != GuardedTurns {
                 let count_val = fresh_value(mut w)
                 ir.push(mut w.insts, ir.Const(result: count_val, bits: current))
                 ir.push(mut w.origins, head_origin)
                 current = match plan.mode {
                     FixedTurns => current + plan.step,
                     DivideCount(by) => current / by,
-                    GroupTurns | RelativeTurns => current,
+                    GroupTurns | RelativeTurns | GuardedTurns => current,
                 }
                 k.value[old_v] = ir.value_name(count_val)
             } else {
@@ -1508,7 +1581,7 @@ fn unroll_one(
             ir.push(mut w.origins, b.origins[i])
         }
         let head_end = list.len(w.insts)
-        let head_term = if plan.mode == RelativeTurns && iter == 0 {
+        let head_term = if plan.mode == GuardedTurns || plan.mode == RelativeTurns && iter == 0 {
             unroll_term(b, mut k, hb.term, mut w)
         } else {
             ir.Jump(unroll_edge(b, k, stay_edge, mut w))
@@ -1531,7 +1604,7 @@ fn unroll_one(
         }
     }
     let first_head = ir.BlockId(id: ir.narrow(base_block))
-    if option.is_some(plan.room) {
+    if option.is_some(plan.room) || plan.mode == GuardedTurns {
         w.edges[q.into[0]].target = first_head
         return
     }
@@ -2068,7 +2141,8 @@ fn unroll_loops(
             continue
         }
         let (leaf_exits, leaf_mask) = unroll_leaf_exits(b, f, q)
-        let Some(exits) = unroll_exits(b, f, q, u, leaf_mask, p.mode == RelativeTurns) else {
+        let guards = p.mode == RelativeTurns || p.mode == GuardedTurns
+        let Some(exits) = unroll_exits(b, f, q, u, leaf_mask, guards) else {
             if option.is_some(view notes) {
                 note_decision(
                     mut notes,
@@ -2161,6 +2235,23 @@ fn unroll_loops(
                     "check capacity once and keep scalar growth when the group does not fit",
                     "loops.unroll_push_room",
                     "guarded_unroll",
+                )
+            } else if option.is_some(view notes) && plan.mode == GuardedTurns {
+                note_decision(
+                    mut notes,
+                    unroll_head_place(b, q),
+                    "direct_unroll",
+                    "applied",
+                    "loops",
+                    "bounded_growth",
+                    Profitability,
+                    evidence_cap("trip", plan.trip, plan.cap),
+                    0,
+                    0,
+                    0,
+                    "expand the growing counter and retain each exit test",
+                    "loops.bounded_growth",
+                    "partial_unroll",
                 )
             } else if option.is_some(view notes) && plan.mode == GroupTurns {
                 note_decision(
