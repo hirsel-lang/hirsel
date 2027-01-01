@@ -1965,12 +1965,96 @@ fn a_result_compares_with_zero_as_its_own_word() {
     }
 }
 
-// A 64-bit shift reads six bits of its count, so only there may a count lose its `& 63`.
+@test
+fn x86_address_spills_forward_only_the_unmodified_private_word() {
+    for mode in ["lane", "word", "checked", "clobber", "exposed", "merge"] {
+        let mut p = frame_plan(64, 8)
+        let slot = machine.Slot(24)
+        let x = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 2, offset: 7)
+        let mut ops: List[
+            machine.Op,
+        ] = [
+            machine.Address(dst: machine.RAX, at: x),
+            machine.Move(dst: slot, src: machine.Reg(machine.RAX)),
+            machine.Pack(op: machine.PackOr, count: None, dst: 18, left: 19, right: 19),
+        ]
+        if mode == "clobber" {
+            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+        }
+        if mode == "exposed" {
+            p.locals = [(24u64, 24u64)]
+            list.insert(mut p.blocks[0].ops, 2, machine.Lea(dst: machine.RDX, slot: 24))
+        }
+        let mut tail: List[
+            machine.Op,
+        ] = [
+            machine.Move(dst: machine.Reg(machine.R10), src: slot),
+            machine.Field(base: machine.R10, offset: 0),
+            if mode == "word" {
+                machine.Load(dst: machine.RCX)
+            } else {
+                machine.StorePack(src: 18)
+            },
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Ret,
+        ]
+        if mode == "merge" {
+            list.insert(
+                mut p.blocks[0].ops,
+                2,
+                machine.Move(dst: slot, src: machine.Reg(machine.RDI)),
+            )
+            list.insert(mut p.blocks[0].ops, 3, machine.Test(machine.RSI))
+            list.insert(mut p.blocks[0].ops, 4, machine.Branch(cond: machine.Equal, to: 2))
+        }
+        if mode == "checked" {
+            list.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.RSI))
+            list.push(mut ops, machine.Branch(cond: machine.Above, to: 3))
+            list.insert(
+                mut tail,
+                0,
+                machine.Arith(op: machine.Sub, dst: machine.RDI, src: machine.RSI),
+            )
+        }
+        if mode == "merge" || mode == "checked" {
+            list.push(mut ops, machine.Jump(to: 2))
+            list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take tail))
+        } else {
+            list.append(mut ops, tail)
+        }
+        if mode == "checked" {
+            list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: [machine.Trap]))
+        }
+        p.blocks[1].ops = take ops
+        let mut scratch = x86_64.backend_scratch()
+        x86_64.drop_spill_stores(mut p, mut scratch)
+        let mut folded = false
+        let mut spill = false
+        let mut reload = false
+        for blk in p.blocks {
+            for o in blk.ops {
+                if let machine.Move(dst: d, src: r) = o {
+                    spill = spill || d == slot
+                    reload = reload || r == slot
+                }
+                if let machine.StoreAt(at: sum, width: 16, ..)
+                    | machine.LoadAt(at: sum, width: 8, ..) = o {
+                    folded = sum == x
+                }
+            }
+        }
+        let same_block = mode == "word" || mode == "lane"
+        let forwarded = same_block || mode == "checked"
+        assert(folded == same_block && spill != forwarded && reload != forwarded, mode)
+    }
+}
+
 @test
 fn x86_private_spill_stores_survive_only_where_a_reader_can_observe_them() {
     let slot = machine.Slot(24)
     // "below", "beside" and "above" address another local, which the word at 24 is a spill under or
     // a local on either side of. "wide" addresses the first word of the local that holds it.
+    let mut scratch = x86_64.backend_scratch()
     let modes: List[
         (String, List[(u64, u64)], u64),
     ] = [
@@ -2030,7 +2114,7 @@ fn x86_private_spill_stores_survive_only_where_a_reader_can_observe_them() {
         list.push(mut ops, machine.Ret)
         p.blocks[1].ops = take ops
         if pair {
-            x86_64.drop_spill_stores(mut p)
+            x86_64.drop_spill_stores(mut p, mut scratch)
             let mut kept = false
             for o in p.blocks[1].ops {
                 if let machine.MovePack(dst: machine.Slot(_), ..) = o {
@@ -2041,7 +2125,7 @@ fn x86_private_spill_stores_survive_only_where_a_reader_can_observe_them() {
             continue
         }
         let before = encoded(p, 0, 0)
-        x86_64.drop_spill_stores(mut p)
+        x86_64.drop_spill_stores(mut p, mut scratch)
         let after = encoded(p, 0, 0)
         let store = b"\x48\x89\x7d\xe0"
         let through = at != 0
@@ -2060,6 +2144,7 @@ fn x86_private_spill_stores_survive_only_where_a_reader_can_observe_them() {
     }
 }
 
+// A 64-bit shift reads six bits of its count, so only there may a count lose its `& 63`.
 @test
 fn x86_wrapping_count_chains_observe_only_the_required_bits() {
     for mode in ["sub", "add", "chain", "narrow", "flags", "whole"] {
@@ -5797,6 +5882,81 @@ fn x86_v3_byte_vectors_allow_unaligned_loads_and_stores() {
         }
         assert(read && write)
     }
+}
+
+@test
+fn x86_code_only_swizzles_keep_one_register_bias() {
+    let mut p = frame_plan(64, 8)
+    p.blocks[1]
+        .ops = [
+        machine.Pack(op: machine.PackLookI8, count: None, dst: 19, left: 18, right: 19),
+        machine.Pack(op: machine.PackLookI8, count: None, dst: 18, left: 19, right: 18),
+        machine.Ret,
+    ]
+    for m in [
+        result.unwrap(x86_64.encode(p, 0, 0)),
+        result.unwrap(x86_64.encode_callback(p, 0, 0)),
+    ] {
+        assert(list.len(m.sections) == 1)
+        let mut biases = 0u64
+        let mut shuffles = 0u64
+        for insn in decoded(code_of(m)) {
+            if insn.opcode == 0x0F67 {
+                biases += 1
+            }
+            if insn.opcode == 0x0F38 {
+                shuffles += 1
+            }
+        }
+        assert(biases == 1 && shuffles == 2)
+    }
+}
+
+@test
+fn x86_dynamic_swizzles_share_bias_dispatch_and_scalar_code_across_checked_stores() {
+    let source =
+        #|fn f(mut dst: Bytes, t: Simd[u8, 16], indices: Inline[u8, 64], at: u64) noalloc {
+        #|    for k in 0u64 .. 4 {
+        #|        let v: Simd[u8, 16] = inline.lanes(indices, k * 16)
+        #|        list.set_lanes(mut dst, at + k * 16, simd.swizzle(t, v))
+        #|    }
+        #|}
+    let b = compiled_float_graph(lowered_first_body(source))
+    let obj = tier_member(b, false)
+    let code = code_of(obj)
+    let mut guards = 0u64
+    let mut probes = 0u64
+    let mut shuffles = 0u64
+    let mut bias = 0u64
+    for insn in decoded(code) {
+        let pc = insn.at
+        if insn.opcode == 0x83
+            && insn.len == 8
+            && xf_le(code, pc + 3, 4) == native.SSSE3_PROBE
+            && code[pc + 7] == 3 {
+            guards += 1
+        }
+        if insn.opcode == 0x0FA2 {
+            probes += 1
+        }
+        if insn.opcode == 0x0F38 {
+            shuffles += 1
+        }
+        if insn.len == 8 && bytes_at(code, pc, 4) == b"\xf3\x0f\x6f\x0d" {
+            let at = xf_rel32(code, pc + 4, pc + 8)
+            assert(bias == 0 || bias == at)
+            bias = at
+        }
+        assert(insn.opcode != 0x0F67)
+    }
+    assert(
+        shuffles == 4
+            && guards == 1
+            && probes == 1
+            && bias >= list.len(code), "\(shuffles) shuffles, \(guards) guards, \(probes) probes",
+    )
+    let v3 = tier_member(b, true)
+    assert(!has_opcode(v3, 0x0FA2))
 }
 
 @test

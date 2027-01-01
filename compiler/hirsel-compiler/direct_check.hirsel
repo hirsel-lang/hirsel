@@ -1744,10 +1744,19 @@ fn tested_tail(code: List[u8], at: u64) -> Result[(u64, Option[i64]), RefFault] 
 // which `x86_sites` keeps inside the member's data.
 const READS_DATA: u64 = 0x10000
 
-fn data_tail(code: List[u8], at: u64, mut opcode: u64) -> Result[(u64, Option[i64]), RefFault] {
+const READS_16: u64 = 0x10001
+
+const READS_32: u64 = 0x10002
+
+fn data_tail(
+    code: List[u8],
+    at: u64,
+    kind: u64,
+    mut opcode: u64,
+) -> Result[(u64, Option[i64]), RefFault] {
     let (size, by) = tested_tail(code, at)?
     if by != None {
-        opcode = READS_DATA
+        opcode = kind
     }
     Ok((size, by))
 }
@@ -2039,7 +2048,11 @@ fn scan(
             if first == 0xF3 && second == 0x7E
                 || first != 0x66 && prefixed && second >= 0x58 && second <= 0x5F
                 || second == 0x2E {
-                let (tail, by) = data_tail(code, pc, mut opcode)?
+                let (tail, by) = data_tail(code, pc, READS_DATA, mut opcode)?
+                rel = by
+                pc += tail
+            } else if first == 0xF3 && second == 0x6F {
+                let (tail, by) = data_tail(code, pc, READS_16, mut opcode)?
                 rel = by
                 pc += tail
             } else if sse {
@@ -2143,8 +2156,17 @@ fn scan(
                 if kind == 0 {
                     return Error(Undecodable(at: at))
                 }
-                if scalar_input(vop, b1 & 3) {
-                    let (tail, by) = data_tail(code, pc, mut opcode)?
+                if vop == 0xDC && b1 & 3 == 1 {
+                    let width = if b1 & 4 == 0 {
+                        READS_16
+                    } else {
+                        READS_32
+                    }
+                    let (tail, by) = data_tail(code, pc, width, mut opcode)?
+                    rel = by
+                    pc += tail
+                } else if scalar_input(vop, b1 & 3) {
+                    let (tail, by) = data_tail(code, pc, READS_DATA, mut opcode)?
                     rel = by
                     pc += tail
                 } else {
@@ -2166,7 +2188,7 @@ fn scan(
                     return Error(Undecodable(at: at))
                 }
                 if scalar_input(vop, pp) {
-                    let (tail, by) = data_tail(code, pc, mut opcode)?
+                    let (tail, by) = data_tail(code, pc, READS_DATA, mut opcode)?
                     rel = by
                     pc += tail
                 } else {
@@ -2194,7 +2216,7 @@ fn scan(
                 }
                 pc += modrm_tail(code, pc)?
             } else if mm == 2 && pp == 1 && vop & 1 == 1 && fused_form(vop, vex) {
-                let (tail, by) = data_tail(code, pc, mut opcode)?
+                let (tail, by) = data_tail(code, pc, READS_DATA, mut opcode)?
                 rel = by
                 pc += tail
             } else if mm == 2 && vop == 0x17 {
@@ -2649,8 +2671,8 @@ fn site_record(m: member.Member, at: u64) -> bool {
     false
 }
 
-// Whether the eight bytes at code offset `at` all lie in one of the member's data sections.
-fn reads_own_data(m: member.Member, at: i64) -> bool {
+// The entire operand must lie inside one data section.
+fn reads_own_data(m: member.Member, at: i64, width: u64) -> bool {
     let Some(c) = member.code_section(m) else {
         return false
     }
@@ -2666,9 +2688,39 @@ fn reads_own_data(m: member.Member, at: i64) -> bool {
             && s.len <= list.len(m.bytes) - s.start
             && pos >= s.start
             && pos - s.start < s.len
-            && s.len - (pos - s.start) >= 8 {
+            && s.len - (pos - s.start) >= width {
             return true
         }
+    }
+    false
+}
+
+// A local call has no relocation. Require the registered call and a
+// complete, separately entered save/restore routine before it.
+fn local_helper(m: member.Member, lengths: List[u64], x: Insn, d: i64) -> bool {
+    let Some(to) = member.offset_by(x.at + x.len, d) else {
+        return false
+    }
+    if to == 0 || to >= x.at || x.at - to < 9 || !list.contains(m.exec.calls, x.at) {
+        return false
+    }
+    for i in 0u64 .. 4 {
+        if length_at(lengths, to + i) != 1
+            || code_byte(m, to + i) != 0x50 + ir.narrow::[u64, u8](i) {
+            return false
+        }
+    }
+    for ret in m.exec.returns {
+        if ret < to + 8 || ret >= x.at {
+            continue
+        }
+        for i in 0u64 .. 4 {
+            if length_at(lengths, ret - 1 - i) != 1
+                || code_byte(m, ret - 1 - i) != 0x58 + ir.narrow::[u64, u8](i) {
+                return false
+            }
+        }
+        return true
     }
     false
 }
@@ -2742,8 +2794,13 @@ fn x86_sites(
         if x.opcode == 0xF7 || x.opcode == 0xC4 {
             return Error(Unreferenced(insn: x.at))
         }
-        if x.opcode == READS_DATA {
-            if !reads_own_data(m, int.wrapping_add(int.truncate::[u64, i64](x.at + x.len), d)) {
+        if x.opcode == READS_DATA || x.opcode == READS_16 || x.opcode == READS_32 {
+            let width = 8u64 << (x.opcode - READS_DATA)
+            if !reads_own_data(
+                m,
+                int.wrapping_add(int.truncate::[u64, i64](x.at + x.len), d),
+                width,
+            ) {
                 return Error(Unreferenced(insn: x.at))
             }
             continue
@@ -2760,7 +2817,7 @@ fn x86_sites(
             if external {
                 continue
             }
-            if x.opcode == 0xE8 {
+            if x.opcode == 0xE8 && !local_helper(m, lengths, x, d) {
                 return Error(Unreferenced(insn: x.at))
             }
         }

@@ -1974,24 +1974,23 @@ fn direct_hot_positive_remainder_requires_every_incoming_edge() {
     let negative = swap(source, "const 2", "const 18446744073709551615")
     let other = swap(source, "b1(v6)", "b1(v0)")
     let wrap = swap(source, "add i32 v3, v4 fail b2", "add v3, v4")
-    for (
-        text,
-        guards,
-        value,
-        status,
-    ) in [
+    for (text, guards, value, status) in [
         (source, 0u64, 5u64, 0u64),
-        (zero, 2u64, 0u64, ZERO_DIV),
+        // The zero seed fails at the first remainder. The second divisor is at least two.
+        (zero, 1u64, 0u64, ZERO_DIV),
         (negative, 2u64, 6u64, 0u64),
         (other, 2u64, 5u64, 0u64),
         (wrap, 2u64, 5u64, 0u64),
     ] {
         gave(text, [23, 0], value, status)
         let arm = arm_integer_member(text)
-        assert(arm_words(arm, 0xffe0fc00, 0x1ac00c00) == 2)
+        // The unchecked signed path uses canonical X operands, the guarded path W.
+        assert(arm_words(arm, 0xffe0fc00, 0x1ac00c00) == guards)
+        assert(arm_words(arm, 0xffe0fc00, 0x9ac00c00) == 2 - guards)
         let mut guarded = 0u64
         for f in arm.exec.fails {
             if f.site == 2 || f.site == 4 {
+                assert(guards != 1 || f.site == 2)
                 guarded += 1
             }
         }
@@ -2012,6 +2011,7 @@ fn direct_hot_positive_remainder_requires_every_incoming_edge() {
         let mut x86_guarded = 0u64
         for f in m.exec.fails {
             if f.site == 2 || f.site == 4 {
+                assert(guards != 1 || f.site == 2)
                 x86_guarded += 1
             }
         }
@@ -3096,41 +3096,86 @@ fn lookup_stack_register(code: Bytes, mut pc: u64, op: u8, offset: u8) -> u8 {
     high + ((m >> 3) & 7)
 }
 
-fn check_lookup_paths(code: Bytes, shuffle: direct_check.Insn, ret: u64) {
-    let start = shuffle.at
-    let back = start + shuffle.len
-    assert(bytes_at(code, start - 14, 3) == b"\x83\x3c\x25")
-    assert(xf_le(code, start - 11, 4) == native.SSSE3_PROBE)
-    assert(bytes_at(code, start - 7, 3) == b"\x03\x0f\x85")
-    assert(bytes_at(code, back - 4, 3) == b"\x0f\x38\x00")
-    let rex = if shuffle.len == 6 {
-        code[start + 1]
-    } else {
-        0u8
+fn check_lookup_paths(m: member.Member, width: u64) {
+    let code = code_of(m)
+    let insns = decoded(code)
+    let mut hot: List[(u8, u8)] = []
+    let mut slow: List[(u8, u8)] = []
+    let mut helper = 0u64
+    let mut bias = 0u64
+    let mut guard = 0u64
+    let mut ret = 0u64
+    for insn in insns {
+        let start = insn.at
+        let back = start + insn.len
+        if insn.opcode == 0xC3 && ret == 0 {
+            ret = start
+        }
+        if insn.opcode == 0x83
+            && insn.len == 8
+            && xf_le(code, start + 3, 4) == native.SSSE3_PROBE
+            && code[start + 7] == 3 {
+            assert(bytes_at(code, back, 2) == b"\x0f\x85")
+            guard = xf_rel32(code, back + 2, back + 6)
+        }
+        if insn.len == 8 && bytes_at(code, start, 4) == b"\xf3\x0f\x6f\x0d" {
+            let at = xf_rel32(code, start + 4, back)
+            assert(bias == 0 || bias == at)
+            bias = at
+        }
+        if insn.opcode == 0x0F38 {
+            assert(ret == 0 && guard > back && bias != 0)
+            assert(bytes_at(code, back - 4, 3) == b"\x0f\x38\x00")
+            let rex = if insn.len == 6 {
+                code[start + 1]
+            } else {
+                0u8
+            }
+            let pair = code[back - 1]
+            list.push(
+                mut hot,
+                (((pair >> 3) & 7) + ((rex & 4) << 1), (pair & 7) + ((rex & 1) << 3)),
+            )
+        }
+        if insn.opcode == 0x83
+            && insn.len == 4
+            && bytes_at(code, start, 4) == b"\x48\x83\xec\x20"
+            && ret != 0 {
+            let mut pc = back
+            let x = lookup_stack_register(code, mut pc, 0x7F, 0)
+            let y = lookup_stack_register(code, mut pc, 0x7F, 16)
+            assert(code[pc] == 0xE8 && list.contains(m.exec.calls, pc))
+            let to = xf_rel32(code, pc + 1, pc + 5)
+            assert(to > ret && to < start && (helper == 0 || to == helper))
+            helper = to
+            pc += 5
+            assert(lookup_stack_register(code, mut pc, 0x6F, 16) == x)
+            assert(bytes_at(code, pc, 4) == b"\x48\x83\xc4\x20")
+            list.push(mut slow, (x, y))
+        }
     }
-    let pair = code[back - 1]
-    let x = ((pair >> 3) & 7) + ((rex & 4) << 1)
-    let y = (pair & 7) + ((rex & 1) << 3)
-    let slow = xf_rel32(code, start - 4, start)
-    assert(slow > ret && back <= ret)
-    assert(bytes_at(code, slow, 4) == b"\x48\x83\xec\x50")
-    let probe = slow + 24
+    assert(list.len(hot) == width / 16 && hot == slow && helper != 0 && guard > helper)
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    for j in 0u64 .. 16 {
+        assert(m.bytes[bias + j] == 0x70)
+    }
+    let probe = helper + 4
+    assert(bytes_at(code, helper, 4) == b"\x50\x51\x52\x53")
     assert(xf_le(code, probe + 3, 4) == native.SSSE3_PROBE)
     assert(bytes_at(code, probe + 7, 2) == b"\x00\x75")
-    let mut pc = probe + 10 + int.widen(code[probe + 9])
+    let pc = probe + 10 + int.widen(code[probe + 9])
     assert(has_bytes(bytes_at(code, probe, pc - probe), b"\x0f\xa2\xc1\xe9\x09"))
     assert(xf_le(code, pc - 4, 4) == native.SSSE3_PROBE)
-    assert(lookup_stack_register(code, mut pc, 0x7F, 0) == x)
-    assert(lookup_stack_register(code, mut pc, 0x7F, 16) == y)
-    assert(bytes_at(code, pc, 11) == b"\x31\xc9\x0f\xb6\x44\x0c\x10\x31\xd2\x81\xf8")
+    assert(bytes_at(code, pc, 11) == b"\x31\xc9\x0f\xb6\x44\x0c\x38\x31\xd2\x81\xf8")
     let limit = xf_le(code, pc + 11, 4)
-    assert(bytes_at(code, pc + 15, 4) == b"\x73\x07\x83\xe0")
+    assert(bytes_at(code, pc + 15, 4) == b"\x73\x08\x83\xe0")
     let mask = xf_byte(code, pc + 19)
     assert(
-        bytes_at(code, pc + 20, 16)
-            == b"\x0f\xb6\x14\x04\x88\x54\x0c\x20\x83\xc1\x01\x83\xf9\x10\x72\xde",
+        bytes_at(code, pc + 20, 22)
+            == b"\x0f\xb6\x54\x04\x28\x88\x54\x0c\x38\x83\xc1\x01\x83\xf9\x10\x72\xdd\x5b\x5a\x59\x58\xc3",
     )
-    for index in 0u64 .. 256 {
+    for raw in 0u64 .. 256 {
+        let index = order.min(255u64, raw + int.widen(m.bytes[bias + raw % 16]))
         let scalar = if index >= limit {
             0u64
         } else {
@@ -3141,12 +3186,19 @@ fn check_lookup_paths(code: Bytes, shuffle: direct_check.Insn, ret: u64) {
         } else {
             index % 16 + 1
         }
-        assert(scalar == pshufb)
+        let expected = if raw < 16 {
+            raw + 1
+        } else {
+            0u64
+        }
+        assert(scalar == expected && pshufb == expected)
     }
-    pc += 36
-    assert(lookup_stack_register(code, mut pc, 0x6F, 32) == x)
-    assert(bytes_at(code, pc + 20, 5) == b"\x48\x83\xc4\x50\xe9")
-    assert(xf_rel32(code, pc + 25, pc + 29) == back)
+    let mut short = clone(m)
+    short.sections[1].len = bias + 15 - short.sections[1].start
+    assert(direct_check.references([take short], 0) != Ok(()))
+    let mut damaged = clone(m)
+    damaged.bytes[m.exec.calls[0] + 1] ^= 1
+    assert(direct_check.references([take damaged], 0) != Ok(()))
 }
 
 @test
@@ -3210,22 +3262,7 @@ fn direct_simd_eq_bitmask_and_swizzle_inline_on_x86_and_preserve_parity() {
         assert(has_opcode(m_open, 0x0F38))
         assert(has_opcode(m_open, 0x0FDC))
         assert(has_opcode(m_open, 0x0FA2))
-        let code = code_of(m_open)
-        let insns = decoded(code)
-        let mut ret = 0u64
-        for insn in insns {
-            if insn.opcode == 0xC3 {
-                ret = insn.at
-            }
-        }
-        for insn in insns {
-            if insn.opcode == 0x0F38 {
-                check_lookup_paths(code, insn, ret)
-            }
-            if insn.opcode == 0x0FA2 {
-                assert(insn.at > ret)
-            }
-        }
+        check_lookup_paths(m_open, width)
 
         let m_closed = x86_native_member(sw_src, true)
         assert(list.is_empty(m_closed.refs))

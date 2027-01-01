@@ -1030,13 +1030,14 @@ fn spill_bit(s: u64) -> u64 {
 
 // Native calls pass their arguments in registers. Imports can also use
 // stack words. An address made in the frame reaches its local alone.
-fn private_spills(p: machine.Plan) -> u64 {
+fn private_spills(p: machine.Plan, mut copies: List[(u64, u64, u8)], mut read: u64) -> u64 {
     let stack = reg_bit(machine.RBP) | reg_bit(machine.RSP)
     let mut written = 0u64
     let mut repeated = 0u64
-    let mut read = 0u64
+    let mut incoming: List[u64] = []
     let mut shared: List[(u64, u64)] = []
-    for block in view p.blocks {
+    for i in 0u64 .. list.len(p.blocks) {
+        let block = view p.blocks[i]
         for j in 0u64 .. list.len(block.ops) {
             let o = block.ops[j]
             if let machine.FrameAddress(..)
@@ -1059,6 +1060,15 @@ fn private_spills(p: machine.Plan) -> u64 {
             } else if reg_effect(p, block.ops, j).0 & stack != 0 {
                 return 0
             }
+            if let machine.Move(
+                dst: machine.Reg(d),
+                src: machine.Slot(s),
+            ) = o && d == machine.R10 && spill_bit(s) & written != 0 {
+                if let Some(r) = stored_address(p, i, j, s, mut incoming) {
+                    list.push(mut copies, (i, j, r))
+                    continue
+                }
+            }
             read = read | read_bits(o)
             let bits = if let machine.Move(dst: machine.Slot(s), ..) = o {
                 spill_bit(s)
@@ -1071,7 +1081,6 @@ fn private_spills(p: machine.Plan) -> u64 {
             written = written | bits
         }
     }
-    // A word written once and read somewhere is seldom dead.
     let mut private = repeated | (written & ~read)
     let mut left = private
     while left != 0 {
@@ -1100,19 +1109,109 @@ fn read_bits(o: machine.Op) -> u64 {
     0
 }
 
+// A checked address can cross the successful edge of its bounds test. Only
+// follow a unique straight-line entry, and only cross register-only work.
+fn stored_address(
+    p: machine.Plan,
+    i: u64,
+    j: u64,
+    slot: u64,
+    mut incoming: List[u64],
+) -> Option[u8] {
+    let mut block = i
+    let mut at = j
+    let mut changed = 0u64
+    for _ in 0u64 .. 16 {
+        if let Some(k) = preceding_op(p.blocks[block].ops, at) {
+            at = k
+            let o = p.blocks[block].ops[k]
+            if let machine.Move(
+                dst: machine.Slot(s),
+                src: machine.Reg(r),
+            ) = o && slot == s && r < machine.XMM0 && changed & reg_bit(r) == 0 {
+                return Some(r)
+            }
+            if let machine.Pack(
+                op: machine.PackOr | machine.PackAnd | machine.PackXor,
+                dst: d,
+                ..,
+            ) = o && d >= machine.XMM0 {
+                continue
+            }
+            if let machine.MovePack(dst: machine.Reg(_), src: machine.Reg(_))
+                | machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.ShiftImm(..)
+                | machine.Extend(..)
+                | machine.Address(..)
+                | machine.Imm(..)
+                | machine.Cmp(..)
+                | machine.CmpSlot(..)
+                | machine.CmpImm(..)
+                | machine.Branch(..) = o {
+                changed = changed | reg_effect(p, p.blocks[block].ops, k).1
+                continue
+            }
+            return None
+        }
+        if block == 0 || block != i {
+            return None
+        }
+        let prev = view p.blocks[block - 1].ops
+        let last = preceding_op(prev, list.len(prev))?
+        let machine.Jump(to: to) = prev[last] else {
+            return None
+        }
+        if to != block {
+            return None
+        }
+        if list.is_empty(incoming) {
+            incoming = arrivals(p)
+        }
+        if incoming[block] != 1 {
+            return None
+        }
+        block -= 1
+        at = last
+    }
+    None
+}
+
 // Scan backwards after layout and spill promotion. A word is dead only
 // when every path overwrites it before a read or closes the private frame.
-// Back edges start with no proof, so one reverse walk is conservative.
-pkg fn drop_spill_stores(mut p: machine.Plan) {
+// Even on back edges, a word with no remaining reads is dead.
+pkg fn drop_spill_stores(mut p: machine.Plan, mut scratch: BackendScratch) {
     if p.frame <= frame.HOMES {
         return
     }
-    let private = private_spills(p)
+    let mut copies: List[(u64, u64, u8)] = []
+    let mut read = 0u64
+    let private = private_spills(p, mut copies, mut read)
     if private == 0 {
         return
     }
     let mut before: List[u64] = []
-    ir.fill(mut before, list.len(p.blocks), 0)
+    let mut forwarded: List[u64] = []
+    for (i, j, r) in copies {
+        let o = p.blocks[i].ops[j]
+        if read_bits(o) & private == 0 {
+            continue
+        }
+        p.blocks[i].ops[j] = from_register(o, r)
+        let k = past(p.blocks[i].ops, j + 1)
+        if k < list.len(p.blocks[i].ops) {
+            if let machine.Field(base: b, offset: off) = p.blocks[i].ops[k] && b == machine.R10 {
+                p.blocks[i].ops[k] = machine.Field(base: r, offset: off)
+            } else if let Some(access) = access_at(p.blocks[i].ops[k], only(r)) {
+                p.blocks[i].ops[k] = access
+            }
+        }
+        if list.is_empty(forwarded) || forwarded[list.len(forwarded) - 1] != i {
+            list.push(mut forwarded, i)
+        }
+    }
+    ir.fill(mut before, list.len(p.blocks), private & ~read)
     let mut dead = 0u64
     let mut i = list.len(p.blocks)
     while i != 0 {
@@ -1144,6 +1243,20 @@ pkg fn drop_spill_stores(mut p: machine.Plan) {
             }
         }
         before[i] = dead
+    }
+    if !list.is_empty(forwarded) {
+        let mut ins: List[u64] = []
+        find_live_ins(p, mut ins, mut scratch)
+        scratch.tail.block = int.U64_MAX
+        let mut notes: Option[List[lower.DecisionNote]] = None
+        for t in forwarded {
+            let _ = drop_block(p.status, ins, t, mut p.blocks[t].ops)
+            if let Some(take ops) = fuse_block(p, ins, mut scratch.tail, t, [], mut notes) {
+                p.blocks[t].ops = take ops
+            }
+            let _ = drop_block(p.status, ins, t, mut p.blocks[t].ops)
+        }
+        scratch.tail.block = int.U64_MAX
     }
 }
 

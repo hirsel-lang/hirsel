@@ -7278,8 +7278,71 @@ fn row_steps(
     Some((take steps, take keys))
 }
 
-// `limit` less `furthest`, or 0 where that wraps. A limit past every length gives 0 too, which
-// only refuses an index the tests as written then allow.
+// The two tests from range_within may share one failure. Only the comparison
+// can move onto the short-list path, and only the limit may leave the loop.
+fn window_test(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    uses: List[u64],
+    t: u64,
+) -> Option[(ir.EdgeId, u64, RowKey)] {
+    let ir.Branch(condition: c, yes: pass, no: miss) = b.blocks[t].term else {
+        return None
+    }
+    let guard = order_when(b, defs, c, true)?
+    let width = bits_made(b, defs, guard.low)?
+    let next: u64 = int.widen(b.edges[int.widen(pass.id)].target.id)
+    let block = b.blocks[next]
+    if guard.strict
+        || width == 0
+        || block.insts.len != 1
+        || block.params.len != 0
+        || next == 0
+        || f.exc[next]
+        || f.headers[next]
+        || list.len(f.preds[next]) != 1 {
+        return None
+    }
+    let ir.Branch(condition: fits, no: bad, ..) = block.term else {
+        return None
+    }
+    let fail = b.edges[int.widen(miss.id)]
+    let other = b.edges[int.widen(bad.id)]
+    if fail.target != other.target
+        || fail.args.len != 0
+        || other.args.len != 0
+        || uses[ir.value_name(fits)] != 1
+        || defs[ir.value_name(fits)] != int.widen(block.insts.start) {
+        return None
+    }
+    let ir.Raise(cause: ir.Bounds, ..) = b.blocks[int.widen(fail.target.id)].term else {
+        return None
+    }
+    let test = order_when(b, defs, fits, true)?
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64 | ir.U64,
+        left: n,
+        right: w,
+        fail: None,
+        ..,
+    ) = mask_inst(b, defs, value_of(test.high))? else {
+        return None
+    }
+    if test.strict
+        || ir.value_name(n) != guard.high
+        || bits_made(b, defs, ir.value_name(w)) != Some(width) {
+        return None
+    }
+    Some((
+        pass,
+        int.widen(block.insts.start),
+        RowKey(base: test.low, limit: guard.high, furthest: width - 1, tests: 1),
+    ))
+}
+
+// Exact unsigned saturating subtraction, including limits with the high bit set.
 fn row_room(k: RowKey, mut rooms: List[RowRoom], mut added: List[ir.Inst], mut w: ir.Body) -> u64 {
     if k.furthest == 0 {
         return k.limit
@@ -7291,20 +7354,18 @@ fn row_room(k: RowKey, mut rooms: List[RowRoom], mut added: List[ir.Inst], mut w
     }
     let past = fresh_value(mut w)
     let less = fresh_value(mut w)
-    let top = fresh_value(mut w)
-    let sign = fresh_value(mut w)
+    let short = fresh_value(mut w)
     let one = fresh_value(mut w)
     let mask = fresh_value(mut w)
     let room = fresh_value(mut w)
     ir.push(mut added, ir.Const(result: past, bits: k.furthest))
     ir.push(mut added, word_op(ir.Sub, less, value_of(k.limit), past))
-    ir.push(mut added, ir.Const(result: top, bits: 63))
     ir.push(
         mut added,
-        ir.Binary(op: ir.Shr, ty: ir.U64, result: sign, left: less, right: top, fail: None),
+        ir.Compare(op: ir.Lt, ty: ir.U64, result: short, left: value_of(k.limit), right: past),
     )
     ir.push(mut added, ir.Const(result: one, bits: 1))
-    ir.push(mut added, word_op(ir.Sub, mask, sign, one))
+    ir.push(mut added, word_op(ir.Sub, mask, short, one))
     ir.push(mut added, word_op(ir.BitAnd, room, less, mask))
     ir.push(mut rooms, RowRoom(limit: k.limit, furthest: k.furthest, room: ir.value_name(room)))
     ir.value_name(room)
@@ -7616,7 +7677,9 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
     let uses = pr_counts_core(b, mut spare, false, true, false)
     let mut any = false
     for t in f.order {
-        any = any || row_test(b, defs, uses, t) != None
+        any = any
+            || row_test(b, defs, uses, t) != None
+            || option.is_some(window_test(b, f, defs, uses, t))
     }
     if !any {
         return None
@@ -7648,30 +7711,40 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
         if taken[t] || f.exc[t] || within[t] == PR_NONE {
             continue
         }
-        let Some((i, base, length)) = row_test(b, defs, uses, t) else {
-            continue
-        }
-        let ir.Branch(yes: pass, ..) = b.blocks[t].term else {
-            continue
-        }
-        if let Some(row) = checked_row(b, f, defs, base, length, pass) {
-            let origin = b.origins[i]
-            if let Some(take setup) = share_row(b, uses, row, defs, t, origin, mut budget, mut w) {
-                if !list.is_empty(setup) {
-                    let join = row.join
-                    let next = replace(mut opening[join], list.len(made))
-                    ir.push(mut made, RowMade(insts: take setup, origin: origin, next: next))
-                    grows[join] = true
-                }
-                for x in row.blocks {
-                    taken[x] = true
-                }
-                changed = true
+        let window = window_test(b, f, defs, uses, t)
+        let (steps, keys, origin_at) = if let Some((_, at, key)) = window {
+            let keys: List[RowKey] = [key]
+            (ir.empty_list::[RowStep](), take keys, at)
+        } else {
+            let Some((i, base, length)) = row_test(b, defs, uses, t) else {
                 continue
             }
-        }
-        let Some((steps, keys)) = row_steps(b, f, defs, uses, owner, t) else {
-            continue
+            let ir.Branch(yes: pass, ..) = b.blocks[t].term else {
+                continue
+            }
+            if let Some(row) = checked_row(b, f, defs, base, length, pass) {
+                let origin = b.origins[i]
+                if let Some(
+                    take setup,
+                ) = share_row(b, uses, row, defs, t, origin, mut budget, mut w) {
+                    if !list.is_empty(setup) {
+                        let join = row.join
+                        let next = replace(mut opening[join], list.len(made))
+                        ir.push(mut made, RowMade(insts: take setup, origin: origin, next: next))
+                        grows[join] = true
+                    }
+                    for x in row.blocks {
+                        taken[x] = true
+                    }
+                    changed = true
+                    continue
+                }
+            }
+            let Some((take steps, take keys)) = row_steps(b, f, defs, uses, owner, t) else {
+                continue
+            }
+            let at = steps[0].inst
+            (take steps, take keys, at)
         }
         // A word made for the test pays only where the loop does not make it again.
         let mut still = true
@@ -7699,10 +7772,26 @@ fn row_bounds(b: ir.Body, mut known: Known, take sites: Option[BoundSites]) -> O
                 }
                 list.push(
                     mut made,
-                    RowMade(insts: take more, origin: b.origins[steps[0].inst], next: next),
+                    RowMade(insts: take more, origin: b.origins[origin_at], next: next),
                 )
                 grows[home] = true
             }
+        }
+        if let Some((pass, at, key)) = window {
+            let ir.Compare(result: v, ..) = b.insts[at] else {
+                return None
+            }
+            w.blocks[t].term = ir.Jump(pass)
+            w.insts[
+                at
+            ] = ir.Compare(
+                op: ir.Lt,
+                ty: ir.U64,
+                result: v,
+                left: value_of(key.base),
+                right: value_of(words[0]),
+            )
+            continue
         }
         let first = steps[0]
         let fast = list.len(w.blocks)
