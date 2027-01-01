@@ -146,8 +146,11 @@ fn block_index(
             front_less(mut w, mut g, a.last, out.last, mut p.safe)
         } else if s.root[y] == PR_NONE {
             let k = s.offset[y]
-            if k == 0 || k > LOOP_REACH || a.by != PR_NONE {
+            if k == 0 || k > LOOP_REACH {
                 return None
+            }
+            if a.by != PR_NONE {
+                out.by = front_word(mut w, mut g, ir.Mul, a.by, d.first)
             }
             out.step *= k
             out.row *= k
@@ -250,7 +253,11 @@ fn block_access(
             end: end,
             step: line.step * at.width,
             row: line.row * at.width,
-            by: line.by,
+            by: if line.by == PR_NONE || at.width == 1 {
+                line.by
+            } else {
+                front_word(mut w, mut g, ir.Mul, line.by, width)
+            },
             column: line.column,
             width: at.width,
         ))
@@ -673,6 +680,63 @@ fn block_float_lanes(
     }
 }
 
+fn block_stride(mut w: ir.Body, mut g: Front, input: BlockAccess) -> u64 {
+    let fixed = front_constant(mut w, mut g, input.row)
+    if input.by == PR_NONE {
+        fixed
+    } else {
+        front_word(mut w, mut g, ir.Add, fixed, input.by)
+    }
+}
+
+fn block_copy(p: BlockRange, rows: u64, columns: u64) -> bool {
+    if list.len(p.reads) != 1 || list.len(p.writes) != 1 {
+        return false
+    }
+    let src = p.reads[0]
+    let dst = p.writes[0]
+    let size = columns * dst.width
+    src.value == dst.value && src.width == dst.width && src.column == 1 && dst.column == 1
+        && dst.by == PR_NONE && dst.row >= size && dst.step >= (rows - 1) * dst.row + size
+        && rows * size <= 128
+}
+
+fn block_copy_lanes(
+    mut w: ir.Body,
+    mut g: Front,
+    p: BlockRange,
+    rows: u64,
+    columns: u64,
+    count: u64,
+) {
+    let input = p.reads[0]
+    let output = p.writes[0]
+    let mut src = block_base(mut w, mut g, input, count)
+    let mut dst = block_base(mut w, mut g, output, count)
+    let step = front_constant(mut w, mut g, output.row)
+    let stride = block_stride(mut w, mut g, input)
+    let size = columns * input.width
+    for row in 0u64 .. rows {
+        if row != 0 {
+            src = front_word(mut w, mut g, ir.Add, src, stride)
+            dst = front_word(mut w, mut g, ir.Add, dst, step)
+        }
+        let mut i = 0u64
+        for width in [8u64, 4u64, 2u64, 1u64] {
+            while i + width <= size {
+                let x = fresh_value(mut w)
+                let a = lane_place(mut w, src, ir.narrow(i), int.narrow(width))
+                let b = lane_place(mut w, dst, ir.narrow(i), int.narrow(width))
+                ir.push(mut g.insts, ir.Place(address: a, fail: None))
+                ir.push(mut g.insts, ir.Read(address: a, result: x))
+                ir.push(mut g.insts, ir.Place(address: b, fail: None))
+                ir.push(mut g.insts, ir.Store(address: b, value: x))
+                i += width
+            }
+        }
+    }
+}
+
 fn block_tile_lanes(
     mut w: ir.Body,
     mut g: Front,
@@ -691,12 +755,7 @@ fn block_tile_lanes(
         let next = lane_pair(mut w)
         let mut off = y * input.row
         if input.by != PR_NONE || input.row % 8 != 0 {
-            let fixed = front_constant(mut w, mut g, input.row)
-            let stride = if input.by == PR_NONE {
-                fixed
-            } else {
-                front_word(mut w, mut g, ir.Add, fixed, input.by)
-            }
+            let stride = block_stride(mut w, mut g, input)
             base = front_word(mut w, mut g, ir.Add, base, stride)
             off = 0
         }
@@ -752,7 +811,7 @@ fn block_prefix(
     row: Turning,
     col: Turning,
     mut w: ir.Body,
-) -> Option[bool] {
+) -> Option[String] {
     if b.blocks[group.head].params.len != 1
         || list.len(group.blocks) > 80
         || loop_size(b, group) > SPLIT_INSTS {
@@ -815,9 +874,10 @@ fn block_prefix(
     let math = block_scan(b, s, u, group, row, col, tile, mut p, mut w, mut g)?
     let mut min_first = false
     let mut ops: List[BlockOp] = []
+    let copying = !tile && list.is_empty(math) && block_copy(p, y.trip, x.trip)
     if tile {
         min_first = block_tile(b, s, u, row, col, x.trip, math, p)?
-    } else {
+    } else if !copying {
         ops = block_floats(b, y.trip, x.trip, math, p)?
     }
     let mut safe = p.safe
@@ -841,10 +901,15 @@ fn block_prefix(
     let index = fresh_value(mut w)
     g.opening = pk_pool(mut w, [index])
     let count = ir.value_name(index)
-    if tile {
+    let reason = if tile {
         block_tile_lanes(mut w, mut g, p, min_first, y.trip, x.trip, count)
+        "block_extrema"
+    } else if copying {
+        block_copy_lanes(mut w, mut g, p, y.trip, x.trip, count)
+        "block_copy"
     } else {
         block_float_lanes(mut w, mut g, p, ops, y.trip, x.trip, count)
+        "block_float_map"
     }
     let next = front_word(mut w, mut g, ir.Add, count, size)
     let mut more = PR_NONE
@@ -853,7 +918,7 @@ fn block_prefix(
     let tail = fresh_edge(mut w, group.head, [value_of(next)])
     close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: repeat, no: tail))
     w.edges[group.into[0]].target = ir.BlockId(id: ir.narrow(entry))
-    Some(tile)
+    Some(reason)
 }
 
 fn block_parent(loops: List[Turning], head: u64) -> Option[u64] {
@@ -895,7 +960,7 @@ fn block_lanes(
         }
     }
     let from = body_sizes(w)
-    let Some(tile) = block_prefix(b, f, s, loops[i], loops[j], col, mut w) else {
+    let Some(reason) = block_prefix(b, f, s, loops[i], loops[j], col, mut w) else {
         discard_front(mut w, from)
         return false
     }
@@ -906,11 +971,7 @@ fn block_lanes(
             "direct_vectorize",
             "applied",
             "loops",
-            if tile {
-                "block_extrema"
-            } else {
-                "block_float_map"
-            },
+            reason,
             Profitability,
             evidence_kv_str("columns", ir.int_text(plan.trip)),
             0,
