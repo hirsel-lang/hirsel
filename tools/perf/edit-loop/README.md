@@ -123,6 +123,8 @@ Hirsel timings in **Compare runs** also split by `trials[].samples[].metrics.com
 
 Open a Hirsel row and choose a round on either side to inspect the edited file, expression, source hashes and reported rechecks. Repeated rows with the same body name, reason and cause show a count. **Cause unreported** leaves the compiler's reason visible. Partial lists show how many rows the report retained. The clocks measure whole commands, phases and nested stages. A child stage is included in its parent. The report supplies no time per body.
 
+Two **All members reused** commands can do different work. Compare **Member hits** after lowering with hits without lowering, then check the recorded disk lookup reasons. On unchanged commands, compare the wait for the compile offer with the overlapping resident planning time and whether inputs were reacquired. These observations describe the selected round on each side and leave the timing groups unchanged. Missing readings do not imply zero work. Expand **Command and resources** for arguments, exact times, memory and available CPU readings.
+
 ### Inspect one run
 
 Choose a workload group and mode, then open **Hirsel stage costs**. Start with **Body edit** to find recurring work. The menu keeps each step, mode and reported compiler route separate. **Rank by** chooses the clock for ordering stages and selecting an example.
@@ -139,6 +141,12 @@ A measured resident request shows up to four intervals. **Client dispatch** cove
 
 The optional `metrics.resident_request` array records a `name` and duration in `ns` for each interval. The client reports `client_dispatch` and `client_wait_for_compile` in order. The resident reports `resident_setup` and `resident_call` when measured. Either can be absent, shown as a dash. A measured zero stays zero. Direct commands omit the array. Older or unmeasured resident commands can omit it too.
 
+The wait row can also report **Resident planning** (`resident_plan_ns`) and **Inputs reacquired** (`inputs_reacquired`) together. Planning measures elapsed time after the resident classifies the request until it offers to compile. It overlaps the client wait. Do not add the two times or attribute their difference to a particular cause. **Yes** means the resident captured inputs, including on the first request. **No** means it reused a plan and could still refresh edited files. Without the pair, both observations are unknown.
+
+**Wait overlap** shows how much of that same wait coincided with the previous request on this resident, which can belong to another package. **Prior service** runs from classification through disconnect. **Flush** follows disconnect. **Settlement** covers observed settlement steps. These intervals can include pauses or a flush with nothing to save. They cannot establish why the client waited. Never add them to the wait or to command cost.
+
+The `client_wait_for_compile` row reports `previous_service_overlap_ns`, `previous_flush_overlap_ns` and `previous_settle_overlap_ns` together when measured. The three disjoint overlaps must fit within the wait. Zero means no observed overlap. Without the triple the overlap is unknown and the line stays hidden, both here and in **Compare runs**.
+
 Read the work counts alongside elapsed wall time to see what ran even when **All members reused** appears.
 
 - **Rechecked / bodies** counts rechecks over all observed bodies, rechecked plus reused in `invalidation`. Each body counts once across joined checks. Attempts can repeat. Omitted body rows leave totals intact.
@@ -146,6 +154,12 @@ Read the work counts alongside elapsed wall time to see what ran even when **All
 - Older reports show the recorded `lower_replay.count` or `lower_discover.count`. Both can include generated entry work. Discovery time covers all discovery work. Older `hir_lower` counts could measure encodes, so these rows cannot establish how many calls to `lower.core` ran.
 - When the report separates **Member hits**, **hir_lower calls** counts calls to `lower.core` in the settled walk, including speculative work and retries. Reused machine-code members fall into three groups. **After lowering** and **Without lowering** distinguish whether the walk called `lower.core` for that body. **Entry** covers wrappers and stubs outside the walk. Parallel waves show **prepared ahead** as a subset of hits after lowering.
 - **Compiled / members** counts published machine-code member cache misses over hits plus misses. **Relinked** counts layout rewrites, with no reported denominator. Zero published misses can still accompany lowering, encoding and linking work. An **Executable hit** restores the whole image. Check mode has no native work counts.
+
+Open **Back-end work** for a single build here or on either side of **Compare runs**. The ratio measures the compiler's retired user instructions per incoming IR operation. The denominator counts the static IR entering inlining once (`inline.instructions_before`). The numerator uses `instructions_u` from the outer `lowering_codegen` stage or from both disjoint outer stages `lowering_passes` and `codegen`. This includes lowering and code generation through encoding, excluding linking and execution of the program.
+
+The detail shows IR size after inlining and on entry to encoding (`encode.instructions_before`). Never sum sizes across passes. Inline and encode body visits can differ and can include repeat visits. Source bytes read (`source_read_parse.bytes_read`) can exceed the edited bytes. Encoded bytes (`direct_encode.bytes`) cover this command's encoding work. Executable bytes (`layout_link.bytes`) include reused code.
+
+A dash marks an unavailable count. A measured zero stays zero. Missing or repeated inline rows, zero incoming IR, mixed or incomplete outer stages and invalid counters leave the ratio unavailable. Dropped metrics supply no readings. A build that reused all members can report both zero encoded bytes and substantial work without an inline row.
 
 Elapsed wall uses the named stages, including the children in parentheses. A dash means unavailable. Missing or ambiguous stages contribute no reading. **Rank by** sorts the individual stage readings without changing the selected command or these elapsed times. The first five timed rows appear initially. **Show all** includes the other timed rows and keeps repeated pairs separate. A missing clock sorts last.
 

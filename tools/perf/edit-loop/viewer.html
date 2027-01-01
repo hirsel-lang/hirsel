@@ -265,11 +265,15 @@
         display: block;
         margin-top: 10px;
       }
-      #hotCommandReading p span {
+      #hotCommandReading p span,
+      .waitOverlap span {
         display: inline-block;
       }
       #hotCommandReading :is(th, td):not(:first-child) {
         padding-left: 6px;
+      }
+      .backendWork summary {
+        text-wrap: balance;
       }
       :is(#stageRows, #settlementRows) th.command {
         padding-top: 14px;
@@ -341,6 +345,7 @@
       }
       .traceRounds select {
         width: 100%;
+        margin-bottom: 6px;
       }
       .traceRounds summary {
         margin: 5px 0;
@@ -1006,6 +1011,11 @@
         ["resident_setup", "Resident setup"],
         ["resident_call", "Resident call"],
       ];
+      const waitOverlaps = [
+        ["previous_service_overlap_ns", "Prior service"],
+        ["previous_flush_overlap_ns", "Flush"],
+        ["previous_settle_overlap_ns", "Settlement"],
+      ];
       function residentTimes(metrics) {
         const rows = metrics?.resident_request;
         if (rows == null) return null;
@@ -1014,8 +1024,21 @@
         const times = new Map();
         for (const [name] of requestClocks) {
           const row = rows[times.size];
-          if (row?.name === name && validStageTime(row.ns)) times.set(name, row.ns);
-          else if (times.size < 2) throw Error("Missing or invalid resident_request client timing.");
+          if (row?.name === name && validStageTime(row.ns)) {
+            const { resident_plan_ns: plan, inputs_reacquired: reacquired } = row;
+            if ((plan != null || reacquired != null) &&
+                (name !== "client_wait_for_compile" || !validStageTime(plan) || typeof reacquired !== "boolean"))
+              throw Error("Invalid resident_request planning pair.");
+            if (waitOverlaps.some(([key]) => row[key] != null)) {
+              let remaining = row.ns;
+              for (const [key] of waitOverlaps) {
+                if (name !== "client_wait_for_compile" || !validStageTime(row[key]) || row[key] > remaining)
+                  throw Error("Invalid resident_request wait overlap.");
+                remaining -= row[key];
+              }
+            }
+            times.set(name, row);
+          } else if (times.size < 2) throw Error("Missing or invalid resident_request client timing.");
         }
         if (times.size !== rows.length) throw Error("Invalid or repeated resident_request timing.");
         return times;
@@ -1317,7 +1340,8 @@
         $("caveat").textContent =
           "Process time includes time off CPU. Saved results can omit both process clocks. See the Markdown report for counts.";
       }
-      const count = (n) => (Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString("en-US") : "—");
+      const validCount = (n) => Number.isSafeInteger(n) && n >= 0;
+      const count = (n) => (validCount(n) ? n.toLocaleString("en-US") : "—");
       function stepLabel(workload, step) {
         if (step === "first" && workload === "compiler") return "First";
         if (step === "edit" && workload === "compiler") return "Next edit";
@@ -1590,7 +1614,11 @@
       }
       const stageClocks = [...$("hotClock").options];
       const validStageTime = (ns) => Number.isSafeInteger(ns) && ns >= 0;
-      const exactMs = (ns) => validStageTime(ns) ? (ns / 1e6).toLocaleString("en-US", { maximumFractionDigits: 6 }) + " ms" : "—";
+      function exactMs(ns) {
+        if (!validStageTime(ns)) return "—";
+        const fraction = String(ns % 1e6).padStart(6, "0").replace(/0+$/, "");
+        return count(Math.floor(ns / 1e6)) + (fraction ? "." + fraction : "") + " ms";
+      }
       const stageTimes = (stage) => stageClocks.map(({ text, value }) => text + " " + exactMs(stage[value])).join(" · ");
       const intactStages = (m) => m?.dropped === 0 && Array.isArray(m.stages) ? m.stages : [];
       const validStage = (s) => typeof s?.name === "string" && s.name.trim() &&
@@ -1703,6 +1731,109 @@
           if (sorted && option.selected) th.setAttribute("aria-sort", "descending");
         }
       }
+      function diskLookups(box, metrics) {
+        const cache = Array.isArray(metrics.cache) ? metrics.cache : [];
+        const lookups = [];
+        for (const name of ["lowering", "deferred_index"]) {
+          const rows = cache.filter((row) => row?.cache === name);
+          if (rows.length !== 1 || rows[0].tier !== "disk") continue;
+          const { hits, misses, reason } = rows[0];
+          const result = hits === 1 && misses === 0 ? "hit" : hits === 0 && misses === 1 ? "miss" : null;
+          const why = typeof reason === "string" && reason.trim() ? " (" + reason + ")" : "";
+          if (result) lookups.push(name + " " + result + why);
+        }
+        if (lookups.length) cell(box, "p", "Disk lookups · " + lookups.join(" · "));
+      }
+      function stageLookup(stages) {
+        const unique = uniqueStages(stages);
+        return (name, parent) => unique.get(stageKey(name, parent));
+      }
+      function backendStages(stage) {
+        const combined = stage("lowering_codegen"), passes = stage("lowering_passes"), codegen = stage("codegen");
+        const mixed = combined !== undefined && (passes !== undefined || codegen !== undefined);
+        return { combined, passes, codegen, mixed };
+      }
+      function resetCommand(box) {
+        const detail = box.querySelector("details.backendWork");
+        if (detail) box.toggleAttribute("data-backend-open", detail.open);
+        box.replaceChildren();
+      }
+      function backendWork(box, metrics, stage) {
+        if (metrics.dropped !== 0) return;
+        // As with stageLookup, undefined means missing and null means repeated.
+        function pass(name) {
+          if (!Array.isArray(metrics.passes)) return;
+          const rows = metrics.passes.filter((p) => p?.name === name);
+          return rows.length > 1 ? null : rows[0];
+        }
+        const inline = pass("inline"), encode = pass("encode");
+        const { combined, passes, codegen, mixed } = backendStages(stage);
+        if ([inline, encode, combined, passes, codegen].every((r) => r === undefined)) return;
+        const roots = combined === undefined ? [passes, codegen] : [combined];
+        // Only these outer intervals are disjoint. Never add child stages or pass sizes.
+        let total, issue;
+        if (mixed) issue = "Mixed back-end stages";
+        else if (roots.includes(null)) issue = "Duplicate back-end stage";
+        else if (roots.includes(undefined)) issue = "Missing back-end stage";
+        else if (roots.some((r) => r.instructions_u == null)) issue = "Missing instruction counter";
+        else if (roots.some((r) => !validCount(r.instructions_u))) issue = "Invalid instruction counter";
+        else {
+          total = roots.reduce((n, r) => n + r.instructions_u, 0);
+          if (!validCount(total)) issue = "Instruction total exceeds exact range";
+        }
+        function perOperation() {
+          if (inline === null) return "Duplicate inline row";
+          if (!inline) return "Missing inline row";
+          const incoming = inline.instructions_before;
+          if (incoming == null) return "Missing incoming IR count";
+          if (!validCount(incoming)) return "Invalid incoming IR count";
+          if (!incoming) return "Zero incoming IR operations";
+          if (issue) return issue;
+          return (total / incoming).toLocaleString("en-US", { maximumSignificantDigits: 6 }) +
+            " retired user instructions per incoming IR op";
+        }
+        const detail = cell(box, "details", "");
+        detail.className = "backendWork";
+        detail.open = box.hasAttribute("data-backend-open");
+        cell(detail, "summary", "Back-end work · " + perOperation());
+        const reading = (row, key) => row === null ? "duplicate" : count(row?.[key]);
+        const direct = mixed ? undefined : stage("direct_encode", combined === undefined ? "codegen" : "lower_compile");
+        cell(detail, "p", "Bytes · Source read " + reading(stage("source_read_parse"), "bytes_read") +
+          " · Encoded " + reading(direct, "bytes") + " · Executable " + reading(stage("layout_link"), "bytes"));
+        cell(detail, "p", "Static IR · Before inlining " + reading(inline, "instructions_before") +
+          " · After inlining " + reading(inline, "instructions_after") + " · To encode " + reading(encode, "instructions_before"));
+        cell(detail, "p", "Body visits · Inline " + reading(inline, "bodies") + " · Encode " + reading(encode, "bodies"));
+        cell(detail, "p", "Retired user instructions · " + (issue ||
+          roots.map((r) => r.name + " " + count(r.instructions_u)).join(" + ") + (roots.length > 1 ? " = " + count(total) : "")));
+      }
+      function loweringWork(stage) {
+        const { combined, passes, codegen, mixed } = backendStages(stage);
+        if (combined === null || mixed) return { combined: null };
+        const root = combined || passes;
+        const child = (parent, name) => parent && stage(name, parent.name);
+        const replay = child(combined || codegen, "lower_replay");
+        const discover = child(combined, "lower_discover");
+        const waves = discover !== undefined || child(combined, "lower_compile") !== undefined;
+        if (waves && replay !== undefined) return { combined };
+        const reported = waves ? discover : replay;
+        const compile = waves ? child(root, "lower_compile") : reported;
+        const hir = child(waves ? compile : root, "hir_lower");
+        const after = child(compile, "member_hit_after_lower");
+        const without = child(reported, "member_hit_without_lower");
+        const entry = child(child(root, "lower_setup"), "member_hit_entry");
+        // Earlier hir_lower counts measured encodes. Discovery could include generated entries.
+        const hasCount = (row) => Number.isSafeInteger(row?.count) && row.count >= 0;
+        if (![after, without, entry].some(hasCount)) {
+          const n = count(reported?.count);
+          return { combined, hir, label: n === "—" ? null : reported.name + ".count " + n + " (may include entry work)" };
+        }
+        const ahead = child(after, "member_hit_prepared_ahead");
+        const subset = hasCount(after) && hasCount(ahead) && ahead.count <= after.count
+          ? " (includes " + count(ahead.count) + " prepared ahead)" : " (prepared ahead —)";
+        const hits = "Member hits · After lowering " + count(after?.count) + (waves ? subset : "") +
+          " · Without lowering " + count(without?.count) + " · Entry " + count(entry?.count);
+        return { combined, hir, label: "hir_lower calls " + count(hir?.count), hits };
+      }
       function commandWork(box, { arm }, sample, stages) {
         const { outcome, checks, compiled } = observedWork(arm, sample);
         const summary = cell(box, "p", "");
@@ -1717,20 +1848,8 @@
         if (compiled !== "—") note("Executable miss");
         if (outcome !== "Executable hit") note("Rechecked / bodies " + checks);
 
-        const cache = Array.isArray(sample.metrics.cache) ? sample.metrics.cache : [];
-        const lookups = [];
-        for (const name of ["lowering", "deferred_index"]) {
-          const rows = cache.filter((row) => row?.cache === name);
-          if (rows.length !== 1 || rows[0].tier !== "disk") continue;
-          const { hits, misses, reason } = rows[0];
-          const result = hits === 1 && misses === 0 ? "hit" : hits === 0 && misses === 1 ? "miss" : null;
-          const why = typeof reason === "string" && reason.trim() ? " (" + reason + ")" : "";
-          if (result) lookups.push(name + " " + result + why);
-        }
-        if (lookups.length) cell(box, "p", "Disk lookups · " + lookups.join(" · "));
-
-        const unique = uniqueStages(stages);
-        const stage = (name, parent) => unique.get(stageKey(name, parent));
+        diskLookups(box, sample.metrics);
+        const stage = stageLookup(stages);
         const time = (s) => s.name + " " + (validStageTime(s.elapsed_ns) ? durationMs(s.elapsed_ns) : "—");
         const times = [];
         function elapsed(name, children = []) {
@@ -1739,51 +1858,39 @@
           const parts = children.map((child) => stage(child, name)).filter(Boolean);
           times.push(time(row) + (parts.length ? " (includes " + parts.map(time).join(", ") + ")" : ""));
         }
-        function lowering(root, reported, waves) {
-          const child = (parent, name) => parent && stage(name, parent.name);
-          const compile = waves ? child(root, "lower_compile") : reported;
-          const after = child(compile, "member_hit_after_lower");
-          const without = child(reported, "member_hit_without_lower");
-          const entry = child(child(root, "lower_setup"), "member_hit_entry");
-          // Earlier hir_lower counts measured encodes. Discovery could include generated entries.
-          const hasCount = (row) => Number.isSafeInteger(row?.count) && row.count >= 0;
-          if (![after, without, entry].some(hasCount)) {
-            const n = count(reported?.count);
-            note(n === "—" ? "Lowering count —" : reported.name + ".count " + n + " (may include entry work)");
-            return;
-          }
-          note("hir_lower calls " + count(child(waves ? compile : root, "hir_lower")?.count));
-          const ahead = child(after, "member_hit_prepared_ahead");
-          const subset = hasCount(after) && hasCount(ahead) && ahead.count <= after.count
-            ? " (includes " + count(ahead.count) + " prepared ahead)" : " (prepared ahead —)";
-          cell(box, "p", "Member hits · After lowering " + count(after?.count) +
-            (waves ? subset : "") +
-            " · Without lowering " + count(without?.count) + " · Entry " + count(entry?.count));
-        }
         if (outcome === "Executable hit" || outcome === "Check hit") elapsed("artifact_hit");
         else {
           elapsed("check");
           if (arm.mode !== "check") {
-            const combined = stage("lowering_codegen");
-            const split = stage("lowering_passes") !== undefined || stage("codegen") !== undefined;
-            if (combined && !split) {
-              const replay = stage("lower_replay", "lowering_codegen");
-              const discover = stage("lower_discover", "lowering_codegen");
-              const waves = discover !== undefined || stage("lower_compile", "lowering_codegen") !== undefined;
-              if (waves && replay !== undefined) note("Lowering count —");
-              else lowering(combined, waves ? discover : replay, waves);
+            const { combined, label, hits } = loweringWork(stage);
+            note(label ?? "Lowering count —");
+            if (hits) cell(box, "p", hits);
+            if (combined) {
               elapsed("lowering_codegen", ["lower_plan", "lower_discover", "lower_compile", "lower_replay", "hir_lower"]);
             } else if (combined === undefined) {
-              lowering(stage("lowering_passes"), stage("codegen") && stage("lower_replay", "codegen"), false);
               elapsed("lowering_passes", ["lower_plan", "lower_discover", "hir_lower"]);
               elapsed("codegen", ["lower_replay", "lower_facts"]);
-            } else note("Lowering count —");
+            }
             note("Compiled / members " + compiled);
             note("Relinked " + count(sample.metrics.counters?.relinked));
+            backendWork(box, sample.metrics, stage);
             elapsed("layout_link");
           }
         }
         if (times.length) cell(box, "p", "Elapsed wall (ms) · " + times.join(" · "));
+      }
+      function showWaitDetails(box, wait) {
+        if (wait.resident_plan_ns != null)
+          cell(box, "p", "Resident planning " + exactMs(wait.resident_plan_ns) + " (overlaps wait for offer) · " +
+            "Inputs reacquired? " + (wait.inputs_reacquired ? "Yes" : "No"));
+        if (wait.previous_service_overlap_ns != null) {
+          const line = cell(box, "p", "Wait overlap");
+          line.className = "waitOverlap";
+          for (const [key, label] of waitOverlaps) {
+            line.append(" · ");
+            cell(line, "span", label + " " + exactMs(wait[key]));
+          }
+        }
       }
       function commandStages(box, { trial, sample }, clock) {
         const metrics = sample.metrics, process = metrics?.accounting;
@@ -1794,9 +1901,10 @@
           const line = cell(box, "p", "");
           for (const [name, label] of requestClocks) {
             if (line.hasChildNodes()) line.append(" · ");
-            cell(line, "span", label + " " + exactMs(request.get(name)));
+            cell(line, "span", label + " " + exactMs(request.get(name)?.ns));
           }
           if (request.has("resident_call")) line.append(" (includes compiler work)");
+          showWaitDetails(box, request.get("client_wait_for_compile"));
         }
         commandSource(box, trial, sample);
         const stages = intactStages(metrics);
@@ -1853,7 +1961,7 @@
         $("hotCommandSummary").textContent = ordered.length ?
           "Inspect individual commands · Slowest wall " + pick.options[0].text : "";
         panel.ontoggle = pick.onchange = () => {
-          box.replaceChildren();
+          resetCommand(box);
           if (panel.open && pick.selectedIndex >= 0) commandStages(box, ordered[pick.selectedIndex], clock);
         };
         pick.onchange();
@@ -2293,8 +2401,8 @@
         box.classList.add("trialCosts");
         cell(box, "strong", toolNames[arm.compiler] + " · " + modes[arm.mode] + " · Round " + arm.round);
         cell(box, "div", "Trial " + (arm.id || "ID unavailable") + (arm.directory ? " · " + arm.directory : ""));
-        const args = cell(box, "details", "");
-        cell(args, "summary", "Program and arguments");
+        const args = source ? cell(box, "details", "") : box;
+        if (source) cell(args, "summary", "Program and arguments");
         commandArguments(args, trial);
         for (const sample of samples) {
           const peak = peakBytes(sample);
@@ -2873,8 +2981,8 @@
         }
       }
       function traceRound(box, { trial, sample, work, route }) {
-        box.replaceChildren();
-        cell(box, "strong", routeLabel(route));
+        resetCommand(box);
+        cell(box, "strong", routeLabel(route) + " · " + work.outcome);
         cell(box, "p", sourceChange(trial, sample.step));
         const previous = { undo: "repeat", edit: trial.resume_edit ? "resume_edit" : "settled", resume_edit: "settled" };
         const hashes = [sample.source_sha256];
@@ -2886,10 +2994,19 @@
           cell(details, "code", hashes.join(" → "));
         } else cell(box, "p", "Source hash unavailable");
         if (work.issue) {
-          cell(box, "p", work.issue + " · " + work.outcome);
+          cell(box, "p", work.issue);
           return;
         }
         const m = sample.metrics;
+        const wait = residentTimes(m)?.get("client_wait_for_compile");
+        if (wait) {
+          cell(box, "p", "Wait for compile offer " + exactMs(wait.ns));
+          showWaitDetails(box, wait);
+        }
+        let child;
+        for (const s of intactStages(m))
+          if (typeof s?.within === "string" && s.within && typeof s.name === "string" && s.name &&
+              Number.isSafeInteger(s.elapsed_ns) && s.elapsed_ns > (child?.elapsed_ns ?? 0)) child = s;
         if (work.outcome === "Executable hit") {
           cell(box, "p", "Saved executable restored. No body or member counts.");
         } else {
@@ -2897,6 +3014,17 @@
           if (work.compiled !== "—") counts.push("Compiled " + work.compiled + " members");
           if (m.counters?.relinked != null) counts.push("Relinked " + count(m.counters.relinked));
           cell(box, "p", counts.join(" · "));
+          if (work.compiled !== "—") {
+            const stage = stageLookup(intactStages(m));
+            const { hir, label, hits } = loweringWork(stage);
+            const elapsed = hir !== child && validStageTime(hir?.elapsed_ns) ? exactMs(hir.elapsed_ns) : null;
+            if (hits) {
+              cell(box, "p", label + (elapsed ? " · Elapsed " + elapsed : ""));
+              cell(box, "p", hits);
+            } else if (elapsed) cell(box, "p", "hir_lower " + elapsed);
+            diskLookups(box, m);
+            backendWork(box, m, stage);
+          }
           recheckDetails(box, m.invalidation);
         }
         const times = [...readings(m.phases, false)].filter(([, x]) => x.ns != null)
@@ -2907,16 +3035,12 @@
           cell(p, "strong", times[0]);
           if (times.length > 1) p.append(" · " + times.slice(1).join(" · "));
         }
-        let child;
-        for (const s of Array.isArray(m.stages) ? m.stages : [])
-          if (typeof s?.within === "string" && s.within && typeof s.name === "string" && s.name &&
-              Number.isSafeInteger(s.elapsed_ns) && s.elapsed_ns > (child?.elapsed_ns ?? 0)) child = s;
         if (child) cell(box, "p", "Largest reported child · " + child.within + "/" + child.name +
           " · " + durationMs(child.elapsed_ns) + " ms (included in parent)");
       }
       function traceRounds(box, row, sides) {
         cell(box, "p", (row.loss ? "All outcomes and routes for this command. " : "") +
-          "Choose rounds independently. Times cover whole commands or phases. Body times are unavailable.");
+          "Choose rounds independently. Each side shows the work and timings reported for that command. Body times are unavailable.");
         const grid = cell(box, "div", "");
         grid.className = "traceRounds";
         for (const [i, side] of sides.entries()) {
@@ -2926,14 +3050,19 @@
           const select = cell(section, "select", "");
           const label = i ? "B" : "A";
           select.setAttribute("aria-label", "Inspect round in run " + label);
-          for (const [index, { round, sample, work }] of samples.entries())
-            select.add(new Option(label + " · Round " + round + " · " + work.outcome +
-              " · " + durationMs(sample.elapsed_ns) + " ms", index));
+          for (const [index, { round, sample, work }] of samples.entries()) {
+            const option = new Option(label + " · Round " + round + " · " + durationMs(sample.elapsed_ns) + " ms", index);
+            option.setAttribute("aria-label", option.text + " · " + work.outcome);
+            select.add(option);
+          }
           const detail = cell(section, "div", "");
+          const more = cell(section, "details", "");
           select.onchange = () => {
             const reading = samples[select.selectedIndex];
             traceRound(detail, reading);
-            trialCosts(detail, comparison.runs[i], reading.trial, [reading.sample], false);
+            more.replaceChildren();
+            cell(more, "summary", "Command and resources");
+            trialCosts(more, comparison.runs[i], reading.trial, [reading.sample], false);
           };
           if (side) select.selectedIndex = samples.indexOf(side.samples[0]);
           select.onchange();
