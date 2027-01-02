@@ -3102,3 +3102,98 @@ fn thread_picked_latch(
     ir.push(mut w.raises, 0)
     true
 }
+
+fn progress_stop(b: ir.Body, f: PrFlow, out: u64, stop: CompareBranch) -> Option[ir.Edge] {
+    if b.blocks[out].insts.len != 1 { return None }
+    let empty = if stop.op == ir.Eq { stop.yes } else { stop.no }
+    let some = lane_target(b, if stop.op == ir.Eq { stop.no } else { stop.yes })
+    let edge = b.edges[int.widen(empty.id)]
+    if edge.args.len != 0 || f.exc[some] || list.len(f.preds[some]) != 1
+        || some == int.widen::[u32, u64](edge.target.id) { return None }
+    let mut uses: List[u64] = []
+    for t in f.order {
+        if t == out || pr_dominates(f.idom, some, t) { continue }
+        block_uses(b, t, mut uses)
+        for v in uses {
+            if v < int.widen(b.values) && pr_param_index(b, out, value_of(v)) != PR_NONE {
+                return None
+            }
+        }
+    }
+    Some(edge)
+}
+
+fn progress_entries(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || b.task_base != 0 || list.len(b.raises) != list.len(b.blocks)
+        || list.len(b.origins) != list.len(b.insts) || list.is_empty(b.addresses) { return None }
+    let mut possible = false
+    for block in view b.blocks {
+        if block.params.len == 0 || block.insts.len != 1 { continue }
+        if let ir.Compare(op: ir.Eq | ir.Ne, ..) = b.insts[int.widen(block.insts.start)] {
+            possible = true
+            break
+        }
+    }
+    if !possible { return None }
+    let mut input = NeedFlow
+    inspect_loops(b, mut known, mut input)
+    let WithLoops(take loops, _) = take input else { return None }
+    let Some(f) = view known.flow else { return None }
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    let mut readers: Option[Readers] = None
+    for q in view loops {
+        let h = b.blocks[q.head]
+        if h.insts.len != 1 || h.params.len < 2 || list.len(q.into) != 1 || list.len(q.back) != 1
+            || loop_size(b, q) > LOOP_INSTS || !natural_loop(f, q) { continue }
+        let ir.Branch(yes: step, no: leave, ..) = h.term else { continue }
+        let Some(test) = clamp_follow_exit(b, f, step) else { continue }
+        let at = lane_target(b, test)
+        if !q.inside[at] || q.inside[lane_target(b, leave)] { continue }
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[at].term else { continue }
+        if !clamp_same_exit(b, f, leave, y) && !clamp_same_exit(b, f, leave, n) { continue }
+        if list.is_empty(uses) {
+            if !single_words(b) { return None }
+            uses = pr_uses(b)
+            choice_defs(b, mut defs)
+        }
+        let Some(cb) = compare_branch_block(b, q.head, uses) else { continue }
+        let start = q.into[0]
+        if compare_edge_answer(b, f, q.head, start, cb, defs) != Some(true) { continue }
+        let Some(end) = clamp_follow_exit(b, f, leave) else { continue }
+        let out = lane_target(b, end)
+        let Some(stop) = compare_branch_block(b, out, uses) else { continue }
+        let edge = b.edges[int.widen(end.id)]
+        let x = sub_block_param(b, out, edge, stop.left)
+        let v = sub_block_param(b, out, edge, stop.right)
+        if (stop.op != ir.Eq && stop.op != ir.Ne)
+            || sub_block_param(b, q.head, b.edges[start], x)
+                != sub_block_param(b, q.head, b.edges[start], v) { continue }
+        let Some(empty) = progress_stop(b, f, out, stop) else { continue }
+        let Some(all) = with_exits(b, f, q, mut readers) else { continue }
+        let mut simple = !all.inside[out]
+        for t in all.blocks {
+            if !q.inside[t] {
+                let ir.Jump(_) = b.blocks[t].term else { simple = false; break }
+                if b.blocks[t].insts.len != 0 || b.blocks[t].params.len != 0 { simple = false }
+            }
+            if f.exc[t] { simple = false }
+        }
+        if !simple { continue }
+        let u = turn_defs(b, all, None)
+        let mut w = ir.dup(b)
+        let Some(first) = search_first_turn(b, f, all, u, q.head, mut w) else { continue }
+        let ir.Branch(yes: into, ..) = w.blocks[first].term else { continue }
+        w.blocks[first].term = ir.Jump(into)
+        for i in 0u64 .. list.len(w.edges) {
+            let from = w.edges[i]
+            if int.widen::[u32, u64](from.target.id) == out
+                && from.args.len == b.blocks[out].params.len
+                && sub_block_param(w, out, from, stop.left) == sub_block_param(w, out, from, stop.right) {
+                w.edges[i] = empty
+            }
+        }
+        return Some(keep_reached(w, reached_blocks(w)))
+    }
+    None
+}
