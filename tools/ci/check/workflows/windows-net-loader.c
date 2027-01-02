@@ -1241,7 +1241,7 @@ static void *run_worker(void *arg) {
 static WIN struct worker_handle *start_worker(void *attr, uint64_t stack, worker entry, void *arg,
                                                unsigned flags, void *id) {
     if (memory_guest) {
-        CHECK(!attr && stack && entry && !arg && flags == 0x10000 && !id && !threads);
+        CHECK(!attr && stack && entry && arg && flags == 0x10000 && !id && !threads);
     } else {
         CHECK(!attr && !stack && entry && arg && !flags && !id && threads < (ambient_guest ? 1 : 3));
     }

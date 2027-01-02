@@ -1155,12 +1155,12 @@ such a function runs in a process whose initial thread is the lane. An embedded 
 staticlib` whose reach holds a function `G` of an `Initial` module is refused: `FFI-7: an
 embedded image cannot claim the initial thread: E reaches G`.
 
-**Windows.** A program for `x86_64-pc-windows-msvc` has one lane, which a program with foreign code
-starts before `main`. Every waiting call and every release runs on it, whichever module
-declares the function, so the lane is the thread of an `Own` or `Initial` module and stands in
-for the pool. The root runs on the process's initial thread, since Windows ties a window to the
-thread that made it and not to the initial one. Any other call runs on its caller's thread. The
-lane has 9 MiB of stack, committed as it is used. Calls follow the
+**Windows.** In a program for `x86_64-pc-windows-msvc` each `Own` or `Initial` module that the
+program reaches has a lane of its own, which starts before `main`. One more lane stands in for the
+pool. It runs the waiting calls and the releases of every `Any` module. The root runs on the
+process's initial thread, since Windows ties a window to the thread that made it and not to the
+initial one. Any other call runs on its caller's thread. A handle is released on the lane of the
+module that opened it. Each lane has 9 MiB of stack, committed as it is used. Calls follow the
 [x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention),
 and the image carries unwind data for them.
 

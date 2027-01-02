@@ -1,6 +1,6 @@
-// Foreign handles of a Windows program. The foreign lane runs every call that waits and every
-// release, one at a time. Any other call runs on the thread of its caller, so `foreign_lock`
-// guards the rows. Never hold it over a call.
+// Foreign handles of a Windows program. Each pinned module has a lane, a thread that runs its calls
+// and its releases one at a time. Lane 0 runs those of the other modules that wait. Any other call
+// runs on the thread of its caller, so `foreign_lock` guards the rows. Never hold it over a call.
 type ForeignOwner {
     next: u64,
     ordinal: u64,
@@ -31,6 +31,14 @@ type ForeignCall {
 
 type ForeignKind {
     invoke: fn(u64, u64) -> u64 nowait,
+    flags: u32,
+    lane: u32,
+}
+
+// Where the cleanup of a value has got to: the last handle it released and the lane of the next.
+type ForeignCursor {
+    before: u64,
+    lane: u64,
 }
 
 type ForeignPath {
@@ -259,10 +267,26 @@ fn active_handle(value: u64, test: u64) -> bool noalloc {
     tag == check.expected
 }
 
-// Releases the live handles of a value, newest first.
+// The lane that releases handle `id`, or `here` when no handle is left to release.
 @private_kernel
-pub fn hirsel_core_foreign_cleanup(value: u64, paths: u64, words: u64) noalloc {
-    let mut before = 0
+fn owner_lane(id: u64, here: u64) -> u64 noalloc {
+    lock_owners()
+    let row = rt.load64(owner_link(id))
+    let lane = if row == 0 {
+        here
+    } else {
+        rt.u64(rt.borrow(ForeignKind, rt.borrow(ForeignOwner, row).kind).lane)
+    }
+    unlock_owners()
+    lane
+}
+
+// Releases the live handles of a value, newest first, for as long as they belong to the lane at
+// `cursor`, and leaves the lane of the next one there, or all ones after the last.
+@private_kernel
+pub fn hirsel_core_foreign_cleanup(value: u64, paths: u64, words: u64, cursor: u64) noalloc {
+    let state = rt.borrow_mut(ForeignCursor, cursor)
+    let mut before = state.before
     let mut more = true
     while more {
         let mut path = paths
@@ -284,10 +308,17 @@ pub fn hirsel_core_foreign_cleanup(value: u64, paths: u64, words: u64) noalloc {
                 }
             }
         }
-        more = best != 0
+        let lane = if best == 0 {
+            0xffffffffffffffff
+        } else {
+            owner_lane(best, state.lane)
+        }
+        more = best != 0 && lane == state.lane
         if more {
             release_foreign(best)
+            before = best
         }
-        before = best
+        state.lane = lane
     }
+    state.before = before
 }
