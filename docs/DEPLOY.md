@@ -48,6 +48,45 @@ Login prints the host's catalog ID, saves the context as `local` and makes it th
 
 To connect from another machine instead, mint an invitation on the host and sign in remotely with `hirsel login HOST:PORT --invitation FILE`.
 
+## Enable automatic HTTPS
+
+With ports 80 and 443 reachable for your DNS name, the host's built-in `certs@1` Place automatically obtains and renews Let's Encrypt certificates for every hostname published by deployed Apps.
+
+First, after the initial `sudo hirsel up` has created the sealed vault in `/var/lib/hirsel`, derive and install edge key generation `1` as the `hirsel` service user:
+
+```sh
+RECIPIENT=$(sudo -u hirsel hirsel secret status --state /var/lib/hirsel \
+  | sed -n 's/.*recipient=\([0-9a-f]*\).*/\1/p')
+sudo -u hirsel hirsel secret edge-key 1 --recipient "$RECIPIENT" --state /var/lib/hirsel \
+  | sudo -u hirsel hirsel secret set edge.1 --encrypted --state /var/lib/hirsel
+```
+
+Next, write a `host_v1.Host` settings file readable by the `hirsel` user (for example `/var/lib/hirsel/host.hdata`, `hirsel:hirsel`, mode `0600`):
+
+```hdata
+host_v1.Host(
+    edge: Some(EdgeSettings(kek: [1])),
+    certs: Some(CertSettings(
+        contact: Some("mailto:ops@example.com"),
+        terms_agreed: Some(true),
+    )),
+)
+```
+
+`directory` defaults to Let's Encrypt production (`https://acme-v02.api.letsencrypt.org/directory`). To test against staging first, add `directory: Some("https://acme-staging-v02.api.letsencrypt.org/directory"),`. For wildcard hostnames or DNS-01 challenges (Cloudflare or Route 53), add a `dns` list; see [Certificate service](operator-settings.md#certificate-service) and [Certs](spec/certs.md).
+
+Apply the settings file with `hirsel up --settings`. This updates `hirsel.service` to pass `--settings /var/lib/hirsel/host.hdata` to `hirsel host run`, reloads systemd, and restarts the host:
+
+```sh
+sudo hirsel up --settings /var/lib/hirsel/host.hdata
+```
+
+Verify that `certs@1` is running on the host:
+
+```sh
+hirsel status --group certs@1 --context "$HIRSEL_CONTEXT"
+```
+
 ## Review and apply the plan
 
 Set `HIRSEL_CONTEXT` to the name of the saved host context. Inspect the App, run the offline check, then ask the host for its plan. None of these commands changes the host:

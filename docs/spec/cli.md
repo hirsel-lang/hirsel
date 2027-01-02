@@ -40,8 +40,8 @@ is no v1 reader for saved plans or receipts.
 
 ## Install a host
 
-`sudo hirsel up [--user NAME] [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--runtime-dir DIR] [--credentials DIR] [--recovery-dir DIR] [--fleet-listen IP:PORT] [--recovery-recipient HEX] [--invitation FILE]`
-installs and starts the system service. All directory options take absolute paths.
+`sudo hirsel up [--user NAME] [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--runtime-dir DIR] [--credentials DIR] [--recovery-dir DIR] [--settings FILE] [--fleet-listen IP:PORT] [--recovery-recipient HEX] [--invitation FILE]`
+installs and starts the system service. All directory options and `--settings` take absolute paths.
 
 | Option | Default | Use |
 |---|---|---|
@@ -52,6 +52,7 @@ installs and starts the system service. All directory options take absolute path
 | `--credentials` | `/var/lib/hirsel-credentials` | Durable enrollment credentials for a joining host. |
 | `--recovery-dir` | `/etc/hirsel` | Directory for the founder's `recovery.key`. |
 | `--ports` | `80,443,443` | HTTP, HTTPS and QUIC listeners. |
+| `--settings` | none | Typed `host_v1.Host` file forwarded to `hirsel host run --settings FILE` in `hirsel.service`. Must be readable by `--user`. |
 
 Passing a single port
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
@@ -94,14 +95,14 @@ sealed credentials in [Fleet founding](fleet.md#flt-3-control-place-fleet1-and-c
 Passing `--invitation FILE` creates a mode-0600 pairing invitation once
 the service is ready. The invoking user owns the file (root under `sudo`). Use a
 directory that other users cannot write. This requires `host.operator_listen` in
-`/etc/hirsel/host.hdata`. Repeating `hirsel up` preserves an unchanged running
+the host's `--settings` file. Repeating `hirsel up` preserves an unchanged running
 service, updates Hirsel-managed unit files in place when options or the binary
 path change, and refuses to overwrite foreign unit files. `hirsel host ready [--state DIR]`
 runs as `ExecStartPost` and fails immediately if `$MAINPID` exits before readiness.
 The external controller unit uses `hirsel host ready --fleet-only` to wait for its
 Fleet status response before the host starts. If the controller refuses to start,
 `hirsel up` reports the refusal from that invocation's journal when available.
-The host reads `/etc/hirsel/host.hdata` if present.
+Pass `--settings FILE` to `hirsel up` to forward a `host_v1.Host` file to `hirsel host run` in `hirsel.service`.
 The service account owns the local operator socket in the state directory.
 
 `hirsel host run [--state DIR] [--ports HTTP[,HTTPS[,QUIC]]]` adopts the
