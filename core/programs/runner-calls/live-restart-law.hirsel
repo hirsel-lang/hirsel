@@ -18,6 +18,16 @@ fn probe_once(
 
 type RestartClient = runner.live.Session[Option[u64], runner.live.Unit]
 
+type RestartHost {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    address: Addr,
+    dir: Dir,
+    note: Sender[u64],
+}
+
 fn restart_binding() -> runner.live.Binding[Option[u64], runner.live.Unit] {
     let read = runner.client.query_entry(live_balance, runner.slots())
     let entries: List[
@@ -64,22 +74,35 @@ fn restart_open(
     supplied: Bytes,
     note: Sender[u64],
 ) -> Result[RestartClient, runner.live.OpenError] {
+    let h = RestartHost(tasks, clock: c, random: r, net, address, dir, note: channel.sender(note))
+    restart_profile(h, subject, supplied, b"allowance", true, restart_binding())
+}
+
+fn restart_profile(
+    h: RestartHost,
+    subject: Bytes,
+    supplied: Bytes,
+    place: Bytes,
+    connect: bool,
+    take binding: runner.live.Binding[Option[u64], runner.live.Unit],
+) -> Result[RestartClient, runner.live.OpenError] {
     let cred = runner.credential.fixed(runner.fixture.token(supplied))
     let limits = runner.live.default_limits(cred)
     let mut access = runner.live.default_access(
-        TcpRoute(net, address, b"127.0.0.1", "/hirsel"),
+        TcpRoute(h.net, h.address, b"127.0.0.1", "/hirsel"),
         take cred,
     )
+    access.auto_connect = connect
     let principal = result.unwrap(runner_fixtures.ingress.named_caller(subject))
-    runner.live.persist(mut access, dir, b"allowance", principal.caller)
+    runner.live.persist(mut access, h.dir, place, principal.caller)
     runner.live.open_notifying(
-        tasks,
-        c,
-        r,
+        h.tasks,
+        h.clock,
+        h.random,
         take access,
         limits,
-        restart_binding(),
-        note,
+        take binding,
+        h.note,
         1,
         fn() -> runner.live.WakeStatus {
             Posted
@@ -130,6 +153,260 @@ fn restart_arg[T: codec](v: T) -> Bytes {
     let mut out: Bytes = []
     result.unwrap(std.codec.encode(std.codec.of(), mut out, v))
     take out
+}
+
+fn restart_disconnected(h: RestartHost, user: Bytes, rx: Receiver[u64]) -> RestartClient {
+    let mut s = result
+        .unwrap(restart_profile(h, user, user, b"allowance", false, restart_binding()))
+    let Notice(ConnectionChanged(StateOpen, None)) = restart_next(mut s, rx, h.clock) else {
+        fail("local reopen must precede any connection")
+    }
+    take s
+}
+
+fn restart_admitted(mut s: RestartClient, rx: Receiver[u64], c: Clock, ticket: runner.live.Ticket) {
+    let Notice(Admitted(got, _)) = restart_next(mut s, rx, c) else {
+        fail("unexpected publication while disconnected")
+    }
+    assert(got == ticket)
+}
+
+fn restart_restore(mut s: RestartClient, rx: Receiver[u64], c: Clock, token: Bytes, expected: u64) {
+    let ticket = result.unwrap(runner.live.submit_subscribe(mut s, 9, 0, restart_arg(0u64)))
+    restart_admitted(mut s, rx, c, ticket)
+    let Page(take p) = restart_next(mut s, rx, c) else {
+        fail("missing disconnected image")
+    }
+    let UnitBatch(None, updates, events, fates) = runner.live.publication(p) else {
+        fail("restoration must be a local batch")
+    }
+    assert(list.is_empty(events) && list.is_empty(fates) && list.len(updates) == 1)
+    assert(updates[0].handle == 9 && updates[0].replace && updates[0].currency == Restored)
+    assert(runner.live.book(s) == Some(expected))
+    assert(runner.live.evidence(s, 9, token).proof == Unattested)
+    runner.live.release(take p)
+}
+
+fn restart_queued(s: RestartClient, intent: runner.live.IntentId, args: Bytes) -> Bytes {
+    let items = runner.live.pending(s)
+    assert(list.len(items) == 1 && items[0].intent == intent && items[0].slot == 1)
+    let PhaseQueued = items[0].phase else {
+        fail("offline call acquired a position")
+    }
+    let Some(saved) = runner.live.pending_arguments_authorized(s, intent) else {
+        fail("matching local installation hid its unsent arguments")
+    }
+    assert(saved == args)
+    clone(items[0].queue)
+}
+
+@test
+fn live_reopen_disconnected(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut local = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let profile = result.unwrap(host.mkdtemp(parent, mut local))
+    let id = seed_allowance(dir, clock, random, tasks, None)
+    let (effects, inbox): (Sender[ExternalEffect], Receiver[ExternalEffect]) = channel.new(8)
+    let (
+        parked,
+        _holds,
+    ): (Sender[runner.steps.StepId], Receiver[runner.steps.StepId]) = channel.new(4)
+    let control = Control(effects: take effects, parked: take parked)
+    let place = start_allowance_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        copy_control(control),
+        trace_sink,
+    )
+    let user = runner_fixtures.ingress.credential(random)
+    let other = runner_fixtures.ingress.credential(random)
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let mut h = RestartHost(
+        tasks,
+        clock,
+        random,
+        net,
+        address: place.address,
+        dir: profile,
+        note: take tx,
+    )
+    let mut warm = result
+        .unwrap(restart_profile(h, user, user, b"allowance", true, restart_binding()))
+    restart_ready(mut warm, rx, clock)
+    let _ = result.unwrap(runner.live.submit_subscribe(mut warm, 9, 0, restart_arg(0u64)))
+    while runner.live.book(warm) != Some(1u64) {
+        let _ = restart_next(mut warm, rx, clock)
+    }
+    let _ = runner.live.close(take warm)
+    stop_allowance_place(take place)
+
+    let mut local_only = restart_disconnected(h, user, rx)
+    let args = restart_arg(77u64)
+    let (
+        ticket,
+        intent,
+    ) = result.unwrap(runner.live.submit_call(mut local_only, 1, clone(args), None, None))
+    restart_admitted(mut local_only, rx, clock, ticket)
+    let token = restart_queued(local_only, intent, args)
+    let _ = runner.live.close(take local_only)
+    let mut changed = restart_binding()
+    let _ = list.pop(mut changed.entries)
+    assert(!result.is_ok(restart_profile(h, user, user, b"allowance", false, take changed)))
+    assert(!result.is_ok(restart_profile(h, user, user, b"other", false, restart_binding())))
+    assert(!result.is_ok(restart_profile(h, other, other, b"allowance", false, restart_binding())))
+
+    let mut offline = restart_disconnected(h, user, rx)
+    assert(restart_queued(offline, intent, args) == token)
+    let miss = result.unwrap(runner.live.submit_subscribe(mut offline, 8, 0, restart_arg(1u64)))
+    restart_admitted(mut offline, rx, clock, miss)
+    let end = result.unwrap(runner.live.submit_unsubscribe(mut offline, 8))
+    restart_admitted(mut offline, rx, clock, end)
+    assert(runner.live.book(offline) == None)
+    restart_restore(mut offline, rx, clock, token, 1)
+    assert(list.is_empty(runner.live.close(take offline).owed))
+
+    let resumed = start_allowance_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        copy_control(control),
+        trace_sink,
+    )
+    h.address = resumed.address
+    let mut writer = open_client(tasks, h.address, clock, random, net, clone(other))
+    let reserve = runner.client.transact_entry(reserve_allowance)
+    let Reserved(_) = call_spend(mut writer, reserve, spend_request(56, 42, id)) else {
+        fail("source did not change while the profile was closed")
+    }
+    runner.client.close(take writer)
+    let Some(effect) = runner_fixtures.ingress.receive_within(inbox, clock, 5000) else {
+        fail("missing independent reservation")
+    }
+    assert(effect.request_id == 56 && effect.target == 42)
+    let mut live = restart_disconnected(h, user, rx)
+    assert(restart_queued(live, intent, args) == token)
+    restart_restore(mut live, rx, clock, token, 1)
+    let connect = result.unwrap(runner.live.submit_reconnect(mut live))
+    restart_admitted(mut live, rx, clock, connect)
+    assert(option.is_none(runner.live.pending_arguments_authorized(live, intent)))
+    let mut ready = false
+    let mut current = false
+    let mut held: Option[runner.live.Held[runner.live.Unit]] = None
+    while !current || option.is_none(held) {
+        let step = restart_next(mut live, rx, clock)
+        if let Notice(ConnectionChanged(StateReady, _)) = view step {
+            ready = true
+        }
+        if let Page(take p) = take step {
+            let UnitBatch(Some(_), updates, events, fates) = runner.live.publication(p) else {
+                fail("duplicate restore or unauthenticated result")
+            }
+            assert(ready && list.is_empty(events))
+            for u in updates {
+                assert(u.handle == 9 && u.currency == Current)
+                assert((current || u.replace) && runner.live.book(live) == Some(0u64))
+                current = true
+            }
+            if !list.is_empty(fates) {
+                assert(option.is_none(held) && list.len(fates) == 1 && fates[0].intent == intent)
+                let FateRunner(Returned(raw), _) = fates[0].outcome else {
+                    fail("unsent transaction failed after reconnect")
+                }
+                let reply: Result[u64, u32] = result.unwrap(std.codec.decode(std.codec.of(), raw))
+                assert(reply == Ok(0u64))
+                held = Some(take p)
+            }
+        }
+    }
+    assert(list.is_empty(runner.live.pending(live)))
+    let _ = runner.live.close(take live)
+    runner.live.release(option.unwrap(take held))
+
+    let mut replay = restart_disconnected(h, user, rx)
+    restart_restore(mut replay, rx, clock, token, 0)
+    let _ = result.unwrap(runner.live.submit_reconnect(mut replay))
+    loop {
+        let step = restart_next(mut replay, rx, clock)
+        if let Notice(ConnectionChanged(StateReady, _)) = view step {
+            fail("missed receipt recovery")
+        }
+        if let Page(take p) = take step {
+            let UnitGap(None, handles, events, fates) = runner.live.publication(p) else {
+                fail("expected a gap for the unreleased result")
+            }
+            assert(list.len(handles) == 1 && handles[0] == 9 && list.is_empty(events))
+            assert(list.len(fates) == 1 && fates[0].intent == intent)
+            assert(runner.live.book(replay) == None)
+            runner.live.release(take p)
+            break
+        }
+    }
+    restart_ready(mut replay, rx, clock)
+    while runner.live.book(replay) == None {
+        let step = restart_next(mut replay, rx, clock)
+        if let Page(p) = view step {
+            let UnitBatch(Some(_), updates, _, fates) = runner.live.publication(p) else {
+                fail("restored after a gap")
+            }
+            assert(list.is_empty(fates))
+            for u in updates {
+                assert(u.currency == Current && u.replace)
+            }
+        }
+    }
+    assert(runner.live.book(replay) == Some(0u64))
+    let _ = runner.live.close(take replay)
+    stop_allowance_place(take resumed)
+    let mut alternate = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let separate = result.unwrap(host.mkdtemp(parent, mut alternate))
+    assert(seed_allowance(separate, clock, random, tasks, None) != id)
+    let wrong = start_allowance_place(separate, clock, random, tasks, net, take control, trace_sink)
+    h.address = wrong.address
+    let mut fenced = restart_disconnected(h, user, rx)
+    let (
+        ticket,
+        expired,
+    ) = result.unwrap(runner.live.submit_call(mut fenced, 1, clone(args), Some(0), None))
+    restart_admitted(mut fenced, rx, clock, ticket)
+    restart_restore(mut fenced, rx, clock, token, 0)
+    assert(restart_queued(fenced, expired, args) == token)
+    let _ = result.unwrap(runner.live.submit_reconnect(mut fenced))
+    loop {
+        let step = restart_next(mut fenced, rx, clock)
+        assert(option.is_none(runner.live.pending_arguments_authorized(fenced, expired)))
+        if let Page(p) = view step {
+            if let UnitGap(_, _, _, fates)
+                | UnitEnded(SessionFenced, fates) = runner.live.publication(p) {
+                assert(list.is_empty(fates))
+            } else {
+                fail("foreign deployment published an image or result")
+            }
+        }
+        if let Notice(ConnectionChanged(StateReady, _)) = view step {
+            fail("foreign deployment acquired the installation")
+        }
+        if let Notice(ConnectionChanged(StateClosed(SessionFenced), _)) = view step {
+            assert(list.is_empty(runner.live.pending(fenced)) && runner.live.book(fenced) == None)
+            break
+        }
+    }
+    let _ = runner.live.close(take fenced)
+    stop_allowance_place(take wrong)
+    let _ = take effect
+    Ok(())
 }
 
 @test

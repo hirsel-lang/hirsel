@@ -131,6 +131,23 @@ busy directory or loading incompatible state fails at open. The first
 authenticated Welcome binds the deployment, Store and branch. A change to
 that identity or Caller fences recovery before the client replays a call.
 
+For a disconnected restart, set `access.auto_connect = false` before open.
+After a previous successful bind, the dedicated directory and matching
+Place key, Caller and entry bindings grant local reads. Pull the
+`ConnectionChanged(StateOpen, None)` notice to see the loaded `pending`
+list. Use `pending_arguments_authorized` to read queued, unsent arguments.
+A subscription matching the saved query entry and exact argument bytes
+can publish one local replacement with currency `Restored`, proof
+`Unattested`, no version, no events and no Fates.
+
+Request a connection with the generated `reconnect(mut live)` or
+`runner.live.submit_reconnect(mut session)`. Once that request is
+admitted, argument reads wait for a matching Welcome. With
+automatic connection enabled, saved argument and image reads wait for
+Welcome from the start. Only a matching Welcome enables queue claims,
+dispatch and stored Fate delivery, including an expired transaction's
+local refusal. `StateReady` reports the authenticated connection.
+
 An admitted transaction has a durable intent ID, queue token and arguments.
 Live claims a fresh owner epoch and persists the numbered position before
 sending a recovered call. A lost reply retries that position with the
@@ -146,9 +163,12 @@ original delivery version. Acknowledging a retained failure is independent
 of releasing the page. A stored result can arrive before any subscription.
 Read the image's currency and proof independently. Live caches query values
 and rows separately up to the hard byte budget, evicting the oldest first.
-A matching image can appear as `Restored` with no proof after authentication.
-Only a fresh Complete can make it current. Events and Room state are never
-restored.
+Welcome does not repeat a restored image. The first Complete replaces
+the entire image and makes it current. A Gap invalidates the image and
+the handle waits for a new Complete. Events and Room state are never
+restored. This cache serves previously received query results. It does
+not pin an executable view or change the generated `offline_reopen`
+capability. See [CLIENT-SPEC §6](CLIENT-SPEC.md#6-pending-and-preview).
 
 ## Rust remote
 
@@ -1404,8 +1424,10 @@ snapshots and refuses `pin()` with `Refused('NotPinnable')`; an undeclared
 maxBytes?)` and `local(handle).pin()` bounded by the lesser of `max_bytes` and
 any caller-supplied `maxBytes`, never raising the limit to fit (an oversized
 image answers `Capacity`). Generated Swift and Hirsel clients carry the same
-retention metadata in their descriptors and continue to refuse saving views
-offline (`offlineReopen == false` / `offline_reopen == false`). In the browser every kept write is one strict IndexedDB
+retention metadata in their descriptors and continue to refuse pinning executable
+views offline (`offlineReopen == false` / `offline_reopen == false`).
+[Native Live recovery](#native-live-recovery) in Hirsel can still restore a
+previously received query image. In the browser every kept write is one strict IndexedDB
 transaction, and a header swap compares and replaces in the same transaction. Each key has one header, `HSK1`, a SHA-256 of its payload and the
 payload: the key, the Caller, a 128-bit pin identity, a generation, the state
 (`eligible`, `suspended` or `revoked`), the basis (deployment, history, branch,
