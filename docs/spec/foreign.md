@@ -30,8 +30,8 @@ refusal cases.
 A `Foreign[I]` grant gives the process's whole authority to the native provider behind interface `I`.
 For `System`, audit the wrapper, its headers and the target's plans, including indirect calls,
 callbacks, ownership and teardown. A package supplies no executable recipe or native bytes.
-The toolchain fixes the signatures and imports. A Windows COM contract also identifies the
-interface layouts, any COM server it activates and any System32 exports for window messages.
+The toolchain fixes the signatures and imports. A Windows callback contract also identifies the
+interface layouts, any COM server it activates and every System32 export it may call.
 These declarations require the same full trust as an archive. Audit the selected server and
 exports, including the calling convention and the validity of all pointers and lengths. Host
 library bytes remain unpinned.
@@ -49,7 +49,7 @@ call finishes without waiting for any foreign call that has not yet been issued 
 pointer it returns as a new handle is a new owner that the kind's release ends exactly once
 and is neither a pointer into an argument nor an object that another handle owns (FFI-6), it
 enters no Hirsel task or application code except an isolated decision through a generated
-COM entry, it loads only the system libraries or COM services its row and plans declare (FFI-3), code it runs outside a call keeps the native-thread rules
+callback, it loads only the system libraries or COM services its row and plans declare (FFI-3), code it runs outside a call keeps the native-thread rules
 below, and it reaches the outside world only as its package's audit says it does.
 A callee that breaks the native contract is outside every guarantee of this specification:
 the fixed goals ([index](index.md#fixed-goals)) hold for a run only while its foreign
@@ -99,7 +99,7 @@ The native contract for native threads is:
   it, the archive memory it shares with calls and how that sharing is synchronized, and
   what stops it.
 
-Windows may call a generated COM entry on a native thread. The entry uses its own private
+Windows may call a generated callback on a native thread. The callback uses its own private
 memory and stack (FFI-7). It cannot see a task, a loan or the application heap. The COM
 reference protects the detached shell after release of the Hirsel handle.
 
@@ -121,8 +121,8 @@ archive's pin, `H` the module's thread declaration (`any`, `own` or `initial`, F
 the selected row's system libraries in ascending order separated by single spaces, or `none`,
 and `R` the recipe's root (launch). A `System` grant uses `system abi sha256 E` in the
 archive field, where `E` commits to the selected plans and toolchain list and ABI identities.
-For a reached COM provider a separate line precedes the grant,
-`COM callback N -> M/F, contract sha256 C`. N is the local creation header. C hashes
+For each reached contract a separate line precedes the grant,
+`Callback N -> M/F, contract sha256 C`. N is the local creation header. C hashes
 the binding ID with its ordered contract (FFI-9), excluding the decision source suffix.
 When no call reaches the module on T, the line is
 `foreign: D: target T, no archive, not linked, recipe R`.
@@ -247,30 +247,58 @@ pub fn mark(f: Foreign[laws.Laws], mut b: Bytes) -> u64 nowait
 pub fn mark_w(f: Foreign[laws.Laws], mut b: Bytes) -> u64
 ```
 
-#### Windows COM decisions
+#### Windows callbacks
 
-On `x86_64-pc-windows-msvc` a System row binding `com.open` supplies exactly one
-`callbacks: Some([...])` list. No other binding consumes it. It has 3 to 256 ordered
-nonempty strings of at most 1,024 bytes each. A line cannot contain LF or a vertical bar.
-Fields are separated by a space. Examples are the [owner](../../tools/windows_callbacks/field/hirsel.hdata)
-and [reader](../../tools/windows_callbacks/reader/hirsel.hdata) test packages.
+On `x86_64-pc-windows-msvc` Windows can call a **decision**, a pure function of the package,
+through a generated C function. The decision gets a copy of what it may read and answers with a
+value. The runtime then does what the answer asks for. No decision calls Windows itself.
 
-1. Name a public monomorphic decision as `module/function` in the same package.
-2. Give `owner HRESULT` or `reader HRESULT` with the failure after detach. HRESULTs are
+Two bindings take a contract, `com.open` for COM objects and `win32.session.open` for the messages
+of a window. The `callbacks: Some([...])` list of the row holds them. A contract starts with a row
+equal to the binding ID and ends before the next such row. Each bound one needs exactly one
+contract, and a contract for an unbound one is refused. The list has 3 to 512 nonempty strings of
+at most 1,024 bytes each. A row cannot contain LF or a vertical bar. A space separates its fields.
+The second row of each contract names a public monomorphic decision as `module/function` in the
+same package. Every function named in a contract is an export of a System32 library, loaded at run
+time. The package is responsible for its actual signature.
+
+Examples are the [text field](../../tools/windows_callbacks/field/hirsel.hdata), the
+[screen-reader tree](../../tools/windows_callbacks/reader/hirsel.hdata) and the
+[window](../../tools/windows_gfx/hirsel.hdata) test packages.
+
+**COM objects.** The rows after the decision follow this order.
+
+1. `owner HRESULT` or `reader HRESULT`, the thread model and the failure after detach. HRESULTs are
    failing hexadecimal codes. GUIDs are 32 hexadecimal digits in conventional display order.
-3. An owner can declare `sink IID slot denied first second` for one subscription, one
-   outgoing slot taking a token and returning a status, a failure for insufficient access,
-   and two allowed nonzero access tokens. `connect CLSID IID slot` optionally activates
-   an in-process COM peer. Its slot receives the first interface and the revision on pump.
-   An optional `window message selector dll publish resolve` installs a window. On a
-   matching message and low 32 bits of LPARAM the named System32 export receives HWND,
-   WPARAM, LPARAM and the first interface. The resolver takes HWND and a COM out pointer.
-4. Give one to 32 `interface node IID` rows, each followed by its slots starting at slot 3.
-   Interfaces of a node share IUnknown identity. The first three slots are generated.
-   A method is `refuse HRESULT`, a sink's `advise` or `unadvise`, or
-   `operation id required [arguments...]`. The required bits must be present in the
-   active token. A method takes at most ten arguments after the receiver. The package
-   is responsible for matching the actual interface, including vtable order.
+2. An owner can declare `sink IID slot denied first second`: one subscription, its outgoing slot
+   that takes a token and returns a status, the failure for insufficient access and two nonzero
+   access tokens.
+3. `connect CLSID IID slot` optionally activates an in-process COM peer. Its slot receives the
+   first interface of the root and the revision on each pump.
+4. `host library function` optionally names the function that gives a window's own provider. It
+   takes the HWND of the attached window and a COM out pointer.
+5. `notify library function arguments...` rows are the reports that a publish may make, and
+   `notify sink slot arguments...` those to the sink. Arguments are `word:i`, `record:i` (the
+   address of word i), `record:i:n` (the same, or null when word n is zero), `variant:i`, `empty`
+   and `object:n` (interface n of the published object, counted from one).
+6. One to 32 `interface kind IID` rows follow, each with the rows of its slots from slot 3. Kinds
+   start at one. The interfaces of an object share its IUnknown identity, and the first three
+   slots are generated. A method is `refuse HRESULT`, a sink's `advise` or `unadvise`, or
+   `operation id required [arguments...]`. The required bits must be present in the active
+   token. A method takes at most ten arguments after the receiver, including vtable order.
+
+**A window.** The rows after the decision follow this order.
+
+1. `callback 4 1`: the C function takes four words (HWND, message, WPARAM and LPARAM), and word 1
+   chooses the rule.
+2. One to 64 `call library function arguments...` rows, the calls that the decision may ask for.
+   Arguments are `arg:i` (a word of the callback), `word:i` and `wide:i` (one or two words of the
+   decision), `is:n` (the constant n), `data:i:n` (the address of n bytes of data from byte i),
+   `count:i:n` (the address of a u32 at byte i, set to n) and `object` (a new reference to the root
+   of the attached COM objects). Data has at most 256 bytes. Call 0 is the default. It takes only
+   words of the callback and constants.
+3. `on value [call...]` rows, the messages that reach the decision. The listed calls, at most
+   eight, are made first and take no word of the decision. Any other message makes call 0 alone.
 
 ### FFI-3: Archives are admitted by their pin, before linking
 
@@ -798,33 +826,78 @@ is parked is another task reading through an `Arc` payload, which is immutable
 alongside, and nothing else can touch an exclusive one. A loan ends when the C function
 returns. Keeping its pointer past that point breaks the native contract (FFI-1).
 
-#### COM packet and replies
+#### The call and its replies
 
-The signature is `(Packet, u32, u32, u32, Packet) -> Reply`, all ordinary parameters.
-A codec packet contains `Inline[u32, 8]` followed by `Bytes`. Its wire form is eight
-little-endian words, a little-endian u32 length and that many bytes (at most 131,072).
-The decision sees the published packet, method ID, active token, subscription bit
-(owner) or node number (reader), and argument packet. Unspecified words are zero.
+A decision is `fn(ask: Ask) -> Reply`. Both are codec types with these fields in this order, and
+pack refuses any other shape. The decision's own package declares them and every type they hold
+except `List`, `Inline` and `Bytes`.
 
-Each argument selects one projection. Indices start at zero and positions refer to
-arguments after the receiver. `in:w`, `double:w` and `guid:w` fill one, two or four words
-starting at w. `skip` ignores an argument. `record:w:n:i` copies n words when argument i
-is one. `utf16:i` copies i's count of UTF-16 units. `out:w:n` writes n result words,
-`unless:w:n:i:mask` does so when argument i has no masked bits. `text:i:w` writes
-word w's count of units up to argument i's capacity. `array:w:n:i:c` writes zero or
-one n-word record according to word c and capacity i. Required pointers must be nonnull.
-An `answer` may return a `rect` (four doubles), `bstr` (UTF-16 bytes),
-`variant` (word zero selects EMPTY, I4, BOOL or BSTR), `ids` (word zero counts up to
-seven following I4s), or `object` (word zero selects null, a one-based interface
-with a new reference, or 0xffffffff for the host resolver).
+```text
+Row   { slot: u32, life: u32, kind: u32, length: u32, at: u32, words: Inline[u32, 24], data: Bytes }
+Ask   { method: u32, state: Inline[u32, 4], args: Inline[u32, 16], rows: List[Row] }
+Range { slot: u32, at: u32, size: u32 }
+```
 
-The codec sum in order is `Refuse(u32) | Answer(Packet) | Install(Packet, Packet) |
-Call(u32) | Defer(u32, u32) | Post(Packet)`. Refusal returns a failing HRESULT.
-`answer` permits Answer, `install` also permits Install under the second token,
-`call` permits Answer, Call or Defer and `post` permits only Post besides refusal.
-An install checks the outputs, queued event space and new packet before committing the
-new state and one revision. A post queues one packet without changing the state.
-Malformed results or decision failures return E_FAIL and commit nothing.
+**COM objects.** The app publishes objects. Each has a slot below 2^20, a life, a kind, 24 words
+and a body of bytes. A life distinguishes the objects that use a slot over time and increases with
+each. The object in slot zero is the root.
+
+`state` holds the active token, the subscription bit, the grant round and the low word of the
+version. `rows[0]` is the receiver without its body. A decision that needs more returns `Need`
+and runs again with a further row for each range. All rows of one call come from one version. Slot
+0xffffffff is the text argument. A row with kind zero has no object. At most 32 rounds of 64 ranges
+run, and the whole call has at most 131,072 bytes.
+
+```text
+Out   { words: Inline[u32, 16], data: Bytes, from: Range }
+Edit  { words: Inline[u32, 24], at: u32, cut: u32, data: Bytes, from: Range }
+Reply = Refuse(u32) | Need(List[Range]) | Answer(Out) | Install(Edit, Out) | Call(u32)
+      | Defer(u32, u32) | Post(Out)
+```
+
+`data` or `from`, never both, gives the bytes of a result. `from` copies a range without passing
+it through the decision. Refusal returns a failing HRESULT. `answer` permits Answer, `install` also
+permits Install under the second token, `call` permits Answer, Call or Defer and `post` permits
+only Post besides refusal. Install replaces the receiver's words and `cut` bytes at `at` of its
+body. It checks the outputs and the event space before it commits the edit, one new version and one
+event. Post queues one event without a change. Malformed results or decision failures return
+E_FAIL and commit nothing.
+
+Each argument of a method selects one projection. Indices start at zero and positions refer to
+arguments after the receiver. `in:w` and `double:w` fill one or two words starting at w, and
+`value:w:n` fills n words from a structure passed by value. `skip` ignores an argument.
+`record:w:n:i` copies n words when argument i is one. `utf16:i` gives i's count of UTF-16 units as
+the text argument. `out:w:n` writes n result words, `unless:w:n:i:mask` does so when argument i has
+no masked bits. `text:i:w` writes word w's count of units up to argument i's capacity.
+`array:w:n:i:c` writes zero or one n-word record according to word c and capacity i. Required
+pointers must be nonnull. An `answer` may return a `rect` (four doubles), `bstr` (UTF-16 bytes),
+`variant` (word zero selects EMPTY, I4, BOOL or BSTR), `ids` (word zero counts up to seven
+following I4s), `window` (the HWND of the attached window) or `object`. Word zero of an object is
+0 for null, 0xffffffff for the host's provider, or a one-based interface of the object in the slot
+of word one.
+
+**A window.** Method 0 is a message and method 1 is a word from the program. `args` holds the four
+words of the callback as pairs of u32, low half first. `state[1]` is one when COM objects are
+attached and `state[2]` is the placement the runtime last set. `rows[0]` holds the 24 words that the
+last reaction kept. Each call made so far is a further row with slot 0xfffffffe, the call's index
+as `life`, its result in the first two words and its data.
+
+```text
+Act   { call: u32, words: Inline[u32, 8], data: Bytes }
+Note  { merge: u32, kind: u32, words: Inline[u32, 3] }
+Turn  { words: Inline[u32, 24], notes: List[Note], acts: List[Act], answer: u32, from: u32 }
+Reply = Refuse(u32) | Learn(List[Act]) | React(Turn)
+```
+
+Learn makes its calls and runs the decision again with their results, at most eight times and with
+at most 16 results. React commits its words and notes and then makes at most 16 calls in order. The
+callback returns the result of call `from - 1` of them, or `answer` when `from` is zero. Notes wait
+for the program in a queue of 1,024. A note with a nonzero `merge` replaces the last
+one in the queue when that has the same kind. Once the queue is full, notes are counted as lost
+until the program has read of the loss. Windows may call the window again during a call. That turn
+sees the committed words. After a refusal, a failed decision or a turn nested deeper than 16,
+nothing is committed, the loss is counted and call 0 is made. For method 1 a nonzero answer means
+refused.
 
 ### FFI-6: Handles
 
@@ -1081,23 +1154,44 @@ lane has 9 MiB of stack, committed as it is used. Calls follow the
 [x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention),
 and the image carries unwind data for them.
 
-**Generated COM entries.** The owner publishes by copy and drains a FIFO of eight events
-through `com.receive`. Each has a little-endian u64 revision starting at one followed by
-the packet. `com.pump` calls the optional peer and dispatches at most 64 messages.
-`com.open` sets the per-call UTF-16 input allowance. The owner model refuses another
-thread with RPC_E_WRONG_THREAD. Call publishes the active token, ends the decision and
-releases scratch before invoking the sink. Its HRESULT goes to the caller's status slot.
-Defer records at most one following token and returns its second word in that slot.
-An outgoing failure cannot roll back a completed nested install.
+**COM callbacks.** `com.open` takes the limit in bytes of the published state. Memory in use
+follows the content. Only the owner calls these functions.
 
-A reader copies a whole published version under the same lock as publication. Only the
-owner drains actions. The lock never spans foreign work. One owner frame or eight reader
-frames each have a 4 MiB decision memory, a 512 KiB stack, a 2 MiB allocation allowance
-and a 5,000,000 step request. Exhausted frames, input allowance or queue return
-E_OUTOFMEMORY. The fault handler recognizes only bounds faults from this decision image.
-No checked state pointer survives into an external call. Release detaches before
-disconnecting, the final reader retires the storage, and the final COM Release frees
-the shell. QueryInterface, AddRef and Release still work after detach.
+- `com.publish` takes a batch of items. Each has six u32 words (operation, slot, life, a, b and
+  size), the 24 words of the object and size bytes. Operation 1 puts an object of kind a, 2 removes
+  one, 3 replaces its words and b bytes at a of its body, and 4 makes report a about it. The whole
+  batch becomes one version or none of it does. Reports follow in order. The result is the number
+  that failed. A batch is refused with EAGAIN while an installed edit waits in `com.receive`, since
+  the app has not seen it, or while readers still hold back more memory than the limit.
+- `com.receive` takes the oldest of at most 1,024 events: a u64 revision, kind (1 for an edit and 2
+  for a post), slot, life, at, cut, size and the 24 words in 128 bytes, and then the bytes. A buffer that is too small gets the needed size, negated.
+- `com.pump` calls the optional peer and dispatches at most 64 messages.
+- `com.attach` gives a window of the same thread its COM objects until either closes.
+
+A reader takes no lock. It pins the current version, and a writer never changes what a pinned
+version shows. So a reader cannot delay the owner, and each answer is right for one version. An
+object that has been removed answers the detached HRESULT of its contract, also when its slot has
+a new object. The owner model refuses another thread with
+RPC_E_WRONG_THREAD. Call publishes the active token, ends the decision and releases its memory
+before it invokes the sink. Its HRESULT goes to the caller's status slot. Defer records at most one
+following token and returns its second word in that slot. An outgoing failure cannot roll back a
+completed nested edit.
+
+Release detaches before it disconnects. The last reader retires the state, and the final COM Release
+frees the shell. QueryInterface, AddRef and Release still work after detach.
+
+**The window callback.** `win32.packet` 340 copies 108 bytes: the HWND, the DPI and the 24 words of
+the last reaction. Packet 334 places the window. Placement 3 gives an exclusive display back and
+minimizes the window, and 4 takes the display again. The package decides when.
+
+**Isolation of a decision.** Each decision runs in memory of its own, with a guard range for every
+32-bit address and 5,000,000 steps. At most 64 run at once. Memory is committed as a decision
+reaches it. A decision starts with 4 KiB of stack. One that needs more starts again from its
+unchanged input with twice as much, up to 48 KiB, and then fails. After each run the runtime clears
+all the stack that the run was allowed and all the memory that it could reach, or decommits it, also
+after a failure, so a later decision finds only zeros and a call costs what it used. The fault
+handler recognizes only bounds faults from this image. No pointer to checked state survives into an
+external call.
 
 **Run loops and pumps.** A lane runs foreign calls and nothing else. Between calls it does
 not turn the host's run loop, and it drains no autorelease pool. An archive whose library
@@ -1216,7 +1310,7 @@ list of library texts and a counted list of (local name text, binding ID text) p
 byte 6 each row's bundle libraries stand between the two, encoded as in
 [packages](packages.md#1-canonical-library-content) for tag 4.
 Counts and text lengths use unsigned LEB128 and FFI-2 determines the ordering.
-For `com.open`, append each callback line prefixed by `|` to the binding ID. The checked
+For a binding with a contract, append each further row prefixed by `|` to the binding ID. The checked
 provider also appends `|sha256 ` and a lowercase digest of the captured source closure.
 The digest starts with `hirsel.callback-sources.v1`, then packages in capture order (ID,
 counted aliases with their package indices), then source units (package index, counted
@@ -1996,7 +2090,7 @@ to choose the guest stack allowance in bytes within the fixed fiber.
 
 ## Deferred designs (not built)
 
-Native callbacks outside the generated COM contracts and out-of-process foreign
+Native callbacks outside the generated Windows contracts and out-of-process foreign
 workers are reserved in [R5](reserved.md). A system library that may be absent on a
 supported host, with the archive told at run time whether it loaded, is not built: every
 declared system library is linked and required (FFI-3). Loans of records wait on the

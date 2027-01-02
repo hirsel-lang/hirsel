@@ -1,0 +1,487 @@
+// A window whose messages go to a decision of its package. The contract lists the calls a decision
+// may ask for, call 0 being what Windows does by itself, and the messages that reach it.
+type WinFact {
+    call: u64,
+    result: u64,
+    size: u64,
+    data: Inline[u64, 32],
+}
+
+type WinAct {
+    call: u64,
+    words: Inline[u64, 4],
+    size: u64,
+    data: Inline[u64, 32],
+}
+
+// What one turn holds while Windows may call the window again.
+type WinLevel {
+    facts: Inline[u64, 560],
+    acts: Inline[u64, 608],
+}
+
+@private_kernel
+fn win_target(rule: u64) -> u64 noalloc {
+    if rt.load64(rule + 8) == 0 {
+        rt.store64(
+            rule + 8,
+            win(7, win(6, rt.load64(rule + 16), 0, 0x800, 0), rt.load64(rule + 24), 0, 0),
+        )
+    }
+    rt.load64(rule + 8)
+}
+
+// The result of call `index`, or 0 where the system lacks it or its object is gone.
+@private_kernel
+fn win_perform(contract: u64, s: u64, index: u64, args: u64, words: u64, data: u64) -> u64 noalloc {
+    let rule = rt.load64(contract + 24) + 128 * index
+    let w = rt.stack_alloc(96, 8)
+    let n = rt.load64(rule + 32)
+    let target = win_target(rule)
+    let mut ready = target != 0
+    let mut root = 0
+    let mut i = 0
+    rt.zero(w, 96)
+    while i < n {
+        let field = rt.load64(rule + 40 + 8 * i)
+        let kind = field & 255
+        let at = (field >> 8) & 0xffffff
+        let to = w + 8 * i
+        if kind == 1 {
+            rt.store64(to, rt.load64(args + 8 * at))
+        } else if kind == 2 {
+            rt.store64(to, rt.load32(words + 4 * at))
+        } else if kind == 3 {
+            rt.store64(to, rt.load32(words + 4 * at) | rt.load32(words + 4 * at + 4) << 32)
+        } else if kind == 4 {
+            rt.store64(to, field >> 32)
+        } else if kind == 5 {
+            rt.store64(to, data + at)
+        } else if kind == 6 {
+            rt.store32(data + at, field >> 32)
+            rt.store64(to, data + at)
+        } else {
+            let p = if s == 0 {
+                0
+            } else {
+                rt.borrow(WinState, s).attached
+            }
+            if root == 0 && p != 0 && rt.borrow(ComShell, p).root != 0 {
+                root = rt.borrow(ComShell, p).root
+                let held = com_retain(root)
+            }
+            if root == 0 {
+                ready = false
+            } else {
+                rt.store64(to, root + bytes[ComObject])
+            }
+        }
+        i = i + 1
+    }
+    let result = if ready {
+        win_bridge(
+            target,
+            w,
+            if n < 4 {
+                4
+            } else {
+                n
+            },
+        )
+    } else {
+        0
+    }
+    if root != 0 {
+        let dropped = com_object_drop(root)
+    }
+    result
+}
+
+@private_kernel
+fn win_fact(s: u64, level: u64, index: u64, call: u64, args: u64, words: u64) noalloc {
+    let contract = rt.borrow(WinState, s).contract
+    let fact = rt.borrow_mut(WinFact, level + bytes[WinFact] * index)
+    fact.call = call
+    fact.size = rt.load64(rt.load64(contract + 24) + 128 * call)
+    fact
+        .result = win_perform(
+        contract,
+        s,
+        call,
+        args,
+        words,
+        level + bytes[WinFact] * index + rt.offset_of(WinFact, data),
+    )
+}
+
+@private_kernel
+fn win_input(s: u64, args: u64, method: u64, level: u64, facts: u64) -> u64 noalloc {
+    let state = rt.borrow(WinState, s)
+    let input = rt.borrow(Job, state.frame).input
+    let p = state.attached
+    rt.zero(input, 208)
+    rt.store32(input, method)
+    rt.store32(
+        input + 8,
+        if p != 0 && rt.borrow(ComShell, p).root != 0 {
+            1
+        } else {
+            0
+        },
+    )
+    rt.store32(input + 12, state.placement)
+    rt.copy(input + 20, args, 32)
+    rt.store32(input + 84, 1 + facts)
+    rt.store32(input + 92, 1)
+    rt.store32(input + 96, 1)
+    rt.copy(input + 108, s + rt.offset_of(WinState, words), 96)
+    let mut to = input + 208
+    let mut i = 0
+    while i < facts {
+        let at = level + bytes[WinFact] * i
+        let fact = rt.borrow(WinFact, at)
+        rt.zero(to, 120)
+        rt.store32(to, 0xfffffffe)
+        rt.store32(to + 4, fact.call)
+        rt.store32(to + 8, 1)
+        rt.store32(to + 12, fact.size)
+        rt.store64(to + 20, fact.result)
+        rt.store32(to + 116, fact.size)
+        rt.copy(to + 120, at + rt.offset_of(WinFact, data), fact.size)
+        to = to + 120 + fact.size
+        i = i + 1
+    }
+    to - input
+}
+
+// Copies COUNT calls of a reply of SIZE bytes, and gives the place after them or 0.
+@private_kernel
+fn win_acts(s: u64, reply: u64, from: u64, size: u64, count: u64, acts: u64) -> u64 noalloc {
+    let contract = rt.borrow(WinState, s).contract
+    let mut at = from
+    let mut i = 0
+    while i < count && at != 0 {
+        let item = reply + at
+        if at + 40 > size
+            || rt.load32(item + 36) > size - at - 40
+            || rt.load32(item) >= rt.load64(contract + 32) {
+            at = 0
+        } else {
+            let call = rt.load32(item)
+            let n = rt.load32(item + 36)
+            let room = rt.load64(rt.load64(contract + 24) + 128 * call)
+            if n > room {
+                at = 0
+            } else {
+                let to = acts + bytes[WinAct] * i
+                let act = rt.borrow_mut(WinAct, to)
+                act.call = call
+                act.size = room
+                rt.copy(to + rt.offset_of(WinAct, words), item + 4, 32)
+                rt.zero(to + rt.offset_of(WinAct, data), room)
+                rt.copy(to + rt.offset_of(WinAct, data), item + 40, n)
+                at = at + 40 + n
+            }
+        }
+        i = i + 1
+    }
+    at
+}
+
+// Commits a whole reaction or none of it. The result is the number of its calls plus one, or 0.
+@private_kernel
+fn win_react(s: u64, reply: u64, size: u64, acts: u64, end: u64) -> u64 noalloc {
+    let mut done = 0
+    let notes = rt.load32(reply + 100)
+    if size >= 116 && notes <= 1024 && 116 + 20 * notes <= size {
+        let list = 104 + 20 * notes
+        let count = rt.load32(reply + list)
+        if count <= 16 {
+            let at = win_acts(s, reply, list + 4, size, count, acts)
+            if at != 0 && at + 8 == size && rt.load32(reply + at + 4) <= count {
+                rt.copy(s + rt.offset_of(WinState, words), reply + 4, 96)
+                let mut i = 0
+                while i < notes {
+                    let note = reply + 104 + 20 * i
+                    win_push(
+                        s,
+                        rt.load32(note) != 0,
+                        rt.load32(note + 4),
+                        win_signed(rt.load32(note + 8)),
+                        win_signed(rt.load32(note + 12)),
+                        win_signed(rt.load32(note + 16)),
+                    )
+                    i = i + 1
+                }
+                rt.store64(end, rt.load64(reply + at))
+                done = count + 1
+            }
+        }
+    }
+    done
+}
+
+// Runs the decision for one message, again with the results of each call it learns from, and then
+// makes the calls of its answer. Method 1 is a word from the program. No state is held in a call.
+@private_kernel
+fn win_turn(s: u64, args: u64, method: u64, before: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(WinState, s)
+    let contract = state.contract
+    let level = state.levels + bytes[WinLevel] * state.depth
+    let acts = level + rt.offset_of(WinLevel, acts)
+    let end = rt.stack_alloc(8, 8)
+    let none = rt.stack_alloc(32, 8)
+    let mut facts = 0
+    let mut rounds = 0
+    let mut count = 0
+    let mut again = state.depth < 16
+    let mut packed = before
+    rt.store64(end, 0)
+    rt.zero(none, 32)
+    if again {
+        state.depth = state.depth + 1
+        while packed != 0 {
+            let call = (packed & 255) - 1
+            rt.zero(
+                level + bytes[WinFact] * facts + rt.offset_of(WinFact, data),
+                rt.load64(rt.load64(contract + 24) + 128 * call),
+            )
+            win_fact(s, level, facts, call, args, none)
+            facts = facts + 1
+            packed = packed >> 8
+        }
+        while again {
+            again = false
+            let j = rt.borrow_mut(Job, state.frame)
+            let size = win_input(s, args, method, level, facts)
+            let mut learn = 0
+            j.length = size
+            j.written = 0
+            j.status = 0
+            j.budget = 5000000
+            let status = run_decision(state.frame)
+            let output = j.output
+            let written = j.written
+            if status == 0 && written >= 8 {
+                let n = rt.load32(output + 4)
+                if rt.load32(output) == 2 {
+                    count = win_react(s, output, written, acts, end)
+                } else if rt.load32(output) == 1
+                    && rounds < 8
+                    && n != 0
+                    && n + facts <= 16
+                    && win_acts(s, output, 8, written, n, acts) == written {
+                    learn = n
+                }
+            }
+            rt.wipe(output, written)
+            rt.wipe(j.input, size)
+            let mut i = 0
+            while i < learn {
+                let act = acts + bytes[WinAct] * i
+                let to = level + bytes[WinFact] * facts
+                rt.copy(
+                    to + rt.offset_of(WinFact, data),
+                    act + rt.offset_of(WinAct, data),
+                    rt.borrow(WinAct, act).size,
+                )
+                win_fact(
+                    s,
+                    level,
+                    facts,
+                    rt.borrow(WinAct, act).call,
+                    args,
+                    act + rt.offset_of(WinAct, words),
+                )
+                facts = facts + 1
+                i = i + 1
+                again = true
+            }
+            rounds = rounds + 1
+        }
+    }
+    let mut answer = rt.load32(end)
+    let from = rt.load32(end + 4)
+    let mut i = 1
+    while i < count {
+        let act = acts + bytes[WinAct] * (i - 1)
+        let result = win_perform(
+            contract,
+            s,
+            rt.borrow(WinAct, act).call,
+            args,
+            act + rt.offset_of(WinAct, words),
+            act + rt.offset_of(WinAct, data),
+        )
+        if i == from {
+            answer = result
+        }
+        i = i + 1
+    }
+    if state.depth != 0 && rounds != 0 {
+        state.depth = state.depth - 1
+    }
+    if count == 0 {
+        // A message that no decision finished is one the program never hears of.
+        state.lost = state.lost + 1
+        answer = if method == 0 {
+            win_perform(contract, s, 0, args, none, 0)
+        } else {
+            1
+        }
+    }
+    answer
+}
+
+// WM_NCCREATE carries the state that CreateWindowExW was given, and WM_NCDESTROY is the last message.
+@private_kernel
+fn win_dispatch(hwnd: u64, rest: u64, contract: u64) -> u64 noalloc {
+    let message = rt.load64(rest) & 0xffffffff
+    let args = rt.stack_alloc(32, 8)
+    let mut s = win(27, hwnd, sys_err(21), 0, 0)
+    rt.store64(args, hwnd)
+    rt.store64(args + 8, message)
+    rt.store64(args + 16, rt.load64(rest + 8))
+    rt.store64(args + 24, rt.load64(rest + 16))
+    if message == 0x81 {
+        s = rt.load64(rt.load64(rest + 16))
+        let kept = win(26, hwnd, sys_err(21), s, 0)
+        if s != 0 {
+            let state = rt.borrow_mut(WinState, s)
+            state.hwnd = hwnd
+        }
+    }
+    let own = if s == 0 {
+        contract
+    } else {
+        rt.borrow(WinState, s).contract
+    }
+    let mut row = rt.load64(own + 64)
+    let last = row + 16 * rt.load64(own + 72)
+    while row < last && rt.load64(row) != message {
+        row = row + 16
+    }
+    if message == 0x82 {
+        let detached = win(26, hwnd, sys_err(21), 0, 0)
+    }
+    if s == 0 || row == last {
+        let none = rt.stack_alloc(32, 8)
+        rt.zero(none, 32)
+        win_perform(own, s, 0, args, none, 0)
+    } else {
+        win_turn(s, args, 0, rt.load64(row + 8))
+    }
+}
+
+@private_kernel
+fn win_tell(s: u64, value: u64) -> bool noalloc {
+    let args = rt.stack_alloc(32, 8)
+    rt.zero(args, 32)
+    rt.store64(args, rt.borrow(WinState, s).hwnd)
+    rt.store64(args + 8, value)
+    win_turn(s, args, 1, 0) == 0
+}
+
+const win_sessions: u64 = 0
+
+const win_guard: u64 = 0
+
+@private_kernel
+fn win_lock() noalloc {
+    while rt.atomic_cas64(rt.global(win_guard), 0, 1, SeqCst) != 0 {}
+}
+
+@private_kernel
+fn win_unlock() noalloc {
+    rt.atomic_store64(rt.global(win_guard), 0, Release)
+}
+
+@private_kernel
+fn win_enlist(s: u64) noalloc {
+    win_lock()
+    let state = rt.borrow_mut(WinState, s)
+    state.next = rt.load64(rt.global(win_sessions))
+    rt.store64(rt.global(win_sessions), s)
+    win_unlock()
+}
+
+@private_kernel
+fn win_delist(s: u64) noalloc {
+    win_lock()
+    let mut at = rt.global(win_sessions)
+    while rt.load64(at) != 0 && rt.load64(at) != s {
+        at = rt.load64(at) + rt.offset_of(WinState, next)
+    }
+    if rt.load64(at) == s {
+        rt.store64(at, rt.borrow(WinState, s).next)
+    }
+    win_unlock()
+}
+
+// Gives a window of this thread its object, until either session closes.
+@private_kernel
+fn win_attach(p: u64, hwnd: u64) -> u64 noalloc {
+    let shell = rt.borrow_mut(ComShell, p)
+    let mut rc = sys_err(22)
+    if hwnd != 0 && shell.window_state == 0 && !com_closed(p) {
+        win_lock()
+        let mut s = rt.load64(rt.global(win_sessions))
+        while s != 0
+            && (
+                rt.borrow(WinState, s).hwnd != hwnd || rt.borrow(WinState, s).thread != shell.owner
+            ) {
+            s = rt.borrow(WinState, s).next
+        }
+        if s != 0 && rt.borrow(WinState, s).attached == 0 {
+            rt.store64(s + rt.offset_of(WinState, attached), p)
+            shell.window_state = s
+            shell.window = hwnd
+            rc = 0
+        }
+        win_unlock()
+    }
+    rc
+}
+
+@private_kernel
+fn win_detach(s: u64) noalloc {
+    let state = rt.borrow_mut(WinState, s)
+    if state.attached != 0 {
+        let shell = rt.borrow_mut(ComShell, state.attached)
+        shell.window_state = 0
+        shell.window = 0
+        state.attached = 0
+    }
+}
+
+@private_kernel
+fn win_ready(s: u64, plan: u64) -> bool noalloc {
+    let state = rt.borrow_mut(WinState, s)
+    let contract = rt.load64(plan + 40)
+    rt.atomic_store64(plan + 32, rt.ptr(win_dispatch), Release)
+    rt.atomic_store64(plan + 544, rt.ptr(com_fault), Release)
+    state.contract = contract
+    state.thread = win(53, 0, 0, 0, 0)
+    win_enlist(s)
+    state.levels = sys_alloc(16, bytes[WinLevel])
+    state.frame = com_frame_open(plan)
+    state.handler = win(9, 1, rt.load64(plan + 56), 0, 0)
+    rt.load64(contract) == 4
+        && rt.load64(contract + 8) == 1
+        && win_target(rt.load64(contract + 24)) != 0
+        && state.levels != 0
+        && state.frame != 0
+        && state.handler != 0
+}
+
+@private_kernel
+fn win_retire(s: u64, plan: u64) noalloc {
+    let state = rt.borrow_mut(WinState, s)
+    win_delist(s)
+    if state.handler != 0 {
+        let gone = win(10, state.handler, 0, 0, 0)
+    }
+    com_frame_close(plan, state.frame)
+    sys_dealloc(state.levels)
+    sys_dealloc(s)
+}

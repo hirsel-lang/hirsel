@@ -1154,52 +1154,255 @@ pub fn compile_guest(
     Ok(GuestModule(wasm: take wasm, digest: digest, interface: interface))
 }
 
-fn decision_packet(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+// A codec record with these field types and no conversion or validation.
+fn decision_record(m: source.syntax.Module, c: check.Checked, t: u32, fields: List[String]) -> bool {
     let types.RecordOf(r) = c.tys[int.widen(t)] else { return false }
     let rec = view m.records[int.widen(r)]
-    if rec.fields.len != 2 || rec.via != None || rec.validate != source.syntax.NO_TOKEN {
+    if int.widen(rec.fields.len) != list.len(fields) || rec.via != None
+        || rec.validate != source.syntax.NO_TOKEN {
         return false
     }
-    let k = check.low(rec.fields)
-    let types.InlineOf(element: e, count: n) = c.tys[int.widen(c.field_ty[k])] else {
-        return false
+    for k in 0u64 .. list.len(fields) {
+        if !decision_field(m, c, c.field_ty[check.low(rec.fields) + k], fields[k]) { return false }
     }
-    let types.ListOf(b) = c.tys[int.widen(c.field_ty[k + 1])] else { return false }
-    e == types.U32 && n == 8 && b == types.U8
+    true
 }
 
-fn decision_signature(m: source.syntax.Module, c: check.Checked, id: u32) -> bool {
-    let sig = view c.signatures[int.widen(id)]
-    if list.len(sig.params) != 5 { return false }
-    let packet = sig.params[0]
-    let word = types.U32
-    if sig.params != [packet, word, word, word, packet] || !decision_packet(m, c, packet) {
-        return false
+fn decision_field(m: source.syntax.Module, c: check.Checked, t: u32, shape: String) -> bool {
+    match shape {
+        "word" => t == types.U32,
+        "bytes" => if let types.ListOf(b) = c.tys[int.widen(t)] { b == types.U8 } else { false },
+        "words3" => decision_words(c, t, 3),
+        "words4" => decision_words(c, t, 4),
+        "words8" => decision_words(c, t, 8),
+        "words16" => decision_words(c, t, 16),
+        "words24" => decision_words(c, t, 24),
+        "range" => decision_record(m, c, t, ["word", "word", "word"]),
+        "act" => decision_record(m, c, t, ["word", "words8", "bytes"]),
+        "note" => decision_record(m, c, t, ["word", "word", "words3"]),
+        "ranges" | "acts" | "notes" => if let types.ListOf(e) = c.tys[int.widen(t)] {
+            decision_field(m, c, e, string.slice(shape, 0, string.byte_len(shape) - 1))
+        } else {
+            false
+        },
+        "turn" => decision_record(m, c, t, ["words24", "notes", "acts", "word", "word"]),
+        "rows" => if let types.ListOf(e) = c.tys[int.widen(t)] {
+            let row: List[String] = ["word", "word", "word", "word", "word", "words24", "bytes"]
+            decision_record(m, c, e, row)
+        } else {
+            false
+        },
+        "call" => decision_record(m, c, t, ["word", "words4", "words16", "rows"]),
+        "edit" => decision_record(m, c, t, ["words24", "word", "word", "bytes", "range"]),
+        "result" => decision_record(m, c, t, ["words16", "bytes", "range"]),
+        _ => false,
     }
-    for mode in sig.modes {
-        if mode != source.syntax.PLAIN { return false }
+}
+
+fn decision_words(c: check.Checked, t: u32, size: u64) -> bool {
+    if let types.InlineOf(element: e, count: n) = c.tys[int.widen(t)] {
+        e == types.U32 && n == size
+    } else {
+        false
+    }
+}
+
+fn decision_signature(m: source.syntax.Module, c: check.Checked, id: u32, window: bool) -> bool {
+    let sig = view c.signatures[int.widen(id)]
+    if list.len(sig.params) != 1 || sig.modes[0] != source.syntax.PLAIN
+        || !decision_field(m, c, sig.params[0], "call") {
+        return false
     }
     let types.SumOf(x) = c.tys[int.widen(sig.result)] else { return false }
     let sum = view m.sums[int.widen(x)]
-    let names: List[String] = ["Refuse", "Answer", "Install", "Call", "Defer", "Post"]
-    let payloads: List[List[u32]] = [[word], [packet], [packet, packet], [word], [word, word], [packet]]
-    if sum.via != None || int.widen(sum.variants.len) != list.len(names) { return false }
-    for k in 0u64 .. list.len(names) {
+    let cases: List[(String, List[String])] = if window {
+        [("Refuse", ["word"]), ("Learn", ["acts"]), ("React", ["turn"])]
+    } else { [
+        ("Refuse", ["word"]),
+        ("Need", ["ranges"]),
+        ("Answer", ["result"]),
+        ("Install", ["edit", "result"]),
+        ("Call", ["word"]),
+        ("Defer", ["word", "word"]),
+        ("Post", ["result"]),
+    ] }
+    if sum.via != None || int.widen(sum.variants.len) != list.len(cases) { return false }
+    for k in 0u64 .. list.len(cases) {
+        let (name, fields) = view cases[k]
         let v = m.variants[check.low(sum.variants) + k]
-        if !check.spelled(m, v.name, names[k]) || int.widen(v.fields.len) != list.len(payloads[k]) {
+        if !check.spelled(m, v.name, name) || int.widen(v.fields.len) != list.len(fields) {
             return false
         }
-        for j in 0u64 .. list.len(payloads[k]) {
-            if c.field_ty[check.low(v.fields) + j] != payloads[k][j] { return false }
+        for j in 0u64 .. list.len(fields) {
+            if !decision_field(m, c, c.field_ty[check.low(v.fields) + j], fields[j]) { return false }
         }
     }
     true
+}
+
+// How the adapter spells an item of the decision's own package.
+fn decision_path(
+    m: source.syntax.Module,
+    unit: u32,
+    name: String,
+    home: u32,
+) -> Result[String, String] {
+    let u = view m.units[int.widen(unit)]
+    if u.package != home {
+        return Error(ir.cat2("FFI-3: declare this callback type beside the decision: ", name))
+    }
+    let id = view m.packages[int.widen(home)].id
+    let full = match string.rsplit_once(id, "@") {
+        Some((before, _)) => before,
+        None => id,
+    }
+    let short = match string.rsplit_once(full, "/") {
+        Some((_, last)) => last,
+        None => full,
+    }
+    let mut out = string.from("subject.")
+    for k in 0u64 .. list.len(u.module) {
+        if k != 0 || u.module[k] != short {
+            string.push(mut out, u.module[k])
+            string.push(mut out, ".")
+        }
+    }
+    string.push(mut out, name)
+    Ok(take out)
+}
+
+fn decision_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    home: u32,
+) -> Result[String, String] {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else { return Error("FFI-3: a callback record") }
+    let rec = view m.records[int.widen(r)]
+    decision_path(m, rec.unit, check.token_text(m, rec.name), home)
+}
+
+// The fields of a call record as constructor arguments. Its words lie at fixed offsets from `base`.
+fn decision_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    base: String,
+) -> Result[String, String] {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else { return Error("FFI-3: a callback record") }
+    let fields = m.records[int.widen(r)].fields
+    let mut at = 0u64
+    let mut out = string.new()
+    for k in check.low(fields) .. check.low(fields) + int.widen(fields.len) {
+        string.push(mut out, "\(check.token_text(m, m.fields[k].name)): ")
+        let ty = c.tys[int.widen(c.field_ty[k])]
+        if let types.InlineOf(element: _, count: n) = ty {
+            string.push(mut out, "[")
+            for _ in 0u64 .. int.widen(n) {
+                string.push(mut out, "list.word_le(input, \(base)\(at)), ")
+                at += 4
+            }
+            string.push(mut out, "], ")
+        } else if let types.ListOf(e) = ty {
+            string.push(
+                mut out, if e == types.U8 { "clone(list.slice(input, at + 120, end)), " } else { "take rows, " },
+            )
+        } else {
+            string.push(mut out, "list.word_le(input, \(base)\(at)), ")
+            at += 4
+        }
+    }
+    Ok(take out)
+}
+
+fn decision_writes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    from: String,
+    depth: u64,
+    mut out: String,
+) {
+    let ty = c.tys[int.widen(t)]
+    if let types.InlineOf(element: _, count: n) = ty {
+        for k in 0u64 .. int.widen(n) {
+            string.push(mut out, "list.put_word_le(mut output, \(from)[\(k)])\n")
+        }
+    } else if let types.ListOf(e) = ty {
+        string.push(mut out, "list.put_word_le(mut output, int.narrow::[u64, u32](list.len(\(from))))\n")
+        if e == types.U8 {
+            string.push(mut out, "list.append(mut output, \(from))\n")
+        } else {
+            string.push(mut out, "for x\(depth) in \(from) {\n")
+            decision_writes(m, c, e, "x\(depth)", depth + 1, mut out)
+            string.push(mut out, "}\n")
+        }
+    } else if let types.RecordOf(r) = ty {
+        let fields = m.records[int.widen(r)].fields
+        for k in check.low(fields) .. check.low(fields) + int.widen(fields.len) {
+            let name = check.token_text(m, m.fields[k].name)
+            decision_writes(m, c, c.field_ty[k], "\(from).\(name)", depth, mut out)
+        }
+    } else {
+        string.push(mut out, "list.put_word_le(mut output, \(from))\n")
+    }
+}
+
+// The codec of the two fixed shapes, written out. It gives the bytes of the standard codec, whose
+// generic walk costs more than most decisions.
+fn decision_adapter(
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    entry: String,
+) -> Result[String, String] {
+    let sig = view c.signatures[int.widen(id)]
+    let f = view m.functions[int.widen(id)]
+    let home = m.units[int.widen(f.unit)].package
+    let types.RecordOf(r) = c.tys[int.widen(sig.params[0])] else {
+        return Error("FFI-3: a callback record")
+    }
+    let types.ListOf(row) = c.tys[
+        int.widen(c.field_ty[check.low(m.records[int.widen(r)].fields) + 3])
+    ] else { return Error("FFI-3: callback rows") }
+    let types.SumOf(x) = c.tys[int.widen(sig.result)] else {
+        return Error("FFI-3: a callback reply")
+    }
+    let sum = view m.sums[int.widen(x)]
+    let ask = decision_type(m, c, sig.params[0], home)?
+    let item = decision_type(m, c, row, home)?
+    let decide = decision_path(m, f.unit, check.token_text(m, f.name), home)?
+    let of_row = decision_reads(m, c, row, "at + ")?
+    let of_ask = decision_reads(m, c, sig.params[0], "")?
+    let mut out = string.from("pub fn \(entry)(input: Bytes, max: u64, mut output: Bytes, mut detail: u64) -> u32 {\n")
+    string.push(mut out, "let count: u32 = list.word_le(input, 84)\n")
+    string.push(mut out, "let mut rows: List[\(item)] = []\nlet mut at = 88u64\n")
+    string.push(mut out, "for _ in 0u32 .. count {\nlet size: u32 = list.word_le(input, at + 116)\n")
+    string.push(mut out, "let end = at + 120 + int.widen(size)\n")
+    string.push(mut out, "list.push(mut rows, \(item)(\(of_row)))\nat = end\n}\n")
+    string.push(mut out, "if at != list.len(input) {\ndetail = at\nreturn 20\n}\n")
+    string.push(mut out, "let reply = \(decide)(\(ask)(\(of_ask)))\n")
+    string.push(mut out, "output = list.with_capacity(512)\nmatch reply {\n")
+    for k in 0u64 .. int.widen(sum.variants.len) {
+        let v = view m.variants[check.low(sum.variants) + k]
+        let n: u64 = int.widen(v.fields.len)
+        string.push(mut out, "\(check.token_text(m, v.name))(")
+        for j in 0u64 .. n { string.push(mut out, "a\(j), ") }
+        string.push(mut out, ") => {\nlist.put_word_le(mut output, \(k)u32)\n")
+        for j in 0u64 .. n {
+            decision_writes(m, c, c.field_ty[check.low(v.fields) + j], "a\(j)", 0, mut out)
+        }
+        string.push(mut out, "},\n")
+    }
+    string.push(mut out, "}\nif list.len(output) > max {\ndetail = list.len(output)\nreturn 5\n}\n0\n}\n")
+    Ok(take out)
 }
 
 pub fn decision(
     take input: check.MemberInput,
     unit: u64,
     path: String,
+    window: bool,
     library: Bytes,
     signature: scoped fn(Bytes) -> Bytes,
     frames: scoped fn(Bytes) -> Bytes,
@@ -1211,10 +1414,13 @@ pub fn decision(
         let (m, c) = checked(member)?
         let id = definition(m, name)?
         check.decision_body(m, c, id)?
-        if !decision_signature(m, c, id) {
-            return Error("FFI-3: decision does not match the COM packet and reply types")
+        if !decision_signature(m, c, id, window) {
+            return Error("FFI-3: decision does not match the callback call and reply types")
         }
-        generate(m, c, member.selected, [clone(name)], None, signature, frames)?
+        let (take package, _, take adapters, take exports) = generate(
+            m, c, member.selected, [clone(name)], None, signature, frames,
+        )?
+        (take package, decision_adapter(m, c, id, adapters[0])?, take adapters, take exports)
     }
     if exports[0].role != compute_module.CALL || exports[0].grants {
         return Error("FFI-3: a callback decision is stateless and has no grants")

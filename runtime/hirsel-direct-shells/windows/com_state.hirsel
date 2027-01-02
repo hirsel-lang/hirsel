@@ -1,0 +1,654 @@
+// Published callback state. One owner thread writes batches. Any thread reads the version it pinned
+// without a lock. A slot heads a chain of rows, newest first, and a row names the chunks of its body.
+type StateBlock {
+    fresh: u64,
+    dead: u64,
+    tag: u64,
+    size: u64,
+    // The slot that a row heads, or 0 for a chunk or a list of parts.
+    cell: u64,
+}
+
+type StateRow {
+    block: StateBlock,
+    version: u64,
+    older: u64,
+    slot: u64,
+    life: u64,
+    // 0 marks a removed object.
+    kind: u64,
+    length: u64,
+    count: u64,
+    parts: u64,
+    one: Inline[u64, 2],
+    words: Inline[u32, 24],
+}
+
+type StateFrame {
+    busy: u64,
+    pin: u64,
+    frame: u64,
+}
+
+type State {
+    version: u64,
+    fresh: u64,
+    dead: u64,
+    first: u64,
+    last: u64,
+    used: u64,
+    before: u64,
+    held: u64,
+    limit: u64,
+    head: u64,
+    tail: u64,
+    queued: u64,
+    unread: u64,
+    frames: Inline[u64, 192],
+    ring: Inline[u64, 2048],
+    pages: Inline[u64, 4096],
+}
+
+// Bytes of a body, or plain memory at `from` when `parts` is 0.
+type StateSpan {
+    parts: u64,
+    count: u64,
+    from: u64,
+    size: u64,
+}
+
+@private_kernel
+fn state_block(s: u64, size: u64) -> u64 noalloc {
+    let b = sys_alloc(1, size)
+    if b != 0 {
+        let state = rt.borrow_mut(State, s)
+        let block = rt.borrow_mut(StateBlock, b)
+        block.size = size
+        block.fresh = state.fresh
+        state.fresh = b
+    }
+    b
+}
+
+@private_kernel
+fn state_free(b: u64) noalloc {
+    rt.wipe(b, rt.borrow(StateBlock, b).size)
+    sys_dealloc(b)
+}
+
+@private_kernel
+fn state_dead(s: u64, b: u64) noalloc {
+    let state = rt.borrow_mut(State, s)
+    let block = rt.borrow_mut(StateBlock, b)
+    block.dead = state.dead
+    state.dead = b
+}
+
+@private_kernel
+fn state_row(s: u64, version: u64, slot: u64) -> u64 noalloc {
+    let mut row = 0
+    if slot < 1048576 {
+        let page = rt.atomic_load64(s + rt.offset_of(State, pages) + 8 * (slot >> 8), Acquire)
+        if page != 0 {
+            row = rt.atomic_load64(page + 8 * (slot & 255), Acquire)
+            while row != 0 && rt.borrow(StateRow, row).version > version {
+                row = rt.borrow(StateRow, row).older
+            }
+        }
+    }
+    if row != 0 && rt.borrow(StateRow, row).kind == 0 {
+        0
+    } else {
+        row
+    }
+}
+
+@private_kernel
+fn row_parts(row: u64) -> u64 noalloc {
+    let r = rt.borrow(StateRow, row)
+    if r.count < 2 {
+        row + rt.offset_of(StateRow, one)
+    } else {
+        r.parts + bytes[StateBlock]
+    }
+}
+
+// The first part that ends after `at`.
+@private_kernel
+fn part_at(parts: u64, count: u64, at: u64) -> u64 noalloc {
+    let mut low = 0
+    let mut high = count
+    while low < high {
+        let middle = (low + high) >> 1
+        if rt.load64(parts + 16 * middle + 8) > at {
+            high = middle
+        } else {
+            low = middle + 1
+        }
+    }
+    low
+}
+
+@private_kernel
+fn part_start(parts: u64, i: u64) -> u64 noalloc {
+    if i == 0 {
+        0
+    } else {
+        rt.load64(parts + 16 * i - 8)
+    }
+}
+
+@private_kernel
+fn parts_read(parts: u64, count: u64, at: u64, to: u64, n: u64) noalloc {
+    let mut i = part_at(parts, count, at)
+    let mut done = 0
+    while done < n {
+        let start = part_start(parts, i)
+        let room = rt.load64(parts + 16 * i + 8) - (at + done)
+        let step = if room < n - done {
+            room
+        } else {
+            n - done
+        }
+        rt.copy(to + done, rt.load64(parts + 16 * i) + bytes[StateBlock] + at + done - start, step)
+        done = done + step
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn span_read(span: u64, at: u64, to: u64, n: u64) noalloc {
+    let x = rt.borrow(StateSpan, span)
+    if n != 0 {
+        if x.parts == 0 {
+            rt.copy(to, x.from + at, n)
+        } else {
+            parts_read(x.parts, x.count, x.from + at, to, n)
+        }
+    }
+}
+
+@private_kernel
+fn state_cell(s: u64, slot: u64) -> u64 noalloc {
+    let mut cell = 0
+    if slot < 1048576 {
+        let at = s + rt.offset_of(State, pages) + 8 * (slot >> 8)
+        let mut page = rt.load64(at)
+        if page == 0 {
+            page = sys_alloc(256, 8)
+            if page != 0 {
+                rt.atomic_store64(at, page, Release)
+            }
+        }
+        if page != 0 {
+            cell = page + 8 * (slot & 255)
+        }
+    }
+    cell
+}
+
+// The row that this batch may change. Readers skip it until the batch commits.
+@private_kernel
+fn state_edit(s: u64, slot: u64) -> u64 noalloc {
+    let cell = state_cell(s, slot)
+    let next = rt.borrow(State, s).version + 1
+    let mut row = 0
+    if cell != 0 {
+        let old = rt.load64(cell)
+        if old != 0 && rt.borrow(StateRow, old).version == next {
+            row = old
+        } else {
+            row = state_block(s, bytes[StateRow])
+            if row != 0 {
+                if old != 0 {
+                    rt.copy(
+                        row + bytes[StateBlock],
+                        old + bytes[StateBlock],
+                        bytes[StateRow] - bytes[StateBlock],
+                    )
+                    state_dead(s, old)
+                }
+                rt.store64(row + rt.offset_of(StateBlock, cell), cell)
+                let r = rt.borrow_mut(StateRow, row)
+                r.version = next
+                r.older = old
+                r.slot = slot
+                rt.atomic_store64(cell, row, Release)
+            }
+        }
+    }
+    row
+}
+
+@private_kernel
+fn state_clear(s: u64, row: u64) noalloc {
+    let parts = row_parts(row)
+    let r = rt.borrow_mut(StateRow, row)
+    let mut i = 0
+    while i < r.count {
+        state_dead(s, rt.load64(parts + 16 * i))
+        i = i + 1
+    }
+    if r.count > 1 {
+        state_dead(s, r.parts)
+    }
+    let state = rt.borrow_mut(State, s)
+    state.used = state.used - r.length
+    r.count = 0
+    r.parts = 0
+    r.length = 0
+}
+
+// Replaces `cut` bytes at `at`. Parts outside the change are shared with the older row.
+@private_kernel
+fn state_splice(s: u64, row: u64, at: u64, cut: u64, source: u64) -> u64 noalloc {
+    let r = rt.borrow_mut(StateRow, row)
+    let state = rt.borrow_mut(State, s)
+    let n = rt.borrow(StateSpan, source).size
+    let mut rc = 0
+    if at > r.length || cut > r.length - at {
+        rc = 22
+    } else if n > cut && n - cut > state.limit - state.used {
+        rc = 12
+    } else if n != 0 || cut != 0 {
+        let single = rt.stack_alloc(16, 8)
+        rt.copy(single, row + rt.offset_of(StateRow, one), 16)
+        let count = r.count
+        let old = if count < 2 {
+            single
+        } else {
+            row_parts(row)
+        }
+        let mut low = part_at(old, count, at)
+        let mut left = part_start(old, low)
+        let mut high = if at + cut > left {
+            part_at(old, count, at + cut - 1) + 1
+        } else {
+            low
+        }
+        let mut right = if high == low {
+            left
+        } else {
+            part_start(old, high)
+        }
+        let small = right - left + n - cut
+        if small != 0 && small < 2048 {
+            if high < count {
+                high = high + 1
+                right = part_start(old, high)
+            } else if low > 0 {
+                low = low - 1
+                left = part_start(old, low)
+            }
+        }
+        let middle = right - left + n - cut
+        let pieces = (middle + 4095) >> 12
+        let total = low + pieces + count - high
+        let list = if total < 2 {
+            0
+        } else {
+            state_block(s, bytes[StateBlock] + 16 * total)
+        }
+        if total > 1 && list == 0 {
+            rc = 12
+        } else {
+            let to = if total < 2 {
+                row + rt.offset_of(StateRow, one)
+            } else {
+                list + bytes[StateBlock]
+            }
+            if low != 0 {
+                rt.copy(to, old, 16 * low)
+            }
+            let mut i = 0
+            let mut from = 0
+            while i < pieces && rc == 0 {
+                let rest_of = middle - from
+                let size = if i + 2 < pieces {
+                    4096
+                } else if i + 2 == pieces {
+                    rest_of >> 1
+                } else {
+                    rest_of
+                }
+                let chunk = state_block(s, bytes[StateBlock] + size)
+                if chunk == 0 {
+                    rc = 12
+                } else {
+                    let head = at - left
+                    let mut done = 0
+                    while done < size {
+                        let x = from + done
+                        let p = chunk + bytes[StateBlock] + done
+                        let rest = size - done
+                        let mut step = rest
+                        if x < head {
+                            step = if rest < head - x {
+                                rest
+                            } else {
+                                head - x
+                            }
+                            parts_read(old, count, left + x, p, step)
+                        } else if x < head + n {
+                            step = if rest < head + n - x {
+                                rest
+                            } else {
+                                head + n - x
+                            }
+                            span_read(source, x - head, p, step)
+                        } else {
+                            parts_read(old, count, at + cut + x - head - n, p, step)
+                        }
+                        done = done + step
+                    }
+                    rt.store64(to + 16 * (low + i), chunk)
+                    rt.store64(to + 16 * (low + i) + 8, left + from + size)
+                    from = from + size
+                    i = i + 1
+                }
+            }
+            if rc == 0 {
+                let mut k = high
+                let mut put = low + pieces
+                while k < count {
+                    rt.store64(to + 16 * put, rt.load64(old + 16 * k))
+                    rt.store64(to + 16 * put + 8, rt.load64(old + 16 * k + 8) + n - cut)
+                    k = k + 1
+                    put = put + 1
+                }
+                let mut gone = low
+                while gone < high {
+                    state_dead(s, rt.load64(old + 16 * gone))
+                    gone = gone + 1
+                }
+                if count > 1 {
+                    state_dead(s, r.parts)
+                }
+                r.count = total
+                r.parts = list
+                r.length = r.length + n - cut
+                state.used = state.used + n - cut
+            }
+        }
+    }
+    rc
+}
+
+// Creates an object, or replaces all of it. A slot takes a new object only under a later life.
+@private_kernel
+fn state_put(s: u64, slot: u64, life: u64, kind: u64, words: u64, source: u64) -> u64 noalloc {
+    let cell = state_cell(s, slot)
+    let old = if cell == 0 {
+        0
+    } else {
+        rt.load64(cell)
+    }
+    let mut rc = if cell == 0 {
+        12
+    } else {
+        0
+    }
+    let mut live = false
+    if slot >= 1048576 || kind == 0 {
+        rc = 22
+    }
+    if old != 0 && rc == 0 {
+        let was = rt.borrow(StateRow, old)
+        live = was.kind != 0
+        if life < was.life || (life == was.life && kind != was.kind) {
+            rc = 22
+        }
+    }
+    let state = rt.borrow_mut(State, s)
+    if rc == 0 && !live && state.limit - state.used < 128 {
+        rc = 12
+    }
+    if rc == 0 {
+        let row = state_edit(s, slot)
+        if row == 0 {
+            rc = 12
+        } else {
+            if live {
+                state_clear(s, row)
+            } else {
+                state.used = state.used + 128
+            }
+            let r = rt.borrow_mut(StateRow, row)
+            r.life = life
+            r.kind = kind
+            rt.copy(row + rt.offset_of(StateRow, words), words, 96)
+            rc = state_splice(s, row, 0, 0, source)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn state_remove(s: u64, slot: u64) -> u64 noalloc {
+    let row = state_edit(s, slot)
+    if row == 0 {
+        12
+    } else {
+        state_clear(s, row)
+        let state = rt.borrow_mut(State, s)
+        state.used = state.used - 128
+        let r = rt.borrow_mut(StateRow, row)
+        r.kind = 0
+        0
+    }
+}
+
+// Frees what no reader can reach.
+@private_kernel
+fn state_reclaim(s: u64) noalloc {
+    let state = rt.borrow_mut(State, s)
+    let mut oldest = state.version
+    let mut i = 0
+    while i < 64 {
+        let pin = rt.atomic_load64(
+            s + rt.offset_of(State, frames) + bytes[StateFrame] * i + 8,
+            SeqCst,
+        )
+        if pin != 0 && pin < oldest {
+            oldest = pin
+        }
+        i = i + 1
+    }
+    while state.first != 0 && rt.borrow(StateBlock, state.first).tag <= oldest {
+        let b = state.first
+        state.first = rt.borrow(StateBlock, b).dead
+        state.held = state.held - rt.borrow(StateBlock, b).size
+        state_free(b)
+    }
+    if state.first == 0 {
+        state.last = 0
+    }
+}
+
+// 11 while slow readers hold back as many bytes as the state may use.
+@private_kernel
+fn state_begin(s: u64) -> u64 noalloc {
+    state_reclaim(s)
+    let state = rt.borrow_mut(State, s)
+    state.before = state.used
+    if state.held > state.limit + 1048576 {
+        11
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn state_commit(s: u64) noalloc {
+    let state = rt.borrow_mut(State, s)
+    if state.fresh != 0 || state.dead != 0 {
+        let next = state.version + 1
+        let mut b = state.dead
+        while b != 0 {
+            let block = rt.borrow_mut(StateBlock, b)
+            let after = block.dead
+            block.tag = next
+            block.dead = 0
+            if state.last == 0 {
+                state.first = b
+            } else {
+                rt.store64(state.last + rt.offset_of(StateBlock, dead), b)
+            }
+            state.last = b
+            state.held = state.held + block.size
+            b = after
+        }
+        state.fresh = 0
+        state.dead = 0
+        rt.atomic_store64(s, next, SeqCst)
+        state_reclaim(s)
+    }
+}
+
+// Restores the last version. A reader may be stepping over an undone row, so that row retires as a
+// replaced one does.
+@private_kernel
+fn state_undo(s: u64) noalloc {
+    let state = rt.borrow_mut(State, s)
+    state.dead = 0
+    let mut b = state.fresh
+    while b != 0 {
+        let block = rt.borrow(StateBlock, b)
+        if block.cell != 0 {
+            rt.atomic_store64(block.cell, rt.borrow(StateRow, b).older, Release)
+        }
+        state_dead(s, b)
+        b = block.fresh
+    }
+    state.used = state.before
+    state_commit(s)
+}
+
+// Pins the current version in a frame's row and returns it.
+@private_kernel
+fn state_pin(s: u64, row: u64) -> u64 noalloc {
+    let mut version = rt.atomic_load64(s, SeqCst)
+    rt.atomic_store64(row + 8, version, SeqCst)
+    while rt.atomic_load64(s, SeqCst) != version {
+        version = rt.atomic_load64(s, SeqCst)
+        rt.atomic_store64(row + 8, version, SeqCst)
+    }
+    version
+}
+
+// Events wait in a ring of 1,024. Any thread adds and the owner takes.
+@private_kernel
+fn ring_cell(s: u64, at: u64) -> u64 noalloc {
+    s + rt.offset_of(State, ring) + 16 * (at & 1023)
+}
+
+@private_kernel
+fn ring_room(s: u64, size: u64) -> bool noalloc {
+    let state = rt.borrow(State, s)
+    let at = rt.atomic_load64(s + rt.offset_of(State, tail), Acquire)
+    rt.atomic_load64(ring_cell(s, at), Acquire) == at
+        && rt.atomic_load64(s + rt.offset_of(State, queued), Acquire) + size
+            <= state.limit + 1048576
+}
+
+@private_kernel
+fn ring_put(s: u64, event: u64, size: u64) -> bool noalloc {
+    let tail = s + rt.offset_of(State, tail)
+    let mut placed = false
+    while !placed && ring_room(s, size) {
+        let at = rt.atomic_load64(tail, Acquire)
+        let cell = ring_cell(s, at)
+        if rt.atomic_load64(cell, Acquire) == at
+            && rt.atomic_cas64(tail, at, at + 1, SeqCst) == at {
+            let all = rt.atomic_fetch_add64(s + rt.offset_of(State, queued), size, SeqCst)
+            rt.store64(event, at + 1)
+            rt.store64(cell + 8, event)
+            rt.atomic_store64(cell, at + 1, Release)
+            placed = true
+        }
+    }
+    placed
+}
+
+@private_kernel
+fn ring_peek(s: u64) -> u64 noalloc {
+    let at = rt.borrow(State, s).head
+    let cell = ring_cell(s, at)
+    if rt.atomic_load64(cell, Acquire) == at + 1 {
+        rt.load64(cell + 8)
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn ring_take(s: u64, size: u64) noalloc {
+    let state = rt.borrow_mut(State, s)
+    let cell = ring_cell(s, state.head)
+    rt.store64(cell + 8, 0)
+    rt.atomic_store64(cell, state.head + 1024, Release)
+    state.head = state.head + 1
+    let all = rt.atomic_fetch_sub64(s + rt.offset_of(State, queued), size, SeqCst)
+}
+
+@private_kernel
+fn state_open(limit: u64) -> u64 noalloc {
+    let s = sys_alloc(1, bytes[State])
+    if s != 0 {
+        let state = rt.borrow_mut(State, s)
+        state.version = 1
+        state.limit = limit
+        let mut i = 0
+        while i < 1024 {
+            rt.store64(ring_cell(s, i), i)
+            i = i + 1
+        }
+    }
+    s
+}
+
+// Every reader has left.
+@private_kernel
+fn state_close(s: u64) noalloc {
+    let state = rt.borrow_mut(State, s)
+    let mut page = 0
+    while page < 4096 {
+        let cells = rt.load64(s + rt.offset_of(State, pages) + 8 * page)
+        if cells != 0 {
+            let mut i = 0
+            while i < 256 {
+                let row = rt.load64(cells + 8 * i)
+                if row != 0 {
+                    let r = rt.borrow(StateRow, row)
+                    let parts = row_parts(row)
+                    let mut k = 0
+                    while k < r.count {
+                        state_free(rt.load64(parts + 16 * k))
+                        k = k + 1
+                    }
+                    if r.count > 1 {
+                        state_free(r.parts)
+                    }
+                    state_free(row)
+                }
+                i = i + 1
+            }
+            sys_dealloc(cells)
+        }
+        page = page + 1
+    }
+    let mut b = state.first
+    while b != 0 {
+        let next = rt.borrow(StateBlock, b).dead
+        state_free(b)
+        b = next
+    }
+    let mut event = ring_peek(s)
+    while event != 0 {
+        ring_take(s, 0)
+        sys_dealloc(event)
+        event = ring_peek(s)
+    }
+    rt.wipe(s, bytes[State])
+    sys_dealloc(s)
+}

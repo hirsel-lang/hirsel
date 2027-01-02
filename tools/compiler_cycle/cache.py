@@ -515,6 +515,8 @@ def build_windows_session(cli: Path, root: Path, runtime: list[str]) -> bytes:
             _rt_build(runtime), "--runtime-build", "--target=linux-x86_64", "--emit=obj",
             f"{shells}/windows/system_owner.hirsel", f"{shells}/windows/audio_owner.hirsel",
             f"{shells}/windows/foreign_handles.hirsel", f"{shells}/windows/com_owner.hirsel",
+            f"{shells}/windows/com_state.hirsel",
+            f"{shells}/windows/window_owner.hirsel",
             f"{shells}/kernel/base/system_packets.hirsel",
             f"{shells}/kernel/base/system_pcm.hirsel"], cli=cli, work=work, cwd=root)
 

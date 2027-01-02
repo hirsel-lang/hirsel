@@ -311,6 +311,31 @@ static WIN int register_class(void *spec) {
     CHECK(spec && !registered++);
     return 1;
 }
+static WIN void *system_library(void *name, void *file, unsigned flags) {
+    CHECK(name && !file && flags == 0x800);
+    return &registered;
+}
+static WIN uint64_t unused_export(void) { return 0; }
+static WIN void *system_export(void *library, char *name) {
+    CHECK(library == &registered && name && *name);
+    return (void *)unused_export;
+}
+static WIN void *fault_handler(unsigned first, void *fn) {
+    CHECK(first == 1 && fn);
+    return &registered;
+}
+// The pages of a decision, reserved and then committed.
+static WIN void *pages(void *at, size_t n, unsigned type, unsigned access) {
+    if (at) {
+        CHECK(type == 0x1000 && access == 4 && !mprotect(at, n, PROT_READ | PROT_WRITE));
+        return at;
+    }
+    CHECK(type & 0x2000);
+    at = mmap(NULL, n, type & 0x1000 ? PROT_READ | PROT_WRITE : PROT_NONE,
+              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(at != MAP_FAILED);
+    return at;
+}
 static WIN uint64_t stop_handle(unsigned id) {
     CHECK(id == (unsigned)-12);
     return 23;
@@ -2884,6 +2909,10 @@ static void *thunk(const char *name) {
             if (!strcmp(name, dir_imports[i].name)) return dir_imports[i].fn;
     if (memory_guest) {
         if (!strcmp(name, "RegisterClassExW")) return register_class;
+        if (!strcmp(name, "LoadLibraryExW")) return system_library;
+        if (!strcmp(name, "GetProcAddress")) return system_export;
+        if (!strcmp(name, "AddVectoredExceptionHandler")) return fault_handler;
+        if (!strcmp(name, "VirtualAlloc")) return pages;
         if (!strcmp(name, "GetStdHandle")) return stop_handle;
         if (!strcmp(name, "WriteFile")) return stop_write;
         if (!strcmp(name, "ExitProcess")) return memory_finish;

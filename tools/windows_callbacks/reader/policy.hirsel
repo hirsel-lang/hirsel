@@ -1,66 +1,160 @@
-pub type Packet: codec {
-    words: Inline[u32, 8],
+// The rows that a call may read: a slot, the life of its object, its kind (0 when nothing is there),
+// the length of its body and the part of the body that was asked for.
+pub type Row: codec {
+    slot: u32,
+    life: u32,
+    kind: u32,
+    length: u32,
+    at: u32,
+    words: Inline[u32, 24],
     data: Bytes,
+}
+
+// Bytes of a row's body, or of the text argument at slot `INPUT`.
+pub type Range: codec {
+    slot: u32,
+    at: u32,
+    size: u32,
+}
+
+// `state` holds the access token, the subscription bit, the grant round and the low version word.
+// `rows` starts with the receiver, then has each range a `Need` asked for.
+pub type Ask: codec {
+    method: u32,
+    state: Inline[u32, 4],
+    args: Inline[u32, 16],
+    rows: List[Row],
+}
+
+// The receiver's new words, and `cut` bytes at `at` replaced with `data` or with `from`.
+pub type Edit: codec {
+    words: Inline[u32, 24],
+    at: u32,
+    cut: u32,
+    data: Bytes,
+    from: Range,
+}
+
+pub type Out: codec {
+    words: Inline[u32, 16],
+    data: Bytes,
+    from: Range,
 }
 
 pub type Reply: codec =
     Refuse(u32)
-    | Answer(Packet)
-    | Install(Packet, Packet)
+    | Need(List[Range])
+    | Answer(Out)
+    | Install(Edit, Out)
     | Call(u32)
     | Defer(u32, u32)
-    | Post(Packet)
+    | Post(Out)
 
-fn scalar(value: u32) -> Reply {
-    Answer(Packet(words: [value, 0, 0, 0, 0, 0, 0, 0], data: []))
+const FAIL: u32 = 0x80004005
+pub const NONE: u32 = 0xffffffff
+const NOTHING: Range = Range(slot: 0, at: 0, size: 0)
+
+// The words of a node. The links name slots, and the body holds the name, the value and the help text.
+pub const PARENT: u64 = 0
+pub const NEXT: u64 = 1
+pub const PREVIOUS: u64 = 2
+pub const FIRST: u64 = 3
+pub const LAST: u64 = 4
+pub const ROLE: u64 = 5
+pub const LEFT: u64 = 6
+pub const TOP: u64 = 7
+pub const WIDTH: u64 = 8
+pub const HEIGHT: u64 = 9
+pub const NAME: u64 = 10
+pub const VALUE: u64 = 11
+pub const MARK: u64 = 12
+pub const CHECK: u64 = 13
+// On the root, the slot with the keyboard focus.
+pub const FOCUS: u64 = 14
+
+fn output(words: List[u32], from: Range) -> Reply {
+    let mut all = [0u32; 16]
+    for i in 0u64 .. list.len(words) { all[i] = words[i] }
+    Answer(Out(words: all, data: [], from: from))
 }
 
-fn variant(kind: u32, value: u32, text: Bytes) -> Reply {
-    Answer(Packet(words: [kind, value, 0, 0, 0, 0, 0, 0], data: clone(text)))
+fn scalar(value: u32) -> Reply { output([value], NOTHING) }
+
+fn truth(value: bool) -> Reply { output([11, if value { 65535 } else { 0 }], NOTHING) }
+
+fn text(own: Row, at: u32, size: u32) -> Reply {
+    if at + size > own.length { return Refuse(FAIL) }
+    output([8], Range(slot: own.slot, at: at, size: size))
 }
 
-fn property(s: Packet, root: bool, key: u32) -> Reply {
-    if key == 30003 { return variant(3, if root { 50033 } else { 50004 }, []) }
-    if key == 30005 {
-        if root { return variant(8, 0, b"N\x00o\x00t\x00e\x00s\x00") }
-        return variant(8, 0, b"T\x00i\x00t\x00l\x00e\x00")
+fn focused(ask: Ask) -> Result[u32, Reply] {
+    for row in ask.rows {
+        if row.slot == 0 { return if row.kind == 0 { Error(Refuse(FAIL)) } else { Ok(row.words[FOCUS]) } }
     }
-    if key == 30010 || key == 30016 || key == 30017 { return variant(11, 65535, []) }
+    Error(Need([NOTHING]))
+}
+
+fn property(ask: Ask, own: Row, key: u32) -> Reply {
+    let words = view own.words
+    let name = words[NAME]
+    let value = words[VALUE]
+    if key == 30003 { return output([3, words[ROLE]], NOTHING) }
+    if key == 30005 { return text(own, 0, name) }
+    if key == 30008 {
+        return match focused(ask) { Ok(slot) => truth(slot == own.slot), Error(take reply) => take reply }
+    }
+    if key == 30009 { return truth(own.kind == 2) }
+    if key == 30010 || key == 30016 || key == 30017 { return truth(true) }
     if key == 30013 {
-        if s.words[0] + s.words[7] != 155 { return Refuse(0x80004005) }
-        return variant(8, 0, s.data)
+        if words[MARK] + words[CHECK] != 155 || name + value > own.length { return Refuse(FAIL) }
+        return text(own, name + value, own.length - name - value)
     }
-    if key == 30045 && !root { return variant(8, 0, b"I\x00n\x00k\x00") }
+    if key == 30045 && own.kind == 2 { return text(own, name, value) }
     scalar(0)
 }
 
-// COM outputs refer to the interfaces in declaration order, starting at one.
-pub fn decide(s: Packet, op: u32, active: u32, node: u32, arg: Packet) -> Reply {
-    let root = node == 0
-    let key = arg.words[0]
+fn link(own: Row, direction: u32) -> Reply {
+    if direction > 4 { return scalar(0) }
+    let slot = own.words[int.widen(direction)]
+    if slot == NONE { scalar(0) } else { output([2, slot], NOTHING) }
+}
+
+fn bounds(own: Row) -> Reply {
+    let mut all = [0u32; 16]
+    for i in 0u64 .. 4 {
+        let bits = float.to_bits64(float.from_int(int.truncate::[u32, i32](own.words[LEFT + i])))
+        all[2 * i] = int.truncate(bits)
+        all[2 * i + 1] = int.truncate(bits >> 32)
+    }
+    Answer(Out(words: all, data: [], from: NOTHING))
+}
+
+// An object result is the order of the interface among those of its kind, then its slot.
+pub fn decide(ask: Ask) -> Reply {
+    let own = view ask.rows[0]
+    let root = own.kind == 1
+    let op = ask.method
+    let key = ask.args[0]
     if op == 3 { return scalar(2) }
     if op == 4 {
-        if !root && key == 10002 { return scalar(6) }
-        if !root && key == 10000 { return scalar(7) }
+        if !root && key == 10002 { return output([3, own.slot], NOTHING) }
+        if !root && key == 10000 { return output([4, own.slot], NOTHING) }
         return scalar(0)
     }
-    if op == 5 { return property(s, root, key) }
-    if op == 6 { return scalar(if root { 0xffffffff } else { 0 }) }
-    if op == 7 {
-        if root && (key == 3 || key == 4) { return scalar(5) }
-        if !root && key == 0 { return scalar(2) }
-        return scalar(0)
+    if op == 5 { return property(ask, own, key) }
+    if op == 6 { return scalar(if root { NONE } else { 0 }) }
+    if op == 7 { return link(own, key) }
+    // 3 asks Windows to put the host window's ID in front.
+    if op == 8 && !root { return output([3, 3, own.slot, own.life], NOTHING) }
+    if op == 9 { return bounds(own) }
+    if op == 12 { return output([3, 0], NOTHING) }
+    if op == 13 { return output([2, 0], NOTHING) }
+    if op == 14 {
+        let slot = own.words[FOCUS]
+        return if slot == NONE { scalar(0) } else { output([2, slot], NOTHING) }
     }
-    if op == 8 && !root { return Answer(Packet(words: [2, 3, 1, 0, 0, 0, 0, 0], data: [])) }
-    if op == 9 {
-        // Four little-endian doubles, in screen coordinates.
-        if root { return Answer(Packet(words: [0, 0x40490000, 0, 0x40490000, 0, 0x407e0000, 0, 0x40740000], data: [])) }
-        return Answer(Packet(words: [0, 0x40590000, 0, 0x405e0000, 0, 0x40690000, 0, 0x40440000], data: []))
-    }
-    if op == 12 { return scalar(3) }
-    if op == 13 || op == 14 { return scalar(5) }
-    if op == 15 { return variant(0, 0, b"I\x00n\x00k\x00") }
+    if op == 15 { return output([0], Range(slot: own.slot, at: own.words[NAME], size: own.words[VALUE])) }
     if op == 16 { return scalar(1) }
-    if op == 17 { return Post(Packet(words: [17, node, 0, 0, 0, 0, 0, 0], data: [])) }
+    if op == 17 { return Post(Out(words: [17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], data: [], from: NOTHING)) }
     scalar(0)
 }

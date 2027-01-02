@@ -300,13 +300,14 @@ jobs:
           test -s target/windows-app.exe
           file target/windows-app.exe | grep -E 'PE32\+ executable.*x86-64'
           mkdir -p target/win-session-pkg
+          sed '/^pub opaque resource/,/^}$/d; /^\/\/ A window of/,$d' tools/windows_callbacks/reader/screen.hirsel > target/win-session-pkg/screen.hirsel
           cat > target/win-session-pkg/hirsel.hdata <<'EOF'
           pkg_v1.Package(
               name: "hirsel.ai/windows_session",
               version: "1.0.0",
               min_hirsel: "0.6.0",
               charge: ChargeV1,
-              sources: [("main.hirsel", "main"), ("native.hirsel", "native")],
+              sources: [("main.hirsel", "main"), ("native.hirsel", "native"), ("screen.hirsel", "screen")],
               dependencies: [],
               program: Some(Program(module: Some("main"))),
               foreign: Some([
@@ -324,6 +325,14 @@ jobs:
                                       ("close", "vulkan.session.release"),
                                       ("window", "win32.packet"),
                                   ],
+                                  callbacks: Some([
+                                      "win32.session.open",
+                                      "screen/decide",
+                                      "callback 4 1",
+                                      "call user32.dll DefWindowProcW arg:0 arg:1 arg:2 arg:3",
+                                      "call uiautomationcore.dll UiaReturnRawElementProvider arg:0 arg:2 arg:3 object",
+                                      "on 61",
+                                  ]),
                               ),
                           ],
                       ),
@@ -830,24 +839,41 @@ jobs:
       - name: Compile checked COM providers and controls
         run: |
           set -euo pipefail
-          mkdir -p target/callbacks/{stale,stress}
+          mkdir -p target/callbacks/{stale,stress,leak}
           cp tools/windows_callbacks/field/* target/callbacks/stale/
           cp tools/windows_callbacks/reader/* target/callbacks/stress/
-          sed -i '/^    if native.pump/i\    if native.publish(f, c.handle, state) != 0 { return Error(Exit(status: 12)) }' target/callbacks/stale/main.hirsel
+          sed -i '/^    if native.pump/i\    if native.publish(f, c.handle, batch) != 0 { return Error(Exit(status: 12)) }' target/callbacks/stale/main.hirsel
           sed -i '/"reader 80040201"/a\                "connect 18b4017a4ec94efc9030ca124c5f1931 987583a1b56c47b3be3fe5696cba1406 3",' target/callbacks/stress/hirsel.hdata
+          cp tools/windows_callbacks/field/* target/callbacks/leak/
+          sed -i '/^    if slot == 5 {/i\    if slot == 5 \&\& ask.args[0] > 255 { return leak(ask.args[0] - 256) }' target/callbacks/leak/policy.hirsel
+          cat >> target/callbacks/leak/policy.hirsel <<'END'
+          fn mark(k: u64) -> u64 { int.wrapping_add(0x6a09e667f3bcc908, int.wrapping_mul(k, 0x9e3779b97f4a7c15)) }
+          fn leak(stop: u32) -> Reply {
+              let mut kept: List[u64] = []
+              for k in 1u64 .. if stop == 1 { 1048576u64 } else { 65536 } { list.push(mut kept, mark(k)) }
+              if stop == 2 { return if kept[65534] == 0 { answer(0) } else { Refuse(CAPACITY) } }
+              let mut sum = 0u64
+              loop {
+                  for word in kept { sum = int.wrapping_add(sum, word) }
+                  if sum == 1 { return answer(0) }
+              }
+          }
+          END
           build_callback() {
-              "$HIRSEL_BIN" build "$1" --target x86_64-pc-windows-msvc --grant "Foreign=local/$2@1/main/Service" --grant Args --grant Stdout -o "target/$3.exe"
+              "$HIRSEL_BIN" build "$1" --target x86_64-pc-windows-msvc --grant "Foreign=local/$2@1/main/Service" ${4:+--grant "$4"} --grant Args --grant Stdout -o "target/$3.exe"
               objdump -p "target/$3.exe" | grep 'DLL Name'
           }
           build_callback tools/windows_callbacks/field field field & field=$!
-          build_callback tools/windows_callbacks/reader reader reader & reader=$!
+          build_callback tools/windows_callbacks/reader reader reader "Foreign=local/reader@1/screen/Service" & reader=$!
           build_callback target/callbacks/stale field stale & stale=$!
-          build_callback target/callbacks/stress reader stress & stress=$!
+          build_callback target/callbacks/stress reader stress "Foreign=local/reader@1/screen/Service" & stress=$!
+          build_callback target/callbacks/leak field leak & leak=$!
           wait "$field"
           wait "$reader"
           wait "$stale"
           wait "$stress"
-          sha256sum target/{field,reader,stale,stress}.exe
+          wait "$leak"
+          sha256sum target/{field,reader,stale,stress,leak}.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: hirsel-windows-smoke
@@ -861,6 +887,7 @@ jobs:
             target/stale.exe
             target/reader.exe
             target/stress.exe
+            target/leak.exe
             target/windows-net.exe
             target/windows-exec-smoke.exe
             target/windows-tasks.exe
@@ -1139,34 +1166,43 @@ jobs:
           $bad = 0
           try {
             $k.SetValue('', (Resolve-Path .\field_judge.dll).Path)
-            foreach ($case in 'script','stale','close','methods','refusals','manager','bench') {
-              $bin = if ($case -eq 'stale') {'stale'} else {'field'}
-              $env:COM_CASE = if ($case -eq 'stale') {'script'} else {$case}
-              $want = if ($case -eq 'stale') {53} else {0}
-              $p = Start-Process ".\$bin.exe" -ArgumentList "$env:COM_CASE" -PassThru -NoNewWindow -RedirectStandardOutput result.txt
-              if (!$p.WaitForExit(15000)) { throw "$case timed out" }
+            foreach ($run in 'field script','stale script','field close','field methods','field refusals','field manager','field layout','field compose','leak isolation','field bench 1000','field bench 1000000') {
+              $bin, $case, $units = $run -split ' '
+              $env:COM_CASE = $case
+              $want = if ($bin -eq 'stale') {53} else {0}
+              $p = Start-Process ".\$bin.exe" -ArgumentList "$case $units" -PassThru -NoNewWindow -RedirectStandardOutput result.txt
+              if (!$p.WaitForExit(30000)) { throw "$run timed out" }
               $out = Get-Content result.txt -Raw
-              Write-Host "$case exit=$($p.ExitCode)" $out
+              Write-Host "$run exit=$($p.ExitCode)" $out
               if ($p.ExitCode -ne $want -or !$out -or ($want -eq 0 -and $out -notmatch 'PASS ')) { $bad++ }
-              if ($case -eq 'script' -and ($out -notmatch 'app revisions 1' -or $out -notmatch 'range 1 1 text 0041')) { $bad++ }
-              if ($case -eq 'stale' -and $out -notmatch 'REJECT post-grant expected A got empty') { $bad++ }
+              if ($run -eq 'field script' -and ($out -notmatch 'app revisions 1' -or $out -notmatch 'range 1 1 text 0041')) { $bad++ }
+              if ($bin -eq 'stale' -and $out -notmatch 'REJECT post-grant expected A got empty') { $bad++ }
+              if ($case -eq 'compose' -and $out -notmatch 'revision \d+ range 3 3 text 65e5672c8a9e\s*$') { $bad++ }
               if ($case -eq 'manager' -and ($out -notmatch 'revision 1 range 2 2 text 00410042' -or $out -notmatch 'revision 2 range 2 2 text d834dd1e' -or $out -notmatch 'revision 3 range 0 2 text d834dd1e' -or $out -notmatch 'app revisions 3')) { $bad++ }
+              # Clearing the whole reserved memory costs over 30 us, so 10 us tells the two apart on any runner.
+              if ($case -eq 'bench') { [regex]::Matches($out, 'median_us=([0-9.]+)') | ForEach-Object { if ([double]$_.Groups[1].Value -gt 10) { $bad++ } } }
             }
             $k.SetValue('', (Resolve-Path .\reader_judge.dll).Path)
-            foreach ($case in 'stress','client') {
+            foreach ($tree in '', '1 64 3000', '2 64 3000', '5 200 3000', '7 10000 1500') {
+              $env:COM_CASE = if ($tree) {'tree'} else {'stress'}
+              $env:COM_TREE = $tree
+              $p = Start-Process .\stress.exe -ArgumentList "$env:COM_CASE $tree" -PassThru -NoNewWindow -RedirectStandardOutput result.txt
+              if (!$p.WaitForExit(60000)) { Get-Content result.txt; throw "$env:COM_CASE $tree timed out" }
+              $out = Get-Content result.txt -Raw
+              Write-Host "$env:COM_CASE $tree exit=$($p.ExitCode)" $out
+              if ($p.ExitCode -ne 0 -or $out -notmatch 'PASS ') { $bad++ }
+              if (!$tree -and ($out -notmatch 'owner received one action' -or $out -notmatch 'final Release=0' -or $out -notmatch 'PASS concurrent publication')) { $bad++ }
+            }
+            Remove-Item $root -Recurse -Force
+            foreach ($case in 'client','events') {
               $env:COM_CASE = $case
-              $bin = if ($case -eq 'stress') {'stress'} else {'reader'}
-              if ($case -eq 'client') { Remove-Item $root -Recurse -Force }
-              $p = Start-Process ".\$bin.exe" -ArgumentList "$case" -PassThru -NoNewWindow -RedirectStandardOutput result.txt
-              if ($case -eq 'client') {
-                .\uia_client.exe
-                if ($LASTEXITCODE -ne 0) { $bad++ }
-              }
+              $p = Start-Process .\reader.exe -ArgumentList $case -PassThru -NoNewWindow -RedirectStandardOutput result.txt
+              .\uia_client.exe $case
+              if ($LASTEXITCODE -ne 0) { $bad++ }
               if (!$p.WaitForExit(15000)) { Get-Content result.txt; throw "$case timed out" }
               $out = Get-Content result.txt -Raw
               Write-Host "$case exit=$($p.ExitCode)" $out
-              if ($p.ExitCode -ne 0 -or $out -notmatch 'owner received one action') { $bad++ }
-              if ($case -eq 'stress' -and ($out -notmatch 'final Release=0' -or $out -notmatch 'PASS concurrent publication')) { $bad++ }
+              if ($p.ExitCode -ne 0 -or ($case -eq 'client' -and $out -notmatch 'owner received one action')) { $bad++ }
             }
           } finally { if (Test-Path $root) { Remove-Item $root -Recurse -Force } }
           if ($bad) { throw "$bad checks failed" }
@@ -1177,6 +1213,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the driver does not build" }
           & .\target\driver.exe .\target\windows-gfx.exe 2
           if ($LASTEXITCODE -ne 0) { throw "the window driver exited with $LASTEXITCODE" }
+          gcc -O1 tools\windows_callbacks\window_cost.c -luser32 -lws2_32 -o target\window_cost.exe
+          gcc -O1 -shared -DHOOK tools\windows_callbacks\window_cost.c -luser32 -o target\window_hook.dll
+          & .\target\window_cost.exe .\target\windows-gfx.exe .\target\window_hook.dll 10
+          if ($LASTEXITCODE -ne 0) { throw "a window message costs too much" }
   audio:
     name: Play and record through a virtual audio cable
     needs:

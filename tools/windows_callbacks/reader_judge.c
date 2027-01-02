@@ -77,7 +77,239 @@ static DWORD WINAPI read_versions(void *arg) {
     return 0;
 }
 
+// The `tree` case. COM_TREE names a seed, a node count and a version count. This model makes the same
+// random changes as the app, before any reader starts, and keeps every version of every slot. A call
+// that began after version `lo` and ended before version `hi + 1` must give an answer that is right
+// for one of the versions between them.
+enum { Parent, Next, Previous, First, Last, None=-1, Names=24 };
+typedef struct { unsigned version,life,stamp; int live,link[5]; } State;
+typedef struct { State now,*past; unsigned count,room; } Slot;
+static Slot *slots;
+static unsigned tree_seed,tree_nodes,tree_versions;
+static ULONG64 random_state;
+static LONG published=-1,stopping,tree_reads,tree_gone,tree_reused,tree_walks;
+static LARGE_INTEGER tree_start;
+
+static unsigned draw(unsigned n) {
+    random_state=random_state*6364136223846793005ull+1442695040888963407ull;
+    return (unsigned)((random_state>>33)%n);
+}
+static void hang(int s,int parent,int front) {
+    State *me=&slots[s].now,*up=&slots[parent].now;
+    int old=up->link[front?First:Last];
+    me->link[Parent]=parent;
+    me->link[front?Previous:Next]=None;
+    me->link[front?Next:Previous]=old;
+    if(old==None) up->link[First]=up->link[Last]=s;
+    else {
+        slots[old].now.link[front?Previous:Next]=s;
+        up->link[front?First:Last]=s;
+    }
+}
+static void unhang(int s) {
+    State *me=&slots[s].now,*up=&slots[me->link[Parent]].now;
+    if(me->link[Previous]==None) up->link[First]=me->link[Next];
+    else slots[me->link[Previous]].now.link[Next]=me->link[Next];
+    if(me->link[Next]==None) up->link[Last]=me->link[Previous];
+    else slots[me->link[Next]].now.link[Previous]=me->link[Previous];
+}
+static void prune(int s) {
+    while(slots[s].now.link[First]!=None) prune(slots[s].now.link[First]);
+    unhang(s);
+    slots[s].now.live=0;
+}
+static void note(unsigned version) {
+    for(unsigned i=0;i<=tree_nodes;i++) {
+        Slot *s=&slots[i];
+        s->now.version=version;
+        State *was=s->count?&s->past[s->count-1]:NULL;
+        if(was && (was->live==s->now.live && (!was->live || !memcmp(&was->life,&s->now.life,sizeof(State)-sizeof(unsigned))))) continue;
+        if(s->count==s->room) {
+            s->room=s->room?2*s->room:2;
+            s->past=realloc(s->past,s->room*sizeof(State));
+            CHECK(s->past);
+        }
+        s->past[s->count++]=s->now;
+    }
+}
+static int pick_parent(void) {
+    int p=(int)draw(tree_nodes+1);
+    return slots[p].now.live?p:0;
+}
+static void model(void) {
+    slots=calloc(tree_nodes+1,sizeof *slots);
+    CHECK(slots);
+    random_state=tree_seed;
+    for(unsigned i=0;i<=tree_nodes;i++) {
+        State *n=&slots[i].now;
+        n->life=1;
+        n->live=1;
+        for(int k=0;k<5;k++) n->link[k]=None;
+        if(i) hang(i,draw(i),0);
+    }
+    note(0);
+    for(unsigned v=1;v<=tree_versions;v++) {
+        for(unsigned left=1+draw(4);left;left--) {
+            unsigned what=draw(4);
+            int s=1+draw(tree_nodes);
+            State *n=&slots[s].now;
+            if(what==0 && !n->live) {
+                int p=pick_parent(),front=draw(2);
+                n->link[First]=n->link[Last]=None;
+                n->live=1;
+                n->life++;
+                n->stamp=v;
+                hang(s,p,front);
+            } else if(what==1 && n->live) prune(s);
+            else if(what==2 && n->live) {
+                int p=pick_parent(),up=p;
+                while(up!=None && up!=s) up=slots[up].now.link[Parent];
+                if(up!=s) { unhang(s); hang(s,p,0); }
+            } else if(what==3 && n->live) n->stamp=v;
+        }
+        note(v);
+    }
+}
+static const State *at_version(int s,unsigned v) {
+    unsigned low=0,high=slots[s].count;
+    while(high-low>1) {
+        unsigned mid=(low+high)/2;
+        if(slots[s].past[mid].version<=v) low=mid; else high=mid;
+    }
+    return &slots[s].past[low];
+}
+typedef struct { IRawElementProviderFragment *node; int slot; unsigned life; } Held;
+
+// 0 when the node was removed meanwhile.
+static int identify(IRawElementProviderFragment *node,Held *out) {
+    SAFEARRAY *ids=NULL;
+    HRESULT hr=IRawElementProviderFragment_GetRuntimeId(node,&ids);
+    if(hr==(HRESULT)0x80040201) return 0;
+    OK(hr);
+    out->node=node;
+    out->slot=0;
+    out->life=1;
+    if(ids) {
+        int *n=ids->pvData;
+        CHECK(ids->rgsabound[0].cElements==3 && n[0]==3);
+        out->slot=n[1];
+        out->life=n[2];
+        CHECK(out->slot>0 && out->slot<=(int)tree_nodes);
+        SafeArrayDestroy(ids);
+    }
+    return 1;
+}
+static void wrong(const char *what,const Held *h,unsigned lo,unsigned hi,const char *got) {
+    printf("FAIL seed=%u %s slot=%d life=%u versions %u-%u got %s\n",tree_seed,what,h->slot,h->life,lo,hi,got);
+    ExitProcess(36);
+}
+static DWORD WINAPI walk_tree(void *arg) {
+    enum { Hold=16 };
+    Held held[Hold]={0};
+    unsigned pick=1u+(unsigned)(UINT_PTR)arg*7919u;
+    OK(CoInitializeEx(NULL,COINIT_MULTITHREADED));
+    while(!stopping) {
+        pick=pick*1664525u+1013904223u;
+        Held *h=&held[pick>>28];
+        unsigned action=(pick>>20)%7;
+        if(!h->node || action==6) {
+            IRawElementProviderFragment *root;
+            if(h->node) IRawElementProviderFragment_Release(h->node);
+            OK(IRawElementProviderSimple_QueryInterface(provider,&frag,(void **)&root));
+            *h=(Held){root,0,1};
+            continue;
+        }
+        unsigned lo=InterlockedCompareExchange(&published,0,0);
+        IRawElementProviderFragment *to=NULL;
+        VARIANT name;
+        VariantInit(&name);
+        HRESULT hr;
+        if(action==5) {
+            IRawElementProviderSimple *item;
+            OK(IRawElementProviderFragment_QueryInterface(h->node,&simple,(void **)&item));
+            hr=IRawElementProviderSimple_GetPropertyValue(item,30005,&name);
+            IRawElementProviderSimple_Release(item);
+        } else hr=IRawElementProviderFragment_Navigate(h->node,(enum NavigateDirection)action,&to);
+        unsigned hi=InterlockedCompareExchange(&published,0,0)+1;
+        if(hi>tree_versions) hi=tree_versions;
+        InterlockedIncrement(&tree_reads);
+        int good=0;
+        char got[80];
+        if(hr==(HRESULT)0x80040201) {
+            strcpy(got,"unavailable");
+            for(unsigned v=lo;v<=hi && !good;v++) {
+                const State *n=at_version(h->slot,v);
+                good=!n->live || n->life!=h->life;
+                if(n->life>h->life) InterlockedIncrement(&tree_reused);
+            }
+            InterlockedIncrement(&tree_gone);
+        } else if(hr!=S_OK) sprintf(got,"hr=%08lx",(ULONG)hr);
+        else if(action==5) {
+            CHECK(V_VT(&name)==VT_BSTR);
+            sprintf(got,"%.60ls",V_BSTR(&name));
+            for(unsigned v=lo;v<=hi && !good;v++) {
+                const State *n=at_version(h->slot,v);
+                char want[32];
+                sprintf(want,"%08x%08x%08x",h->slot,n->stamp,~n->stamp);
+                good=n->live && n->life==h->life && SysStringLen(V_BSTR(&name))==Names && !strcmp(want,got);
+            }
+        } else {
+            Held next={NULL,None,0};
+            int known=!to || identify(to,&next);
+            sprintf(got,"direction %u slot %d life %u",action,next.slot,next.life);
+            good=!known;
+            for(unsigned v=lo;v<=hi && !good;v++) {
+                const State *n=at_version(h->slot,v);
+                good=n->live && n->life==h->life && n->link[action]==next.slot
+                    && (next.slot==None || at_version(next.slot,v)->life==next.life);
+            }
+            if(good && to && known) {
+                Held *keep=&held[(pick>>16)&15];
+                if(keep->node) IRawElementProviderFragment_Release(keep->node);
+                *keep=next;
+                InterlockedIncrement(&tree_walks);
+            } else if(to) IRawElementProviderFragment_Release(to);
+        }
+        VariantClear(&name);
+        if(!good) wrong(action==5?"name":"walk",h,lo,hi,got);
+        if(hr!=S_OK) {
+            // Hold some removed nodes until their slots have new ones.
+            if(pick&0x8000) continue;
+            IRawElementProviderFragment_Release(h->node);
+            h->node=NULL;
+        }
+    }
+    for(int i=0;i<Hold;i++) if(held[i].node) IRawElementProviderFragment_Release(held[i].node);
+    CoUninitialize();
+    return 0;
+}
+static HRESULT grow(IUnknown *object) {
+    if(published<0) {
+        CHECK(sscanf(getenv("COM_TREE"),"%u %u %u",&tree_seed,&tree_nodes,&tree_versions)==3);
+        model();
+        OK(IUnknown_QueryInterface(object,&simple,(void **)&provider));
+        InterlockedIncrement(&published);
+        for(unsigned j=0;j<Readers;j++) CHECK((threads[j]=CreateThread(NULL,0,walk_tree,(void *)(UINT_PTR)j,0,NULL)));
+        QueryPerformanceCounter(&tree_start);
+    } else InterlockedIncrement(&published);
+    if(published==(LONG)tree_versions) {
+        LARGE_INTEGER end,freq;
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&freq);
+        InterlockedExchange(&stopping,1);
+        CHECK(WaitForMultipleObjects(Readers,threads,TRUE,5000)==WAIT_OBJECT_0);
+        CHECK(tree_reads>1000 && tree_walks>100);
+        printf("PASS tree seed=%u nodes=%u versions=%u reads=%ld walks=%ld unavailable=%ld reused=%ld version_us=%.1f\n",
+            tree_seed,tree_nodes,tree_versions,tree_reads,tree_walks,tree_gone,tree_reused,
+            (end.QuadPart-tree_start.QuadPart)*1e6/freq.QuadPart/tree_versions);
+        IRawElementProviderSimple_Release(provider);
+        provider=NULL;
+    }
+    return S_OK;
+}
+
 static HRESULT inspect(IUnknown *object, ULONG64 revision) {
+    if(!strcmp(getenv("COM_CASE"),"tree")) return grow(object);
     if(strcmp(getenv("COM_CASE"),"stress")) return S_OK;
     if(!rounds++) {
         owner=GetCurrentThreadId();

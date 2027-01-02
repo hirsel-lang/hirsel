@@ -14,6 +14,18 @@ type Job {
     budget: u64,
     memory: u64,
     memory_size: u64,
+    plan: u64,
+    // Committed while idle: the pages below `fixed` and those from `low` to `high`.
+    fixed: u64,
+    low: u64,
+    high: u64,
+    // 1 after a fault below `low` and 2 after one above `high`.
+    grown: u64,
+    // How far `low` and `high` may move, and the stack a decision may use. All three start small
+    // and widen for decisions that need more.
+    floor: u64,
+    reach: u64,
+    depth: u64,
 }
 
 @private_kernel
@@ -38,7 +50,50 @@ fn trap(vm: u64, tag: u64) noalloc {
 fn bounded(vm: u64, at: u64, n: u64) -> u64 noalloc {
     let limit = rt.load64(vm + 8)
     if at > limit || n > limit - at { done(vm, 3) }
+    let j = rt.borrow(Job, rt.load64(vm + 32))
+    if n != 0 && at + n > j.fixed && (at < j.low || at + n > j.high) {
+        if !job_grow(rt.load64(vm + 32), at, n) { done(vm, 3) }
+    }
     rt.load64(vm) + at
+}
+
+// Commits the 64 KiB blocks that hold a range the decision reached.
+@private_kernel
+fn job_grow(x: u64, at: u64, n: u64) -> bool noalloc {
+    let j = rt.borrow_mut(Job, x)
+    let from = at & (0 - 65536)
+    let to = (at + n + 65535) & (0 - 65536)
+    j.grown = j.grown | if at < j.low { 1 } else { 2 }
+    to <= j.memory_size && com_host(j.plan, 11, j.memory + from, to - from, 0x1000, 4) != 0
+}
+
+// The generated code counts its stack against `depth`, and the runtime below it uses under 4 KiB.
+// Windows writes the record of a fault below the faulting frame, so a call that grew clears the
+// whole stack.
+// Leaves only zeroed pages and reserved ones, whatever the decision did.
+@private_kernel
+fn job_clear(x: u64) noalloc {
+    let j = rt.borrow_mut(Job, x)
+    rt.wipe(j.memory, j.fixed)
+    rt.wipe(j.memory + j.low, j.high - j.low)
+    if j.grown != 0 {
+        if j.low > j.fixed {
+            let a = com_host(j.plan, 8, j.memory + j.fixed, j.low - j.fixed, 0x4000, 0)
+        }
+        if j.memory_size > j.high {
+            let b = com_host(j.plan, 8, j.memory + j.high, j.memory_size - j.high, 0x4000, 0)
+        }
+        rt.wipe(j.stack_end - 131072, 131072)
+        if j.grown & 1 != 0 && j.low > j.floor
+            && com_host(j.plan, 11, j.memory + j.low - 4096, 4096, 0x1000, 4) != 0 {
+            j.low = j.low - 4096
+        }
+        if j.grown & 2 != 0 && j.high < j.reach
+            && com_host(j.plan, 11, j.memory + j.high, 4096, 0x1000, 4) != 0 {
+            j.high = j.high + 4096
+        }
+        j.grown = 0
+    } else { rt.wipe(j.stack_end - j.depth - 4096, j.depth + 4096) }
 }
 
 @private_kernel
@@ -86,7 +141,7 @@ fn execute(x: u64) noalloc {
     rt.store64(vm, mem)
     rt.store64(vm + 8, n)
     rt.store64(vm + 16, 0 - 20000000)
-    rt.store64(vm + 24, 262144)
+    rt.store64(vm + 24, j.depth)
     rt.store64(vm + 32, x)
     let mut slot = 64
     while slot <= 160 {
@@ -120,7 +175,6 @@ fn execute(x: u64) noalloc {
     let length = rt.load32(control + 20)
     if length > j.capacity { done(vm, 5) }
     rt.copy(j.output, bounded(vm, rt.load32(control + 16), length), length)
-    if dispatch(table, 3, vm, w) != 0 { done(vm, 6) }
     j.written = length
     done(vm, 0)
 }
@@ -128,65 +182,80 @@ fn execute(x: u64) noalloc {
 @private_kernel
 fn run_decision(x: u64) -> u64 noalloc {
     let j = rt.borrow_mut(Job, x)
-    rt.fp_reset()
     let top = j.stack_end
-    rt.store64(top - 16, rt.ptr(execute))
-    rt.switch_stack(x, top - 64)
-    rt.wipe(j.memory, j.memory_size)
-    rt.wipe(top - 524288, 524288)
+    let mut again = true
+    while again {
+        again = false
+        rt.fp_reset()
+        rt.store64(top - 16, rt.ptr(execute))
+        rt.switch_stack(x, top - 64)
+        job_clear(x)
+        // A decision is pure, so one that ran out of stack starts over with more.
+        if j.status == 108 && j.depth < 49152 {
+            j.depth = if j.depth == 32768 { 49152 } else { 2 * j.depth }
+            j.status = 0
+            j.written = 0
+            again = true
+        }
+    }
     j.status
 }
 
 type ComShell {
     refs: u64,
-    lock: u64,
+    // Calls inside, plus one for the owner. The top bit refuses new ones.
+    readers: u64,
     plan: u64,
     owner: u64,
-    body: u64,
-    readers: u64,
-    detached: u64,
+    state: u64,
+    handler: u64,
+    root: u64,
     listener: u64,
     identity: u64,
+    subscription: u64,
+    busy: u64,
     active: u64,
     pending: u64,
-    limit: u64,
-    left: u64,
+    round: u64,
     host: u64,
     window: u64,
-    revision: u64,
-    read: u64,
-    count: u64,
-    entries: u64,
-    handler: u64,
-    busy: u64,
-    round: u64,
-    subscription: u64,
     bstr: u64,
+    unstr: u64,
     vector: u64,
-    publish_fn: u64,
+    window_state: u64,
     resolve_fn: u64,
-    cookie: u64,
 }
 
-type ComFace {
-    table: u64,
+// An object that Windows holds, for one life of one slot. Its faces follow, a vtable and the object each.
+type ComObject {
+    refs: u64,
     shell: u64,
-    index: u64,
-    node: u64,
+    slot: u64,
+    life: u64,
+    kind: u64,
+    unused: u64,
 }
 
 type ComFrame {
-    busy: u64,
     job: Job,
     vm: Inline[u64, 288],
-    words: Inline[u8, 262400],
-    result: Inline[u8, 524288],
-    stack: Inline[u8, 524304],
+    input: Inline[u8, 131072],
+    output: Inline[u8, 131072],
+    stack: Inline[u8, 131088],
 }
 
-type ComData {
-    published: Inline[u8, 131112],
-    events: Inline[u8, 1048960],
+type ComCall {
+    shell: u64,
+    state: u64,
+    version: u64,
+    method: u64,
+    args: u64,
+    slot: u64,
+    life: u64,
+    text: u64,
+    text_size: u64,
+    frame: u64,
+    next: u64,
 }
 
 @private_kernel
@@ -209,14 +278,20 @@ fn com_host(plan: u64, i: u64, a: u64, b: u64, c0: u64, d: u64) -> u64 noalloc {
     win_bridge(rt.load64(rt.load64(plan + 64 + 8 * i)), words, 4)
 }
 
+// A word of the module's initial memory.
 @private_kernel
-fn com_lock(p: u64) noalloc {
-    while rt.atomic_cas64(p + 8, 0, 1, Acquire) != 0 { rt.spin_hint() }
-}
-
-@private_kernel
-fn com_unlock(p: u64) noalloc {
-    rt.atomic_store64(p + 8, 0, Release)
+fn image_word(image: u64, at: u64) -> u64 noalloc {
+    let mut row = rt.load64(image + 96)
+    let last = row + 24 * rt.load64(image + 104)
+    let mut word = 0
+    while row < last {
+        let from = rt.load64(row)
+        if at >= from && at + 8 <= from + rt.load64(row + 16) {
+            word = rt.load64(rt.load64(row + 8) + at - from)
+        }
+        row = row + 24
+    }
+    word
 }
 
 @private_kernel
@@ -232,22 +307,76 @@ fn com_drop(p: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn com_object_drop(object: u64) -> u64 noalloc {
+    let n = rt.atomic_fetch_sub64(object, 1, SeqCst) - 1
+    if n == 0 {
+        let p = rt.borrow(ComObject, object).shell
+        sys_dealloc(object)
+        let left = com_drop(p)
+    }
+    n
+}
+
+@private_kernel
+fn com_closed(p: u64) -> bool noalloc {
+    rt.atomic_load64(p + rt.offset_of(ComShell, readers), Acquire) >> 63 != 0
+}
+
+@private_kernel
+fn com_enter(p: u64) -> bool noalloc {
+    let at = p + rt.offset_of(ComShell, readers)
+    let mut inside = false
+    let mut n = rt.atomic_load64(at, SeqCst)
+    while !inside && n >> 63 == 0 {
+        let was = rt.atomic_cas64(at, n, n + 1, SeqCst)
+        if was == n { inside = true } else { n = was }
+    }
+    inside
+}
+
+@private_kernel
+fn com_leave(p: u64) noalloc {
+    if rt.atomic_fetch_sub64(p + rt.offset_of(ComShell, readers), 1, SeqCst) == 0x8000000000000001 {
+        let s = rt.borrow_mut(ComShell, p)
+        if s.handler != 0 { let gone = com_host(s.plan, 10, s.handler, 0, 0, 0) }
+        let state = s.state
+        s.handler = 0
+        s.state = 0
+        if state != 0 {
+            let mut i = 0
+            while i < 64 {
+                let frame = rt.load64(state + rt.offset_of(State, frames) + bytes[StateFrame] * i + 16)
+                com_frame_close(s.plan, frame)
+                i = i + 1
+            }
+            state_close(state)
+        }
+    }
+}
+
+@private_kernel
 fn com_guid_equal(a: u64, b: u64) -> bool noalloc {
     rt.load64(a) == rt.load64(b) && rt.load64(a + 8) == rt.load64(b + 8)
 }
 
 const com_unknown: Inline[u64, 2] = [0, 0x46000000000000c0]
 
+// A face by interface ID, or by its one-based order among the interfaces of the kind when `id` is 0.
 @private_kernel
-fn com_interface(p: u64, node: u64, id: u64) -> u64 noalloc {
-    let contract = rt.load64(rt.borrow(ComShell, p).plan + 40)
+fn com_face(object: u64, id: u64, order: u64) -> u64 noalloc {
+    let o = rt.borrow(ComObject, object)
+    let contract = rt.load64(rt.borrow(ComShell, o.shell).plan + 40)
     let mut i = 0
+    let mut n = 0
     let mut got = 0
     while i < rt.load64(contract + 64) && got == 0 {
         let item = rt.load64(contract + 72) + 32 * i
-        if rt.load64(item) == node && (com_guid_equal(id, rt.global(com_unknown))
-                || com_guid_equal(id, item + 8)) {
-            got = p + bytes[ComShell] + i * bytes[ComFace]
+        if rt.load64(item) == o.kind {
+            n = n + 1
+            let same = if id == 0 { n == order } else {
+                com_guid_equal(id, rt.global(com_unknown)) || com_guid_equal(id, item + 8)
+            }
+            if same { got = object + bytes[ComObject] + 16 * (n - 1) }
         }
         i = i + 1
     }
@@ -255,85 +384,98 @@ fn com_interface(p: u64, node: u64, id: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn com_retire(plan: u64, body: u64, count: u64, handler: u64) noalloc {
-    if handler != 0 { let gone = com_host(plan, 10, handler, 0, 0, 0) }
-    if body != 0 {
-        let mut i = 0
-        while i < count {
-            let frame = body + bytes[ComData] + i * bytes[ComFrame]
-            let mem = rt.borrow(ComFrame, frame).job.memory
-            if mem != 0 { let freed = com_host(plan, 8, mem, 0, 0x8000, 0) }
-            i = i + 1
-        }
-        rt.wipe(body, bytes[ComData] + count * bytes[ComFrame])
-        sys_dealloc(body)
-    }
-}
-
-@private_kernel
-fn com_end(p: u64, frame: u64) noalloc {
-    let mut body = 0
-    let mut handler = 0
-    let mut plan = 0
-    let mut entries = 0
-    com_lock(p)
-    let s = rt.borrow_mut(ComShell, p)
-    if frame != 0 {
-        rt.store64(frame, 0)
-        s.readers = s.readers - 1
-    }
-    if s.detached != 0 && s.readers == 0 {
-        body = s.body
-        s.body = 0
-        handler = s.handler
-        s.handler = 0
-        plan = s.plan
-        entries = s.entries
-    }
-    com_unlock(p)
-    if body != 0 { com_retire(plan, body, entries, handler) }
-}
-
-@private_kernel
-fn com_packet_len(a: u64) -> u64 noalloc {
-    36 + rt.load32(a + 32)
-}
-
-@private_kernel
-fn com_acquire(p: u64, method: u64, node: u64, reason: u64) -> u64 noalloc {
-    let mut frame = 0
+fn com_object(p: u64, row: u64) -> u64 noalloc {
+    let r = rt.borrow(StateRow, row)
+    let contract = rt.load64(rt.borrow(ComShell, p).plan + 40)
     let mut i = 0
-    com_lock(p)
-    let s = rt.borrow_mut(ComShell, p)
-    let contract = rt.load64(s.plan + 40)
-    let required = rt.load64(method + 16)
-    if s.detached != 0 {
-        rt.store64(reason, rt.load64(contract + 8))
-    } else if (s.active & required) != required {
-        rt.store64(reason, rt.load64(contract + 40))
-    } else {
-        while frame == 0 && i < s.entries {
-            let f = s.body + bytes[ComData] + bytes[ComFrame] * i
-            if rt.load64(f) == 0 {
-                frame = f
-                rt.store64(f, 1)
-                s.readers = s.readers + 1
-                let a = f + rt.offset_of(ComFrame, words)
-                let size = com_packet_len(s.body)
-                rt.copy(a, s.body, size)
-                rt.store32(a + size, rt.load64(method + 8))
-                rt.store32(a + size + 4, s.active)
-                rt.store32(a + size + 8, if rt.load64(contract) == 0 {
-                    if s.subscription != 0 { 1 } else { 0 }
-                } else { node })
-                rt.zero(a + size + 12, 36)
+    let mut n = 0
+    while i < rt.load64(contract + 64) {
+        if rt.load64(rt.load64(contract + 72) + 32 * i) == r.kind { n = n + 1 }
+        i = i + 1
+    }
+    let object = if n == 0 { 0 } else { sys_alloc(1, bytes[ComObject] + 16 * n) }
+    if object != 0 {
+        let more = com_retain(p)
+        let o = rt.borrow_mut(ComObject, object)
+        o.refs = 1
+        o.shell = p
+        o.slot = r.slot
+        o.life = r.life
+        o.kind = r.kind
+        let mut face = object + bytes[ComObject]
+        i = 0
+        while i < rt.load64(contract + 64) {
+            let item = rt.load64(contract + 72) + 32 * i
+            if rt.load64(item) == r.kind {
+                rt.store64(face, rt.load64(item + 24))
+                rt.store64(face + 8, object)
+                face = face + 16
             }
             i = i + 1
         }
-        if frame == 0 { rt.store64(reason, 0x8007000e) }
     }
-    com_unlock(p)
-    frame
+    object
+}
+
+@private_kernel
+fn com_frame_open(plan: u64) -> u64 noalloc {
+    let f = com_host(plan, 11, 0, bytes[ComFrame], 0x3000, 4)
+    let mut ok = f != 0
+    if ok {
+        let j = rt.borrow_mut(Job, f)
+        let image = rt.load64(plan + 48)
+        let floor = image_word(image, 224)
+        let top = image_word(image, 232)
+        j.stack_end = (f + rt.offset_of(ComFrame, stack) + 131088) & (0 - 16)
+        j.memory = com_host(plan, 11, 0, 0x102000000, 0x2000, 1)
+        j.plan = plan
+        j.image = image
+        j.memory_size = image_word(image, 216)
+        j.fixed = (floor + 4095) & (0 - 4096)
+        j.floor = (top - 16384) & (0 - 4096)
+        j.low = j.floor + 12288
+        j.high = (top + 8192 + 4095) & (0 - 4096)
+        j.reach = j.high + 57344
+        j.depth = 4096
+        j.input = f + rt.offset_of(ComFrame, input)
+        j.output = f + rt.offset_of(ComFrame, output)
+        j.capacity = 131072
+        ok = j.memory != 0 && floor != 0 && j.fixed <= j.floor && j.reach <= j.memory_size
+            && com_host(plan, 11, j.memory, j.fixed, 0x1000, 4) != 0
+            && com_host(plan, 11, j.memory + j.low, j.high - j.low, 0x1000, 4) != 0
+        if !ok { com_frame_close(plan, f) }
+    }
+    if ok { f } else { 0 }
+}
+
+@private_kernel
+fn com_frame_close(plan: u64, frame: u64) noalloc {
+    if frame != 0 {
+        let memory = rt.borrow(Job, frame).memory
+        if memory != 0 { let freed = com_host(plan, 8, memory, 0, 0x8000, 0) }
+        let closed = com_host(plan, 8, frame, 0, 0x8000, 0)
+    }
+}
+
+// The pin row of a free frame, or 0.
+@private_kernel
+fn com_frame(p: u64) -> u64 noalloc {
+    let s = rt.borrow(ComShell, p).state
+    let mut got = 0
+    let mut i = 0
+    while i < 64 && got == 0 {
+        let row = s + rt.offset_of(State, frames) + bytes[StateFrame] * i
+        if rt.atomic_load64(row, Acquire) == 0 && rt.atomic_cas64(row, 0, 1, SeqCst) == 0 {
+            if rt.load64(row + 16) == 0 { rt.store64(row + 16, com_frame_open(rt.borrow(ComShell, p).plan)) }
+            if rt.load64(row + 16) != 0 { got = row }
+            else {
+                rt.atomic_store64(row, 0, Release)
+                i = 64
+            }
+        }
+        i = i + 1
+    }
+    got
 }
 
 @private_kernel
@@ -342,7 +484,10 @@ fn com_argument(a: u64, index: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn com_input(p: u64, method: u64, args: u64, packet: u64) -> u64 noalloc {
+fn com_input(held: u64, words: u64) -> u64 noalloc {
+    let call = rt.borrow_mut(ComCall, held)
+    let method = call.method
+    let args = call.args
     let mut i = 0
     let mut rc = 0
     while i < rt.load64(method + 32) && rc == 0 {
@@ -351,7 +496,7 @@ fn com_input(p: u64, method: u64, args: u64, packet: u64) -> u64 noalloc {
         let width = (field >> 16) & 255
         let kind = field & 255
         let v = rt.load64(args + 8 * i)
-        let at = packet + 4 * n
+        let at = words + 4 * n
         if kind == 1 { rt.store32(at, v) }
         else if kind == 2 {
             if v == 0 || (com_argument(args, field >> 24) & 0xffffffff) != 1 {
@@ -360,14 +505,14 @@ fn com_input(p: u64, method: u64, args: u64, packet: u64) -> u64 noalloc {
         } else if kind == 3 {
             let count = com_argument(args, n) & 0xffffffff
             if count > 0 && v == 0 { rc = 0x80070057 }
-            else if count > rt.borrow(ComShell, p).left || count > 65536 { rc = 0x8007000e }
+            else if count > 0x7fffffff { rc = 0x8007000e }
             else {
-                rt.store32(packet + 32, count * 2)
-                if count != 0 { rt.copy(packet + 36, v, count * 2) }
+                call.text = v
+                call.text_size = 2 * count
             }
         } else if kind == 12 { rt.store64(at, v) }
         else if kind == 13 {
-            if v == 0 { rc = 0x80070057 } else { rt.copy(at, v, 16) }
+            if v == 0 { rc = 0x80070057 } else { rt.copy(at, v, 4 * width) }
         } else if kind != 0 && v == 0 {
             let mut required = true
             if kind == 5 { required = (com_argument(args, n) & 0xffffffff) != 0 }
@@ -381,7 +526,9 @@ fn com_input(p: u64, method: u64, args: u64, packet: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn com_outputs(method: u64, args: u64, packet: u64, write: bool) -> u64 noalloc {
+fn com_outputs(held: u64, words: u64, span: u64, write: bool) -> u64 noalloc {
+    let method = rt.borrow(ComCall, held).method
+    let args = rt.borrow(ComCall, held).args
     let mut i = 0
     let mut rc = 0
     while i < rt.load64(method + 32) && rc == 0 {
@@ -390,16 +537,16 @@ fn com_outputs(method: u64, args: u64, packet: u64, write: bool) -> u64 noalloc 
         let width = (field >> 16) & 255
         let kind = field & 255
         let v = rt.load64(args + 8 * i)
-        let at = packet + 4 * n
+        let at = words + 4 * n
         if kind == 4 || (kind == 7 && (com_argument(args, field >> 24) & (field >> 32)) == 0) {
             if write { rt.copy(v, at, width * 4) }
         } else if kind == 5 {
-            let count = rt.load32(packet + 4 * width)
-            if count > (com_argument(args, n) & 0xffffffff) || count * 2 > rt.load32(packet + 32) {
+            let count = rt.load32(words + 4 * width)
+            if count > (com_argument(args, n) & 0xffffffff) || count * 2 > rt.borrow(StateSpan, span).size {
                 rc = 0x80004005
-            } else if write && count != 0 { rt.copy(v, packet + 36, 2 * count) }
+            } else if write { span_read(span, 0, v, 2 * count) }
         } else if kind == 6 {
-            let count = rt.load32(packet + 4 * (field >> 32))
+            let count = rt.load32(words + 4 * (field >> 32))
             if count > 1 || count > (com_argument(args, field >> 24) & 0xffffffff) {
                 rc = 0x80004005
             } else if write && count == 1 { rt.copy(v, at, width * 4) }
@@ -410,154 +557,329 @@ fn com_outputs(method: u64, args: u64, packet: u64, write: bool) -> u64 noalloc 
 }
 
 @private_kernel
-fn com_external(p: u64, method: u64, args: u64, packet: u64) -> u64 noalloc {
+fn com_string(p: u64, span: u64) -> u64 noalloc {
+    let n = rt.borrow(StateSpan, span).size >> 1
+    let words = rt.stack_alloc(32, 8)
+    rt.store64(words, 0)
+    rt.store64(words + 8, n)
+    let value = win_bridge(rt.borrow(ComShell, p).bstr, words, 2)
+    if value != 0 { span_read(span, 0, value, 2 * n) }
+    value
+}
+
+@private_kernel
+fn com_variant(p: u64, to: u64, words: u64, span: u64) -> u64 noalloc {
+    let tag = rt.load32(words)
+    let mut rc = 0
+    rt.zero(to, 24)
+    if tag == 3 || tag == 11 {
+        rt.store16(to, tag)
+        rt.store32(to + 8, rt.load32(words + 4))
+    } else if tag == 8 {
+        let value = com_string(p, span)
+        if value == 0 { rc = 0x8007000e }
+        else {
+            rt.store64(to + 8, value)
+            rt.store16(to, 8)
+        }
+    } else if tag != 0 { rc = 0x80004005 }
+    rc
+}
+
+@private_kernel
+fn com_external(held: u64, words: u64, span: u64) -> u64 noalloc {
+    let call = rt.borrow(ComCall, held)
+    let p = call.shell
+    let method = call.method
     let mut rc = 0
     let mut i = 0
     while i < rt.load64(method + 32) && rc == 0 {
         let kind = rt.load64(method + 40 + i * 8) & 255
-        let v = rt.load64(args + i * 8)
-        let tag = rt.load32(packet)
-        let size = rt.load32(packet + 32)
-        if kind == 8 || kind == 10 {
-            let mut to = v
-            if kind == 8 {
-                rt.zero(v, 24)
-                to = v + 8
-                if tag == 3 || tag == 11 {
-                    rt.store16(v, tag)
-                    rt.store32(to, rt.load32(packet + 4))
-                } else if tag != 0 && tag != 8 { rc = 0x80004005 }
-            }
-            if kind == 10 || tag == 8 {
-                let func = rt.borrow(ComShell, p).bstr
-                let words = rt.stack_alloc(32, 8)
-                rt.store64(words, packet + 36)
-                rt.store64(words + 8, size >> 1)
-                let value = win_bridge(func, words, 2)
-                rt.store64(to, value)
-                if value == 0 { rc = 0x8007000e }
-                else if kind == 8 { rt.store16(v, 8) }
-            }
+        let v = rt.load64(call.args + i * 8)
+        let tag = rt.load32(words)
+        if kind == 8 { rc = com_variant(p, v, words, span) }
+        else if kind == 10 {
+            let value = com_string(p, span)
+            rt.store64(v, value)
+            if value == 0 { rc = 0x8007000e }
         } else if kind == 9 {
             rt.store64(v, 0)
-            let table = rt.load64(rt.borrow(ComShell, p).plan + 40)
             if tag == 0xffffffff {
                 let func = rt.borrow(ComShell, p).resolve_fn
-                if func != 0 {
-                    let words = rt.stack_alloc(32, 8)
-                    rt.store64(words, rt.borrow(ComShell, p).window)
-                    rt.store64(words + 8, v)
-                    rc = win_bridge(func, words, 2) & 0xffffffff
+                if func != 0 && rt.borrow(ComShell, p).window != 0 {
+                    let w = rt.stack_alloc(32, 8)
+                    rt.store64(w, rt.borrow(ComShell, p).window)
+                    rt.store64(w + 8, v)
+                    rc = win_bridge(func, w, 2) & 0xffffffff
                 }
-            } else if tag > rt.load64(table + 64) { rc = 0x80004005 }
-            else if tag != 0 {
-                let extra = com_retain(p)
-                rt.store64(v, p + bytes[ComShell] + (tag - 1) * bytes[ComFace])
+            } else if tag != 0 {
+                let row = state_row(call.state, call.version, rt.load32(words + 4))
+                let object = if row == 0 { 0 } else { com_object(p, row) }
+                if row == 0 { rc = 0x80004005 }
+                else if object == 0 { rc = 0x8007000e }
+                else {
+                    let face = com_face(object, 0, tag)
+                    rt.store64(v, face)
+                    if face == 0 {
+                        rc = 0x80004005
+                        let gone = com_object_drop(object)
+                    }
+                }
             }
         } else if kind == 11 {
             rt.store64(v, 0)
             if tag > 7 { rc = 0x80004005 }
             else if tag > 0 {
-                let func = rt.borrow(ComShell, p).vector
-                let words = rt.stack_alloc(32, 8)
-                rt.store64(words, 3)
-                rt.store64(words + 8, 0)
-                rt.store64(words + 16, tag)
-                let array = win_bridge(func, words, 3)
+                let w = rt.stack_alloc(32, 8)
+                rt.store64(w, 3)
+                rt.store64(w + 8, 0)
+                rt.store64(w + 16, tag)
+                let array = win_bridge(rt.borrow(ComShell, p).vector, w, 3)
                 if array == 0 { rc = 0x8007000e }
                 else {
-                    rt.copy(rt.load64(array + 16), packet + 4, tag * 4)
+                    rt.copy(rt.load64(array + 16), words + 4, tag * 4)
                     rt.store64(v, array)
                 }
             }
-        } else if kind == 14 { rt.copy(v, packet, 32) }
+        } else if kind == 14 { rt.copy(v, words, 32) }
+        else if kind == 15 { rt.store64(v, rt.borrow(ComShell, p).window) }
         i = i + 1
     }
     rc
 }
 
+// Bytes that a reply carries, or a range of a row in the pinned version or of the text argument.
 @private_kernel
-fn com_commit(p: u64, packet: u64, install: bool, spent: u64) -> u64 noalloc {
-    let mut rc = 0
-    let size = com_packet_len(packet)
-    com_lock(p)
-    let s = rt.borrow_mut(ComShell, p)
-    if s.detached != 0 { rc = rt.load64(rt.load64(s.plan + 40) + 8) }
-    else if s.count == 8 || size > 131108 { rc = 0x8007000e }
-    else {
-        let event = s.body + rt.offset_of(ComData, events) + ((s.read + s.count) & 7) * 131120
-        if install {
-            rt.copy(s.body, packet, size)
-            s.left = s.left - spent
+fn com_span(held: u64, data: u64, n: u64, span: u64) -> bool noalloc {
+    let call = rt.borrow(ComCall, held)
+    let x = rt.borrow_mut(StateSpan, span)
+    let slot = rt.load32(data + n)
+    let at = rt.load32(data + n + 4)
+    let size = rt.load32(data + n + 8)
+    x.parts = 0
+    x.count = 0
+    x.from = data
+    x.size = n
+    let mut ok = size == 0
+    if !ok && n == 0 {
+        x.size = size
+        if slot == 0xffffffff {
+            x.from = call.text + at
+            ok = at + size <= call.text_size
+        } else {
+            let row = state_row(call.state, call.version, slot)
+            if row != 0 {
+                x.parts = row_parts(row)
+                x.count = rt.borrow(StateRow, row).count
+                x.from = at
+                ok = at + size <= rt.borrow(StateRow, row).length
+            }
         }
-        s.revision = s.revision + 1
-        rt.store64(event, s.revision)
-        rt.copy(event + 8, packet, size)
-        s.count = s.count + 1
     }
-    com_unlock(p)
+    ok
+}
+
+@private_kernel
+fn com_event(held: u64, kind: u64, words: u64, count: u64, span: u64) -> u64 noalloc {
+    let call = rt.borrow(ComCall, held)
+    let n = rt.borrow(StateSpan, span).size
+    let event = if ring_room(call.state, 128 + n) { sys_alloc(1, 128 + n) } else { 0 }
+    if event != 0 {
+        rt.store32(event + 8, kind)
+        rt.store32(event + 12, call.slot)
+        rt.store32(event + 16, call.life)
+        rt.store32(event + 28, n)
+        rt.copy(event + 32, words, 4 * count)
+        span_read(span, 0, event + 128, n)
+    }
+    event
+}
+
+@private_kernel
+fn com_install(held: u64, edit: u64, span: u64) -> u64 noalloc {
+    let call = rt.borrow(ComCall, held)
+    let s = call.state
+    let event = com_event(held, 1, edit, 24, span)
+    let mut rc = if event == 0 { 12 } else if rt.borrow(State, s).version != call.version { 22 } else { state_begin(s) }
+    if rc == 0 {
+        rt.store32(event + 20, rt.load32(edit + 96))
+        rt.store32(event + 24, rt.load32(edit + 100))
+        let row = state_edit(s, call.slot)
+        if row == 0 { rc = 12 }
+        else {
+            rt.copy(row + rt.offset_of(StateRow, words), edit, 96)
+            rc = state_splice(s, row, rt.load32(edit + 96), rt.load32(edit + 100), span)
+        }
+        if rc != 0 { state_undo(s) }
+        else {
+            state_commit(s)
+            let placed = ring_put(s, event, 128 + rt.borrow(StateSpan, span).size)
+            let state = rt.borrow_mut(State, s)
+            state.unread = state.unread + 1
+        }
+    }
+    if rc != 0 { sys_dealloc(event) }
+    if rc == 0 { 0 } else if rc == 22 { 0x80004005 } else { 0x8007000e }
+}
+
+@private_kernel
+fn com_reply(held: u64, reply: u64, size: u64) -> u64 noalloc {
+    let call = rt.borrow_mut(ComCall, held)
+    let contract = rt.load64(rt.borrow(ComShell, call.shell).plan + 40)
+    let tag = rt.load32(reply)
+    let body = reply + 4
+    let word = rt.load32(body)
+    let mut rc = 0x80004005
+    if tag == 0 && size == 8 && word >= 0x80000000 { rc = word }
+    else if tag < 7 && (rt.load64(call.method + 24) & (1 << tag)) != 0 {
+        if tag == 4 || tag == 5 {
+            let s = rt.borrow_mut(ComShell, call.shell)
+            if s.subscription != 0 && word != 0
+                && (word == rt.load64(contract + 48) || word == rt.load64(contract + 56)) {
+                if tag == 4 && size == 8 && s.active == 0 {
+                    call.next = word
+                    rc = 0
+                } else if tag == 5 && size == 12 && s.active != 0 && s.round == 1
+                    && (s.pending == 0 || s.pending == word) {
+                    s.pending = word
+                    rt.store32(rt.load64(call.args + 8), rt.load32(body + 4))
+                    rc = 0
+                }
+            }
+        } else {
+            let edit = rt.stack_alloc(bytes[StateSpan], 8)
+            let text = rt.stack_alloc(bytes[StateSpan], 8)
+            let mut at = 4
+            let mut ok = true
+            if tag == 3 {
+                ok = size >= 124 && rt.load32(body + 104) <= size - 124
+                if ok {
+                    at = 124 + rt.load32(body + 104)
+                    ok = com_span(held, body + 108, rt.load32(body + 104), edit)
+                }
+            }
+            let out = reply + at
+            if ok && size >= at + 80 && size == at + 80 + rt.load32(out + 64)
+                && com_span(held, out + 68, rt.load32(out + 64), text) {
+                if tag == 6 {
+                    let event = com_event(held, 2, out, 16, text)
+                    rc = 0
+                    if event == 0 { rc = 0x8007000e }
+                    else if !ring_put(call.state, event, 128 + rt.borrow(StateSpan, text).size) {
+                        sys_dealloc(event)
+                        rc = 0x8007000e
+                    }
+                } else {
+                    rc = com_outputs(held, out, text, false)
+                    if rc == 0 && tag == 3 {
+                        if rt.borrow(ComShell, call.shell).active != rt.load64(contract + 56) {
+                            rc = rt.load64(contract + 40)
+                        } else { rc = com_install(held, body, edit) }
+                    }
+                    if rc == 0 && tag == 2 { rc = com_external(held, out, text) }
+                    if rc == 0 { rc = com_outputs(held, out, text, true) }
+                }
+            }
+        }
+    }
     rc
 }
 
 @private_kernel
-fn com_step(p: u64, method: u64, args: u64, frame: u64, next: u64) -> u64 noalloc {
-    let input = frame + rt.offset_of(ComFrame, words)
-    let output = frame + rt.offset_of(ComFrame, result)
-    let packet = input + com_packet_len(input) + 12
-    let mut rc = com_input(p, method, args, packet)
+fn com_row(held: u64, to: u64, want: u64) -> u64 noalloc {
+    let call = rt.borrow(ComCall, held)
+    let span = rt.stack_alloc(bytes[StateSpan], 8)
+    let x = rt.borrow_mut(StateSpan, span)
+    let slot = rt.load32(want)
+    let at = rt.load32(want + 4)
+    let mut size = rt.load32(want + 8)
+    let mut total = 0
+    rt.zero(to, 120)
+    rt.store32(to, slot)
+    x.parts = 0
+    x.count = 0
+    if slot == 0xffffffff {
+        rt.store32(to + 8, 0xffffffff)
+        total = call.text_size
+        x.from = call.text
+    } else {
+        let row = state_row(call.state, call.version, slot)
+        if row != 0 {
+            let r = rt.borrow(StateRow, row)
+            rt.store32(to + 4, r.life)
+            rt.store32(to + 8, r.kind)
+            total = r.length
+            x.parts = row_parts(row)
+            x.count = r.count
+            x.from = 0
+            rt.copy(to + 20, row + rt.offset_of(StateRow, words), 96)
+        }
+    }
+    if at >= total { size = 0 } else if size > total - at { size = total - at }
+    rt.store32(to + 12, total)
+    rt.store32(to + 16, at)
+    rt.store32(to + 116, size)
+    span_read(span, at, to + 120, size)
+    120 + size
+}
+
+// Runs the decision again with each row it asks for, at most 32 times.
+@private_kernel
+fn com_step(held: u64) -> u64 noalloc {
+    let call = rt.borrow(ComCall, held)
+    let s = rt.borrow(ComShell, call.shell)
+    let j = rt.borrow_mut(Job, call.frame)
+    let input = j.input
+    rt.store32(input, rt.load64(call.method + 8))
+    rt.store32(input + 4, s.active)
+    rt.store32(input + 8, if s.subscription != 0 { 1 } else { 0 })
+    rt.store32(input + 12, s.round)
+    rt.store32(input + 16, call.version)
+    rt.zero(input + 20, 64)
+    let mut rc = com_input(held, input + 20)
     if rc == 0 {
-        let job = frame + rt.offset_of(ComFrame, job)
-        let j = rt.borrow_mut(Job, job)
-        j.length = packet - input + com_packet_len(packet)
-        j.written = 0
-        j.status = 0
-        j.budget = 5000000
-        let status = run_decision(job)
-        let size = rt.borrow(Job, job).written
-        let tag = rt.load32(output)
-        let reply = output + 4
-        let word = rt.load32(reply)
-        let contract = rt.load64(rt.borrow(ComShell, p).plan + 40)
-        rc = 0x80004005
-        if status == 0 && size >= 4 && tag < 6 {
-            if tag == 0 && size == 8 && word >= 0x80000000 { rc = word }
-            else if (rt.load64(method + 24) & (1 << tag)) != 0 {
-                if tag == 3 || tag == 4 {
-                    let s = rt.borrow_mut(ComShell, p)
-                    if s.subscription != 0 && word != 0
-                        && (word == rt.load64(contract + 48) || word == rt.load64(contract + 56)) {
-                        if tag == 3 && size == 8 && s.active == 0 {
-                            rt.store64(next, word)
-                            rc = 0
-                        } else if tag == 4 && size == 12 && s.active != 0 && s.round == 1
-                            && (s.pending == 0 || s.pending == word) {
-                            s.pending = word
-                            rt.store32(rt.load64(args + 8), rt.load32(reply + 4))
-                            rc = 0
+        let own = rt.stack_alloc(16, 8)
+        rt.store64(own, call.slot)
+        rt.store64(own + 8, 0)
+        let mut rows = 1
+        let mut size = 88 + com_row(held, input + 88, own)
+        let mut rounds = 0
+        let mut again = true
+        while again {
+            again = false
+            rt.store32(input + 84, rows)
+            j.length = size
+            j.written = 0
+            j.status = 0
+            j.budget = 5000000
+            let status = run_decision(call.frame)
+            let output = j.output
+            let written = j.written
+            rc = 0x80004005
+            if status == 0 && written >= 8 {
+                let n = rt.load32(output + 4)
+                if rt.load32(output) != 1 { rc = com_reply(held, output, written) }
+                else if n != 0 && n <= 64 && written == 8 + 12 * n && rounds < 32 {
+                    let mut i = 0
+                    again = true
+                    while i < n && again {
+                        let want = output + 8 + 12 * i
+                        if size + 120 + rt.load32(want + 8) > 131072 {
+                            again = false
+                            rc = 0x8007000e
+                        } else {
+                            size = size + com_row(held, input + size, want)
+                            rows = rows + 1
                         }
+                        i = i + 1
                     }
-                } else if size >= 40 && com_packet_len(reply) <= size - 4 {
-                    let for_result = if tag == 2 { com_packet_len(reply) } else { 0 }
-                    let out = reply + for_result
-                    if size >= 40 + for_result && size == 4 + for_result + com_packet_len(out) {
-                        if tag == 5 { rc = com_commit(p, reply, false, 0) }
-                        else {
-                            rc = com_outputs(method, args, out, false)
-                            if rc == 0 && tag == 2 {
-                                if rt.borrow(ComShell, p).active != rt.load64(contract + 56) {
-                                    rc = rt.load64(contract + 40)
-                                } else { rc = com_commit(p, reply, true, rt.load32(packet + 32) >> 1) }
-                            }
-                            if rc == 0 && tag == 1 { rc = com_external(p, method, args, out) }
-                            if rc == 0 { rc = com_outputs(method, args, out, true) }
-                        }
-                    }
+                    rounds = rounds + 1
                 }
             }
+            rt.wipe(output, written)
         }
-        rt.wipe(input, packet - input + com_packet_len(packet))
-        rt.wipe(output, size)
-    }
+        rt.wipe(input, size)
+    } else { rt.wipe(input, 84) }
     rc
 }
 
@@ -606,7 +928,7 @@ fn com_subscribe(p: u64, args: u64, add: bool) -> u64 noalloc {
                     rc = if same { 0 } else { 0x80040201 }
                 } else if rt.borrow(ComShell, p).listener == 0
                     && com_invoke(source, 0, contract + 16, sink, 0) == 0 && rt.load64(sink) != 0 {
-                    if rt.borrow(ComShell, p).detached == 0 {
+                    if !com_closed(p) {
                         let s = rt.borrow_mut(ComShell, p)
                         s.identity = rt.load64(identity)
                         s.listener = rt.load64(sink)
@@ -629,7 +951,6 @@ fn com_begin_call(p: u64, token: u64, round: u64) -> u64 noalloc {
     let s = rt.borrow_mut(ComShell, p)
     s.round = round
     s.active = token
-    s.left = s.limit
     s.listener
 }
 
@@ -638,7 +959,6 @@ fn com_finish_call(p: u64) -> u64 noalloc {
     let s = rt.borrow_mut(ComShell, p)
     s.round = 0
     s.active = 0
-    s.left = s.limit
     let pending = s.pending
     s.pending = 0
     if s.subscription == 0 { 0 } else { pending }
@@ -660,18 +980,39 @@ fn com_call(p: u64, token: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn com_decide(p: u64, method: u64, args: u64, node: u64) -> u64 noalloc {
-    let reason = rt.stack_alloc(8, 8)
-    let next = rt.stack_alloc(8, 8)
-    rt.store64(next, 0)
-    rt.store64(reason, 0x80004005)
-    let frame = com_acquire(p, method, node, reason)
-    let mut rc = rt.load64(reason)
-    if frame != 0 {
-        rc = com_step(p, method, args, frame, next)
-        com_end(p, frame)
-        if rc == 0 && rt.load64(next) != 0 {
-            let code = com_call(p, rt.load64(next))
+fn com_decide(object: u64, method: u64, args: u64) -> u64 noalloc {
+    let o = rt.borrow(ComObject, object)
+    let p = o.shell
+    let s = rt.borrow(ComShell, p)
+    let contract = rt.load64(s.plan + 40)
+    let required = rt.load64(method + 16)
+    let mut rc = rt.load64(contract + 8)
+    if com_enter(p) {
+        let held = rt.stack_alloc(bytes[ComCall], 8)
+        rt.zero(held, bytes[ComCall])
+        let call = rt.borrow_mut(ComCall, held)
+        if (s.active & required) != required { rc = rt.load64(contract + 40) }
+        else {
+            let pin = com_frame(p)
+            if pin == 0 { rc = 0x8007000e }
+            else {
+                call.shell = p
+                call.state = s.state
+                call.version = state_pin(s.state, pin)
+                call.method = method
+                call.args = args
+                call.slot = o.slot
+                call.life = o.life
+                call.frame = rt.load64(pin + 16)
+                let row = state_row(s.state, call.version, o.slot)
+                if row != 0 && rt.borrow(StateRow, row).life == o.life { rc = com_step(held) }
+                rt.atomic_store64(pin + 8, 0, SeqCst)
+                rt.atomic_store64(pin, 0, Release)
+            }
+        }
+        com_leave(p)
+        if rc == 0 && call.next != 0 {
+            let code = com_call(p, call.next)
             rt.store32(rt.load64(args + 8), code)
         }
     }
@@ -680,77 +1021,213 @@ fn com_decide(p: u64, method: u64, args: u64, node: u64) -> u64 noalloc {
 
 @private_kernel
 fn com_dispatch(face: u64, args: u64, method: u64) -> u64 noalloc {
-    let p = rt.load64(face + 8)
-    let node = rt.load64(face + 24)
+    let object = rt.load64(face + 8)
     let kind = rt.load64(method)
     let mut rc = 0x80004003
-    if kind == 1 { rc = com_retain(p) }
-    else if kind == 2 { rc = com_drop(p) }
+    if kind == 1 { rc = com_retain(object) }
+    else if kind == 2 { rc = com_object_drop(object) }
     else if kind == 0 {
         let to = rt.load64(args + 8)
         let id = rt.load64(args)
         if to != 0 && id != 0 {
-            let found = com_interface(p, node, id)
+            let found = com_face(object, id, 0)
             rt.store64(to, found)
             rc = 0x80004002
             if found != 0 {
-                let more = com_retain(p)
+                let more = com_retain(object)
                 rc = 0
             }
         }
     } else {
-        let held = com_retain(p)
+        let held = com_retain(object)
+        let p = rt.borrow(ComObject, object).shell
         let plan = rt.borrow(ComShell, p).plan
         let contract = rt.load64(plan + 40)
-        let detached = rt.atomic_load64(p + rt.offset_of(ComShell, detached), Acquire)
-        if detached != 0 { rc = rt.load64(contract + 8) }
+        if com_closed(p) { rc = rt.load64(contract + 8) }
         else if rt.load64(contract) == 0 && com_host(plan, 0, 0, 0, 0, 0) != rt.borrow(ComShell, p).owner {
             rc = 0x8001010e
         } else if kind == 6 { rc = rt.load64(method + 8) }
-        else if kind == 5 { rc = com_decide(p, method, args, node) }
+        else if kind == 5 { rc = com_decide(object, method, args) }
         else { rc = com_subscribe(p, args, kind == 3) }
-        let dropped = com_drop(p)
+        let dropped = com_object_drop(object)
     }
     rc
 }
 
+// Calls a declared function or sink method about a published object. Nothing is held across it.
 @private_kernel
-fn com_transfer(p: u64, data: u64, n: u64, put: bool) -> u64 noalloc {
-    let mut rc = sys_err(1)
-    com_lock(p)
-    let s = rt.borrow_mut(ComShell, p)
-    if s.detached == 0 && s.active == 0 {
-        if put {
-            if n >= 36 && n <= 131108 && com_packet_len(data) == n {
-                rt.copy(s.body, data, n)
-                rc = 0
+fn com_notify(p: u64, item: u64) -> u64 noalloc {
+    let s = rt.borrow(ComShell, p)
+    let contract = rt.load64(s.plan + 40)
+    let rule = rt.load64(contract + 160) + 128 * rt.load32(item + 12)
+    let words = item + 24
+    let row = state_row(s.state, rt.borrow(State, s.state).version, rt.load32(item + 4))
+    let sink = rt.load64(rule) == 2
+    let mut failed = 0
+    if row != 0 && rt.borrow(StateRow, row).life == rt.load32(item + 8) && (!sink || s.subscription != 0) {
+        let w = rt.stack_alloc(88, 8)
+        let v = rt.stack_alloc(240, 8)
+        let span = rt.stack_alloc(bytes[StateSpan], 8)
+        rt.store64(span, 0)
+        rt.store64(span + 8, 0)
+        rt.store64(span + 16, item + 120)
+        rt.store64(span + 24, rt.load32(item + 20))
+        rt.zero(w, 88)
+        rt.zero(v, 240)
+        let mut object = 0
+        let n = rt.load64(rule + 32)
+        let mut i = 0
+        while i < n {
+            let field = rt.load64(rule + 40 + 8 * i)
+            let kind = field & 255
+            let at = (field >> 8) & 255
+            let to = w + 8 * i + 8
+            if kind == 1 { rt.store64(to, rt.load32(words + 4 * at)) }
+            else if kind == 2 {
+                let count = field >> 16
+                if count == 0 || rt.load32(words + 4 * count - 4) != 0 { rt.store64(to, words + 4 * at) }
+            } else if kind == 3 {
+                rt.store64(to, v + 24 * i)
+                if com_variant(p, v + 24 * i, words + 4 * at, span) != 0 { failed = 1 }
+            } else if kind == 5 { rt.store64(to, v + 24 * i) }
+            else {
+                if object == 0 { object = com_object(p, row) }
+                let face = if object == 0 { 0 } else { com_face(object, 0, at) }
+                rt.store64(to, face)
+                if face == 0 { failed = 1 }
             }
-        } else if s.count == 0 { rc = 0 }
+            i = i + 1
+        }
+        let mut target = rt.load64(rule + 8)
+        if sink {
+            rt.store64(w, s.listener)
+            target = rt.load64(rt.load64(s.listener) + 8 * target)
+        } else if target == 0 {
+            target = com_host(s.plan, 7, com_host(s.plan, 6, rt.load64(rule + 16), 0, 0x800, 0), rt.load64(rule + 24), 0, 0)
+            rt.store64(rule + 8, target)
+        }
+        if target == 0 { failed = 1 }
+        if failed == 0 {
+            let base = if sink { w } else { w + 8 }
+            let code = win_bridge(target, base, if n < 4 { 4 } else { n + 1 }) & 0xffffffff
+            if code >= 0x80000000 { failed = 1 }
+        }
+        i = 0
+        while i < n {
+            if rt.load16(v + 24 * i) == 8 {
+                let text = rt.stack_alloc(32, 8)
+                rt.store64(text, rt.load64(v + 24 * i + 8))
+                let freed = win_bridge(s.unstr, text, 1)
+            }
+            i = i + 1
+        }
+        if object != 0 { let dropped = com_object_drop(object) }
+    }
+    failed
+}
+
+@private_kernel
+fn com_apply(p: u64, item: u64) -> u64 noalloc {
+    let s = rt.borrow(ComShell, p).state
+    let op = rt.load32(item)
+    let slot = rt.load32(item + 4)
+    let life = rt.load32(item + 8)
+    let a = rt.load32(item + 12)
+    let span = rt.stack_alloc(bytes[StateSpan], 8)
+    rt.store64(span, 0)
+    rt.store64(span + 8, 0)
+    rt.store64(span + 16, item + 120)
+    rt.store64(span + 24, rt.load32(item + 20))
+    if op == 1 { state_put(s, slot, life, a, item + 24, span) }
+    else {
+        let old = state_row(s, rt.borrow(State, s).version + 1, slot)
+        if old == 0 || rt.borrow(StateRow, old).life != life { 22 }
+        else if op == 2 { state_remove(s, slot) }
+        else if op == 3 {
+            let row = state_edit(s, slot)
+            if row == 0 { 12 }
+            else {
+                rt.copy(row + rt.offset_of(StateRow, words), item + 24, 96)
+                state_splice(s, row, a, rt.load32(item + 16), span)
+            }
+        } else if op == 4 && a < rt.load64(rt.load64(rt.borrow(ComShell, p).plan + 40) + 168) { 0 }
+        else { 22 }
+    }
+}
+
+// Applies every item or none, then reports the changes. The result counts the reports that failed.
+@private_kernel
+fn com_publish(p: u64, data: u64, n: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(ComShell, p)
+    let state = s.state
+    let mut rc = 1
+    if !com_closed(p) && s.active == 0 {
+        rc = if rt.borrow(State, state).unread != 0 { 11 } else { state_begin(state) }
+    }
+    let mut at = 0
+    while at < n && rc == 0 {
+        if n - at < 120 || rt.load32(data + at + 20) > n - at - 120 { rc = 22 }
         else {
-            let event = s.body + rt.offset_of(ComData, events) + s.read * 131120
-            let size = com_packet_len(event + 8) + 8
-            if n >= size {
+            rc = com_apply(p, data + at)
+            at = at + 120 + rt.load32(data + at + 20)
+        }
+    }
+    if rc != 0 {
+        if rc != 1 && rc != 11 { state_undo(state) }
+        sys_err(rc)
+    } else {
+        state_commit(state)
+        let row = state_row(state, rt.borrow(State, state).version, 0)
+        let old = s.root
+        if old != 0 && (row == 0 || rt.borrow(StateRow, row).life != rt.borrow(ComObject, old).life) {
+            s.root = 0
+            let gone = com_object_drop(old)
+        }
+        if row != 0 && s.root == 0 { s.root = com_object(p, row) }
+        let mut failed = 0
+        at = 0
+        while at < n {
+            if rt.load32(data + at) == 4 { failed = failed + com_notify(p, data + at) }
+            at = at + 120 + rt.load32(data + at + 20)
+        }
+        failed
+    }
+}
+
+// Takes the oldest event. A smaller buffer gets the size it needs, negated.
+@private_kernel
+fn com_receive(p: u64, data: u64, n: u64) -> u64 noalloc {
+    let s = rt.borrow(ComShell, p)
+    if com_closed(p) || s.active != 0 { sys_err(1) }
+    else {
+        let event = ring_peek(s.state)
+        if event == 0 { 0 }
+        else {
+            let size = 128 + rt.load32(event + 28)
+            if n < size { 0 - size }
+            else {
                 rt.copy(data, event, size)
+                ring_take(s.state, size)
+                if rt.load32(event + 8) == 1 {
+                    let state = rt.borrow_mut(State, s.state)
+                    state.unread = state.unread - 1
+                }
                 rt.wipe(event, size)
-                s.count = s.count - 1
-                s.read = (s.read + 1) & 7
-                rc = size
+                sys_dealloc(event)
+                size
             }
         }
     }
-    com_unlock(p)
-    rc
 }
 
 const com_automation: Inline[u64, 4] = [0x610065006c006f,0x32003300740075,0x6c006c0064002e,0x0]
 
 const com_bstr: Inline[u64, 3] = [0x636f6c6c41737953,0x654c676e69727453,0x6e]
 
+// SysFreeString
+const com_unstr: Inline[u64, 2] = [0x5365657246737953,0x676e697274]
+
 const com_vector: Inline[u64, 3] = [0x6172724165666153,0x5665746165724379,0x726f746365]
-
-const com_class: Inline[u64, 3] = [0x73007200690068,0x63002e006c0065,0x6d006f]
-
-const com_plan: u64 = 0
 
 @private_kernel
 fn com_fault(info: u64, plan: u64) -> u64 noalloc {
@@ -764,7 +1241,12 @@ fn com_fault(info: u64, plan: u64) -> u64 noalloc {
         let vm = rt.load64(context + 232)
         let base = rt.load64(context + 240)
         let address = rt.load64(record + 40)
-        if address - base < 0x102000000 && rt.load64(vm) == base {
+        let inside = address - base < 0x102000000 && rt.load64(vm) == base
+        if inside && address - base < rt.load64(vm + 8)
+            && job_grow(rt.load64(vm + 32), address - base, 1) {
+            result = 0 - 1
+        } else if inside {
+            rt.store64(rt.load64(vm + 32) + rt.offset_of(Job, grown), 1)
             rt.store64(context + 176, vm)
             rt.store64(context + 168, 1)
             rt.store64(context + 152, (rt.load64(context + 152) & (0 - 16)) - 8)
@@ -773,73 +1255,6 @@ fn com_fault(info: u64, plan: u64) -> u64 noalloc {
         }
     }
     result
-}
-
-@private_kernel
-fn com_window_proc(hwnd: u64, message: u64, w: u64, l: u64) -> u64 noalloc {
-    let plan = rt.load64(rt.global(com_plan))
-    if message == 129 {
-        let set = com_host(plan, 18, hwnd, 0 - 21, rt.load64(l), 0)
-    }
-    let p = com_host(plan, 17, hwnd, 0 - 21, 0, 0)
-    let mut answer = 0
-    let mut used = false
-    if p != 0 {
-        let own = rt.borrow(ComShell, p).plan
-        let config = rt.load64(own + 40)
-        if message == rt.load64(config + 80) && (l & 0xffffffff) == rt.load64(config + 128)
-            && rt.atomic_load64(p + rt.offset_of(ComShell, detached), Acquire) == 0 {
-            let held = com_retain(p)
-            let words = rt.stack_alloc(32, 8)
-            rt.store64(words, hwnd)
-            rt.store64(words + 8, w)
-            rt.store64(words + 16, l)
-            rt.store64(words + 24, p + bytes[ComShell])
-            answer = win_bridge(rt.borrow(ComShell, p).publish_fn, words, 4)
-            let dropped = com_drop(p)
-            used = true
-        }
-        if message == 130 { let reset = com_host(plan, 18, hwnd, 0 - 21, 0, 0) }
-    }
-    if used { answer } else { com_host(plan, 19, hwnd, message, w, l) }
-}
-
-@private_kernel
-fn com_window(p: u64, plan: u64, config: u64) -> bool noalloc {
-    let dll = com_host(plan, 6, rt.load64(config + 136), 0, 0x800, 0)
-    let publish = com_host(plan, 7, dll, rt.load64(config + 144), 0, 0)
-    let resolve = com_host(plan, 7, dll, rt.load64(config + 152), 0, 0)
-    let mut ok = false
-    if publish != 0 && resolve != 0 {
-        rt.store64(p + rt.offset_of(ComShell, publish_fn), publish)
-        rt.store64(p + rt.offset_of(ComShell, resolve_fn), resolve)
-        let inst = com_host(plan, 14, 0, 0, 0, 0)
-        let class = rt.stack_alloc(bytes[WndClass], 8)
-        rt.zero(class, bytes[WndClass])
-        rt.store32(class, bytes[WndClass])
-        rt.store64(class + 8, rt.load64(plan + 8))
-        rt.store64(class + 24, inst)
-        rt.store64(class + 64, rt.global(com_class))
-        let atom = com_host(plan, 15, class, 0, 0, 0)
-        let w = rt.stack_alloc(96, 8)
-        rt.zero(w, 96)
-        rt.store64(w + 8, rt.global(com_class))
-        rt.store64(w + 16, rt.global(com_class))
-        rt.store64(w + 24, 0x00cf0000)
-        rt.store64(w + 32, 50)
-        rt.store64(w + 40, 50)
-        rt.store64(w + 48, 480)
-        rt.store64(w + 56, 320)
-        rt.store64(w + 80, inst)
-        rt.store64(w + 88, p)
-        let hwnd = win_bridge(rt.load64(rt.load64(plan + 64 + 16 * 8)), w, 12)
-        rt.store64(p + rt.offset_of(ComShell, window), hwnd)
-        if hwnd != 0 {
-            let shown = com_host(plan, 24, hwnd, 5, 0, 0)
-            ok = true
-        }
-    }
-    ok
 }
 
 @private_kernel
@@ -861,9 +1276,11 @@ fn com_connect(p: u64, plan: u64, config: u64) -> bool noalloc {
 fn com_pump(p: u64, plan: u64) -> u64 noalloc {
     let mut rc = 0
     let client = rt.borrow(ComShell, p).host
-    if client != 0 {
+    let root = rt.borrow(ComShell, p).root
+    if client != 0 && root != 0 {
         let slot = rt.load64(rt.load64(plan + 40) + 120)
-        rc = com_invoke(client, slot, p + bytes[ComShell], rt.borrow(ComShell, p).revision, 0)
+        rc = com_invoke(client, slot, root + bytes[ComObject],
+            rt.borrow(State, rt.borrow(ComShell, p).state).tail, 0)
     }
     let w = rt.stack_alloc(40, 8)
     let m = rt.stack_alloc(bytes[WinMessage], 8)
@@ -871,9 +1288,9 @@ fn com_pump(p: u64, plan: u64) -> u64 noalloc {
     rt.store64(w, m)
     rt.store64(w + 32, 1)
     let mut left = 64
-    while left != 0 && win_true(win_bridge(rt.load64(rt.load64(plan + 64 + 21 * 8)), w, 5)) {
-        let translated = com_host(plan, 22, m, 0, 0, 0)
-        let sent = com_host(plan, 23, m, 0, 0, 0)
+    while left != 0 && win_true(win_bridge(rt.load64(rt.load64(plan + 64 + 14 * 8)), w, 5)) {
+        let translated = com_host(plan, 15, m, 0, 0, 0)
+        let sent = com_host(plan, 16, m, 0, 0, 0)
         left = left - 1
     }
     rc
@@ -882,89 +1299,49 @@ fn com_pump(p: u64, plan: u64) -> u64 noalloc {
 @private_kernel
 fn com_detach(p: u64) noalloc {
     let plan = rt.borrow(ComShell, p).plan
-    let window = rt.borrow(ComShell, p).window
+    let window = rt.borrow(ComShell, p).window_state
     let client = rt.borrow(ComShell, p).host
-    com_lock(p)
-    rt.atomic_store64(p + rt.offset_of(ComShell, detached), 1, Release)
+    let root = rt.borrow(ComShell, p).root
+    let inside = rt.atomic_fetch_or64(p + rt.offset_of(ComShell, readers), 0x8000000000000000, SeqCst)
     rt.store64(p + rt.offset_of(ComShell, subscription), 0)
-    com_unlock(p)
+    rt.store64(p + rt.offset_of(ComShell, root), 0)
+    if window != 0 { win_detach(window) }
     com_finish(p)
-    com_end(p, 0)
-    if window != 0 { let gone = com_host(plan, 20, window, 0, 0, 0) }
+    com_leave(p)
+    if root != 0 { let gone = com_object_drop(root) }
     let last = com_drop(p)
     if client != 0 { let released = com_invoke(client, 2, 0, 0, 0) }
     let uninit = com_host(plan, 12, 0, 0, 0, 0)
 }
 
 @private_kernel
-fn com_storage(p: u64, plan: u64, count: u64) -> bool noalloc {
-    let body = sys_alloc(1, bytes[ComData] + count * bytes[ComFrame])
-    rt.store64(p + rt.offset_of(ComShell, body), body)
-    rt.store64(p + rt.offset_of(ComShell, entries), count)
-    let mut ok = body != 0
-    let mut i = 0
-    while ok && i < count {
-        let f = body + bytes[ComData] + bytes[ComFrame] * i
-        let mem = com_host(plan, 1, 0, 0x102000000, 0x2000, 1)
-        let j = rt.borrow_mut(Job, f + rt.offset_of(ComFrame, job))
-        j.stack_end = (f + rt.offset_of(ComFrame, stack) + 524304) & (0 - 16)
-        j.memory = mem
-        j.memory_size = 4194304
-        j.image = rt.load64(plan + 48)
-        j.input = f + rt.offset_of(ComFrame, words)
-        j.output = f + rt.offset_of(ComFrame, result)
-        j.capacity = 524288
-        ok = mem != 0 && com_host(plan, 1, mem, 4194304, 0x1000, 4) == mem
-        i = i + 1
-    }
-    if ok {
-        let handler = com_host(plan, 9, 1, rt.load64(plan + 56), 0, 0)
-        rt.store64(p + rt.offset_of(ComShell, handler), handler)
-        ok = handler != 0
-    }
-    ok
-}
-
-@private_kernel
 fn com_open(plan: u64, limit: u64) -> u64 noalloc {
     let initial = rt.atomic_cas64(rt.global(win_plan), 0, plan, SeqCst)
-    let previous = rt.atomic_cas64(rt.global(com_plan), 0, plan, SeqCst)
-    rt.atomic_store64(plan + 24, rt.ptr(com_window_proc), Release)
     rt.atomic_store64(plan + 32, rt.ptr(com_dispatch), Release)
-    rt.atomic_store64(plan + 320, rt.ptr(com_fault), Release)
+    rt.atomic_store64(plan + 544, rt.ptr(com_fault), Release)
     let contract = rt.load64(plan + 40)
-    let count = rt.load64(contract + 64)
-    let reader = rt.load64(contract) != 0
     let mut p = 0
-    let result = com_host(plan, 11, 0, 2, 0, 0) & 0xffffffff
+    let result = com_host(plan, 1, 0, 2, 0, 0) & 0xffffffff
     if result <= 1 {
-        p = sys_alloc(1, bytes[ComShell] + count * bytes[ComFace])
+        p = sys_alloc(1, bytes[ComShell])
         if p == 0 { let undo = com_host(plan, 12, 0, 0, 0, 0) }
         else {
-            let owner = com_host(plan, 0, 0, 0, 0, 0)
-            rt.store64(p, 1)
-            rt.store64(p + rt.offset_of(ComShell, plan), plan)
-            rt.store64(p + rt.offset_of(ComShell, owner), owner)
-            rt.store64(p + rt.offset_of(ComShell, limit), limit)
-            rt.store64(p + rt.offset_of(ComShell, left), limit)
-            let mut i = 0
-            while i < count {
-                let item = rt.load64(contract + 72) + 32 * i
-                let face = p + bytes[ComShell] + bytes[ComFace] * i
-                rt.store64(face, rt.load64(item + 24))
-                rt.store64(face + 8, p)
-                rt.store64(face + 16, i)
-                rt.store64(face + 24, rt.load64(item))
-                i = i + 1
-            }
+            let s = rt.borrow_mut(ComShell, p)
             let lib = com_host(plan, 6, rt.global(com_automation), 0, 0x800, 0)
-            let alloc = com_host(plan, 7, lib, rt.global(com_bstr), 0, 0)
-            let vector = com_host(plan, 7, lib, rt.global(com_vector), 0, 0)
-            rt.store64(p + rt.offset_of(ComShell, bstr), alloc)
-            rt.store64(p + rt.offset_of(ComShell, vector), vector)
-            let entries = if reader { 8 } else { 1 }
-            let mut ok = alloc != 0 && vector != 0 && com_storage(p, plan, entries)
-            if ok && rt.load64(contract + 80) != 0 { ok = com_window(p, plan, contract) }
+            s.refs = 1
+            s.readers = 1
+            s.plan = plan
+            s.owner = com_host(plan, 0, 0, 0, 0, 0)
+            s.bstr = com_host(plan, 7, lib, rt.global(com_bstr), 0, 0)
+            s.unstr = com_host(plan, 7, lib, rt.global(com_unstr), 0, 0)
+            s.vector = com_host(plan, 7, lib, rt.global(com_vector), 0, 0)
+            s.state = state_open(limit)
+            s.handler = com_host(plan, 9, 1, rt.load64(plan + 56), 0, 0)
+            let mut ok = s.bstr != 0 && s.unstr != 0 && s.vector != 0 && s.state != 0 && s.handler != 0
+            if ok && rt.load64(contract + 136) != 0 {
+                s.resolve_fn = com_host(plan, 7, com_host(plan, 6, rt.load64(contract + 136), 0, 0x800, 0), rt.load64(contract + 144), 0, 0)
+                ok = s.resolve_fn != 0
+            }
             if ok && rt.load64(contract + 120) != 0 { ok = com_connect(p, plan, contract) }
             if !ok {
                 com_detach(p)
@@ -982,9 +1359,10 @@ fn com_owner(rows: u64, plan: u64, op: u64) -> u64 noalloc {
     else if rows != 0 {
         let p = rt.load64(rows + 8)
         if p != 0 {
-            if op == 101 || op == 102 {
-                rc = com_transfer(p, rt.load64(rows + 16), rt.load64(rows + 24), op == 101)
-            } else if op == 103 { rc = com_pump(p, rt.borrow(ComShell, p).plan) }
+            if op == 101 { rc = com_publish(p, rt.load64(rows + 16), rt.load64(rows + 24)) }
+            else if op == 102 { rc = com_receive(p, rt.load64(rows + 16), rt.load64(rows + 24)) }
+            else if op == 103 { rc = com_pump(p, rt.borrow(ComShell, p).plan) }
+            else if op == 105 { rc = win_attach(p, rt.load64(rows + 16)) }
             else if op == 104 {
                 com_detach(p)
                 rc = 0

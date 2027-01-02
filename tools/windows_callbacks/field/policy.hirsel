@@ -1,15 +1,54 @@
-pub type Packet: codec {
-    words: Inline[u32, 8],
+// The rows that a call may read: a slot, the life of its object, its kind (0 when nothing is there),
+// the length of its body and the part of the body that was asked for.
+pub type Row: codec {
+    slot: u32,
+    life: u32,
+    kind: u32,
+    length: u32,
+    at: u32,
+    words: Inline[u32, 24],
     data: Bytes,
+}
+
+// Bytes of a row's body, or of the text argument at slot `INPUT`.
+pub type Range: codec {
+    slot: u32,
+    at: u32,
+    size: u32,
+}
+
+// `state` holds the access token, the subscription bit, the grant round and the low version word.
+// `rows` starts with the receiver, then has each range a `Need` asked for.
+pub type Ask: codec {
+    method: u32,
+    state: Inline[u32, 4],
+    args: Inline[u32, 16],
+    rows: List[Row],
+}
+
+// The receiver's new words, and `cut` bytes at `at` replaced with `data` or with `from`.
+pub type Edit: codec {
+    words: Inline[u32, 24],
+    at: u32,
+    cut: u32,
+    data: Bytes,
+    from: Range,
+}
+
+pub type Out: codec {
+    words: Inline[u32, 16],
+    data: Bytes,
+    from: Range,
 }
 
 pub type Reply: codec =
     Refuse(u32)
-    | Answer(Packet)
-    | Install(Packet, Packet)
+    | Need(List[Range])
+    | Answer(Out)
+    | Install(Edit, Out)
     | Call(u32)
     | Defer(u32, u32)
-    | Post(Packet)
+    | Post(Out)
 
 const FAIL: u32 = 0x80004005
 const NO_LOCK: u32 = 0x80040201
@@ -19,10 +58,34 @@ const WRITE: u32 = 6
 const POSITION: u32 = 0x80040200
 const CAPACITY: u32 = 0x8007000e
 const LAST: u32 = 0xffffffff
+const INPUT: u32 = 0xffffffff
+const NO_LAYOUT: u32 = 0x80040206
+const NO_POINT: u32 = 0x80040207
 
-fn answer(word: u32) -> Reply {
-    Answer(Packet(words: [word, 0, 0, 0, 0, 0, 0, 0], data: []))
+// The layout is a second object. Its words are the view's origin in screen pixels, the view's size, the
+// DPI, the edition of the text it was made for and its line count. Its body has the visible lines, then
+// a left and a right edge for each code unit in them. Sizes and edges are in units of 1/96 inch.
+const LAYOUT: u32 = 1
+const LINE: u64 = 24
+
+type Line {
+    first: u32,
+    last: u32,
+    top: i64,
+    bottom: i64,
+    left: i64,
+    right: i64,
 }
+
+const NOTHING: Range = Range(slot: 0, at: 0, size: 0)
+
+fn output(words: List[u32], from: Range) -> Reply {
+    let mut all = [0u32; 16]
+    for i in 0u64 .. list.len(words) { all[i] = words[i] }
+    Answer(Out(words: all, data: [], from: from))
+}
+
+fn answer(word: u32) -> Reply { output([word], NOTHING) }
 
 fn request(active: u32, connected: u32, flags: u32) -> Reply {
     if connected == 0 { return Refuse(FAIL) }
@@ -34,72 +97,237 @@ fn request(active: u32, connected: u32, flags: u32) -> Reply {
     Refuse(FAIL)
 }
 
-fn get_text(f: Packet, p: Packet, length: u32) -> Reply {
-    let a = p.words[0]
-    let b = if p.words[1] == LAST { length } else { p.words[1] }
+fn get_text(ask: Ask, length: u32) -> Reply {
+    let a = ask.args[0]
+    let b = if ask.args[1] == LAST { length } else { ask.args[1] }
     if a > b || b > length { return Refuse(POSITION) }
-    let plain = p.words[2]
-    let runs = p.words[3]
+    let plain = ask.args[2]
+    let runs = ask.args[3]
     let n = if plain > 0 && plain < b - a { plain } else { b - a }
     let copied = if plain == 0 { 0u32 } else { n }
     let run = if runs > 0 && n > 0 { 1u32 } else { 0u32 }
-    let start = 2 * int.widen::[u32, u64](a)
-    Answer(Packet(
-        words: [copied, run, a + n, n, 0, 0, 0, 0],
-        data: clone(list.slice(f.data, start, start + 2 * int.widen(copied))),
-    ))
+    output([copied, run, a + n, n], Range(slot: ask.rows[0].slot, at: 2 * a, size: 2 * copied))
 }
 
-fn set_selection(f: Packet, p: Packet, length: u32) -> Reply {
-    let a = p.words[1]
-    let b = p.words[2]
-    if p.words[0] != 1 || p.words[3] > 2 { return Refuse(INVALID) }
+fn edited(ask: Ask, a: u32, b: u32, style: u32, interim: u32, at: u32, cut: u32, count: u32) -> Edit {
+    let mut words = ask.rows[0].words
+    words[0] = a
+    words[1] = b
+    words[2] = style
+    words[3] = interim
+    if count != 0 || cut != 0 { words[4] = int.wrapping_add(words[4], 1) }
+    Edit(words: words, at: 2 * at, cut: 2 * cut, data: [], from: Range(slot: INPUT, at: 0, size: 2 * count))
+}
+
+fn set_selection(ask: Ask, length: u32) -> Reply {
+    let a = ask.args[1]
+    let b = ask.args[2]
+    if ask.args[0] != 1 || ask.args[3] > 2 { return Refuse(INVALID) }
     if a > b || b > length { return Refuse(POSITION) }
-    let next = Packet(words: [a, b, p.words[3], p.words[4], 0, 0, 0, 0], data: clone(f.data))
-    Install(take next, Packet(words: [0; 8], data: []))
+    Install(
+        edited(ask, a, b, ask.args[3], ask.args[4], 0, 0, 0),
+        Out(words: [0; 16], data: [], from: NOTHING),
+    )
 }
 
-fn replace_text(f: Packet, p: Packet, insert: bool, length: u32) -> Reply {
-    let flags = p.words[0]
+fn replace_text(ask: Ask, insert: bool, length: u32) -> Reply {
+    let flags = ask.args[0]
     if flags > 2 || (!insert && flags > 1) { return Refuse(INVALID) }
-    let a = if insert { f.words[0] } else { p.words[1] }
-    let b = if insert { f.words[1] } else if p.words[2] == LAST { length } else { p.words[2] }
+    let own = view ask.rows[0].words
+    let a = if insert { own[0] } else { ask.args[1] }
+    let b = if insert { own[1] } else if ask.args[2] == LAST { length } else { ask.args[2] }
     if a > b || b > length { return Refuse(POSITION) }
-    let count = p.words[3]
-    let retained = length - (b - a)
-    if list.len(p.data) != 2 * int.widen(count) { return Refuse(INVALID) }
-    if count > 65536 - retained { return Refuse(CAPACITY) }
+    let count = ask.args[3]
+    if count > 0x3fffffff - length { return Refuse(CAPACITY) }
     let caret = a + count
-    let out = Packet(words: [a, caret, a, b, caret, 0, 0, 0], data: [])
+    let mut words = [0u32; 16]
+    words[0] = a
+    words[1] = caret
+    words[2] = a
+    words[3] = b
+    words[4] = caret
+    let out = Out(words: words, data: [], from: NOTHING)
     if insert && flags == 2 { return Answer(out) }
-    let mut next: Bytes = list.with_capacity(2 * int.widen(retained + count))
-    list.append(mut next, list.slice(f.data, 0, 2 * int.widen(a)))
-    list.append(mut next, p.data)
-    list.append(mut next, list.slice(f.data, 2 * int.widen(b), list.len(f.data)))
-    Install(Packet(words: [caret, caret, 2, 0, 0, 0, 0, 0], data: take next), out)
+    Install(edited(ask, caret, caret, 2, 0, a, b - a, count), out)
 }
 
-pub fn decide(f: Packet, slot: u32, active: u32, connected: u32, p: Packet) -> Reply {
-    if list.len(f.data) > 131072 || list.len(f.data) % 2 != 0 { return Refuse(INVALID) }
-    let length: u32 = int.narrow(list.len(f.data) / 2)
-    if slot == 5 { return request(active, connected, p.words[0]) }
-    if slot == 6 { return Answer(Packet(words: [0, 8, 0, 0, 0, 0, 0, 0], data: [])) }
+pub fn decide(ask: Ask) -> Reply {
+    let slot = ask.method
+    let active = ask.state[0]
+    let length = ask.rows[0].length / 2
+    if slot == 5 { return request(active, ask.state[1], ask.args[0]) }
+    if slot == 6 { return output([0, 8], NOTHING) }
     if slot == 24 { return answer(1) }
     if active == 0 { return Refuse(NO_LOCK) }
     if slot == 8 {
-        if p.words[0] != 0 && p.words[0] != LAST { return Refuse(0x80040205) }
-        let count = if p.words[1] == 0 { 0u32 } else { 1u32 }
-        return Answer(Packet(words: [count, f.words[0], f.words[1], f.words[2], f.words[3], 0, 0, 0], data: []))
+        if ask.args[0] != 0 && ask.args[0] != LAST { return Refuse(0x80040205) }
+        let own = view ask.rows[0].words
+        return output([if ask.args[1] == 0 { 0 } else { 1 }, own[0], own[1], own[2], own[3]], NOTHING)
     }
-    if slot == 10 { return get_text(f, p, length) }
+    if slot == 10 { return get_text(ask, length) }
     if slot == 23 { return answer(length) }
     if slot == 26 {
-        if p.words[0] != 1 || p.words[1] == p.words[2] { return Refuse(INVALID) }
-        if p.words[1] > p.words[2] || p.words[2] > length { return Refuse(POSITION) }
-        return Refuse(0x80040206)
+        if ask.args[0] != 1 || ask.args[1] == ask.args[2] { return Refuse(INVALID) }
+        if ask.args[1] > ask.args[2] || ask.args[2] > length { return Refuse(POSITION) }
+        return extent(ask, ask.args[1], ask.args[2])
     }
+    if slot == 25 { return from_point(ask) }
+    if slot == 27 { return screen(ask) }
     if active != WRITE { return Refuse(NO_LOCK) }
-    if slot == 9 { return set_selection(f, p, length) }
-    if slot == 11 || slot == 16 { return replace_text(f, p, slot == 16, length) }
+    if slot == 9 { return set_selection(ask, length) }
+    if slot == 11 || slot == 16 { return replace_text(ask, slot == 16, length) }
     Refuse(FAIL)
+}
+
+fn signed(word: u32) -> i64 { int.widen(int.truncate::[u32, i32](word)) }
+
+fn unsigned(n: i64) -> u32 { int.truncate(n) }
+
+// The rows that hold the layout's words and lines, asked for one after the other.
+fn layout(ask: Ask) -> Option[Reply] {
+    if list.len(ask.rows) == 1 { return Some(Need([Range(slot: LAYOUT, at: 0, size: 0)])) }
+    let head = view ask.rows[1]
+    if head.kind == 0 || head.words[5] != ask.rows[0].words[4] { return Some(Refuse(NO_LAYOUT)) }
+    if list.len(ask.rows) == 2 {
+        return Some(Need([Range(slot: LAYOUT, at: 0, size: head.words[6] * 24)]))
+    }
+    None
+}
+
+fn line(ask: Ask, i: u64) -> Line {
+    let data = view ask.rows[2].data
+    let at = LINE * i
+    Line(
+        first: list.word_le(data, at), last: list.word_le(data, at + 4),
+        top: signed(list.word_le(data, at + 8)), bottom: signed(list.word_le(data, at + 12)),
+        left: signed(list.word_le(data, at + 16)), right: signed(list.word_le(data, at + 20)),
+    )
+}
+
+// The edges of the units from `a` to `b`, which are in the published lines.
+fn edges(ask: Ask, a: u32, b: u32) -> Range {
+    let lines = ask.rows[1].words[6]
+    Range(slot: LAYOUT, at: lines * 24 + 8 * (a - line(ask, 0).first), size: 8 * (b - a))
+}
+
+fn floored(n: i64, dpi: i64) -> i64 { int.div_floor(n * dpi, 96) }
+
+fn ceiled(n: i64, dpi: i64) -> i64 { int.div_ceil(n * dpi, 96) }
+
+fn screen(ask: Ask) -> Reply {
+    if let Some(take more) = layout(ask) { return more }
+    let w = view ask.rows[1].words
+    let dpi = signed(w[4])
+    let (x, y) = (signed(w[0]), signed(w[1]))
+    output(
+        [w[0], w[1], unsigned(x + ceiled(signed(w[2]), dpi)), unsigned(y + ceiled(signed(w[3]), dpi))],
+        NOTHING,
+    )
+}
+
+// The box around the units from `a` to `b`, cut at the view. Text outside the view has an empty box.
+fn extent(ask: Ask, a: u32, b: u32) -> Reply {
+    if let Some(take more) = layout(ask) { return more }
+    let w = view ask.rows[1].words
+    let count = list.len(ask.rows[2].data) / LINE
+    let mut parts: List[Range] = []
+    let mut found: Option[(i64, i64, i64, i64)] = None
+    let mut whole = count != 0 && line(ask, 0).first <= a && line(ask, count - 1).last >= b
+    let mut k = 3u64
+    for i in 0u64 .. count {
+        let l = line(ask, i)
+        let (from, to) = (if a > l.first { a } else { l.first }, if b < l.last { b } else { l.last })
+        if from >= to { continue }
+        let mut left = l.left
+        let mut right = l.right
+        if from != l.first || to != l.last {
+            list.push(mut parts, edges(ask, from, to))
+            if k < list.len(ask.rows) {
+                let data = view ask.rows[k].data
+                left = signed(list.word_le(data, 0))
+                right = left
+                for j in 0u64 .. list.len(data) / 8 {
+                    let (x, y) = (signed(list.word_le(data, 8 * j)), signed(list.word_le(data, 8 * j + 4)))
+                    if x < left { left = x }
+                    if y > right { right = y }
+                }
+            }
+            k += 1
+        }
+        found = match found {
+            None => Some((left, l.top, right, l.bottom)),
+            Some((x, y, z, _)) => Some((if left < x { left } else { x }, y, if right > z { right } else { z }, l.bottom)),
+        }
+    }
+    if list.len(parts) != 0 && list.len(ask.rows) == 3 { return Need(parts) }
+    let (width, height, dpi) = (signed(w[2]), signed(w[3]), signed(w[4]))
+    match found {
+        Some((l, t, r, m)) if l < width && t < height && r >= 0 && m > 0 => {
+            if l < 0 || t < 0 || r > width || m > height { whole = false }
+            let (x, y) = (signed(w[0]), signed(w[1]))
+            output(
+                [
+                    unsigned(x + floored(if l < 0 { 0 } else { l }, dpi)),
+                    unsigned(y + floored(if t < 0 { 0 } else { t }, dpi)),
+                    unsigned(x + ceiled(if r > width { width } else { r }, dpi)),
+                    unsigned(y + ceiled(if m > height { height } else { m }, dpi)),
+                    if whole { 0 } else { 1 },
+                ],
+                NOTHING,
+            )
+        },
+        None | Some(..) => output([0, 0, 0, 0, 1], NOTHING),
+    }
+}
+
+// The unit under a screen point, or the nearest edge between units for flag 1. Flag 2 also takes a point
+// outside the text.
+fn from_point(ask: Ask) -> Reply {
+    if let Some(take more) = layout(ask) { return more }
+    let w = view ask.rows[1].words
+    let dpi = signed(w[4])
+    let (rounded, nearest) = (ask.args[3] % 2 != 0, ask.args[3] / 2 % 2 != 0)
+    // Screen distances and layout units meet at 96 * dpi steps to the inch.
+    let x = (signed(ask.args[1]) - signed(w[0])) * 96
+    let y = (signed(ask.args[2]) - signed(w[1])) * 96
+    let count = list.len(ask.rows[2].data) / LINE
+    if count == 0 { return Refuse(NO_POINT) }
+    if !nearest && (x < 0 || y < 0 || x >= signed(w[2]) * dpi || y >= signed(w[3]) * dpi) {
+        return Refuse(NO_POINT)
+    }
+    let mut at = count - 1
+    for i in 0u64 .. count {
+        if y < line(ask, i).bottom * dpi {
+            at = i
+            break
+        }
+    }
+    let l = line(ask, at)
+    if !nearest && (y < l.top * dpi || y >= l.bottom * dpi) { return Refuse(NO_POINT) }
+    if list.len(ask.rows) == 3 && l.last > l.first { return Need([edges(ask, l.first, l.last)]) }
+    let mut best: Option[(i64, u32)] = None
+    if l.last > l.first {
+        let data = view ask.rows[3].data
+        for j in 0u64 .. list.len(data) / 8 {
+            let left = signed(list.word_le(data, 8 * j)) * dpi
+            let right = signed(list.word_le(data, 8 * j + 4)) * dpi
+            if right <= left { continue }
+            let unit = l.first + int.narrow::[u64, u32](j)
+            let away = if x < left { left - x } else if x >= right { x - right + 1 } else { 0 }
+            // The units of one character share a box, and a position never falls between them.
+            let after = 2 * x >= left + right
+            let (gap, place) = match best {
+                Some((d, p)) if d < away => (d, p),
+                Some((d, p)) if d == away && !(after && (rounded || away != 0)) => (d, p),
+                None | Some(..) => (away, if after && (rounded || away != 0) { unit + 1 } else { unit }),
+            }
+            best = Some((gap, place))
+        }
+    }
+    match best {
+        Some((0, place)) => answer(place),
+        Some((_, place)) if nearest => answer(place),
+        None if nearest => answer(l.first),
+        None | Some(..) => Refuse(NO_POINT),
+    }
 }

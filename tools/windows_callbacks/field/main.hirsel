@@ -21,42 +21,164 @@ fn start(f: Foreign[Service], limit: u32) -> Option[Client] {
     }
 }
 
-pub fn main(f: Foreign[Service], argv: Args, out: Stdout) -> Result[(), Exit] {
-    let mode = match args.get(argv, 0) { None => "script", Some(s) => clone(s) }
-    let limit = if mode == "script" { 1u32 } else { 65536u32 }
-    let Some(take c) = start(f, limit) else { return Error(Exit(status: 4)) }
-    let mut state: Bytes = []
-    list.fill(mut state, 36, 0u8)
-    state[8] = 2
-    if mode == "bench" {
-        list.set_word_le(mut state, 32, 32768u32)
-        for i in 0u64 .. 16384 {
-            list.put_word_le(mut state, int.narrow::[u64, u16](65 + i % 26))
-        }
-    }
-    if native.publish(f, c.handle, state) != 0 { return Error(Exit(status: 5)) }
-    let code = native.pump(f, c.handle)
-    if code != 0 { return Error(Exit(status: 6)) }
+// One published change: an operation, the object's slot and life, two numbers, 24 words and bytes.
+fn item(mut batch: Bytes, head: Inline[u32, 5], words: List[u32], data: Bytes) {
+    for word in head { list.put_word_le(mut batch, word) }
+    list.put_word_le(mut batch, int.narrow::[u64, u32](list.len(data)))
+    for i in 0u64 .. 24 { list.put_word_le(mut batch, if i < list.len(words) { words[i] } else { 0u32 }) }
+    list.append(mut batch, data)
+}
+
+fn utf16(text: String) -> Bytes {
     let mut data: Bytes = []
-    list.fill(mut data, 131120, 0u8)
-    let mut revisions = 0u64
+    for b in string.as_bytes(text) { list.put_word_le(mut data, int.widen::[u8, u16](b)) }
+    data
+}
+
+// A view of 300 by 40 units at a screen position. A line is 17 high. `i` and `l` are 4 wide, a line
+// break 0 and any other character 9.
+fn layout(mut batch: Bytes, text: Bytes, origin: (u32, u32), dpi: u32, edition: u32) {
+    let mut lines: Bytes = []
+    let mut boxes: Bytes = []
+    let units = list.len(text) / 2
+    let mut first = 0u64
+    let mut count = 0u32
+    while first < units {
+        let mut at = first
+        let mut x = 0u32
+        let mut broken = false
+        while at < units && !broken {
+            let unit: u16 = list.word_le(text, 2 * at)
+            let wide = match unit { 10 => 0u32, 105 | 108 => 4, _ => 9 }
+            list.put_word_le(mut boxes, x)
+            x += wide
+            list.put_word_le(mut boxes, x)
+            broken = unit == 10
+            at += 1
+        }
+        for word in [int.narrow::[u64, u32](first), int.narrow::[u64, u32](at), 17 * count, 17 * count + 17, 0u32, x] {
+            list.put_word_le(mut lines, word)
+        }
+        first = at
+        count += 1
+    }
+    list.append(mut lines, boxes)
+    let (x, y) = origin
+    item(mut batch, [1, 1, 1, 2, 0], [x, y, 300, 40, dpi, edition, count], lines)
+}
+
+// A change that the app made, which the text system hears about once.
+fn placed(f: Foreign[Service], c: Client) -> Result[(), Exit] {
+    let steps: List[(u32, u32, u32)] = [(100, 200, 96), (151, 303, 144), (151, 303, 144), (151, 303, 144)]
+    let mut text = utf16("Will\nfill it\nabc\nlast")
+    let mut batch: Bytes = []
+    let mut edition = 0u32
+    item(mut batch, [1, 0, 1, 1, 0], [0, 0, 2], text)
+    if native.publish(f, c.handle, batch) != 0 { return Error(Exit(status: 20)) }
+    if native.pump(f, c.handle) != 0 { return Error(Exit(status: 21)) }
+    for i in 0u64 .. 4 {
+        batch = []
+        if i == 2 {
+            edition += 1
+            item(mut batch, [3, 0, 1, 0, 8], [0, 0, 2, 0, edition], utf16("Go"))
+            item(mut batch, [4, 0, 1, 0, 0], [0, 0, 4, 2], [])
+            let mut next = utf16("Go")
+            list.append(mut next, list.slice(text, 8, list.len(text)))
+            text = take next
+        }
+        if i == 3 {
+            let mut data: Bytes = []
+            list.fill(mut data, 256, 0u8)
+            if native.receive(f, c.handle, mut data) != 130 { return Error(Exit(status: 22)) }
+            edition = list.word_le(data, 48)
+            let mut next = clone(list.slice(data, 128, 130))
+            list.append(mut next, text)
+            text = take next
+        }
+        let (x, y, dpi) = steps[i]
+        layout(mut batch, text, (x, y), dpi, edition)
+        item(mut batch, [4, 0, 1, 2, 0], [if i == 0 { 0u32 } else { 1 }, 1], [])
+        if native.publish(f, c.handle, batch) != 0 { return Error(Exit(status: 23)) }
+        if native.pump(f, c.handle) != 0 { return Error(Exit(status: 24)) }
+    }
+    Ok(())
+}
+
+// Takes the text system's edits into `held`, prints each and returns the last edition.
+fn learn(f: Foreign[Service], c: Client, mut held: Bytes, mut revisions: u64, out: Stdout) -> Result[u32, Exit] {
+    let mut data: Bytes = []
+    list.fill(mut data, 65536, 0u8)
+    let mut edition = 0u32
     loop {
         let n = native.receive(f, c.handle, mut data)
         if n == 0 { break }
-        if n < 44 { return Error(Exit(status: 7)) }
+        if n < 128 { return Error(Exit(status: 7)) }
         revisions += 1
         let revision: u64 = list.word_le(data, 0)
-        let a: u32 = list.word_le(data, 8)
-        let b: u32 = list.word_le(data, 12)
-        let length: u32 = list.word_le(data, 40)
-        if revision != revisions || n != 44 + int.narrow(length) { return Error(Exit(status: 8)) }
-        let mut text = ""
-        for j in 0u64 .. int.widen::[u32, u64](length) / 2 {
-            let unit: u16 = list.word_le(data, 44 + 2 * j)
-            string.push(mut text, "\(unit:04x)")
+        let at: u32 = list.word_le(data, 20)
+        let cut: u32 = list.word_le(data, 24)
+        let size: u32 = list.word_le(data, 28)
+        let a: u32 = list.word_le(data, 32)
+        let b: u32 = list.word_le(data, 36)
+        edition = list.word_le(data, 48)
+        if revision != revisions || n != 128 + int.narrow(size) { return Error(Exit(status: 8)) }
+        let mut next: Bytes = clone(list.slice(held, 0, int.widen(at)))
+        list.append(mut next, list.slice(data, 128, 128 + int.widen(size)))
+        list.append(mut next, list.slice(held, int.widen(at + cut), list.len(held)))
+        held = take next
+        let mut shown = ""
+        for j in 0u64 .. list.len(held) / 2 {
+            let unit: u16 = list.word_le(held, 2 * j)
+            string.push(mut shown, "\(unit:04x)")
         }
-        let _ = stdout.write_line(out, "revision \(revision) range \(a) \(b) text \(text)")
+        let _ = stdout.write_line(out, "revision \(revision) range \(a) \(b) text \(shown)")
     }
+    Ok(edition)
+}
+
+// Lays out the text again after each key, as an app does that draws it.
+fn compose(f: Foreign[Service], c: Client, out: Stdout) -> Result[(), Exit] {
+    let mut held: Bytes = []
+    let mut revisions = 0u64
+    let mut edition = 0u32
+    for round in 0u64 .. 11 {
+        let mut batch: Bytes = []
+        if round == 0 { item(mut batch, [1, 0, 1, 1, 0], [0, 0, 2], []) }
+        layout(mut batch, held, (100, 200), 96, edition)
+        item(mut batch, [4, 0, 1, 2, 0], [if round == 0 { 0u32 } else { 1 }, 1], [])
+        if native.publish(f, c.handle, batch) != 0 { return Error(Exit(status: 30)) }
+        if native.pump(f, c.handle) != 0 { return Error(Exit(status: 31)) }
+        let before = revisions
+        let last = learn(f, c, mut held, mut revisions, out)?
+        if revisions != before { edition = last }
+    }
+    Ok(())
+}
+
+pub fn main(f: Foreign[Service], argv: Args, out: Stdout) -> Result[(), Exit] {
+    let mode = match args.get(argv, 0) { None => "script", Some(s) => clone(s) }
+    // The script has room for the object and one character.
+    let limit = if mode == "script" { 130u32 } else { 16777216u32 }
+    let Some(take c) = start(f, limit) else { return Error(Exit(status: 4)) }
+    if mode == "layout" { return placed(f, c) }
+    if mode == "compose" { return compose(f, c, out) }
+    let mut text: Bytes = []
+    if mode == "bench" {
+        let units = match args.get(argv, 1) {
+            Some(s) => match int.parse::[u32](s) { Ok(n) => n, Error(_) => return Error(Exit(status: 3)) },
+            None => 1000,
+        }
+        for i in 0u64 .. int.widen(units) {
+            list.put_word_le(mut text, int.narrow::[u64, u16](65 + i % 26))
+        }
+    }
+    let mut batch: Bytes = []
+    item(mut batch, [1, 0, 1, 1, 0], [0, 0, 2], text)
+    if native.publish(f, c.handle, batch) != 0 { return Error(Exit(status: 5)) }
+    if native.pump(f, c.handle) != 0 { return Error(Exit(status: 6)) }
+    let mut revisions = 0u64
+    let mut held: Bytes = []
+    let _ = learn(f, c, mut held, mut revisions, out)?
     if native.pump(f, c.handle) != 0 { return Error(Exit(status: 9)) }
     drop(take c)
     let _ = stdout.write_line(out, "app revisions \(revisions)")
