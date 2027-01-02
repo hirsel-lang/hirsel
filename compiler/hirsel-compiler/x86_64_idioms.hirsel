@@ -785,6 +785,299 @@ fn wrapping_limit(p: machine.Plan, i: u64) -> Option[List[machine.Op]] {
     Some(take out)
 }
 
+// Trace a bounded word through the few incoming edges of a guarded update.
+// The successful update itself is bounded regardless of the previous word.
+fn bounded_input(
+    p: machine.Plan,
+    scratch: BackendScratch,
+    i: u64,
+    x: u8,
+    high: u64,
+    update: At,
+    mut left: u64,
+) -> bool {
+    if i == 0 || flows_into(p, i) {
+        return false
+    }
+    let mut edge = scratch.links[i].first
+    if edge == int.U64_MAX {
+        return false
+    }
+    while edge != int.U64_MAX {
+        if left == 0 {
+            return false
+        }
+        left -= 1
+        let e = scratch.edges[edge]
+        edge = e.next
+        if e.keep & reg_bit(x) != 0 {
+            if !bounded_input(p, scratch, e.pred, x, high, update, mut left) {
+                return false
+            }
+            continue
+        }
+        let ops = view p.blocks[e.pred].ops
+        let mut last = list.len(ops)
+        for k in 0u64 .. list.len(ops) {
+            if let machine.TaskGuard(to: t, ..) = ops[k] && t == i {
+                return false
+            }
+            if let machine.Branch(to: t, ..) | machine.Jump(to: t) = ops[k] && t == i {
+                if last != list.len(ops) {
+                    return false
+                }
+                last = k
+            }
+        }
+        if last == list.len(ops) {
+            return false
+        }
+        let Some((j, r)) = word_source(p, ops, last, x) else {
+            return false
+        }
+        if clear_source(ops[j], r, high) || e.pred == update.block && j == update.op {
+            continue
+        }
+        let Some((_, error, join)) = checked_offset(p, e.pred, r) else {
+            return false
+        }
+        if join != i
+            || error == i
+            || !bounded_input(p, scratch, e.pred, r, high, update, mut left) {
+            return false
+        }
+    }
+    true
+}
+
+// x <= (limit - addend) >> k tests the result directly when the sum fits.
+// The high-word proof and k <= 31 give room for both inputs before the comparison.
+fn shifted_limit(p: machine.Plan, i: u64) -> Option[(List[machine.Op], u64, u64)] {
+    let ops = view p.blocks[i].ops
+    if list.len(ops) < 6 || branches_for(ops) == None {
+        return None
+    }
+    let mut at = 0u64
+    let first = next_op(ops, mut at)?
+    let machine.Imm(dst: tmp, bits: limit) = ops[first] else {
+        return None
+    }
+    if limit == 0
+        || limit > 0xffffffff
+        || limit & (limit + 1) != 0
+        || tmp >= 16
+        || tmp == machine.RSP
+        || tmp == machine.RBP {
+        return None
+    }
+    let machine.Arith(op: machine.Sub, dst: d, src: addend) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let mut shift = next_op(ops, mut at)?
+    let underflow = if let machine.Branch(cond: machine.Below, to: error) = ops[shift] {
+        shift = next_op(ops, mut at)?
+        Some(error)
+    } else {
+        None
+    }
+    let machine.ShiftImm(op: machine.ShiftRight, dst: q, count: k) = ops[shift] else {
+        return None
+    }
+    let machine.Cmp(left: x, right: r) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let branch = next_op(ops, mut at)?
+    let machine.Branch(cond: machine.Above, to: fail) = ops[branch] else {
+        return None
+    }
+    let machine.Jump(to: step) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if d != tmp
+        || q != tmp
+        || r != tmp
+        || k == 0
+        || k > 31
+        || x == addend
+        || x == tmp
+        || addend == tmp
+        || x >= 16
+        || x == machine.RSP
+        || x == machine.RBP
+        || addend >= 16
+        || step >= list.len(p.blocks)
+        || fail >= list.len(p.blocks)
+        || step == i
+        || step == fail
+        || at != list.len(ops) {
+        return None
+    }
+    let next = view p.blocks[step].ops
+    at = 0
+    let start = next_op(next, mut at)?
+    let end = if let machine.Address(dst: out, at: sum) = next[start] {
+        if out != x
+            || sum.base != addend
+            || sum.index != x
+            || sum.shift != k
+            || sum.offset != 0
+            || k > 3 {
+            return None
+        }
+        start
+    } else {
+        let machine.ShiftImm(op: machine.ShiftLeft, dst: out, count: scale) = next[start] else {
+            return None
+        }
+        let add = next_op(next, mut at)?
+        let machine.Arith(op: machine.Add, dst: v, src: a) = next[add] else {
+            return None
+        }
+        if out != x || scale != k || v != x || a != addend {
+            return None
+        }
+        add
+    }
+    if !flags_dead(next, end) || !wide_flags(p.blocks[fail].ops) {
+        return None
+    }
+    let mut scratch = backend_scratch()
+    let mut ins: List[u64] = []
+    find_live_ins(p, mut ins, mut scratch)
+    if only_predecessor(p, scratch, step) != Some(i)
+        || entry_live(ins, step) & reg_bit(tmp) != 0
+        || entry_live(ins, fail) & (reg_bit(tmp) | reg_bit(x)) != 0 {
+        return None
+    }
+    let mut left = 24u64
+    if underflow == None
+        && !bounded_input(p, scratch, i, addend, ~limit, At(block: int.U64_MAX, op: 0), mut left) {
+        return None
+    }
+    if !bounded_input(p, scratch, i, x, 0xffffffff00000000, At(block: step, op: end), mut left) {
+        return None
+    }
+    let mut out: List[machine.Op] = []
+    if let Some(error) = underflow {
+        if limit <= 0x7fffffff
+            && entry_live(ins, error) & reg_bit(tmp) == 0
+            && wide_flags(p.blocks[error].ops) {
+            ir.push(mut out, machine.CmpImm(left: addend, imm: int.truncate(limit)))
+            ir.push(mut out, machine.Branch(cond: machine.Above, to: error))
+        } else {
+            ir.extend(mut out, ir.slice_list(ops, 0, shift))
+        }
+    }
+    ir.extend(mut out, ir.slice_list(next, 0, end + 1))
+    if limit <= 0x7fffffff {
+        ir.push(mut out, machine.CmpImm(left: x, imm: int.truncate(limit)))
+    } else {
+        ir.push(mut out, ops[first])
+        ir.push(mut out, machine.Cmp(left: x, right: tmp))
+    }
+    ir.extend(mut out, ir.slice_list(ops, branch, list.len(ops)))
+    Some((take out, step, end))
+}
+
+fn checked_offset(p: machine.Plan, arm: u64, x: u8) -> Option[(i32, u64, u64)] {
+    if arm >= list.len(p.blocks) {
+        return None
+    }
+    let ops = view p.blocks[arm].ops
+    let mut at = 0u64
+    let machine.ArithImm(op: machine.Sub, dst: d, imm: k) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Branch(cond: machine.Below, to: error) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Jump(to: join) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if x != d
+        || k <= 0
+        || at != list.len(ops)
+        || error >= list.len(p.blocks)
+        || !wide_flags(p.blocks[error].ops) {
+        return None
+    }
+    Some((k, error, join))
+}
+
+fn choose_offset(
+    p: machine.Plan,
+    i: u64,
+) -> Option[(List[machine.Op], u64, List[machine.Op], u64)] {
+    let ops = view p.blocks[i].ops
+    let no = leaves_for(ops)?
+    let end = list.len(ops) - 1
+    if end < 2 {
+        return None
+    }
+    let machine.Branch(cond: c, to: yes) = ops[end - 1] else {
+        return None
+    }
+    let (lo, hi) = if c == machine.BelowEq {
+        (yes, no)
+    } else if c == machine.Above {
+        (no, yes)
+    } else {
+        return None
+    }
+    let j = preceding_op(ops, end - 1)?
+    let machine.CmpImm(left: x, imm: h) = ops[j] else {
+        return None
+    }
+    let (a, fail_a, join) = checked_offset(p, lo, x)?
+    let (b, fail_b, other) = checked_offset(p, hi, x)?
+    if a > h
+        || b <= h
+        || join != other
+        || join >= list.len(p.blocks)
+        || !wide_flags(p.blocks[join].ops)
+        || x >= 16
+        || x == machine.RBP
+        || x == machine.RSP
+        || !bits_clear(p, ops, j, x, 1u64 << 63) {
+        return None
+    }
+    let mut scratch = backend_scratch()
+    let mut ins: List[u64] = []
+    find_live_ins(p, mut ins, mut scratch)
+    if only_predecessor(p, scratch, lo) != Some(i) || only_predecessor(p, scratch, hi) != Some(i) {
+        return None
+    }
+    let tmp = free_reg(entry_live(ins, lo) | entry_live(ins, hi) | reg_bit(x))?
+    let mut out = clone(ir.slice_list(ops, 0, end - 1))
+    ir.push(
+        mut out,
+        machine.Address(
+            dst: tmp,
+            at: machine.Sum(base: x, index: machine.NO_REG, shift: 0, offset: -a),
+        ),
+    )
+    ir.push(
+        mut out,
+        machine.Address(
+            dst: x,
+            at: machine.Sum(base: x, index: machine.NO_REG, shift: 0, offset: -b),
+        ),
+    )
+    ir.push(mut out, machine.Select(cond: machine.BelowEq, dst: x, src: tmp))
+    ir.push(mut out, machine.Test(x))
+    ir.push(mut out, machine.Branch(cond: machine.Negative, to: lo))
+    ir.push(mut out, machine.Jump(to: join))
+    // Only the low arm can underflow x - a. Its sign recovers the original failure site.
+    let cold: List[
+        machine.Op,
+    ] = [
+        machine.Test(tmp),
+        machine.Branch(cond: machine.Negative, to: fail_a),
+        machine.Jump(to: fail_b),
+    ]
+    Some((take out, lo, take cold, hi))
+}
+
 pkg fn select_shifted_updates(mut p: machine.Plan) -> bool {
     let n = list.len(p.blocks)
     let can_append = n != 0 && departs(p.blocks[n - 1].ops)
@@ -793,6 +1086,15 @@ pkg fn select_shifted_updates(mut p: machine.Plan) -> bool {
     let mut ins: List[u64] = []
     let mut changed = false
     for i in 0u64 .. n {
+        if let Some((take out, step, end)) = shifted_limit(p, i) {
+            p.blocks[i].ops = take out
+            for j in 0u64 .. end + 1 {
+                p.blocks[step].ops[j] = machine.Term
+            }
+            changed = true
+            ir.clear(mut ins)
+            continue
+        }
         if leaves_for(p.blocks[i].ops) == Some(i) {
             if let Some(take out) = wrapping_limit(p, i) {
                 p.blocks[i].ops = take out
@@ -810,6 +1112,14 @@ pkg fn select_shifted_updates(mut p: machine.Plan) -> bool {
         let kind = p.blocks[i].kind
         let cold = replace(mut p.blocks[i].ops, take out)
         ir.push(mut p.blocks, machine.MBlock(kind: kind, ops: take cold))
+    }
+    for i in 0u64 .. n {
+        if let Some((take out, lo, take cold, hi)) = choose_offset(p, i) {
+            p.blocks[i].ops = take out
+            p.blocks[lo].ops = take cold
+            p.blocks[hi].ops = []
+            changed = true
+        }
     }
     changed || list.len(p.blocks) != n
 }
