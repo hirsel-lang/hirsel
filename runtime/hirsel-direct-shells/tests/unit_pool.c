@@ -2002,10 +2002,11 @@ static uint8_t ring_relay(Word ctx, Word *result, Word *input) {
 }
 
 static uint8_t wait_reply(Word ctx, Word *result, Word *input) {
-    Word i = *input, v = i;
+    Word i = *input % 2, v = i;
     conn_put(ctx, fair_ready, v);
     assert((v = conn_take(ctx, replies[i])) == i);
     *result = atomic_fetch_add(&reply_order, 1);
+    if (*input >= 2) conn_put(ctx, fair_ready, i);
     return 0;
 }
 
@@ -2287,12 +2288,14 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     // The only available worker parks both callers and sends both replies.
     // A second reply must not send the first to a held peer. Repeat so a
     // periodic steal coinciding with the first wake cannot mask a reversal.
-    for (unsigned wave = 0; wave < 2; ++wave) {
+    // Wait on a plain reply word instead of joining in the last two
+    // waves. The direct switch must still serve the first caller first.
+    for (unsigned wave = 0; wave < 4; ++wave) {
         Word callers[2];
         atomic_store(&reply_order, 0);
         for (Word i = 0; i < 2; ++i) {
             replies[i] = conn_open(ctx);
-            callers[i] = launch(ctx, wait_reply, i, 4096);
+            callers[i] = launch(ctx, wait_reply, i + (wave & 2), 4096);
             Word v;
             assert((v = conn_take(ctx, fair_ready)) == i);
             await_park(callers[i], 0);
@@ -2302,6 +2305,7 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
             conn_put(ctx, replies[i], v);
         }
         for (Word i = 0; i < 2; ++i) {
+            if (wave >= 2) assert(conn_take(ctx, fair_ready) == i);
             assert(collect(ctx, callers[i]) == i);
             conn_close(ctx, replies[i]);
         }

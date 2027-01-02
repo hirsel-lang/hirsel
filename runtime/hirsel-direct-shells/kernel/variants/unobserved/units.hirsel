@@ -170,8 +170,8 @@ fn joins_alone(t: u64, ctx: u64) -> bool noalloc {
 }
 
 // Picks the task that a unit's only task can switch to without the dispatcher when
-// it joins or ends: its joiner if nothing else waits here, or a fresh unit at the
-// head of this worker's FIFO. The claim and the turn change hands here, so the
+// it waits or ends: its joiner if nothing else waits here, or the head of this
+// worker's FIFO. The claim and the turn change hands here, so the
 // caller only switches stacks. The dispatcher still gets its turn after
 // handoff_limit switches and whenever a timer, scan or stop is due. A unit in a
 // pool never harvests the poller itself, so its turns are not counted for it.
@@ -182,7 +182,7 @@ fn next_direct(ctx: u64, t: u64, q: u64) -> u64 noalloc {
     let pool = rt.atomic_load64(cx.unit_root + rt.offset_of(DirectContext, pool), Acquire)
     let mut next = 0
     if pool != 0
-        && (tv.state != 0 || tv.wait_target != 0)
+        && (tv.state != 0 || tv.wait_target != 0 || tv.wait_word != 0)
         && ctx == cx.unit_root
         && tv.cores == 0
         && rt.atomic_load64(unit_indexed(ctx), Relaxed) == 0 {
@@ -197,15 +197,19 @@ fn next_direct(ctx: u64, t: u64, q: u64) -> u64 noalloc {
             && (!shared || timers_kept(pool))
             && rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0
             && !has_idling(cx.root) {
-            if rt.atomic_load64(w + rt.offset_of(Worker, handoffs), Acquire) != 0 {
+            let queued = rt.atomic_load64(w + rt.offset_of(Worker, handoffs), Acquire) != 0
+            if queued {
                 if tv.state != 0 {
                     if ctx != cx.root {
-                        next = take_fresh(w, shared)
+                        next = take_direct(w, shared, false)
                     }
-                } else if tv.wait_word == 0
-                    && cx.shared_sets == 0
-                    && shallow(t, rt.stack_alloc(8, 8)) {
-                    next = take_fresh(w, shared)
+                } else if cx.shared_sets == 0
+                    && shallow(t, rt.stack_alloc(8, 8))
+                    && (tv.wait_word == 0
+                        || (plain_wait(t, tv.wait_word)
+                            && rt.atomic_load64(tv.wait_word, Acquire) == 0
+                            && hirsel_core_cancel_visible(ctx) == 0u8)) {
+                    next = take_direct(w, shared, tv.wait_word != 0)
                     if next != 0 {
                         let qv = rt.borrow_mut(TaskQueue, q)
                         qv.head = t
@@ -213,15 +217,11 @@ fn next_direct(ctx: u64, t: u64, q: u64) -> u64 noalloc {
                         tv.prev = q
                     }
                 }
-                if next != 0 {
-                    let nv = rt.borrow_mut(DirectTask, next)
-                    nv.waiter = t
-                }
             } else if tv.state != 0 && ctx != cx.root {
                 next = take_joiner(w, t)
             }
             if next != 0 {
-                switch_unit(w, next, rt.borrow(TaskQueue, q).return_sp)
+                switch_unit(w, next, rt.borrow(TaskQueue, q).return_sp, if queued { t } else { 0 })
             }
         }
     }
@@ -239,23 +239,34 @@ fn timers_kept(pool: u64) -> bool noalloc {
     first == 0 || (covered != 0 && first >= covered)
 }
 
-// Claims the head of the FIFO if it has not run yet and is not cancelled.
 @private_kernel
-fn take_fresh(w: u64, shared: bool) -> u64 noalloc {
+fn plain_wait(t: u64, word: u64) -> bool noalloc {
+    rt.borrow(DirectTask, t).wait_deadline == 0xffffffffffffffff && rt.load64(word + 8) == 0
+}
+
+// Only an unindexed unit parked on a plain, signalled word can resume
+// without an election or a check for an earlier ended provider wait.
+@private_kernel
+fn take_direct(w: u64, shared: bool, resume: bool) -> u64 noalloc {
     let a = rt.borrow(Worker, w)
     if shared {
         spin_lock(w)
     }
     let head = a.handoffs
     let mut next = 0
-    if head != 0
-        && rt.borrow(DirectTask, head).sp == 0
-        && rt.atomic_load8(
-            rt.borrow(DirectTask, head).child + rt.offset_of(DirectContext, cancel_flag),
-            Acquire,
-        )
-            == 0 {
-        next = take_handoff(w, shared)
+    if head != 0 {
+        let tv = rt.borrow(DirectTask, head)
+        let word = tv.wait_word
+        let woken = resume
+            && word != 0
+            && tv.unit_queue.head == head
+            && rt.atomic_load64(unit_indexed(tv.child), Acquire) == 0
+            && plain_wait(head, word)
+            && rt.atomic_load64(word, Acquire) != 0
+        if (tv.sp == 0 || woken)
+            && rt.atomic_load8(tv.child + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0 {
+            next = take_handoff(w, shared)
+        }
     }
     if shared {
         spin_unlock(w)
@@ -294,7 +305,7 @@ fn take_joiner(w: u64, t: u64) -> u64 noalloc {
 // Starts the turn of the only task of a claimed unit on this thread. It returns to
 // the dispatcher's stack at `return_sp` when it leaves.
 @private_kernel
-fn switch_unit(w: u64, t: u64, return_sp: u64) noalloc {
+fn switch_unit(w: u64, t: u64, return_sp: u64, from: u64) noalloc {
     let a = rt.borrow(Worker, w)
     let tv = rt.borrow_mut(DirectTask, t)
     let ctx = tv.child
@@ -303,7 +314,8 @@ fn switch_unit(w: u64, t: u64, return_sp: u64) noalloc {
     qv.head = 0
     qv.tail = 0
     qv.return_sp = return_sp
-    tv.prev = 0
+    // Off the queue, prev is free until the first frame on this stack.
+    tv.prev = from
     cx.worker_index = a.index
     rt.atomic_store64(w + rt.offset_of(Worker, running), t, Release)
     let unit = rt.borrow_mut(IdleTask, idle_task(ctx))
@@ -328,8 +340,8 @@ fn enter_next() noalloc {
     let ctx = rt.tls_get()
     let cx = rt.borrow(DirectContext, ctx)
     let tv = rt.borrow_mut(DirectTask, cx.task)
-    let from = tv.waiter
-    tv.waiter = 0
+    let from = tv.prev
+    tv.prev = 0
     let w = worker_at(cx.pool, cx.worker_index)
     if rt.borrow(DirectTask, from).state == 0 {
         suspend_unit(w, from, 0xffffffffffffffff)
@@ -346,6 +358,17 @@ fn enter_next() noalloc {
     run_body(ctx)
     turn(ctx)
     stop(102)
+}
+
+// A direct wake resumes inside turn. Only now is the previous stack
+// saved, so a racing wake can safely run it on a different worker.
+@private_kernel
+fn park_previous(ctx: u64, t: u64) noalloc {
+    let tv = rt.borrow_mut(DirectTask, t)
+    let from = tv.prev
+    tv.prev = 0
+    let cx = rt.borrow(DirectContext, ctx)
+    suspend_unit(worker_at(cx.pool, cx.worker_index), from, 0xffffffffffffffff)
 }
 
 // Ends a child that switched straight to its joiner, which is the running unit.
