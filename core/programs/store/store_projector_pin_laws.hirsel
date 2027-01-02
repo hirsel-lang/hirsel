@@ -3,6 +3,232 @@
 // projector is the one dropped; "whole" is always kept, so a rule that drops
 // every projector pin fails these laws too.
 
+// Stop at the durable prefixes on both sides of the image commit. Normal
+// close checkpoints the suffix, so these opens deliberately use the journal.
+fn journal_projector_prefix(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    prefix: u64,
+) -> Result[(), Error] {
+    let dir = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let limits = Limits(rows: 16, byte_limit: 65536, postings: 4096)
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let single = single_projector_fixture(mut db, Migrate, cadence())?
+    let zero = pages.projector_pin_name("fixture", 0)
+    let empty = snapshot(db)
+    let _ = pin(mut db, zero, empty)?
+    let _ = tend_until_idle(mut db)?
+    bounded_put(mut db, single.source_table, 1, 10)?
+    project_until_idle(mut db, limits)?
+    let _ = tend_until_idle(mut db)?
+    let Some(initial) = read_projection(db, single.decl)?.image else {
+        fail("missing first journal image")
+    }
+    let next = pages.projector_pin_name("fixture", 1u8 - initial.slot)
+    let old = pages.projector_pin_name("fixture", initial.slot)
+    let first = journal.first_live(disk_state(db).retention)
+    let gen = db.accounting.checkpointed
+    let seq = file_seq(db)
+    let start = file_end(db)
+    bounded_put(mut db, single.source_table, 2, 20)?
+    let target = snapshot(db)
+    let wanted = step_until_pin_request(mut db, limits)?
+    assert(wanted == next)
+    assert(relief_gate(db) == ReleaseWrites)
+    let before = file_end(db)
+    let held = tend(mut db, limits) ?=> projector_refusal
+    if let Cut(Install) = held.did {} else {
+        fail("the live target did not install in one holder quantum")
+    }
+    assert(file_end(db) == before + 35 + string.byte_len(next))
+    assert(projector_pin_count(db) == 2 && !has_tend_flight(db))
+    assert(version(option.unwrap(owned_pin(db, ProjectorPin, next))) == version(target))
+    if prefix >= 1 {
+        let _ = project_step_law(mut db, limits)?
+        assert(pin_release_queued(db.tend.pin_releases, old))
+        if prefix == 2 {
+            let after_image = file_end(db)
+            let released = tend(mut db, limits) ?=> projector_refusal
+            if let Cut(Install) = released.did {} else {
+                fail("the stale release did not install in one holder quantum")
+            }
+            assert(file_end(db) == after_image + 35 + string.byte_len(old))
+            assert(projector_pin_count(db) == 1)
+        }
+    }
+    assert(file_seq(db) == seq && db.accounting.checkpointed == gen)
+    assert(journal.first_live(disk_state(db).retention) == first && file_end(db) > start)
+    let expected: List[(u64, Option[u64])] = if prefix == 0 {
+        [(2u64, Some(20u64))]
+    } else {
+        list.new()
+    }
+    let old_tail = read_single_tail(reader(db)?, target, single.decl, single.source_table, None)?
+    assert(old_tail == Some([(2u64, Some(20u64))]))
+    close_without_cut(take db)?
+    let checked = scrub_directory(dir, c)?
+    assert(checked.faults == 0 && checked.journal > 0)
+    capture_test_check_cover(dir, c, checked.repeats)?
+    {
+        let ro = open_read_only_funded(dir, c, options)?
+        let tail = read_single_tail(
+            read_only_reader(ro, 0)?,
+            read_only_snapshot(ro),
+            single.decl,
+            single.source_table,
+            None,
+        )?
+        assert(tail == Some(clone(expected)))
+    }
+    let mut recovered = open_funded(tasks, dir, c, r, options)?
+    assert(recovered.accounting.checkpointed == gen)
+    assert(
+        projector_pin_count(recovered)
+            == if prefix == 2 {
+                1u64
+            } else {
+                2u64
+            },
+    )
+    for held in pages.holder_pins(recovered.holders) {
+        assert(held.serial < pages.holder_next_pin(recovered.holders))
+    }
+    let app = option.unwrap(pinned(recovered, zero))
+    assert(version(app) == version(empty))
+    let loaded = single_projector_fixture(mut recovered, Open, cadence())?
+    let rows = read_single_tail(
+        reader(recovered)?,
+        snapshot(recovered),
+        loaded.decl,
+        loaded.source_table,
+        None,
+    )?
+    assert(rows == Some(take expected))
+    project_until_idle(mut recovered, limits)?
+    let _ = tend_until_idle(mut recovered)?
+    assert(projector_pin_count(recovered) == 1)
+    let _ = checkpoint(mut recovered)?
+    close(take recovered)?
+    let mut final_db = open_funded(tasks, dir, c, r, options)?
+    let latest = single_projector_fixture(mut final_db, Open, cadence())?
+    let committed = read_projection(final_db, latest.decl)?
+    assert(projected_row(final_db, latest.image_table, committed.generations, 2)? == Some(20u64))
+    assert(projector_pin_count(final_db) == 1 && option.is_some(pinned(final_db, zero)))
+    close(take final_db)
+}
+
+@test
+fn projector_base_journal_recovers_every_publication_prefix(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] {
+    for prefix in 0u64 .. 3 {
+        journal_projector_prefix(d, c, r, tasks, prefix)?
+    }
+    Ok(())
+}
+
+fn projector_frame_law(head: u64, slot: u8, edit: format.ProjectorPinEdit) -> Bytes {
+    let ctx = format.DiskContext(store: StoreId(hi: 1, lo: 2), role: 2, seq: format.FileSeq(n: 1))
+    let record = format.JournalProjector(
+        name: pages.projector_pin_name("fixture", slot),
+        head,
+        edit,
+    )
+    let frame = result.unwrap(format.encode_projector_base(ctx, 72, record))
+    clone(list.slice(frame, 16, list.len(frame)))
+}
+
+@test
+fn projector_base_journal_checks_wire_and_holder_order() -> Result[(), Error] {
+    let kind = format.PROJECTOR_BASE_KIND
+    let ctx = format.DiskContext(store: StoreId(hi: 1, lo: 2), role: 2, seq: format.FileSeq(n: 1))
+    manifest.disk_check_frame_kind("pin", ctx, kind, 1, 72, 0)?
+    if let Error(
+        Corrupt(Fault(why: Flags, ..)),
+    ) = manifest.disk_check_frame_kind("pin", ctx, kind, 0, 72, 0) {} else {
+        fail("journal pin accepted as an optional frame")
+    }
+    let first = projector_frame_law(5, 0, HoldHead(50))
+    let mut tag = clone(first)
+    tag[0] = 3
+    let mut bad_name = clone(first)
+    bad_name[11] = b'x'
+    let mut trailing = clone(first)
+    list.push(mut trailing, 0u8)
+    for bad in [
+        take tag,
+        take bad_name,
+        take trailing,
+        projector_frame_law(5, 0, HoldHead(0)),
+        projector_frame_law(5, 2, ReleaseBase(6)),
+    ] {
+        assert_projector_malformed(journal_decode("pin", kind, bad), "pin wire")?
+        assert_projector_malformed(journal_prescan_event("pin", kind, bad), "pin prescan")?
+    }
+    let mut replay = journal_main(pages.empty_roots(), 5, 0, 0)
+    let start = replay.record_bytes
+    let mut check = capture.CheckJournal(
+        branches: list.new(),
+        pins: list.new(),
+        names: list.new(),
+        next_branch: 1,
+        record_bytes: start,
+        limits: replay.limits,
+    )
+    capture.check_add_branch(mut check, 0, 5, "main", false)
+    let second = projector_frame_law(5, 1, HoldHead(60))
+    let release = projector_frame_law(5, 0, ReleaseBase(5))
+    let charge = pages.pin_record_bytes(pages.projector_pin_name("fixture", 0))
+    let limit = replay.limits.meta
+    for (
+        body,
+        allowed,
+        slots,
+    ) in [
+        (projector_frame_law(4, 0, HoldHead(50)), false, 0u64),
+        (clone(release), false, 0u64),
+        (clone(first), true, 1u64),
+        (clone(first), false, 1u64),
+        (clone(release), false, 1u64),
+        (clone(second), true, 2u64),
+        (projector_frame_law(5, 0, ReleaseBase(4)), false, 2u64),
+        (clone(release), true, 1u64),
+        (clone(release), false, 1u64),
+    ] {
+        let applied = journal_apply("pin", mut replay, journal_decode("pin", kind, body)?)
+        let checked = capture.check_journal_projector(mut check, "pin", 72, body)
+        if allowed {
+            applied?
+            checked?
+        } else {
+            assert_projector_malformed(applied, "pin replay order")?
+            assert_projector_malformed(checked, "pin check order")?
+        }
+        assert(replay.record_bytes == start + slots * charge)
+        assert(check.record_bytes == replay.record_bytes && list.len(check.pins) == slots)
+        assert(replay.state.tips[0].head == 5 && list.len(replay.state.pins) == slots)
+    }
+    assert(replay.next_node == 59 && replay.record_bytes < limit)
+    replay.limits.meta = start + 2 * charge - 1
+    check.limits.meta = replay.limits.meta
+    assert_projector_malformed(
+        journal_apply("pin", mut replay, journal_decode("pin", kind, first)?),
+        "pin replay meta",
+    )?
+    assert_projector_malformed(
+        capture.check_journal_projector(mut check, "pin", 72, first),
+        "pin check meta",
+    )?
+    assert(replay.record_bytes == start + charge && check.record_bytes == replay.record_bytes)
+    Ok(())
+}
+
 // The fixture's declaration without the "fixture" projector: its projection
 // and tables stay, and "whole" keeps projecting the source.
 fn whole_only_projector(mut db: Db) -> Result[ProjectionDecl, Error] {
@@ -161,6 +387,12 @@ fn law_redeclared_projector_pins(
     if before_tail != Some(clone(expected_tail)) {
         fail("redeclared pins: the Snapshot's tail is not the two writes")
     }
+    if !tiered {
+        let _ = step_until_pin_request(mut db, limits)?
+        // The extra commit makes the requested target historical. It must
+        // now reach WorkInstall through the full cut, even on Directory.
+        bounded_put(mut db, fixture.second_table, 7, 77)?
+    }
     if !drive_to_fixture_pin(mut db, limits, tiered)? {
         fail("redeclared pins: never held the next image's pin ahead of its publish")
     }
@@ -310,13 +542,37 @@ fn refusing_seal(mut raw: Bytes, context: format.DiskContext, fence: u32) -> Res
     Error(Full(Allocation(Capacity(requested: 1, available: 0))))
 }
 
+// Exercise the cut path even for a journal-eligible stale release. Set the
+// threshold just below the real pending bytes for this quantum only.
+fn tend_release_with_checkpoint(mut db: Db, limits: Limits) -> Result[Debt, Error] {
+    let pending = queue_accounting(disk_state(db)).since_cut
+    if !pin_releases_due(db) || pending < 2 {
+        return Ok(tend(mut db, limits) ?=> projector_refusal)
+    }
+    let original = disk_state(db).options.checkpoint_bytes
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.checkpoint_bytes = pending - 1
+        },
+    )
+    let outcome = tend(mut db, limits)
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            state.options.checkpoint_bytes = original
+        },
+    )
+    Ok(outcome ?=> projector_refusal)
+}
+
 // Runs the queued release of `name` to its Pin through `tend`, then refuses
 // the cut at its seal. The pin stays, no cut is due again at once, and no
 // projector is refused.
 fn refuse_release(mut db: Db, limits: Limits, name: String) -> Result[(), Error] {
     let mut cut_pinned = false
     for _ in 0u64 .. 64 {
-        let _ = tend(mut db, limits) ?=> projector_refusal
+        let _ = tend_release_with_checkpoint(mut db, limits)?
         if pin_release_in_flight(db, name) {
             cut_pinned = true
             break

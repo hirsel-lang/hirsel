@@ -1,0 +1,111 @@
+// A holder-only event in the ordinary Directory journal. The cut class
+// still owns admission and refusals. Historical roots, replacements and
+// administrative removals need the checkpoint path.
+fn journal_projector_record(db: Db, delta: HolderDelta) -> Option[format.JournalProjector] {
+    let head = pages.holder_heads(db.holders)[0].head
+    if let AddPin(held) = delta {
+        if held.owner != ProjectorPin || held.branch != 0 || held.version != head {
+            return None
+        }
+        let scope = maintenance.ForkScope(
+            store_hi: db.store.hi,
+            store_lo: db.store.lo,
+            open: open_token(db),
+            branch: held.branch,
+            version: held.version,
+        )
+        if live_head_slot(db, scope, held.roots) != Some(0) {
+            return None
+        }
+        return Some(format.JournalProjector(
+            name: clone(held.name),
+            head,
+            edit: HoldHead(held.watermark),
+        ))
+    }
+    let RemovePins(slots) = delta else {
+        return None
+    }
+    if list.len(slots) != 1 {
+        return None
+    }
+    let pins = pages.holder_pins(db.holders)
+    let held = pins[slots[0]]
+    if held.owner != ProjectorPin || held.branch != 0 {
+        return None
+    }
+    if !pages.has_projector_sibling(pins, held.name) {
+        return None
+    }
+    Some(format.JournalProjector(name: clone(held.name), head, edit: ReleaseBase(held.version)))
+}
+
+// Ok(false) leaves the request for a cut. No admission failure or allocation
+// can fall back to a second publication after the first frame was handed off.
+fn journal_projector_delta(mut db: Db, delta: HolderDelta) -> Result[bool, Error] {
+    if !directory_journal(db) || turn_batch_active(db) || projectors_paused(db) {
+        return Ok(false)
+    }
+    let Some(take record) = journal_projector_record(db, delta) else {
+        return Ok(false)
+    }
+    let size = 35 + string.byte_len(record.name)
+    let state = disk_state(db)
+    let limit = txn.available_journal(state.options.journal_limit, db.call_streams.keyed_credit)
+    if size > db.limits.frame
+        || option.is_some(txn.journal_refusal(queue_accounting(state).uncovered, size, limit)) {
+        return Ok(false)
+    }
+    let (
+        take pins,
+        take bases,
+        take raw,
+    ) = manifest.disk_allocation(
+        scoped fn() -> Result[(List[pages.Pin], pages.TailBases, Bytes), Error] {
+            let pins = types.capacity(pins_with_delta(db, delta))?
+            let bases = pages.tail_bases(pins)
+            let context = format.DiskContext(
+                store: db.store,
+                role: 2,
+                seq: format.FileSeq(n: file_seq(db).n),
+            )
+            let raw = types.capacity(format.encode_projector_base(context, file_end(db), record))?
+            Ok((take pins, take bases, take raw))
+        },
+    )?
+    // In particular, the image that made the old slot stale must be durable
+    // before we hand off its release. The other direction waits for the new
+    // base to be durable before its image can even be written.
+    let opened = open_token(db)
+    let store = db.store
+    let preceding = Ticket(store, open: opened, mark: Journal(db.frame_seq, 0, 0))
+    durable(mut db, preceding)?
+    let exact = !retaining(db) || db.accounting.changes == db.accounting.settled
+    let sequence = numbers.next_frame_seq(db.frame_seq)
+    db.frame_seq = sequence
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            advance_frame_offset(mut state, size)
+        },
+    )
+    handoff(mut db, Some(Detached(take raw)), None)?
+    let ticket = Ticket(store, open: opened, mark: Journal(sequence, 0, 0))
+    if let Error(take problem) = durable(mut db, ticket) {
+        // Only recovery can tell if this frame became durable.
+        if option.is_none(journal_poison(db)) {
+            let _ = journal_ack(mut db, Broken(Closed))
+        }
+        return Error(take problem)
+    }
+    pages.install_pins(mut db.holders, take pins, take bases)
+    db.accounting.changes += 1
+    // A pin of main adds no live pages. Releasing a stale base can shrink
+    // the union, so retain the upper bound until the next exact accounting.
+    if let HoldHead(_) = record.edit {
+        if exact {
+            db.accounting.settled = db.accounting.changes
+        }
+    }
+    Ok(true)
+}

@@ -42,6 +42,7 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | 0x0012 | END | Journal end file | 1 | 8 |
 | 0x0013 | FORK | Journal | 1 | 281 (AP19) |
 | 0x0014 | COMMIT_ZSTD1 | Journal | 1 | 16,777,280 (single-segment Zstd1 frame of a `0x0011` COMMIT payload, `1 ≤ logical ≤ 131,072`, `wire < logical`, `wire ≤ 117,964`, `flags = 1`; §2.7 Format-25 kind) |
+| 0x0016 | PROJECTOR_BASE | Directory journal | 1 | 274 (TEND-5) |
 | 0x0021 | PAGE | Data, inventory and Tiered data packs | 1 | 8,384 (AP3) |
 | 0x0022 | BLOB | Blob and Tiered blob packs | 1 | 16,711,688 (AP8) |
 | 0x0023 | PACK_INDEX | Tiered packs | 1 | 1 MiB minus the 16-byte envelope (§13.1) |
@@ -313,6 +314,17 @@ and directories it creates.
 | forked_at | u64 | equals the parent's head version at this point of replay |
 | name | str, 0–255 bytes | no live branch has this name |
 | watermark | u64 | Nonzero. Raise the stamp counter to at least this value (§13.1). |
+
+### PROJECTOR_BASE fields (TEND-5)
+
+| Field | Encoding | Replay rule |
+|---|---|---|
+| edit | u8 | 1 holds the current main roots, 2 releases one stale slot |
+| head | u64 | Exact version of main here in journal order |
+| name | str, 19–255 bytes | `hirsel.projector.<name>.0` or `hirsel.projector.<name>.1` |
+| value | u64 | For a hold, the nonzero stamp watermark. For a release, the exact held version, at most `head`. |
+
+The frame uses the journal checksum and required flag. A hold requires a vacant owner-2 slot. It shares the main roots at this prefix, charges the full pin record including keyed roots against AP4a and raises the stamp counter as for FORK. A release requires that exact owner-2 pin on main and the other slot of the same projector on main. It subtracts the released record. Application and import pins have separate identities even when names match. Neither edit advances a branch, emits rows or rotates the segment. Reject an unknown edit, invalid name, trailing bytes, mismatched head or holder, or excess metadata as `Corrupt(Malformed)`.
 
 <a id="tiered-pack-index"></a>
 
