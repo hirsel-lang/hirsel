@@ -51,31 +51,19 @@ fn provide_cell(ctx: u64, kind: u64, size: u64, price: u64, room: u64) -> Alloca
     r
 }
 
-// The waits of one clock on one of its readings, a heap of (reading, ticket) slots.
-// The first slots are in the cell.
-type ClockHeap {
-    slots: u64,
-    len: u64,
-    cap: u64
-}
-
+// The waits of one clock on each of its readings.
 type ClockWaits {
-    issues: u64,
-    mono: ClockHeap,
-    wall: ClockHeap,
-    mono_slots: Inline[u64, 8],
-    wall_slots: Inline[u64, 4]
+    mono: TimerHeap,
+    wall: TimerHeap
 }
 
-// One wait on a provided clock. `place` is its 1-based heap slot, or 0 once it has
-// ended. An ended wait stays in its unit's list, in the order the waits ended, until
-// its task resumes. `parked` is set while the task is suspended on this wait.
+// One wait on a provided clock. An ended wait stays in its unit's list, in the order the
+// waits ended, until its task resumes. `parked` is set while the task is suspended on
+// this wait.
 type ClockTicket {
     next: u64,
     prev: u64,
-    place: u64,
-    at: u64,
-    issue: u64,
+    timer: TimerNode,
     heap: u64,
     ctx: u64,
     ended: u64,
@@ -102,11 +90,6 @@ fn wall_waits(p: u64) -> u64 noalloc {
 fn provide_clock(ctx: u64, mono: u64, wall: u64) -> Allocation noalloc {
     let r = provide_cell(ctx, 2, clock_waits(0) + bytes[ClockWaits], 448, 0)
     if r.ptr != 0 {
-        let waits = rt.borrow_mut(ClockWaits, clock_waits(r.ptr))
-        waits.mono.slots = clock_waits(r.ptr) + rt.offset_of(ClockWaits, mono_slots)
-        waits.mono.cap = 4
-        waits.wall.slots = clock_waits(r.ptr) + rt.offset_of(ClockWaits, wall_slots)
-        waits.wall.cap = 2
         rt.store64(r.ptr + 24, mono)
         rt.store64(r.ptr + 32, mono)
         rt.store64(r.ptr + 40, wall)
@@ -180,10 +163,6 @@ fn hold_cell(p: u64) noalloc {
 @private_kernel
 pub fn hirsel_core_provider_unpin(p: u64) noalloc {
     if p != 0 && issued(rt.load64(p + 64)) && rt.atomic_fetch_sub64(p + 72, 1, AcqRel) == 1 {
-        if rt.load64(p + 8) == 2 {
-            drop_heap(p, mono_waits(p))
-            drop_heap(p, wall_waits(p))
-        }
         drop_port(p)
         hirsel_core_free(p, 0)
     }
@@ -348,7 +327,7 @@ fn move_clock(ctx: u64, p: u64, mono: u64, boot: u64, explicit: bool) noalloc {
     rt.atomic_store64(p + 32, next, Release)
     progress(ctx)
     let owed = end_waits(mono_waits(p), after, 1)
-    settle_first(p, active)
+    count_clock(p, active)
     unlock(p + 16)
     if owed != 0 {
         notify_pool(owed)
@@ -433,139 +412,10 @@ fn timer_read(ctx: u64, p: u64, handle: u64, op: u8) -> u64 noalloc {
     }
 }
 
+// The node of the first monotonic wait, or zero. The clock lock is held.
 @private_kernel
-fn clock_heap_put(base: u64, idx: u64, at: u64, ticket: u64) noalloc {
-    let slot = base + (idx << 4)
-    rt.store64(slot, at)
-    rt.store64(slot + 8, ticket)
-    let t = rt.borrow_mut(ClockTicket, ticket)
-    t.place = idx + 1
-}
-
-// Whether slot `idx` ends before a wait for `at`. Equal readings end in issue order.
-@private_kernel
-fn clock_heap_before(base: u64, idx: u64, at: u64, ticket: u64) -> bool noalloc {
-    let slot = base + (idx << 4)
-    let other = rt.load64(slot)
-    other < at
-        || (
-            other == at
-                && rt.borrow(ClockTicket, rt.load64(slot + 8)).issue
-                    < rt.borrow(ClockTicket, ticket).issue
-        )
-}
-
-@private_kernel
-fn clock_heap_sift_up(base: u64, start: u64, at: u64, ticket: u64) noalloc {
-    let mut i = start
-    while i > 0 && !clock_heap_before(base, (i - 1) >> 1, at, ticket) {
-        let slot = base + (((i - 1) >> 1) << 4)
-        clock_heap_put(base, i, rt.load64(slot), rt.load64(slot + 8))
-        i = (i - 1) >> 1
-    }
-    clock_heap_put(base, i, at, ticket)
-}
-
-@private_kernel
-fn clock_heap_sift_down(base: u64, len: u64, start: u64, at: u64, ticket: u64) noalloc {
-    let mut i = start
-    let mut down = true
-    while down {
-        let left = (i << 1) + 1
-        let mut child = left
-        if left + 1 < len {
-            let slot = base + (left << 4)
-            if clock_heap_before(base, left + 1, rt.load64(slot), rt.load64(slot + 8)) {
-                child = left + 1
-            }
-        }
-        down = left < len && clock_heap_before(base, child, at, ticket)
-        if down {
-            let slot = base + (child << 4)
-            clock_heap_put(base, i, rt.load64(slot), rt.load64(slot + 8))
-            i = child
-        }
-    }
-    clock_heap_put(base, i, at, ticket)
-}
-
-@private_kernel
-fn clock_heap_remove(heap: u64, ticket: u64) noalloc {
-    let h = rt.borrow_mut(ClockHeap, heap)
-    let t = rt.borrow_mut(ClockTicket, ticket)
-    let idx = t.place - 1
-    let last = h.len - 1
-    t.place = 0
-    h.len = last
-    if idx < last {
-        let slot = h.slots + (last << 4)
-        let at = rt.load64(slot)
-        let moved = rt.load64(slot + 8)
-        if idx > 0 && !clock_heap_before(h.slots, (idx - 1) >> 1, at, moved) {
-            clock_heap_sift_up(h.slots, idx, at, moved)
-        } else {
-            clock_heap_sift_down(h.slots, last, idx, at, moved)
-        }
-    }
-}
-
-@private_kernel
-fn drop_heap(p: u64, heap: u64) noalloc {
-    let h = rt.borrow(ClockHeap, heap)
-    if h.slots - p >= clock_waits(0) + bytes[ClockWaits] {
-        unmap(h.slots, h.cap << 4)
-    }
-}
-
-@private_kernel
-fn clock_heap_grow(p: u64, heap: u64) noalloc {
-    let h = rt.borrow_mut(ClockHeap, heap)
-    lock(p + 16)
-    let seen = h.cap
-    unlock(p + 16)
-    let size = aligned(
-        if seen < 128 {
-            4096
-        } else {
-            seen << 5
-        },
-        guard_size(),
-    )
-    let mut discard = pages(size)
-    let mut discard_size = size
-    lock(p + 16)
-    if h.cap < size >> 4 {
-        let old = h.slots
-        let cap = h.cap
-        rt.copy(discard, old, h.len << 4)
-        h.slots = discard
-        h.cap = size >> 4
-        discard = if old - p < clock_waits(0) + bytes[ClockWaits] {
-            0
-        } else {
-            old
-        }
-        discard_size = cap << 4
-    }
-    unlock(p + 16)
-    if discard != 0 {
-        unmap(discard, discard_size)
-    }
-}
-
-// Word 48 holds the first monotonic wait. The clock lock is held.
-@private_kernel
-fn settle_first(p: u64, active: bool) noalloc {
-    let h = rt.borrow(ClockHeap, mono_waits(p))
-    rt.store64(
-        p + 48,
-        if h.len == 0 {
-            0
-        } else {
-            rt.load64(h.slots + 8)
-        },
-    )
-    count_clock(p, active)
+fn first_wait(p: u64) -> u64 noalloc {
+    rt.borrow(TimerHeap, mono_waits(p)).first
 }
 
 // How a wait ended: 0 while it is pending, 1 once its reading has come, 2 if the clock
@@ -596,17 +446,17 @@ fn passed(ctx: u64) -> u64 noalloc {
     }
 }
 
-// End every wait up to `time`, in reading order and then issue order, and return the
+// End every wait up to `time`, in reading order and then registration order, and return the
 // pool still owed a worker, or 0. The clock lock is held, and a waiter takes it before
 // its ticket goes, so each context lives through its wake.
 @private_kernel
 fn end_waits(heap: u64, time: u64, how: u64) -> u64 noalloc {
-    let h = rt.borrow(ClockHeap, heap)
+    let h = rt.borrow(TimerHeap, heap)
     let mut owed = 0
-    while h.len != 0 && rt.load64(h.slots) <= time {
-        let ticket = rt.load64(h.slots + 8)
+    while h.first != 0 && rt.borrow(TimerNode, h.first).at <= time {
+        let ticket = h.first - rt.offset_of(ClockTicket, timer)
         let ctx = rt.borrow(ClockTicket, ticket).ctx
-        clock_heap_remove(heap, ticket)
+        drop_timer(h.first)
         spin_lock(ended_lock(ctx))
         dlist_push(ended_waits(ctx), ticket, rt.offset_of(ClockTicket, prev))
         spin_unlock(ended_lock(ctx))
@@ -633,7 +483,7 @@ fn ended_tied(first: u64, ticket: u64) -> bool noalloc {
     let b = rt.borrow(ClockTicket, ticket)
     let ea = clock_ended(first)
     let eb = clock_ended(ticket)
-    a.heap == b.heap && ((ea == 2 && eb == 2) || (ea != 2 && eb != 2 && a.at == b.at))
+    a.heap == b.heap && ((ea == 2 && eb == 2) || (ea != 2 && eb != 2 && a.timer.at == b.timer.at))
 }
 
 // The unit's first ended wait, if a task is suspended on it and it is not `ticket`.
@@ -711,7 +561,7 @@ fn leave_ended(ctx: u64, ticket: u64) noalloc {
 fn arm(ctx: u64, p: u64, ticket: u64, at: u64, wall: bool) -> u64 noalloc {
     rt.zero(ticket, bytes[ClockTicket])
     let t = rt.borrow_mut(ClockTicket, ticket)
-    t.at = at
+    t.timer.at = at
     t.ctx = ctx
     if !issued(rt.load64(p + 64)) {
         t.ended = 2
@@ -727,32 +577,18 @@ fn arm(ctx: u64, p: u64, ticket: u64, at: u64, wall: bool) -> u64 noalloc {
             } else {
                 24
             }
-        let h = rt.borrow_mut(ClockHeap, heap)
         t.heap = heap
-        let mut retry = true
-        while retry {
-            lock(p + 16)
-            retry = false
-            if clock_withdrawn(p) {
-                t.ended = 2
-            } else if rt.load64(reading) >= at {
-                t.ended = passed(ctx)
-            } else if h.len == h.cap {
-                retry = true
-            } else {
-                let active = clock_active(p)
-                let waits = rt.borrow_mut(ClockWaits, clock_waits(p))
-                waits.issues = waits.issues + 1
-                t.issue = waits.issues
-                h.len = h.len + 1
-                clock_heap_sift_up(h.slots, h.len - 1, at, ticket)
-                settle_first(p, active)
-            }
-            unlock(p + 16)
-            if retry {
-                clock_heap_grow(p, heap)
-            }
+        lock(p + 16)
+        if clock_withdrawn(p) {
+            t.ended = 2
+        } else if rt.load64(reading) >= at {
+            t.ended = passed(ctx)
+        } else {
+            let active = clock_active(p)
+            put_timer(heap, ticket + rt.offset_of(ClockTicket, timer), at)
+            count_clock(p, active)
         }
+        unlock(p + 16)
     }
     ticket | 1
 }
@@ -762,10 +598,10 @@ fn retire(p: u64, ticket: u64) noalloc {
     if issued(rt.load64(p + 64)) {
         let t = rt.borrow(ClockTicket, ticket)
         lock(p + 16)
-        if t.place != 0 {
+        if t.timer.before != 0 {
             let active = clock_active(p)
-            clock_heap_remove(t.heap, ticket)
-            settle_first(p, active)
+            drop_timer(ticket + rt.offset_of(ClockTicket, timer))
+            count_clock(p, active)
         } else {
             leave_ended(t.ctx, ticket)
         }

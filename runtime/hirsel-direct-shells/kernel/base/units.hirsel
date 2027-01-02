@@ -230,21 +230,14 @@ fn dedicated_main(t: u64) -> u64 noalloc {
 // recheck the complete word there before touching any queue links.
 // State bits 16 ready, 17 running, 18 pending wake (timed if waiting), 19 waiting.
 
-// Only timers are heap indexed. Virtual clocks have no host deadline.
-type TimedUnit {
-    tail: PooledUnitTail,
-    order: u64
-}
-
-type TimerHeap {
+// `first` repeats the heap's first deadline, or zero, for readers without the lock.
+// Virtual clocks have no host deadline.
+type PoolTimers {
     mutex: u64,
-    heap: u64,
-    timers: u64,
-    capacity: u64,
+    heap: TimerHeap,
     covered: u64,
     keeper: u64,
-    order: u64,
-    heap_padding: u64,
+    heap_padding: Inline[u64, 3],
     first: u64,
     padding: Inline[u64, 7]
 }
@@ -266,7 +259,7 @@ type Pool {
     clocks: u64,
     virtual_head: u64,
     clock_padding: Inline[u64, 6],
-    timers: TimerHeap
+    timers: PoolTimers
 }
 
 @private_kernel
@@ -590,105 +583,27 @@ fn publish_unit(pool: u64, worker: u64, t: u64) noalloc {
     notify_pool(pool)
 }
 
-// Any worker may pop expired timers directly from the heap using an atomic
-// CAS on `claim`, synchronizing race-free with early wakes in `notify_claim`.
-// Lock order remains strictly worker -> timers; timer pops release the heap
-// lock before touching any worker queue.
 @private_kernel
-fn set_timer(heap: u64, i: u64, t: u64) noalloc {
-    rt.store64(heap + i * 8, t)
-    let tv = rt.borrow_mut(PooledUnitTail, t + bytes[Task])
-    tv.timer_index = i
+fn unit_timer(t: u64) -> u64 noalloc {
+    t + bytes[Task] + rt.offset_of(PooledUnitTail, timer)
 }
 
 @private_kernel
-fn timer_before(left: u64, right: u64) -> bool noalloc {
-    let a = rt.borrow(TimedUnit, left + bytes[Task])
-    let b = rt.borrow(TimedUnit, right + bytes[Task])
-    a.tail.timer_deadline < b.tail.timer_deadline
-        || (a.tail.timer_deadline == b.tail.timer_deadline && a.order < b.order)
-}
-
-@private_kernel
-fn timer_up(heap: u64, index: u64, t: u64) noalloc {
-    let mut i = index
-    while i > 1 && timer_before(t, rt.load64(heap + (i >> 1) * 8)) {
-        set_timer(heap, i, rt.load64(heap + (i >> 1) * 8))
-        i = i >> 1
-    }
-    set_timer(heap, i, t)
-}
-
-@private_kernel
-fn grow_timers(timers: u64, size: u64) noalloc {
-    let fresh = pages(size)
-    let mut discard = fresh
-    let mut extent = size
-    lock(timers)
-    let a = rt.borrow_mut(TimerHeap, timers)
-    if a.capacity * 8 < size && a.timers + 1 >= a.capacity {
-        discard = a.heap
-        extent = a.capacity * 8
-        if discard != 0 {
-            rt.copy(fresh, discard, extent)
-        }
-        a.heap = fresh
-        a.capacity = size >> 3
-    }
-    unlock(timers)
-    if discard != 0 {
-        unmap(discard, extent)
-    }
-}
-
-@private_kernel
-fn add_timer(w: u64, t: u64, at: u64) noalloc {
-    let a = rt.borrow_mut(TimerHeap, w)
-    let tv = rt.borrow_mut(TimedUnit, t + bytes[Task])
-    tv.tail.timer_deadline = at
-    a.order = if a.timers == 0 { 0 } else { a.order + 1 }
-    tv.order = a.order
-    a.timers = a.timers + 1
-    timer_up(a.heap, a.timers, t)
+fn publish_first(timers: u64) noalloc {
+    let first = rt.borrow(PoolTimers, timers).heap.first
     rt.atomic_store64(
-        w + rt.offset_of(TimerHeap, first),
-        rt.borrow(PooledUnitTail, rt.load64(a.heap + 8) + bytes[Task]).timer_deadline,
+        timers + rt.offset_of(PoolTimers, first),
+        if first == 0 { 0 } else { rt.borrow(TimerNode, first).at },
         Release,
     )
 }
 
 @private_kernel
-fn remove_timer(w: u64, t: u64) noalloc {
-    let a = rt.borrow_mut(TimerHeap, w)
-    let tv = rt.borrow_mut(PooledUnitTail, t + bytes[Task])
-    let mut i = tv.timer_index
-    if i != 0 {
-        let last = rt.load64(a.heap + a.timers * 8)
-        a.timers = a.timers - 1
-        tv.timer_index = 0
-        if i <= a.timers {
-            let mut down = true
-            while down && i * 2 <= a.timers {
-                let mut child = i * 2
-                if child < a.timers
-                    && timer_before(rt.load64(a.heap + (child + 1) * 8), rt.load64(a.heap + child * 8)) {
-                    child = child + 1
-                }
-                let next = rt.load64(a.heap + child * 8)
-                down = timer_before(next, last)
-                if down {
-                    set_timer(a.heap, i, next)
-                    i = child
-                }
-            }
-            timer_up(a.heap, i, last)
-        }
-        let at = if a.timers == 0 {
-            0
-        } else {
-            rt.borrow(PooledUnitTail, rt.load64(a.heap + 8) + bytes[Task]).timer_deadline
-        }
-        rt.atomic_store64(w + rt.offset_of(TimerHeap, first), at, Release)
+fn remove_timer(timers: u64, t: u64) noalloc {
+    let node = unit_timer(t)
+    if rt.borrow(TimerNode, node).before != 0 {
+        drop_timer(node)
+        publish_first(timers)
     }
 }
 
@@ -1118,26 +1033,24 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
     let mut deadline = link_virtual(pool, t, idle)
     let timers = pool_timers(pool)
     let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
-    let mut retry = true
+    let mut settled = false
     if deadline == 0xffffffffffffffff {
         // A running wake sets the pending bit by CAS. If it wins, recheck
         // readiness under the queue lock before giving up this turn.
         let running = rt.atomic_load64(claim_slot, Acquire)
         if (running & (1 << 18)) == 0 {
             let waiting = (running & 0xfffffffffff0ffff) | (1 << 19)
-            retry = rt.atomic_cas64(claim_slot, running, waiting, AcqRel) != running
+            settled = rt.atomic_cas64(claim_slot, running, waiting, AcqRel) == running
         }
     }
     let mut flushed = 0
-    while retry {
-        retry = false
+    if !settled {
         spin_lock(w)
         let claim = rt.atomic_load64(claim_slot, Acquire)
         if deadline != 0 && (claim & (1 << 18)) != 0 {
             deadline = idle_deadline(t + rt.offset_of(DirectTask, unit_queue), 0xffffffffffffffff)
         }
         let waiting = (claim & 0xfffffffffff9ffff) | (1 << 19)
-        let mut size = 0
         if deadline == 0 {
             post_unit(w, t, false)
             flushed = publish_handoffs(w)
@@ -1145,24 +1058,12 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
             rt.atomic_store64(claim_slot, waiting, Release)
         } else {
             spin_lock(timers)
-            let a = rt.borrow(TimerHeap, timers)
-            if a.timers + 1 >= a.capacity {
-                size = if a.capacity == 0 {
-                    4096
-                } else {
-                    a.capacity * 16
-                }
-                retry = true
-            } else {
-                add_timer(timers, t, deadline)
-                rt.atomic_store64(claim_slot, waiting | (1 << 18), Release)
-            }
+            put_timer(timers + rt.offset_of(PoolTimers, heap), unit_timer(t), deadline)
+            publish_first(timers)
+            rt.atomic_store64(claim_slot, waiting | (1 << 18), Release)
             unlock(timers)
         }
         spin_unlock(w)
-        if retry {
-            grow_timers(timers, size)
-        }
     }
     if flushed != 0 {
         wake_pool_n(pool, flushed)
@@ -1173,6 +1074,10 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
     }
 }
 
+// Any worker may pop expired timers directly from the heap using an atomic
+// CAS on `claim`, synchronizing race-free with early wakes in `notify_claim`.
+// Lock order remains strictly worker -> timers; timer pops release the heap
+// lock before touching any worker queue.
 @private_kernel
 fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
     let timers = pool_timers(pool)
@@ -1185,9 +1090,9 @@ fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
             let mut n = 0
             let count = rt.load64(pool + rt.offset_of(Pool, count))
             lock(timers)
-            let heap = rt.borrow(TimerHeap, timers)
-            while (mine == 0 || (count > 1 && n < 15)) && heap.timers != 0 && first_timer(timers) <= now {
-                let ready = rt.load64(heap.heap + 8)
+            let heap = rt.borrow(TimerHeap, timers + rt.offset_of(PoolTimers, heap))
+            while (mine == 0 || (count > 1 && n < 15)) && heap.first != 0 && first_timer(timers) <= now {
+                let ready = heap.first - unit_timer(0)
                 remove_timer(timers, ready)
                 let claim_slot = ready + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
                 let claim = rt.atomic_load64(claim_slot, Acquire)
@@ -1316,7 +1221,7 @@ fn claim_joiner(w: u64, ctx: u64) -> u64 noalloc {
 
 @private_kernel
 fn first_timer(timers: u64) -> u64 noalloc {
-    rt.atomic_load64(timers + rt.offset_of(TimerHeap, first), Acquire)
+    rt.atomic_load64(timers + rt.offset_of(PoolTimers, first), Acquire)
 }
 
 // Whether no sleeper covers the first timer.
@@ -1326,7 +1231,7 @@ fn timer_uncovered(timers: u64) -> bool noalloc {
     if first == 0 {
         false
     } else {
-        let covered = rt.atomic_load64(timers + rt.offset_of(TimerHeap, covered), Acquire)
+        let covered = rt.atomic_load64(timers + rt.offset_of(PoolTimers, covered), Acquire)
         covered == 0 || first < covered
     }
 }
@@ -1346,7 +1251,7 @@ fn cover_timer(timers: u64, w: u64, check: u64) -> u64 noalloc {
     let mut at = check
     if check != 0xffffffffffffffff || first_timer(timers) != 0 {
         lock(timers)
-        let a = rt.borrow_mut(TimerHeap, timers)
+        let a = rt.borrow_mut(PoolTimers, timers)
         let first = first_timer(timers)
         if a.keeper == 0 || a.keeper == w || (first != 0 && first < a.covered) {
             if first != 0 && first < at {
@@ -1354,7 +1259,7 @@ fn cover_timer(timers: u64, w: u64, check: u64) -> u64 noalloc {
             }
             if at != 0xffffffffffffffff {
                 a.keeper = w
-                rt.atomic_store64(timers + rt.offset_of(TimerHeap, covered), at, Release)
+                rt.atomic_store64(timers + rt.offset_of(PoolTimers, covered), at, Release)
             }
         }
         unlock(timers)
@@ -1365,10 +1270,10 @@ fn cover_timer(timers: u64, w: u64, check: u64) -> u64 noalloc {
 @private_kernel
 fn release_timer(timers: u64, w: u64) noalloc {
     lock(timers)
-    let a = rt.borrow_mut(TimerHeap, timers)
+    let a = rt.borrow_mut(PoolTimers, timers)
     if a.keeper == w {
         a.keeper = 0
-        rt.atomic_store64(timers + rt.offset_of(TimerHeap, covered), 0, Release)
+        rt.atomic_store64(timers + rt.offset_of(PoolTimers, covered), 0, Release)
     }
     unlock(timers)
 }
@@ -1963,10 +1868,6 @@ fn leave_idle(pool: u64) noalloc {
 
 @private_kernel
 fn free_pool(pool: u64) noalloc {
-    let a = rt.borrow(TimerHeap, pool_timers(pool))
-    if a.heap != 0 {
-        unmap(a.heap, a.capacity * 8)
-    }
     unmap(pool, pool_bytes(rt.load64(pool + rt.offset_of(Pool, count))))
 }
 

@@ -976,7 +976,7 @@ static uint8_t wait_due(Word ctx, Word *result, Word *input) {
     assert(!r.status);
     if (r.kind == 1) {
         assert(monotonic() >= due[index]);
-        woken[expired++] = due[index];
+        woken[expired++] = index;
     } else {
         assert(value == index);
     }
@@ -984,8 +984,8 @@ static uint8_t wait_due(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
-// Deadlines wake their tasks in order, whatever order they were set in and
-// whichever others a message answered first.
+// Deadlines wake their tasks in order, and equal ones in the order they were set,
+// whatever that order is and whichever others a message answered first.
 static uint8_t many_deadlines(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     Word tasks[WAITERS];
@@ -997,7 +997,7 @@ static uint8_t many_deadlines(Word ctx, Word config, Word out) {
         for (Word i = 0; i < WAITERS; ++i) {
             blocked[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
             assert(blocked[i].receiver);
-            due[i] = start + i * 377 % WAITERS * 10000;
+            due[i] = start + i * 377 % WAITERS / 8 * 80000;
             Spawn s = hirsel_core_spawn(ctx, 10, 4096, &i, wait_due, words, 0);
             assert(s.task && !s.status);
             tasks[i] = s.task;
@@ -1015,7 +1015,10 @@ static uint8_t many_deadlines(Word ctx, Word config, Word out) {
         }
         if (early) {
             assert(expired == WAITERS - answered);
-            for (unsigned i = 1; i < expired; ++i) assert(woken[i - 1] < woken[i]);
+            for (unsigned i = 1; i < expired; ++i) {
+                Word a = woken[i - 1], b = woken[i];
+                assert(due[a] < due[b] || (due[a] == due[b] && a < b));
+            }
         }
     }
     return 0;
@@ -1498,12 +1501,12 @@ static uint8_t perched(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
-// The ticket of the clock's only wait, once its task has parked. Word 7 says
-// whether the wait has ended.
+// The ticket of the clock's only wait, once its task has parked. Its
+// timer is at word 2, and word 9 says whether the wait has ended.
 static Word *parked_ticket(Word ctx, Word cell) {
     Outcome next = hirsel_core_clock_idle(ctx, clocks[0].hand, 0);
     assert(!next.status && next.written == 1 && next.value == UINT64_MAX);
-    return (Word *)((Word *)cell)[6];
+    return (Word *)((Word *)cell)[12] - 2;
 }
 
 // A server hears the end only if no task can still call it. The last descriptor
@@ -1523,7 +1526,7 @@ static uint8_t last_descriptor(Word ctx, Word config, Word out) {
     assert(word < ticket + 128);
     // Every pass reads the wait word. A page boundary between it and the ticket's
     // word leaves the last pass alone on the tripwire.
-    Word split = (Word)(word > ticket ? word : ticket + 7) & ~15UL;
+    Word split = (Word)(word > ticket ? word : ticket + 9) & ~15UL;
     long apart = word - ticket;
     hirsel_core_cancel(ctx, sleeper);
     assert(collect(ctx, sleeper) == 7);
@@ -1531,7 +1534,7 @@ static uint8_t last_descriptor(Word ctx, Word config, Word out) {
     sleeper = place(ctx, 0, perched, -split);
     ticket = parked_ticket(ctx, cell);
     hirsel_core_provider_unpin(cell);
-    tripwire = (Word)(ticket + 7) & ~(tripwire_size - 1);
+    tripwire = (Word)(ticket + 9) & ~(tripwire_size - 1);
     assert(((Word)(ticket + apart) & ~(tripwire_size - 1)) != tripwire);
     Outcome dir = hirsel_core_provide_dir(ctx, 16384, 0);
     assert(dir.value && dir.written && !pipe(wire));
