@@ -164,6 +164,31 @@ fn interrupt_every(micros: u64) noalloc {
     demand(rt.syscall(38, 0, words, 0) == 0, 62)
 }
 
+@private_kernel
+fn chmod_dir(path: u64, mode: u64) -> bool noalloc {
+    let d = directory(0 - 100, path)
+    if bad(d) {
+        false
+    } else {
+        let ok = rt.syscall(91, d, mode) == 0
+        close_fd(d)
+        ok
+    }
+}
+
+@private_kernel
+fn open_fd_count() -> u64 noalloc {
+    let mut count = 0
+    let mut fd = 0
+    while fd < 128 {
+        if !bad(rt.syscall(72, fd, 1)) {
+            count = count + 1
+        }
+        fd = fd + 1
+    }
+    count
+}
+
 // A handled signal must not end the wait for the publisher, whose death would follow.
 @private_kernel
 fn interrupted_publisher(args: u64) noalloc {
@@ -174,11 +199,69 @@ fn interrupted_publisher(args: u64) noalloc {
     rt.store64(command + 40, rt.global(shell_program))
     rt.store64(command + 48, rt.global(shell_option))
     rt.store64(command + 56, rt.global(shell_script))
+    let before = open_fd_count()
     interrupt_every(5000)
     let published = run_publisher(command, 1, framed, framed)
     interrupt_every(0)
     demand(published, 64)
+    demand(open_fd_count() == before, 68)
     close_fd(framed)
+}
+
+@private_kernel
+fn deliver_and_custody_laws(path: u64, dir: u64) noalloc {
+    // Custody helper: linux_data_sealed accepts sealed data memfd (MFD_NOEXEC_SEAL)
+    // and rejects unsealed memfds, executable sealable memfds, and non-memfd fds.
+    let data_fd = linux_data_memory(rt.global(lease_file))
+    demand(!bad(data_fd) && rt.syscall(1, data_fd, rt.global(shell_program), 5) == 5, 86)
+    demand(!linux_sealed(data_fd) && !linux_data_sealed(data_fd), 87)
+    demand(linux_seal(data_fd) == 0 && linux_sealed(data_fd), 88)
+    let exec_fd = linux_sealable_memory(rt.global(lease_file))
+    demand(!bad(exec_fd) && rt.syscall(1, exec_fd, rt.global(shell_option), 2) == 2, 89)
+    demand(linux_seal(exec_fd) == 0 && linux_sealed(exec_fd), 90)
+    demand(!linux_data_sealed(exec_fd) && !linux_data_sealed(dir) && !linux_data_sealed(0 - 1), 91)
+    let st = rt.stack_alloc(144, 8)
+    demand(rt.syscall(5, data_fd, st) == 0, 92)
+    if (rt.load32(st + 24 - 8 * rt.linux_arm64()) & 73) == 0 {
+        // Kernel supports MFD_NOEXEC_SEAL (Linux >= 6.3).
+        demand(linux_data_sealed(data_fd), 93)
+    }
+    // Deliver: first attempt succeeds, second attempt with the same ID fails via
+    // RENAME_NOREPLACE without overwriting the file, leaving a .ID temp, or leaking FDs.
+    let at = length(path)
+    // "/out"
+    rt.store64(path + at, 0x74756f2f)
+    demand(rt.syscall(258, 0 - 100, path, 448) == 0, 94)
+    demand(chmod_dir(path, 448), 95)
+    let id = rt.stack_alloc(40, 8)
+    let mut i = 0
+    while i < 32 {
+        rt.store8(id + i, 97)
+        i = i + 1
+    }
+    rt.store8(id + 32, 0)
+    let before = open_fd_count()
+    demand(deliver(path, id, data_fd), 96)
+    demand(open_fd_count() == before, 97)
+    demand(!deliver(path, id, exec_fd), 98)
+    demand(open_fd_count() == before, 99)
+    let out_dir = directory(0 - 100, path)
+    demand(!bad(out_dir), 100)
+    let saved = rt.syscall(257, out_dir, id, 0x80000, 0)
+    demand(!bad(saved), 101)
+    let buf = rt.stack_alloc(16, 8)
+    rt.zero(buf, 16)
+    demand(rt.syscall(17, saved, buf, 16, 0) == 5, 102)
+    demand(rt.load32(buf) == rt.load32(rt.global(shell_program)), 103)
+    close_fd(saved)
+    let part = rt.stack_alloc(40, 8)
+    rt.store8(part, 46)
+    rt.copy(part + 1, id, 33)
+    demand(rt.syscall(257, out_dir, part, 0x80000, 0) == 0 - 2, 104)
+    close_fd(out_dir)
+    close_fd(data_fd)
+    close_fd(exec_fd)
+    rt.store8(path + at, 0)
 }
 
 // Serves peers of `uid`. Each gets one byte and keeps its process until it leaves.
@@ -206,11 +289,48 @@ fn connection_laws(path: u64) noalloc {
     let at = length(path)
     let byte = rt.stack_alloc(8, 8)
     let peers = rt.stack_alloc(2056, 8)
-    // "/s"
-    rt.store64(path + at, 0x732f)
-    let sock = listener(path)
     let uid = rt.syscall(107)
+    // Verify listener refuses root-level, dot-basename, non-0700, and symlinked parent dirs.
+    let bad_root = rt.stack_alloc(8, 8)
+    rt.store64(bad_root, 0x732f)
+    demand(bad(listener(bad_root, uid)), 105)
+    // "/d"
+    rt.store64(path + at, 0x642f)
+    demand(rt.syscall(258, 0 - 100, path, 493) == 0, 106)
+    demand(chmod_dir(path, 493), 107)
+    // "/d/s" under mode 0755 must be refused.
+    rt.store64(path + at + 2, 0x732f)
+    demand(bad(listener(path, uid)), 108)
+    // Mode 0770 and 0711 must also be refused.
+    rt.store8(path + at + 2, 0)
+    demand(chmod_dir(path, 504), 109)
+    rt.store64(path + at + 2, 0x732f)
+    demand(bad(listener(path, uid)), 110)
+    rt.store8(path + at + 2, 0)
+    demand(chmod_dir(path, 457), 111)
+    rt.store64(path + at + 2, 0x732f)
+    demand(bad(listener(path, uid)), 112)
+    // Tighten to 0700; symlink to it must still be refused.
+    rt.store8(path + at + 2, 0)
+    demand(chmod_dir(path, 448), 113)
+    let link = rt.stack_alloc(4096, 8)
+    rt.copy(link, path, at)
+    // "/l"
+    rt.store64(link + at, 0x6c2f)
+    demand(rt.syscall(266, path, 0 - 100, link) == 0, 114)
+    rt.store64(link + at + 2, 0x732f)
+    demand(bad(listener(link, uid)), 115)
+    // Dot basenames refused.
+    rt.store64(path + at + 2, 0x2e2f)
+    demand(bad(listener(path, uid)), 116)
+    rt.store64(path + at + 2, 0x2e2e2f)
+    demand(bad(listener(path, uid)), 117)
+    // Valid 0700 directory succeeds; duplicate bind fails without leaking an FD.
+    rt.store64(path + at + 2, 0x732f)
+    let sock = listener(path, uid)
     demand(!bad(sock), 72)
+    let before = open_fd_count()
+    demand(bad(listener(path, uid)) && open_fd_count() == before, 118)
     // Another user's connection closes without an answer.
     let refusing = serving(sock, uid + 1)
     let stranger = connected(path, uid)
@@ -298,6 +418,7 @@ pub fn hirsel_core_job_broker_tests(argc: i32, argv: u64, env: u64) -> i32 noall
         racing_laws(dir, lock)
         unreadable_laws(args, dir)
         interrupted_publisher(args)
+        deliver_and_custody_laws(path, dir)
         connection_laws(path)
     }
     0i32

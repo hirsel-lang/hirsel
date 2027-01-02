@@ -59,13 +59,20 @@ It prints nothing.
   given. Memory is 16777216 to 140737488355328 bytes of address space, CPU time 1 to 86400
   seconds and open descriptors 3 to 65536, none above the caller's hard limits. Reserved
   space counts as memory: glibc can reserve 128 MiB for each thread that allocates, besides
-  its stack, and a thread that no longer fits fails to start with `EAGAIN`.
+  its stack, and a thread that no longer fits fails to start with `EAGAIN`. However, a
+  helper that invokes raw `clone` with tiny or shared stacks can bypass `RLIMIT_AS` and
+  create threads up to the host user's `RLIMIT_NPROC`; operators who need a hard thread
+  cap must place the launcher in an external cgroup v2 with `pids.max` set.
 * **Environment:** empty.
 * **Descriptors:** 0, 1 and 2 only. `verify` accepts pipes and the null device. `run` also
   accepts files, other character devices and Unix sockets, which the helper can then use.
 
 The launcher keeps the process ID and process group, so a signal or an exit code of the
-helper reaches the caller unchanged. When the caller dies, the kernel kills the helper.
+helper reaches the caller unchanged. `hirsel-confine` does not set `PR_SET_PDEATHSIG`
+itself: when started through Hirsel `Exec` or a supervisor such as `bwrap --die-with-parent`,
+the parent's death signal stays in force (the seccomp filter prevents clearing it) and the
+kernel kills the helper when the caller dies. Standalone invocations do not inherit a
+parent-death signal unless the caller sets one before exec.
 
 ## Operating it
 
@@ -127,9 +134,11 @@ hirsel-confine run --memory=268435456 --cpu=60 --files=16
   locale and character set files.
 * Root must own each file and every folder and link that leads to it, and nobody else may be
   able to write to them. On a FUSE file system this is what its server reports.
-* In a user namespace, root is the root user of the host or of the namespace. The kernel shows
-  every user without a number there as the same owner. If the host's root is one of them, the
-  launcher cannot tell it from the others and accepts them all.
+* In a user namespace with `--system`, root is the root user of the host or of the namespace.
+  The kernel shows every user without a number there as the same owner. If the host's root is
+  one of them, the launcher cannot tell it from the others and accepts them all. Without
+  `--system`, the launcher does not probe `/proc` for an unmapped root owner and accepts only
+  UID 0 or the caller's effective UID.
 * Without `--read`, every library that the helper or a named library needs must be named too.
   With it, the loader may find the others in a read path, and the launcher does not check them.
 * A search path in a file (`DT_RPATH` or `DT_RUNPATH`) finds only what the helper can open. In
