@@ -536,6 +536,14 @@ pub fn parse_head(mut r: Reader, head_request: bool, body_max: u64) -> Result[bo
     }
 }
 
+// A close-delimited body has payload only once a byte follows.
+fn payload_waiting(decoder: http.Decoder, staged: bool) -> bool noalloc {
+    match http.body_payload(decoder) {
+        Some(n) => n != 0 && (staged || !http.until_eof(decoder)),
+        None => false,
+    }
+}
+
 fn read_staged(
     input_buf: Bytes,
     mut at: u64,
@@ -550,7 +558,10 @@ fn read_staged(
     }
     let total = list.len(input_buf)
     loop {
-        let stop = at + order.min(room, total - at)
+        if room == 0 && payload_waiting(decoder, at != total) {
+            return Error(NoSpace)
+        }
+        let stop = at + order.min(order.max(room, 1), total - at)
         let input = list.slice(input_buf, at, stop)
         let progress = http.decode(mut decoder, input)
         at += decoder.used
@@ -583,9 +594,6 @@ fn read_staged(
 /// Appends one decoded span or reports the next input requirement.
 pub fn read_buffered(mut r: Reader, mut into: Bytes) -> Result[BodyRead, Error] {
     let room = list.capacity(into) - list.len(into)
-    if room == 0 {
-        return Error(NoSpace)
-    }
     let progress = match r.phase {
         Scanning => return if r.heads.last.parsed.status != 0 {
             Ok(End)
@@ -1997,16 +2005,14 @@ fn fail_download(mut c: Connection, d: DownloadState, e: Error) -> Error noalloc
     e
 }
 
-/// Appends decoded bytes to caller-owned spare capacity. Zero is body EOF.
+/// Appends decoded bytes to caller-owned spare capacity. Zero is body EOF, which a
+/// full buffer can still receive. `NoSpace` means payload remains and none was consumed.
 pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] {
     let Download(_) = c.state else {
         return Error(State)
     }
     let original_len = list.len(into)
     let room = list.capacity(into) - original_len
-    if room == 0 {
-        return Error(NoSpace)
-    }
     let Download(take response) = replace(mut c.state, Closed) else {
         return Error(State)
     }
@@ -2046,11 +2052,17 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] {
                 return Ok(0)
             },
             Ok(NeedInput) => {},
-            Error(e) => return Error(fail_download(mut c, d, e)),
+            Error(e) => {
+                if let NoSpace = e {
+                    c.state = Download(take d)
+                    return Error(NoSpace)
+                }
+                return Error(fail_download(mut c, d, e))
+            },
         }
         let allowance = match http.body_payload(d.decoder) {
             Some(window) => {
-                if window != 0 {
+                if window != 0 && room != 0 {
                     let received = receive_into(
                         mut c.input,
                         mut into,
@@ -2077,7 +2089,8 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] {
                     c.state = Download(take d)
                     return Ok(n)
                 }
-                // At the close-delimited body limit, one byte already proves overflow.
+                // At the close-delimited body limit one byte proves overflow, and with a
+                // full buffer it proves the body has not ended.
                 1u64
             },
             // Buffer chunked framing and trailers instead of reading one byte at a time.

@@ -22,16 +22,35 @@ fn response_split(
         }
         if have_head && !ended {
             loop {
+                // A full buffer learns the end, and is refused only while payload waits.
+                let mut refused = false
+                if list.len(piece) == list.capacity(piece) {
+                    let probe = std.http_client.read_buffered(mut r, mut piece)
+                    if let Ok(End) = probe {
+                        ended = true
+                        break
+                    }
+                    if let Ok(NeedInput) = probe {
+                        break
+                    }
+                    let Error(NoSpace) = probe else {
+                        return false
+                    }
+                    refused = true
+                }
                 list.clear(mut piece)
                 match result.unwrap(std.http_client.read_buffered(mut r, mut piece)) {
                     NeedInput => break,
                     Data(n) => {
-                        if n != list.len(piece) {
+                        if n == 0 || n != list.len(piece) {
                             return false
                         }
                         list.append(mut body, piece)
                     },
                     End => {
+                        if refused {
+                            return false
+                        }
                         ended = true
                         break
                     },
@@ -128,13 +147,7 @@ fn trailer_reader_captures_only_at_framed_end() {
     }
     let _ = std.http_client.feed(mut r, b"\nHTTP/1.1 204 No Content\r\n\r\n")
     let mut full: Bytes = list.new()
-    let Error(NoSpace) = std.http_client.read_buffered(mut r, mut full) else {
-        fail("unexpected result")
-    }
-    let Error(NotFinished) = std.http_client.reader_take_trailers(mut r) else {
-        fail("unexpected result")
-    }
-    assert(result.unwrap(std.http_client.read_buffered(mut r, mut data)) == End)
+    assert(result.unwrap(std.http_client.read_buffered(mut r, mut full)) == End)
     let trailers = result.unwrap(std.http_client.reader_take_trailers(mut r))
     let Some((name, first)) = std.http.trailer_at(trailers, 0) else {
         fail("unexpected result")
@@ -808,6 +821,50 @@ fn run_buffered_chunked_client(n: Net, c: Clock) -> bool {
     resp1_ok && resp2_ok && resp3_ok && first4 == 4 && out4 == b"abcd" && overflow_refused
 }
 
+// One response per framing, each with the body "abcd". A buffer of the body's exact length
+// takes the body and then its end. One that fills halfway is refused and loses no byte.
+fn exact_capacity_reads(n: Net, c: Clock) -> bool {
+    let req = std.http_client.Request(
+        method: "GET",
+        target: "/",
+        headers: list.new(),
+        body: Fixed(0),
+    )
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 1000)
+    for room in [4u64, 2u64, 4u64, 2u64, 4u64, 2u64] {
+        let mut client = result
+            .unwrap(std.http_client.dial(n, std.net.localhost(80), "example.test", c, req, end))
+        result.unwrap(std.http_client.finish_request(mut client, 4))
+        let mut first: Bytes = list.with_capacity(room)
+        while list.len(first) != room {
+            if result.unwrap(std.http_client.read(mut client, mut first)) == 0 {
+                return false
+            }
+        }
+        let mut rest: Bytes = list.with_capacity(4 - room)
+        if room != 4 {
+            let Error(NoSpace) = std.http_client.read(mut client, mut first) else {
+                return false
+            }
+            while list.len(rest) != 4 - room {
+                if result.unwrap(std.http_client.read(mut client, mut rest)) == 0 {
+                    return false
+                }
+            }
+        }
+        let Ok(0) = std.http_client.read(mut client, mut rest) else {
+            return false
+        }
+        list.reserve(mut first, 4)
+        list.append(mut first, rest)
+        if first != b"abcd" {
+            return false
+        }
+        std.http_client.close(take client)
+    }
+    true
+}
+
 // RFC 9112 §7.1 chunked framing and trailer reads must buffer instead of issuing
 // one 1-byte recv per framing/trailer byte, while preserving keep-alive boundaries, direct
 // payload reads for large chunks, and the 1-byte EOF overflow probe on close-delimited bodies.
@@ -851,6 +908,31 @@ fn http_client_chunked_buffered_framing_recvs(tasks: Tasks) {
     assert(stats[0].one_byte_recvs == 0)
     assert(stats[0].recvs <= 7)
     assert(stats[1].one_byte_recvs == 1)
+}
+
+@test
+fn http_client_full_buffer_learns_body_end(tasks: Tasks) {
+    let mut all_segs: List[List[Bytes]] = list.with_capacity(6)
+    for (head, body) in [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", b"abcd"),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"3\r\nabc\r\n1\r\nd\r\n0\r\n\r\n"),
+        (b"HTTP/1.1 200 OK\r\n\r\n", b"abcd"),
+    ] {
+        for _ in 0u64 .. 2 {
+            let mut segs: List[Bytes] = list.with_capacity(2)
+            list.push(mut segs, clone(head))
+            list.push(mut segs, clone(body))
+            list.push(mut all_segs, take segs)
+        }
+    }
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_scripted_clock)
+    let provider = task.spawn(tasks, bytes 262144, take port, take all_segs, serve_scripted_net)
+    let client_ok = exact_capacity_reads(n, c)
+    let _ = result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(client_ok)
 }
 
 // Compare the rewritten head budget with a literal wire head. The last byte of

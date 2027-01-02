@@ -109,10 +109,11 @@ The client refuses other transfer codings.
 
 `read(mut connection, mut into)` appends up to the supplied buffer's spare
 capacity and returns the number of bytes appended. Zero means body EOF.
-A buffer with no spare capacity, such as a fresh `list.new()`, returns
-`NoSpace` without reading; reserve room first with `list.with_capacity`.
-After `NoSpace`, supply another buffer or clear the current one to resume.
-Pass a buffer with spare capacity on the call that checks for EOF.
+A buffer with no spare capacity still receives body EOF, so one sized to the
+exact body length needs no extra byte. If payload remains, it returns `NoSpace`
+and loses no byte; supply another buffer or clear the current one to resume.
+With chunked coding or a body that ends at EOF, that call may wait for input to
+learn which of the two applies.
 `body_max` bounds the total decoded bytes, including for close-delimited
 bodies. The connection copies payload already buffered during the head read
 once. It receives subsequent payload directly into the caller's buffer,

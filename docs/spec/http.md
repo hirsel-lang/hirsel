@@ -872,9 +872,10 @@ stop. Either one still ends the supervisor and cancels its connections.
 ### HTTP-16: Client response body storage
 
 `std.http_client.read(mut connection, mut into)` appends decoded response payload to the
-caller's existing `Bytes` capacity. A full buffer returns `NoSpace` before consuming more of
-the response. The caller can resume with spare capacity. A zero-byte result marks the end of
-the response.
+caller's existing `Bytes` capacity. A zero-byte result marks the end of the response, and a
+full buffer can receive it. If payload remains, a full buffer returns `NoSpace` without
+consuming that payload, and the caller can resume with spare capacity. A chunked or
+close-delimited response may have to receive framing or one byte first.
 
 The connection reads chunk framing in batches into its wire buffer. It copies payload
 that arrived during a head or framing receive once. With a known payload window and no
