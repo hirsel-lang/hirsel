@@ -857,9 +857,18 @@ fn compile_item(
                 json,
             ))?
         },
-        Tested(
-            asked,
-        ) => return Some(Answered(local_tests(d, launcher, root, path, name, capture, asked)?)),
+        Tested(asked) => {
+            let mut resident = if observe {
+                None
+            } else {
+                driver_call.begin_tests(mut state, mut item.hashes, item.standard)
+            }
+            let answer = local_tests(d, launcher, root, path, name, capture, asked, mut resident)
+            if let Some(take held) = take resident {
+                driver_call.end_tests(mut state, mut item.hashes, take held)
+            }
+            return Some(Answered((take answer)?))
+        },
         InvalidGoal(..) | Main(..) => return None,
     }
     let wanted = if let Build(_, _, opts) = view goal && !opts.native.write_cache {
@@ -994,6 +1003,7 @@ fn local_tests(
     name: String,
     capture: Bytes,
     asked: driver.TestPlan,
+    mut resident: Option[prepared_run.ResidentTests],
 ) -> Option[driver.Served] {
     let opts = view asked.options
     if opts.workspace
@@ -1019,8 +1029,9 @@ fn local_tests(
             (_, _, skipped_sim),
         ),
         take parsed,
-    ) = result
-        .ok(prepared_run.discover_tests(named, capture, revision, name, [], opts, mut observed))?
+    ) = result.ok(prepared_run.discover_tests(
+        named, capture, revision, name, [], opts, mut observed, mut resident,
+    ))?
     if cases || !list.is_empty(ungranted) || !list.is_empty(grouped) {
         return None
     }
@@ -1037,10 +1048,7 @@ fn local_tests(
     let delta = result
         .ok(evaluator.remote_test_client_plan.compare(opts.scope, None, head, selected))?
     let (dev, ino) = result.ok(driver_call.stat_dir(root, name))?
-    if result.is_err(prepared_run.save_baseline(launcher, opts, head)) {
-        return None
-    }
-    let run = driver.FrozenTests(
+    let mut run = driver.FrozenTests(
         member: clone(name),
         capture: clone(capture),
         names: clone(delta.members[0].selected),
@@ -1060,6 +1068,22 @@ fn local_tests(
         sites: prepared_run.sites(named),
         parsed: take parsed,
     )
+    let mut note = ""
+    if option.is_some(view resident) {
+        let mut batches = prepared_run.test_batches(clone(run.names), run.groups, false)
+        if list.len(batches) != 1 {
+            return None
+        }
+        let data = prepared_run.member_capture(clone(capture))
+        let request = prepared_run.test_request(
+            opts, run.location, run.directory, run.covering, name, data, list.pop(mut batches)?,
+            [], run.sites, true, false, replace(mut run.parsed, None),
+        )
+        note = result.ok(prepared_run.compile_tests(named, take request, mut resident))?
+    }
+    if result.is_err(prepared_run.save_baseline(launcher, opts, head)) {
+        return None
+    }
     Some(driver
         .Handed(driver
         .Selected(driver.TestSpec(
@@ -1074,7 +1098,7 @@ fn local_tests(
         json: opts.controls.json,
         jobs: asked.jobs,
         timeout_secs: asked.timeout_secs,
-        note: "",
+        note: take note,
     ))))
 }
 
@@ -1512,7 +1536,7 @@ type PeerRequest {
 const SETTLED: u8 = 0
 
 // The bytes of `Display` are a build's debug file, or empty.
-type PeerAnswer = Display(u8, String, String, Bytes) | Tests(Bytes)
+type PeerAnswer = Display(u8, String, String, Bytes) | Tests(Bytes, String)
 
 type Service {
     previous: Option[ResidentWindow],
@@ -1641,7 +1665,10 @@ fn peer_answer(
         why = "it cannot keep this package's plan"
         return None
     }
-    let served = if kind == 2 {
+    let served = if kind == 2 && (
+        parse.has_option(commands, request, "--report-phases")
+            || parse.has_option(commands, request, "--metrics")
+    ) {
         None
     } else {
         recording.measured = measured(mode)
@@ -1703,6 +1730,8 @@ fn peer_answer(
         )
         if option.is_some(view local) {
             take local
+        } else if kind == 2 {
+            return None
         } else {
             let mut fixtures: List[prepared_run.HeldFixture] = []
             let driver.Shown(
@@ -1730,7 +1759,12 @@ fn peer_answer(
             let Some(item) = view cycle.inputs.selected else {
                 return None
             }
-            Tests(clone(driver_call.resident_bytes(item.capture)))
+            Tests(clone(driver_call.resident_bytes(item.capture)), "")
+        },
+        Some(Answered(driver.Handed(driver.Selected(take spec)))) => {
+            let driver.TestSpec(runs: take mut runs, note: take note, ..) = take spec
+            let driver.FrozenTests(capture: take data, ..) = list.pop(mut runs)?
+            Tests(take data, take note)
         },
         Some(Answered(driver.Shown(take shown))) => {
             if kind >= 3 && shown.status == 0 {
@@ -1943,7 +1977,7 @@ fn respond(
         return Some(false)
     }
     let fields: (u64, u8, String, String, Bytes) = match take answer {
-        Tests(take capture) => (pid, 0, "", "", take capture),
+        Tests(take capture, take note) => (pid, 0, "", take note, take capture),
         Display(status, take out, take err, take debug) => {
             let notes = replace(mut peer.save_notes, "")
             (pid, status, take out, "\(notes)\(err)", take debug)
@@ -2146,9 +2180,6 @@ fn query_peer(
         dispatch_ns,
         receive_peer,
         scoped fn() -> Option[u64] {
-            if ask.kind == 2 {
-                return None
-            }
             prepared_run.start_peer_compile(launcher, ask.path)
         },
         generation_platform.resident_send,
@@ -2167,7 +2198,9 @@ fn query_peer(
             return None
         }
         let (root, take member) = result.ok(driver.planning_root(d, ask.path))?
-        local_tests(d, launcher, root, ask.path, member, capture, asked)?
+        let mut resident: Option[prepared_run.ResidentTests] = None
+        let served = local_tests(d, launcher, root, ask.path, member, capture, asked, mut resident)?
+        with_note(take served, err)
     } else {
         if let Build(_, _, opts) = view goal && status == 0 {
             let output = compiler_flags_core.normalize_rel(
