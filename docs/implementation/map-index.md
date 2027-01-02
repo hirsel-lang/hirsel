@@ -44,7 +44,8 @@ key's. An insertion takes the first removed bucket it passed, or else the empty 
 a removed bucket. When the next bucket is empty it writes an empty one instead, and also empties
 the removed buckets just before it. After 128 occupied or removed buckets an insertion in fast mode
 clears the fast bit, rebuilds with SipHash-1-3 and probes again. Placement while rebuilding or
-cloning uses the same limit. A pending insertion probes the new table after making room. The
+cloning uses the same limit. After making room an insertion knows its key is
+absent. It recomputes placement in the resulting mode and searches only for a free bucket. The
 removed-row debt that decides admission survives promotion even when the rows are packed.
 Growth, removal and cloning preserve strong mode. A clone with no live rows uses a second
 shared empty block when strong, so even its first allocation keeps that mode.
@@ -80,7 +81,16 @@ place, one bucket at a time. A byte probe keeps the short key's two words or the
 last chunk for comparison. An insertion hands a removed bucket or a walk of eight buckets
 to the general probe. Products use the general probe with their full stored hash and
 structural equality. Placement through a wrapper does not change `map.hash` or packed
-recipes. The following sections describe the separate core and recipe layouts.
+recipes.
+
+**Taking a key.** Native insert and update-or-insert can borrow the operand of an explicit
+clone for the probe. This applies to fast keys with owned storage when step accounting is
+off, the item is a plain literal or place and evaluating the callback operand runs no user
+code. The miss path copies the key before reserving space. A failed reservation releases
+that copy. A hit keeps the stored key. The callback runs only after the row is settled.
+Other calls evaluate the clone at its source position.
+
+The following sections describe the separate core and recipe layouts.
 
 **Carrier.** A Map's carrier is `{data, used, cap}`: the block, the number of initialized entry
 slots, and the capacity. While `cap` is 0 the Map has no block and `used` is 0. Then `data` is not

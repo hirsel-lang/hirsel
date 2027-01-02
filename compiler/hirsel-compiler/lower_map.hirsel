@@ -148,6 +148,10 @@ fn is_fast_key(m: source.syntax.Module, c: check.Checked, k: u32) -> bool {
     kind == types.U64 || kind == types.STRING || fast_key_fields(m, c, k) != None
 }
 
+pkg fn copy_key_on_miss(m: source.syntax.Module, c: check.Checked, k: u32) -> bool {
+    is_fast_key(m, c, k) && types.owns(m, c.tys, c.field_ty, k, 0)
+}
+
 fn fold_mul(mut l: Lower, a: ir.ValueId, b: ir.ValueId) -> ir.ValueId {
     let parts = mul_wide(mut l, a, b)
     wrap(mut l, ir.BitXor, parts[0], parts[1])
@@ -1762,6 +1766,7 @@ fn install_entry(
     ordinal: ir.ValueId,
     width: u8,
     limit: Option[(ir.ValueId, u32)],
+    reuse_removed: bool,
 ) {
     let zero = constant(mut l, 0)
     let unit = constant(mut l, 1)
@@ -1776,14 +1781,18 @@ fn install_entry(
     let lane = bucket_address(mut l, ptr, width)
     let prior = load(mut l, lane)
     let empty = compare(mut l, ir.Eq, types.U64, prior, zero)
-    branch(mut l, empty, vacant, advance)
+    let free = if reuse_removed {
+        let tomb = compare(mut l, ir.Eq, types.U64, prior, table.mask)
+        wrap(mut l, ir.BitOr, empty, tomb)
+    } else {
+        empty
+    }
+    branch(mut l, free, vacant, advance)
     l.cur = Some(advance)
     let next = wrap(mut l, ir.Add, probe, unit)
-    if let Some((fast, crowded)) = limit {
-        let count = constant(mut l, MAP_PROMOTE_STEPS)
-        let end = wrap(mut l, ir.Add, hash, count)
-        let full = compare(mut l, ir.Eq, types.U64, next, end)
-        let stop = wrap(mut l, ir.BitAnd, fast, full)
+    if let Some((steps, crowded)) = limit {
+        let end = wrap(mut l, ir.Add, hash, steps)
+        let stop = compare(mut l, ir.Eq, types.U64, next, end)
         let yes = edge(mut l, crowded, ir.empty_list())
         let no = edge(mut l, head, [next])
         close(mut l, ir.Branch(condition: stop, yes: yes, no: no))
@@ -1796,12 +1805,19 @@ fn install_entry(
     emit(mut l, ir.Store(address: dest, value: entry))
 }
 
+fn install_steps(mut l: Lower, fast: ir.ValueId) -> ir.ValueId {
+    let count = constant(mut l, MAP_PROMOTE_STEPS)
+    let zero = constant(mut l, 0)
+    select(mut l, fast, count, zero)
+}
+
 fn map_install(
     mut l: Lower,
     table: MapBlock,
     hash: ir.ValueId,
     ordinal: ir.ValueId,
     limit: Option[(ir.ValueId, u32)],
+    reuse_removed: bool,
 ) {
     let wide = wide_index(mut l, table.indexed)
     let compact = block(mut l, 0)
@@ -1810,7 +1826,7 @@ fn map_install(
     branch(mut l, wide, full, compact)
     for (start, width) in [(compact, 4u8), (full, 8u8)] {
         l.cur = Some(start)
-        install_entry(mut l, table, hash, ordinal, width, limit)
+        install_entry(mut l, table, hash, ordinal, width, limit, reuse_removed)
         jump0(mut l, done)
     }
     l.cur = Some(done)
@@ -2044,6 +2060,7 @@ fn map_rebuild(
 ) {
     let raw = read_word(mut l, ptr, 3)
     let fast = row_live(mut l, raw)
+    let steps = install_steps(mut l, fast)
     let zero = constant(mut l, 0)
     let unit = constant(mut l, 1)
     let done = block(mut l, 0)
@@ -2065,7 +2082,7 @@ fn map_rebuild(
         let tail = wrap(mut l, ir.Add, row, hash_at)
         let saved = read_word(mut l, tail, 0)
         let next = wrap(mut l, ir.Add, i, unit)
-        install_entry(mut l, table, saved, next, width, Some((fast, crowded)))
+        install_entry(mut l, table, saved, next, width, Some((steps, crowded)), false)
         jump1(mut l, rloop, next)
     }
     l.cur = Some(done)
@@ -2118,7 +2135,7 @@ fn map_promote_body(
     let tail = wrap(mut l, ir.Add, row, hash_at)
     store_word(mut l, tail, 0, hash)
     let next = wrap(mut l, ir.Add, i, unit)
-    map_install(mut l, table, hash, next, None)
+    map_install(mut l, table, hash, next, None, false)
     jump1(mut l, head, next)
     l.cur = Some(done)
     ret(m, c, mut l, ir.empty_list())
@@ -2146,9 +2163,68 @@ fn fixed_or_live_hash(
     }
 }
 
-// The row for `key`, which `found` takes when a row has it. Otherwise the row is new, and holds
-// the key and its hash. A refusal raises here unless `refused` takes its amounts.
-fn map_walk_or_append(
+type MapVacancy {
+    bucket: ir.ValueId,
+    wide: ir.ValueId,
+    hash: ir.ValueId,
+}
+
+fn map_vacancy(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    k: u32,
+    field: u32,
+    key: List[ir.ValueId],
+    fixed_hash: Option[ir.ValueId],
+    found: u32,
+    nearby: bool,
+) -> Result[MapVacancy, String] {
+    let size = (int.widen::[u32, u64](field) + 1) * 8
+    let stride = constant(mut l, size)
+    let zero = constant(mut l, 0)
+    let vacant = block(mut l, 3)
+    if nearby && map_hash_kind(c, k) == types.STRING {
+        let near = map_near(m, c, mut l, ptr, size, k, key, check.MAP_OP_INSERT)?
+        l.cur = Some(near.held)
+        jump1(mut l, found, near.row)
+        l.cur = Some(near.unused)
+        let hash = live_row_hash(mut l, near.folded)
+        jump(mut l, vacant, [near.bucket, zero, hash])
+        l.cur = Some(near.odd)
+    }
+    let search = block(mut l, 0)
+    let cap = read_word(mut l, ptr, 2)
+    let ready = edge(mut l, search, ir.empty_list())
+    let empty = edge(mut l, vacant, [zero, zero, zero])
+    close(mut l, ir.Branch(condition: cap, yes: ready, no: empty))
+    l.cur = Some(search)
+    let (hash, table, promote, steps) = if is_fast_key(m, c, k) {
+        let (h, indexed, fast) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
+        let table = map_table_indexed(mut l, ptr, stride, indexed)
+        let crowded = block(mut l, 0)
+        (h, table, Some(crowded), install_steps(mut l, fast))
+    } else {
+        let h = fixed_or_live_hash(m, c, mut l, k, key, fixed_hash)
+        (h, map_table(mut l, ptr, stride), None, zero)
+    }
+    let gap = block(mut l, 2)
+    map_probe(m, c, mut l, table, hash, k, field, key, gap, found, true, false, promote, steps)?
+    l.cur = Some(gap)
+    let gp = params_of(l, gap)
+    jump(mut l, vacant, [gp[0], gp[1], hash])
+    if let Some(pb) = promote {
+        l.cur = Some(pb)
+        promote_map(m, c, mut l, ptr, stride, k)
+        jump0(mut l, search)
+    }
+    l.cur = Some(vacant)
+    let vp = params_of(l, vacant)
+    Ok(MapVacancy(bucket: vp[0], wide: vp[1], hash: vp[2]))
+}
+
+fn map_append(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
@@ -2156,85 +2232,22 @@ fn map_walk_or_append(
     k: u32,
     v: u32,
     ptr: ir.ValueId,
-    fixed_hash: Option[ir.ValueId],
     key: List[ir.ValueId],
-    found: u32,
+    gap: MapVacancy,
+    fixed_hash: Option[ir.ValueId],
     refused: Option[u32],
 ) -> Result[ir.ValueId, String] {
-    let k_width = list.len(key)
-    let v_width = words(m, c, v)
-    let field: u32 = ir.narrow(k_width + v_width)
-    let size = (k_width + v_width + 1) * 8
-    let fast = is_fast_key(m, c, k)
-    let stride_val = constant(mut l, size)
-    let zero = constant(mut l, 0)
+    let field: u32 = ir.narrow(list.len(key) + words(m, c, v))
+    let size = (int.widen::[u32, u64](field) + 1) * 8
+    let stride = constant(mut l, size)
     let unit = constant(mut l, 1)
-    let search = block(mut l, 1)
-    let probe = block(mut l, 2)
     let reserve = block(mut l, 0)
-    let vacant = block(mut l, 3)
     let append = block(mut l, 0)
-    let promote = if fast {
-        Some(block(mut l, 0))
-    } else {
-        None
-    }
-    let cap = read_word(mut l, ptr, 2)
-    let ready = edge(mut l, search, [ptr])
-    let empty = edge(mut l, reserve, ir.empty_list())
-    close(mut l, ir.Branch(condition: cap, yes: ready, no: empty))
-    l.cur = Some(search)
-    let ptr = one(params_of(l, search))
-    let table = if fast {
-        let (hash, indexed, is_fast) = key_hash_for_mode(m, c, mut l, ptr, k, key)?
-        let table = map_table_indexed(mut l, ptr, stride_val, indexed)
-        let promote_steps = constant(mut l, MAP_PROMOTE_STEPS)
-        let steps = select(mut l, is_fast, promote_steps, zero)
-        jump2(mut l, probe, hash, steps)
-        table
-    } else {
-        let hash = fixed_or_live_hash(m, c, mut l, k, key, fixed_hash)
-        let table = map_table(mut l, ptr, stride_val)
-        jump2(mut l, probe, hash, zero)
-        table
-    }
-    l.cur = Some(probe)
-    let pp = params_of(l, probe)
-    let search_hash = pp[0]
-    let gap = block(mut l, 2)
-    map_probe(
-        m,
-        c,
-        mut l,
-        table,
-        search_hash,
-        k,
-        field,
-        key,
-        gap,
-        found,
-        true,
-        false,
-        promote,
-        pp[1],
-    )?
-    l.cur = Some(gap)
-    let gp = params_of(l, gap)
-    jump(mut l, vacant, [gp[0], gp[1], search_hash])
-    if let Some(pb) = promote {
-        l.cur = Some(pb)
-        promote_map(m, c, mut l, ptr, stride_val, k)
-        jump1(mut l, search, ptr)
-    }
-    l.cur = Some(vacant)
-    let vp = params_of(l, vacant)
-    let bucket = vp[0]
-    let is_wide = vp[1]
-    let row_hash = vp[2]
-    let n_vac = read_word(mut l, ptr, 1)
+    let write = block(mut l, 2)
+    let n = read_word(mut l, ptr, 1)
     let cap = read_word(mut l, ptr, 2)
     let removed = read_word(mut l, ptr, 4)
-    let taken = wrap(mut l, ir.Add, n_vac, removed)
+    let taken = wrap(mut l, ir.Add, n, removed)
     let fits = compare(mut l, ir.Lt, types.U64, taken, cap)
     let allowed = block(mut l, 0)
     branch(mut l, fits, allowed, reserve)
@@ -2242,9 +2255,17 @@ fn map_walk_or_append(
     let used = read_word(mut l, ptr, 5)
     let roomy = compare(mut l, ir.Lt, types.U64, used, cap)
     branch(mut l, roomy, append, reserve)
+    l.cur = Some(append)
+    let ordinal = wrap(mut l, ir.Add, used, unit)
+    let table = map_table(mut l, ptr, stride)
+    map_mark_width(mut l, table, gap.bucket, gap.hash, ordinal, gap.wide)
+    let row = map_row(mut l, table, used)
+    let live = wrap(mut l, ir.Add, n, unit)
+    store_word(mut l, ptr, 1, live)
+    store_word(mut l, ptr, 5, ordinal)
+    jump2(mut l, write, row, gap.hash)
     l.cur = Some(reserve)
-    let extra = constant(mut l, 1)
-    let tried = map_reserve_op(m, c, mut l, p, k, v, extra, option.is_some(refused))?
+    let tried = map_reserve_op(m, c, mut l, p, k, v, unit, option.is_some(refused))?
     if let Some(at) = refused {
         let denied = block(mut l, 0)
         let roomy = block(mut l, 0)
@@ -2255,17 +2276,37 @@ fn map_walk_or_append(
     }
     let a = spot(mut l, p, 0)
     let next = load(mut l, a)
-    jump1(mut l, search, next)
-    l.cur = Some(append)
-    let ordinal = wrap(mut l, ir.Add, used, unit)
-    map_mark_width(mut l, table, bucket, row_hash, ordinal, is_wide)
-    let row = map_row(mut l, table, used)
-    let live = wrap(mut l, ir.Add, n_vac, unit)
-    store_word(mut l, ptr, 1, live)
-    store_word(mut l, ptr, 5, ordinal)
-    store_words(mut l, row, 0, key)
-    store_word(mut l, row, field, row_hash)
-    Ok(row)
+    let retry = block(mut l, 0)
+    jump0(mut l, retry)
+    l.cur = Some(retry)
+    let (hash, grown, limit) = if is_fast_key(m, c, k) {
+        let (h, indexed, fast) = key_hash_for_mode(m, c, mut l, next, k, key)?
+        let table = map_table_indexed(mut l, next, stride, indexed)
+        let steps = install_steps(mut l, fast)
+        (h, table, Some((steps, block(mut l, 0))))
+    } else {
+        let h = fixed_or_live_hash(m, c, mut l, k, key, fixed_hash)
+        (h, map_table(mut l, next, stride), None)
+    }
+    let used = read_word(mut l, next, 5)
+    let last = wrap(mut l, ir.Add, used, unit)
+    map_install(mut l, grown, hash, last, limit, true)
+    let dest = map_row(mut l, grown, used)
+    let count = read_word(mut l, next, 1)
+    let live = wrap(mut l, ir.Add, count, unit)
+    store_word(mut l, next, 1, live)
+    store_word(mut l, next, 5, last)
+    jump2(mut l, write, dest, hash)
+    if let Some((_, crowded)) = limit {
+        l.cur = Some(crowded)
+        promote_map(m, c, mut l, next, stride, k)
+        jump0(mut l, retry)
+    }
+    l.cur = Some(write)
+    let wp = params_of(l, write)
+    store_words(mut l, wp[0], 0, key)
+    store_word(mut l, wp[0], field, wp[1])
+    Ok(wp[0])
 }
 
 fn map_find_or_append(
@@ -2280,12 +2321,27 @@ fn map_find_or_append(
     key: List[ir.ValueId],
     item: List[ir.ValueId],
     found: u32,
+    copy_key: bool,
 ) -> Result[ir.ValueId, String] {
     let kind = map_hash_kind(c, k)
-    let dest = if kind == types.U64 || kind == types.STRING {
+    let dest = if !copy_key && (kind == types.U64 || kind == types.STRING) {
         map_enter(m, c, mut l, p, k, v, ptr, key, found)?
     } else {
-        map_walk_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, found, None)?
+        let field: u32 = ir.narrow(list.len(key) + list.len(item))
+        let gap = map_vacancy(m, c, mut l, ptr, k, field, key, fixed_hash, found, copy_key)?
+        if copy_key {
+            let Some(owned) = clone_value(m, c, mut l, k, key) else {
+                return Error("unsupported map key copy")
+            }
+            let outer = l.fail
+            let cleanup = release_edge(m, c, mut l, k, owned, outer)
+            l.fail = cleanup
+            let row = map_append(m, c, mut l, p, k, v, ptr, owned, gap, fixed_hash, None)?
+            l.fail = outer
+            row
+        } else {
+            map_append(m, c, mut l, p, k, v, ptr, key, gap, fixed_hash, None)?
+        }
     }
     store_words(mut l, dest, list.len(key), item)
     Ok(dest)
@@ -2391,19 +2447,10 @@ fn map_enter_body(
     let zero = constant(mut l, 0)
     let found = block(mut l, 1)
     let refused = block(mut l, 2)
-    let row = map_walk_or_append(
-        m,
-        c,
-        mut l,
-        place,
-        k,
-        v,
-        ptr,
-        None,
-        [args[1]],
-        found,
-        Some(refused),
-    )?
+    let field: u32 = ir.narrow(1 + words(m, c, v))
+    let key: List[ir.ValueId] = [args[1]]
+    let gap = map_vacancy(m, c, mut l, ptr, k, field, key, None, found, false)?
+    let row = map_append(m, c, mut l, place, k, v, ptr, key, gap, None, Some(refused))?
     let unit = constant(mut l, 1)
     ret(m, c, mut l, [row, unit])
     l.cur = Some(found)
@@ -2771,7 +2818,14 @@ fn map_invoke_callback(
     res_ty: u32,
 ) -> Result[List[ir.ValueId], String] {
     let value = Place(local: 0, at: Some(row), offset: k_width, packed: types.NO_TYPE)
-    let out = dispatch_value(
+    let i: u64 = int.widen(f.index)
+    let target: Option[u32] = if !c.observe_laws && l.program.addressing != NamedRoom
+        && c.kind[i] == check.CLOSURE && callback_word(c, c.types[i]) {
+        Some(ir.narrow(list.len(m.functions) + int.widen::[u32, u64](c.target[i])))
+    } else {
+        None
+    }
+    let out = dispatch_to(
         m,
         c,
         mut l,
@@ -2781,6 +2835,8 @@ fn map_invoke_callback(
         [ir.empty_list()],
         [value],
         [true],
+        target,
+        [],
     )?
     if l.cur != None || res_ty == types.NEVER {
         return Ok(out)
@@ -2855,8 +2911,8 @@ fn release_edge(
     Some(edge)
 }
 
-// Owns `key` and `item` from its first step. The row owns them once it holds them, so a failure
-// of the callback releases neither here.
+// Only an owned argument needs cleanup before insertion. After insertion the map
+// owns both values, including during failure of the callback.
 fn map_update_or_insert_op(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2866,6 +2922,7 @@ fn map_update_or_insert_op(
     v: u32,
     key: List[ir.ValueId],
     item: List[ir.ValueId],
+    copy_key: bool,
     f: source.syntax.ExprId,
     callee: List[ir.ValueId],
     res_ty: u32,
@@ -2875,7 +2932,11 @@ fn map_update_or_insert_op(
     let k_width = words(m, c, k)
     let found = block(mut l, 1)
     let outer = l.fail
-    let key_edge = release_edge(m, c, mut l, k, key, outer)
+    let key_edge = if copy_key {
+        outer
+    } else {
+        release_edge(m, c, mut l, k, key, outer)
+    }
     let item_edge = release_edge(m, c, mut l, v, item, key_edge)
     l.fail = item_edge
     if l.program.tasks {
@@ -2887,7 +2948,20 @@ fn map_update_or_insert_op(
         Some(live_hash(m, c, mut l, k, key))
     }
     let invoke = block(mut l, 1)
-    let dest = map_find_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, item, found)?
+    let dest = map_find_or_append(
+        m,
+        c,
+        mut l,
+        p,
+        k,
+        v,
+        ptr,
+        fixed_hash,
+        key,
+        item,
+        found,
+        copy_key,
+    )?
     jump1(mut l, invoke, dest)
     l.cur = Some(found)
     let row = params_of(l, found)[0]
@@ -2896,7 +2970,7 @@ fn map_update_or_insert_op(
         drop_value(m, c, mut l, v, item)
     }
     l.fail = outer
-    if needs_drop(m, c, mut l, k) {
+    if !copy_key && needs_drop(m, c, mut l, k) {
         drop_value(m, c, mut l, k, key)
     }
     jump1(mut l, invoke, row)
@@ -2947,7 +3021,6 @@ fn map_lookup(
     map_find(m, c, mut l, k, v, table, key, op)
 }
 
-// Owns `key` and `item` from its first step, as `map_update_or_insert_op` does.
 fn map_insert_values(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2957,10 +3030,15 @@ fn map_insert_values(
     p: Place,
     key: List[ir.ValueId],
     item: List[ir.ValueId],
+    copy_key: bool,
     previous: bool,
 ) -> Result[List[ir.ValueId], String] {
     let outer = l.fail
-    let key_edge = release_edge(m, c, mut l, k, key, outer)
+    let key_edge = if copy_key {
+        outer
+    } else {
+        release_edge(m, c, mut l, k, key, outer)
+    }
     let item_edge = release_edge(m, c, mut l, v, item, key_edge)
     l.fail = item_edge
     if l.program.tasks {
@@ -2982,7 +3060,7 @@ fn map_insert_values(
         0u64
     }
     let done = block(mut l, width)
-    let _ = map_find_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, item, found)?
+    let _ = map_find_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, item, found, copy_key)?
     let mut none: List[ir.ValueId] = []
     zeros(mut l, width, mut none)
     jump(mut l, done, none)
@@ -3004,7 +3082,7 @@ fn map_insert_values(
         }
     }
     l.fail = outer
-    if needs_drop(m, c, mut l, k) {
+    if !copy_key && needs_drop(m, c, mut l, k) {
         drop_value(m, c, mut l, k, key)
     }
     jump(mut l, done, result)
@@ -3182,7 +3260,7 @@ fn count_row(
 ) {
     let unit = constant(mut l, 1)
     let next = wrap(mut l, ir.Add, ordinal, unit)
-    map_install(mut l, table, hash, next, None)
+    map_install(mut l, table, hash, next, None, false)
     store_word(mut l, ptr, 1, next)
     store_word(mut l, ptr, 5, next)
 }
@@ -3241,7 +3319,8 @@ fn copy_map_row(
     jump1(mut l, install, strong)
     l.cur = Some(install)
     let hash = one(params_of(l, install))
-    map_install(mut l, table, hash, next, Some((fast, crowded)))
+    let steps = install_steps(mut l, fast)
+    map_install(mut l, table, hash, next, Some((steps, crowded)), false)
     store_word(mut l, to, field, hash)
     store_word(mut l, dst, 1, next)
     store_word(mut l, dst, 5, next)
