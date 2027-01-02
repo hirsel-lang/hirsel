@@ -580,7 +580,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     assert(!s.task && !s.status && s.requested == 16 && s.available == 7);
     assert(seq[1] == 9 && !seq[2] && !memcmp((void *)seq[0], "preserved", 9));
     assert(!created && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
-    args[0] = 0;
+    args[0] = 3;
     assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
     Outcome limited = hirsel_core_host_io(ctx, 98, 10, 3, 1, 11);
     assert(!limited.error && !limited.status && limited.value != 10);

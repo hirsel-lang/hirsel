@@ -2,8 +2,7 @@
 // descriptor closes. While its row lives, the word at 0 holds the first waiting ticket
 // in the low 56 bits, chained through `next`, and above it: bit 63 registered for reads,
 // 62 for writes, 61 a read event that no wait has used, 60 the same for writes, 59 hung
-// up or sent urgent data, 58 a socket another process can hold too, 57 a registered
-// one-shot listener, and 56 its armed bit. The
+// up or sent urgent data, and 58 a socket another process can hold too. The
 // key is 1 << 63 | the designation, so an event of a closed socket finds no row.
 //
 // A short read normally proves that a stream is empty. It also stops at an urgent mark,
@@ -18,9 +17,14 @@
 // a later one finds the ticket. Without the lock a wait clears its mark, looks and then
 // joins, which fails if an event has set the mark again. An event moves the read edge before
 // it changes the word, so a wait that finds the mark also finds the edge moved. Without a
-// mark nothing has come since the caller found the socket not ready. Listener waits instead
-// rearm level readiness under the lock.
-// This also covers a connection left by another acceptor after a shared edge.
+// mark nothing has come since the caller found the socket not ready.
+//
+// One edge of a listener can stand for several connections, and the acceptor that uses it
+// may take only one. So a wait on a listener ignores the mark and joins only while the row
+// says drained, which an accept or a look sets when it finds the queue empty.
+//
+// A second event can leave the mark as it was, so the exchange cannot tell. A wait that
+// joined because the row said drained therefore reads that again after it has joined.
 //
 // Action 1 waits to read, 2 to write, 3 for the error queue and 4 to write or for the error
 // queue. A stream that failed is hung up too, so an error alone means queued messages.
@@ -114,13 +118,8 @@ fn poll_socket(p: u64, key: u64, flags: u64) noalloc {
             ticket = w.next
         }
         // The marks go in while the list still holds its tickets. Once it is empty, a wait
-        // can join without the lock, and it must find them. A one-shot event consumes the
-        // arm, even if its tickets timed out.
-        rt.atomic_store64(
-            row,
-            (word & 0xfeffffffffffffff) | kept | socket_marks(flags, used),
-            Release,
-        )
+        // can join without the lock, and it must find them.
+        rt.atomic_store64(row, word | kept | socket_marks(flags, used), Release)
         // Take the matching tickets out first, because delivering one reuses its links.
         let mut taken = 0
         let mut last = 0
@@ -222,35 +221,23 @@ fn poll_interest(p: u64, row: u64, key: u64, action: u64) -> u64 noalloc {
     let word = rt.atomic_load64(row, Acquire)
     let fd = rt.load64(row + 24)
     let name = (1 << 63) | (key & 0xfffffffffffffffc)
-    let listener = action == 1 && rt.load64(row + 16) == 1
-    let flags = if listener {
-        1 | 64
-    } else if socket_interest(action) >> 63 != 0 {
+    let flags = if socket_interest(action) >> 63 != 0 {
         1 | 32 | 128
     } else {
         1 | 2 | 32 | 128
     }
-    let op = if (word & ((1 << 63) | (1 << 57))) == 0 {
+    let op = if (word & (1 << 63)) == 0 {
         1
     } else {
         3
     }
-    let mut rc = if listener && (word & (1 << 56)) != 0 {
-        0
-    } else {
-        c.hirsel_core_host_ctl(rt.load64(r + 200), op, fd, flags, name, r + 256)
-    }
+    let mut rc = c.hirsel_core_host_ctl(rt.load64(r + 200), op, fd, flags, name, r + 256)
     // A connecting socket has waited before it had a row.
     if rc == 0 - 17 {
         rc = c.hirsel_core_host_ctl(rt.load64(r + 200), 3, fd, flags, name, r + 256)
     }
     if rc == 0 {
-        let added = if listener {
-            (1 << 57) | (1 << 56)
-        } else {
-            (1 << 63) | ((flags & 2) << 61)
-        }
-        let prior = rt.atomic_fetch_or64(row, added, AcqRel)
+        let prior = rt.atomic_fetch_or64(row, (1 << 63) | ((flags & 2) << 61), AcqRel)
     }
     rc
 }
@@ -290,7 +277,7 @@ pub fn hirsel_core_io_closed(ctx: u64, row: u64) noalloc {
         lock(p)
         let word = rt.atomic_exchange64(row, 0, SeqCst)
         let first = word & 0xffffffffffffff
-        if (word & ((1 << 63) | (1 << 57))) != 0 && (word & (1 << 58)) != 0 {
+        if (word & (1 << 63)) != 0 && (word & (1 << 58)) != 0 {
             let r = p + bytes[DirectPoll]
             let rc = c.hirsel_core_host_ctl(
                 rt.load64(r + 200),
@@ -332,7 +319,7 @@ pub fn hirsel_core_io_unused(ctx: u64, key: u64, action: u64) noalloc {
     }
 }
 
-// Waits on a registered stream without the poll lock. Returns false, with nothing changed,
+// Waits on a registered socket without the poll lock. Returns false, with nothing changed,
 // if the socket has to be registered first, somebody waits on it already, or it has closed.
 // A wait joins with its ticket complete and counted in `attached`, because a delivery can
 // take both at once. Simulated and recorded runs ask the kernel at every wait, and a test's
@@ -351,7 +338,8 @@ fn poll_join(p: u64, ctx: u64, ticket: u64, key: u64, action: u64) -> bool noall
     let w = rt.borrow_mut(IoTicket, ticket)
     let mark = socket_mark(action)
     let mut word = 0
-    let mut open = row != 0 && rt.load64(row + 16) == 2
+    let listener = row != 0 && rt.load64(row + 16) == 1
+    let mut open = row != 0
     if open {
         word = rt.atomic_load64(row, Acquire)
         open = (word & 0xffffffffffffff) == 0 && (word & socket_interest(action)) != 0
@@ -360,10 +348,17 @@ fn poll_join(p: u64, ctx: u64, ticket: u64, key: u64, action: u64) -> bool noall
     let mut looked = false
     let mut joined = false
     let mut seen = 0
+    let mut drained = false
     while open && !joined && seen == 0 {
-        let hung = (word & (1 << 59)) != 0
-        let drained = action == 1 && !hung && (rt.atomic_load32(row + 12, Acquire) & 2) != 0
-        if !drained && ((word & mark) != 0 || (hung && !looked)) {
+        let hung = (word & (1 << 59)) != 0 && !listener
+        let edge = rt.atomic_load32(row + 12, Acquire)
+        drained = action == 1 && !hung && (edge & 2) != 0
+        if listener && !drained {
+            seen = poll_look(rt.load64(row + 24), action)
+            if seen == 0 {
+                let prior = rt.atomic_cas32(row + 12, edge, edge | 2, AcqRel)
+            }
+        } else if !drained && ((word & mark) != 0 || (hung && !looked)) {
             let prior = if (word & mark) == 0 {
                 word
             } else {
@@ -397,7 +392,12 @@ fn poll_join(p: u64, ctx: u64, ticket: u64, key: u64, action: u64) -> bool noall
         // A close clears the row's state and then empties the word. So either it has found
         // this ticket, or this sees the row closed, and perhaps issued to another socket.
         rt.fence(SeqCst)
-        if c.hirsel_core_socket_waits(ctx, key) != row {
+        if c.hirsel_core_socket_waits(ctx, key) != row
+            || (
+                drained
+                    && (rt.atomic_load32(row + 12, Acquire) & 2) == 0
+                    && rt.atomic_load64(ticket, Acquire) == 0
+            ) {
             lock(p)
             socket_unused(row, action)
             if rt.atomic_load64(ticket, Acquire) == 0 {

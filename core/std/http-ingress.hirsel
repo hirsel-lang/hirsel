@@ -2,9 +2,9 @@ type ConnectionSignal: send =
     ReadSlot(u64, ReadPermit, Sender[Option[ReadPermit]])
     | FirstResponse(u64)
     | Source(u64, Ip, Sender[bool])
-    | Claim(u64, u64, Option[Arc[router.RouteName]], Option[u64], Option[Sender[ClaimReply]])
-    // The slot, the connection's turn in it, and whether it now waits for another head.
-    | Finished(u64, u64, bool)
+    | Claim(u64, u64, Arc[router.RouteName], Option[u64], Option[Sender[ClaimReply]])
+    // The slot and the connection's turn in it. The request it claimed a route for is over.
+    | Finished(u64, u64)
     | Closing(u64, u64)
     | EndNotice
     // The idle set may have a socket to take.
@@ -22,6 +22,47 @@ type ConnectionSignal: send =
 // `RouteFull` leaves the connection active, so its 503 is written. `Stopping` answers a
 // connection that was idle when the server stopped: it closes without a reply.
 type ClaimReply: key + send = Granted | RouteFull | Stopping
+
+type PhaseNote: shareable + send {
+    active: bool
+}
+
+// Whether a connection has a request, in its own word. The connection writes it and then
+// reads the stop. The supervisor writes the stop and then reads this. So when a stop comes,
+// either the connection sees it or the supervisor sees the request.
+type Phase: send {
+    now: Latest[PhaseNote],
+    // The server took this exchange over whole, so a stop refuses it with a reply.
+    accepted: bool,
+    active: Arc[PhaseNote],
+    idle: Arc[PhaseNote]
+}
+
+fn new_phase(active: Arc[PhaseNote], idle: Arc[PhaseNote], starts_active: bool) -> Phase {
+    Phase(
+        now: latest.new(
+            arc.share(
+                if starts_active {
+                    active
+                } else {
+                    idle
+                },
+            ),
+        ),
+        accepted: starts_active,
+        active: arc.share(active),
+        idle: arc.share(idle),
+    )
+}
+
+fn share_phase(phase: Phase) -> Phase noalloc {
+    Phase(
+        now: latest.handle(phase.now),
+        accepted: phase.accepted,
+        active: arc.share(phase.active),
+        idle: arc.share(phase.idle),
+    )
+}
 
 // `RestedChild` gave its connection to the idle set as the last thing it did.
 type ChildSlot: send = HttpChild(u64) | RestedChild(u64) | PromotedChild(u64) | ReadDone(u64)
@@ -178,6 +219,7 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     slot: u64,
     // Tells this connection from a later one in the same slot.
     turn: u64,
+    phase: Phase,
     desk: Option[http_desk.Desk],
     // The idle set, if the connection may wait there without its task.
     idle_set: Option[u64],
@@ -190,12 +232,12 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     request_done: Option[fn(S, RequestEnd)]
 }
 
-// Commits the connection active and, with a route, counts the request against it.
+// Counts the request against its route and commits the connection active.
 fn claim(
     inbox: Sender[ConnectionSignal],
     slot: u64,
     turn: u64,
-    take route: Option[Arc[router.RouteName]],
+    take route: Arc[router.RouteName],
     max: Option[u64],
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> ClaimReply {
@@ -226,17 +268,35 @@ fn claim(
     }
 }
 
-fn commit_active(
-    inbox: Sender[ConnectionSignal],
-    slot: u64,
-    turn: u64,
-    mut active: bool,
-    mut claim_rx: Option[Receiver[ClaimReply]],
-) -> bool {
-    if !active {
-        active = claim(inbox, slot, turn, None, None, mut claim_rx) != Stopping
+// Commits the connection active for a request whose route is not counted.
+fn commit_request(mut b: WireBody) -> ClaimReply noalloc {
+    if b.active {
+        return Granted
     }
-    active
+    latest.publish(b.phase.now, arc.share(b.phase.active))
+    let stopping = option.is_some(stop_deadline(b.stop))
+    b.active = !stopping || b.phase.accepted
+    if !stopping {
+        Granted
+    } else if b.phase.accepted {
+        RouteFull
+    } else {
+        Stopping
+    }
+}
+
+// False means that the connection was idle when the server stopped.
+fn commit_active(mut b: WireBody) -> bool noalloc {
+    commit_request(mut b) != Stopping
+}
+
+// Commits the connection idle. False means that the server stops, so the connection ends.
+fn commit_idle(mut b: WireBody) -> bool noalloc {
+    if option.is_some(b.stop) {
+        latest.publish(b.phase.now, arc.share(b.phase.idle))
+        b.active = false
+    }
+    option.is_none(stop_deadline(b.stop))
 }
 
 fn shared_connection[S: shareable + send](
@@ -309,11 +369,8 @@ fn reply_head_error(
     mut b: WireBody,
     status: u16,
     first: bool,
-    mut claim_rx: Option[Receiver[ClaimReply]],
 ) {
-    let inbox = channel.sender(b.read_control.inbox)
-    let slot = b.read_control.slot
-    if !commit_active(inbox, slot, b.turn, mut b.active, mut claim_rx) || !send_held(mut b) {
+    if !commit_active(mut b) || !send_held(mut b) {
         return
     }
     if write_succeeded(http_writer.reply_error_until(
@@ -325,7 +382,7 @@ fn reply_head_error(
         b.stop,
     ))
         && first {
-        let _ = channel.send(inbox, FirstResponse(slot))
+        let _ = channel.send(b.read_control.inbox, FirstResponse(b.read_control.slot))
     }
 }
 
@@ -370,6 +427,7 @@ cold fn open_wire(
     cfg: Config,
     take control: ReadControl,
     turn: u64,
+    take phase: Phase,
     take stop: Option[DrainSignal],
     take notice: Option[ExchangeNotice],
 ) -> Box[WireBody] {
@@ -389,6 +447,7 @@ cold fn open_wire(
         pipeline_max: cfg.pipeline_max,
         read_control: take control,
         turn,
+        phase: take phase,
         active: false,
         notice: take notice,
         exchange: fresh_exchange(false, false, 0, 0, false),
@@ -466,6 +525,7 @@ cold fn rest[S: send, E: send](
         stop: take stop,
         read_control: take control,
         turn,
+        phase: take phase,
         notice: take notice,
         ..,
     ) = box.unbox(take b)
@@ -501,6 +561,7 @@ cold fn rest[S: send, E: send](
         cfg,
         take control,
         turn,
+        take phase,
         take stop,
         take notice,
     ))
@@ -512,11 +573,10 @@ cold fn refuse_batch(
     first: bool,
     cfg: Config,
     mut at: u64,
-    mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> bool {
     if !scratch_has_held(b.scratch) && h.end == list.len(b.input) {
         if !can_hold_refusal(b.input, h) {
-            reply_head_error(mut b, 503, first, mut claim_rx)
+            reply_head_error(mut b, 503, first)
             return false
         }
         let until = clock.deadline_after_ms(at, cfg.write_ms)
@@ -541,7 +601,7 @@ cold fn refuse_batch(
     let mut unanswered = first
     loop {
         if !hold_refusal(mut b, h) {
-            reply_head_error(mut b, 503, unanswered, mut claim_rx)
+            reply_head_error(mut b, 503, unanswered)
             return false
         }
         unanswered = false
@@ -678,6 +738,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         inbox: take inbox,
         slot,
         turn,
+        phase: take phase,
         desk: take desk,
         idle_set: offered_set,
         first: unanswered,
@@ -741,9 +802,12 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         cfg,
         take control,
         turn,
+        take phase,
         share_signal(signal),
         take notice,
     )
+    // Without a stop channel nothing orders against the phase, so none is reported.
+    b.active = option.is_none(signal)
     let mut unasked = false
     let unobserved = option.is_none(signal)
         && option.is_none(request_done)
@@ -773,8 +837,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
         let fresh = b.input_at == list.len(b.input)
         let mut hb = take_head(replace(mut pool.head, None))
-        // Without a stop channel nothing orders against the phase, so none is reported.
-        b.active = option.is_none(signal)
         let waiting = if fresh {
             None
         } else {
@@ -802,7 +864,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         Some(idle) => idle,
                         None => rest_ms(idle_set, note, desk),
                     },
-                    mut pool.claim_rx,
                 )
                 spare = trade_input(mut b.input, take input)
                 found
@@ -845,7 +906,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 continue
             },
             Rejected(status) => {
-                reply_head_error(mut b, status, first, mut pool.claim_rx)
+                reply_head_error(mut b, status, first)
                 break
             },
             Ready(at) => at,
@@ -871,7 +932,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     first,
                     cfg,
                     mut refused_at,
-                    mut pool.claim_rx,
                 ) {
                     break
                 }
@@ -881,10 +941,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
                 first = false
                 start = refused_at
-                if b.input_at == list.len(b.input) && option.is_some(signal) {
-                    if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
-                        break
-                    }
+                if b.input_at == list.len(b.input) && !commit_idle(mut b) {
+                    break
                 }
                 continue
             }
@@ -912,7 +970,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         if let Some(expected) = exchange_target {
             if part(b.input, hb.head.target) != expected.target
                 || part(b.input, hb.head.method) != expected.method {
-                if !commit_active(inbox, slot, turn, mut b.active, mut pool.claim_rx) {
+                if !commit_active(mut b) {
                     break
                 }
                 let _ = http_writer.reply_error_until(
@@ -934,7 +992,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             let attributed = match (policy.resolve)(b.input, hb.head, peer, policy.prefixes) {
                 Ok(ip) => ip,
                 Error(status) => {
-                    reply_head_error(mut b, status, first, mut pool.claim_rx)
+                    reply_head_error(mut b, status, first)
                     if let Some(mut active) = completion.trace {
                         active.facts.status = status
                     }
@@ -944,14 +1002,14 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
             let next_source = Some(net.unmap_v4(attributed))
             if next_source != current_source {
-                if !commit_active(inbox, slot, turn, mut b.active, mut pool.claim_rx) {
+                if !commit_active(mut b) {
                     break
                 }
                 if !send_held(mut b) {
                     break
                 }
                 if !change_source(inbox, slot, attributed) {
-                    reply_head_error(mut b, 503, first, mut pool.claim_rx)
+                    reply_head_error(mut b, 503, first)
                     if let Some(mut active) = completion.trace {
                         active.facts.status = 503
                     }
@@ -964,7 +1022,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let policy = match http_connection_fields.request_policy(b.input, view hb.head) {
             Ok(p) => p,
             Error(status) => {
-                reply_head_error(mut b, status, first, mut pool.claim_rx)
+                reply_head_error(mut b, status, first)
                 if let Some(mut active) = completion.trace {
                     active.facts.status = status
                 }
@@ -992,7 +1050,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let frame = match wire {
             Ok(f) => f,
             Error(e) => {
-                reply_head_error(mut b, e.status, first, mut pool.claim_rx)
+                reply_head_error(mut b, e.status, first)
                 if let Some(mut active) = completion.trace {
                     active.facts.status = e.status
                 }
@@ -1266,7 +1324,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
         if let Some(reusable_exchange) = exchange_target {
             if b.exchange.route_claimed {
-                let _ = channel.send(inbox, Finished(slot, turn, false))
+                let _ = channel.send(inbox, Finished(slot, turn))
             }
             // Both the response and the drained request have reached their HTTP boundary.
             if !handed {
@@ -1274,15 +1332,15 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
             return
         }
-        // Still active when it sees the stop here, the connection closes in order. When the
-        // stop comes later, `Finished` reaches a stopping supervisor, which cancels it.
-        if stop_deadline(signal) != None {
-            break
-        }
-        if b.exchange.route_claimed || option.is_some(signal) {
-            if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
+        if b.exchange.route_claimed {
+            if let Error(_) = channel.send(inbox, Finished(slot, turn)) {
                 break
             }
+        }
+        // It closes in order when it sees the stop here. One that the supervisor finds idle
+        // is cancelled.
+        if !commit_idle(mut b) {
+            break
         }
         if has_unread_stage(b.scratch) {
             let mut input = trade_input(mut b.input, list.new())
@@ -1786,7 +1844,7 @@ type ActiveHttp {
     worker: u64,
     peer: TransportPeer,
     reading: bool,
-    active: bool,
+    phase: Phase,
     turn: u64,
     route: Option[Arc[router.RouteName]],
     claim_reply: Option[Sender[ClaimReply]]
@@ -2220,7 +2278,7 @@ fn close_admission(mut group: ServerTasks) {
     for i in 0 .. list.len(http_seats.connections(group.seats)) {
         let idle = match http_seats.connections(group.seats)[i] {
             Some(s) if s.phase != Promoted => match s.held {
-                ActiveConnection(conn) => !conn.active,
+                ActiveConnection(conn) => !latest.read(conn.phase.now).active,
                 RestingConnection(..) | RetiringConnection(..) => false,
             },
             None | Some(..) => false,
@@ -3188,6 +3246,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let complete_bytes = option.unwrap(completion_bytes())
     let (desk, mut start_line, _desk_task) = http_desk.open(tasks, http_slots, c)
     let shared_date: Latest[http_writer.DateCache] = latest.new(arc.new(http_writer.date_cache()))
+    let active_note = arc.new(PhaseNote(active: true))
+    let idle_note = arc.new(PhaseNote(active: false))
     let mut scrap: Bytes = list.with_capacity(SCRAP_BYTES)
     let mut idle: Option[SharedReceive] = None
     let mut idle_set: Option[u64] = None
@@ -3690,6 +3750,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         None => None,
                     }
                     let counted = option.is_none(exchange_target)
+                    let phase = new_phase(active_note, idle_note, fresh && !counted)
                     let opening = ConnectionStart(
                         tasks,
                         reports: channel.sender(reports),
@@ -3706,6 +3767,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         inbox: channel.sender(tx),
                         slot: vacant,
                         turn: own_turn,
+                        phase: share_phase(phase),
                         desk: if counted {
                             Some(http_desk.another(desk))
                         } else {
@@ -3739,7 +3801,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                         worker,
                                         peer,
                                         reading: false,
-                                        active: !counted,
+                                        phase: take phase,
                                         turn,
                                         route: None,
                                         claim_reply: None,
@@ -3759,7 +3821,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                         worker,
                                         peer,
                                         reading: false,
-                                        active: false,
+                                        phase: take phase,
                                         turn: own_turn,
                                         route: None,
                                         claim_reply: None,
@@ -3907,21 +3969,17 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 let _ = http_seats.finish_first(mut group.seats, slot)
             },
             Claim(slot, ticket, take route, max, take maybe_reply) => {
-                let (at, available) = if let Some(name) = route {
-                    let i = active_route(admission, name)
-                    let used = match admission.routes[i] {
-                        Some(counts) => counts.requests,
-                        None => 0,
-                    }
-                    (i, option.is_none(max) || used < option.unwrap(max))
-                } else {
-                    (0, true)
+                let at = active_route(admission, route)
+                let used = match admission.routes[at] {
+                    Some(counts) => counts.requests,
+                    None => 0,
                 }
+                let available = option.is_none(max) || used < option.unwrap(max)
                 let open = match http_seats.connections(group.seats)[slot] {
                     Some(s) => !stopping && s.phase == Serving,
                     None => false,
                 }
-                let mut claimed = take route
+                let mut claimed = Some(take route)
                 let mut answer = take maybe_reply
                 let _ = http_seats.edit_connection(
                     mut group.seats,
@@ -3934,21 +3992,23 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             if let Some(take tx) = replace(mut answer, None) {
                                 current.claim_reply = Some(take tx)
                             }
-                            let denied: ClaimReply = if current.active {
+                            let denied: ClaimReply = if latest.read(current.phase.now).active {
                                 RouteFull
                             } else {
                                 Stopping
                             }
-                            let granted: ClaimReply = if available
-                                && (option.is_none(claimed) || option.is_none(current.route)) {
+                            let granted: ClaimReply = if available && option.is_none(current.route) {
                                 Granted
                             } else {
                                 RouteFull
                             }
                             if let Some(reply) = view current.claim_reply {
                                 if let Some(_) = deliver_claim(reply, open, granted, denied) {
-                                    current.active = true
-                                    if granted == Granted && option.is_some(claimed) {
+                                    latest.publish(
+                                        current.phase.now,
+                                        arc.share(current.phase.active),
+                                    )
+                                    if granted == Granted {
                                         if let Some(name) = claimed {
                                             grant_route(mut admission, at, name, true, false)
                                         }
@@ -3964,7 +4024,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     let _ = channel.try_send(tx, Stopping)
                 }
             },
-            Finished(slot, ended, idle) => {
+            Finished(slot, ended) => {
                 // Nobody waits for this message, so the connection may be gone and its slot
                 // may hold its retirement hook or a later connection.
                 if serves_turn(group.seats, slot, ended) {
@@ -3977,12 +4037,6 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                     release_route(mut admission, name, false)
                                 }
                                 current.route = None
-                                if idle {
-                                    current.active = false
-                                    if stopping {
-                                        task.cancel(mut current.child)
-                                    }
-                                }
                             }
                         },
                     )

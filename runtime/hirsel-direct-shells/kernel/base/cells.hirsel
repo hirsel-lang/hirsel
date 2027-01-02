@@ -88,32 +88,37 @@ fn release_shared_chain(ctx: u64, node: u64) noalloc {
     }
 }
 
-// The first line changes only when a value is published, and every reader loads it.
-// The second changes when a handle is dropped or a reader waits. Slots follow.
+// The first line changes when a value is published, a reader waits or a handle is dropped. The
+// second never changes, so readers keep their copies of it. Slots follow.
 type PostedRoot {
     head: u64,
     closed: u64,
+    waiters: u64,
+    refs: u64,
+    newest: u64,
+    padding: Inline[u64, 3],
     kept: u64,
     slots: u64,
-    mask: u64,
     stride: u64,
     width: u64,
     shared: u64,
-    refs: u64,
-    lock: u64,
-    waiters: u64,
-    waiting: u64,
+    shift: u64,
     block: u64,
     charge: u64,
-    shift: u64,
-    spare: u64,
 }
 
-// Only its own reader writes this cell. `watch` is zero while nothing watches it.
+// Only its own reader writes this cell. `head` is the newest version that it has seen published,
+// so a reader that is behind leaves the publisher's line alone. `pace` is the number of pauses
+// before a reader without a new value looks again. It doubles when a look finds several values,
+// so a reader of a fast publisher takes that line once for many values. It halves when a look
+// finds one, as it does when the publisher waits for an answer. `slot` is the index of the slot
+// of `seen`, as `newest` is that of the publisher's last value.
 type PostedReader {
     root: u64,
     seen: u64,
-    watch: u64,
+    head: u64,
+    pace: u64,
+    slot: u64,
 }
 
 @private_kernel
@@ -126,27 +131,53 @@ fn posted_item_fixed() -> u64 noalloc {
     8
 }
 
-// A plain slot holds its version and the value. One slot more than the kept values leaves the
-// newest value whole while its successor is written. A Shared slot is one counted word, which
-// is replaced in one step, so there as many slots as kept values are enough.
+// A plain slot holds its version and the value. One slot more than the kept values leaves them
+// whole while the next one is written. The publisher clears the version of a value before it
+// stops being kept, so a slot that still has its version needs no look at `head`. That slot
+// comes right after the one that the publisher writes, on a line that it mostly has already. A
+// root that keeps one value clears a version only before it writes that slot again, and its
+// readers look at `head` each time. A Shared slot is one counted word, which is replaced in one
+// step, so there as many slots as kept values are enough. Their number is a power of two.
 @private_kernel
-fn posted_shift(kept: u64, shared: u64) -> u64 noalloc {
-    let mut shift = 2
-    let mut need = kept + 1
-    if shared != 0 {
-        shift = 0
-        need = kept
-    }
-    while 1 << shift < need {
+fn posted_shift(kept: u64) -> u64 noalloc {
+    let mut shift = 0
+    while 1 << shift < kept {
         shift = shift + 1
     }
     shift
 }
 
+// The slot index `i` of a ring of `slots`. Only a reader that missed many values at once, or
+// that reads the newest value of a long history, has more than one lap to take off.
 @private_kernel
-fn posted_slot(root: u64, version: u64) -> u64 noalloc {
-    let i = version & rt.load64(root + rt.offset_of(PostedRoot, mask))
+fn posted_wrap(slots: u64, i: u64) -> u64 noalloc {
+    if slots & (slots - 1) == 0 {
+        i & (slots - 1)
+    } else {
+        let mut left = i
+        let mut laps = slots
+        while laps <= left >> 1 {
+            laps = laps << 1
+        }
+        while left >= slots {
+            if left >= laps {
+                left = left - laps
+            }
+            laps = laps >> 1
+        }
+        left
+    }
+}
+
+@private_kernel
+fn posted_at(root: u64, i: u64) -> u64 noalloc {
     root + bytes[PostedRoot] + i * rt.load64(root + rt.offset_of(PostedRoot, stride))
+}
+
+@private_kernel
+fn posted_index(reader: u64, version: u64) -> u64 noalloc {
+    let cell = rt.borrow(PostedReader, reader)
+    posted_wrap(rt.borrow(PostedRoot, cell.root).slots, cell.slot + version - cell.seen)
 }
 
 // The low three bits of a Shared slot's word count the times it was filled.
@@ -217,8 +248,7 @@ fn posted_share(root: u64, slot: u64, near: u64, dest: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn posted_take(root: u64, near: u64, dest: u64) -> u64 noalloc {
-    let slot = posted_slot(root, near)
+fn posted_take(root: u64, slot: u64, near: u64, dest: u64) -> u64 noalloc {
     if rt.load64(root + rt.offset_of(PostedRoot, shared)) != 0 {
         posted_share(root, slot, near, dest)
     } else {
@@ -253,6 +283,8 @@ pub fn hirsel_core_posted_new(
     let each = item + posted_item_fixed()
     let stride = if shared != 0 {
         8
+    } else if kept == 1 {
+        aligned(8 + width, core_line())
     } else {
         8 + aligned(width, 8)
     }
@@ -261,8 +293,14 @@ pub fn hirsel_core_posted_new(
     if kept <= 0x3fffff
         && !product_overflows(kept, each, fixed)
         && !product_overflows(kept * 4, stride, fixed) {
-        let shift = posted_shift(kept, shared)
-        let slots = 1 << shift
+        let shift = posted_shift(kept)
+        let slots = if shared != 0 {
+            1 << shift
+        } else if kept == 1 {
+            4
+        } else {
+            kept + 1
+        }
         let cell = hirsel_core_alloc(
             ctx,
             0,
@@ -284,7 +322,6 @@ pub fn hirsel_core_posted_new(
                 let at = rt.borrow_mut(PostedRoot, root)
                 at.kept = kept
                 at.slots = slots
-                at.mask = slots - 1
                 at.shift = shift
                 at.stride = stride
                 at.width = width
@@ -292,10 +329,15 @@ pub fn hirsel_core_posted_new(
                 at.refs = 2
                 at.block = r.ptr
                 at.charge = charge
-                let _ = posted_fill(root, 1, first)
+                let start = posted_wrap(slots, 1)
+                at.newest = start
+                let _ = posted_fill(root, start, 1, first)
                 rt.store64(root, 1)
                 rt.store64(cell.ptr, root)
                 rt.store64(cell.ptr + rt.offset_of(PostedReader, seen), 1)
+                rt.store64(cell.ptr + rt.offset_of(PostedReader, head), 1)
+                rt.store64(cell.ptr + rt.offset_of(PostedReader, pace), 4)
+                rt.store64(cell.ptr + rt.offset_of(PostedReader, slot), start)
                 answer = PostedNew(publisher: root, reader: cell.ptr, available: r.available)
             }
         }
@@ -305,14 +347,16 @@ pub fn hirsel_core_posted_new(
 
 // Answers the word that the slot held, if it held a node.
 @private_kernel
-fn posted_fill(root: u64, version: u64, src: u64) -> u64 noalloc {
-    let slot = posted_slot(root, version)
+fn posted_fill(root: u64, i: u64, version: u64, src: u64) -> u64 noalloc {
+    let slot = posted_at(root, i)
     if rt.load64(root + rt.offset_of(PostedRoot, shared)) != 0 {
         let node = rt.load64(src)
         lend_reads(node)
         rt.atomic_exchange64(slot, node | (posted_lap(root, version) & 7), SeqCst)
     } else {
-        rt.atomic_store64(slot, 0, Release)
+        if rt.load64(root + rt.offset_of(PostedRoot, kept)) == 1 {
+            rt.atomic_store64(slot, 0, Release)
+        }
         posted_put(slot + 8, src, rt.load64(root + rt.offset_of(PostedRoot, width)))
         rt.atomic_store64(slot, version, Release)
         0
@@ -327,65 +371,160 @@ pub fn hirsel_core_posted_reader(ctx: u64, reader: u64) -> Pair noalloc {
         let root = rt.load64(reader)
         let _ = hirsel_core_shared_share(root + rt.offset_of(PostedRoot, refs))
         rt.store64(r.ptr, root)
-        rt.store64(r.ptr + rt.offset_of(PostedReader, seen), rt.atomic_load64(root, SeqCst))
+        let head = rt.atomic_load64(root, SeqCst)
+        rt.store64(r.ptr + rt.offset_of(PostedReader, seen), head)
+        rt.store64(r.ptr + rt.offset_of(PostedReader, head), head)
+        rt.store64(r.ptr + rt.offset_of(PostedReader, pace), 4)
+        rt.store64(r.ptr + rt.offset_of(PostedReader, slot), posted_index(reader, head))
     }
     Pair(first: r.ptr, second: r.available)
 }
 
-// A Publisher has one owner, so nothing else stores `head` or fills a slot. The store of
-// `head` and the load of `waiting` are SeqCst, as are their counterparts in `park_reader`:
-// either the publisher sees the waiting reader or the reader sees the new version.
+// A Publisher has one owner, so nothing else fills a slot. The store of `head` and the load of
+// `waiters` are SeqCst, as are their counterparts in `park_reader`: either the publisher sees
+// the waiting reader or the reader sees the new version.
 @private_kernel
 pub fn hirsel_core_posted_publish(ctx: u64, root: u64, src: u64) -> u64 noalloc {
     let version = rt.atomic_load64(root, Relaxed) + 1
     if version == 0 {
         stop(102)
     }
-    let old = posted_fill(root, version, src)
-    rt.atomic_store64(root, version, SeqCst)
-    if counted_node(old) != 0 {
-        release_posted(ctx, old)
-    }
     let kept = rt.load64(root + rt.offset_of(PostedRoot, kept))
-    if rt.load64(root + rt.offset_of(PostedRoot, shared)) != 0
-        && rt.load64(root + rt.offset_of(PostedRoot, slots)) != kept
-        && version > kept {
-        retire_posted(ctx, root, version - kept)
+    let slots = rt.load64(root + rt.offset_of(PostedRoot, slots))
+    let at = posted_wrap(slots, rt.load64(root + rt.offset_of(PostedRoot, newest)) + 1)
+    let old = posted_fill(root, at, version, src)
+    if rt.load64(root + rt.offset_of(PostedRoot, shared)) == 0 {
+        if kept != 1 && version > kept {
+            rt.atomic_store64(posted_at(root, posted_wrap(slots, at + 1)), 0, Release)
+        }
+        rt.atomic_store64(root, version, SeqCst)
+    } else {
+        rt.atomic_store64(root, version, SeqCst)
+        if counted_node(old) != 0 {
+            release_posted(ctx, old)
+        }
+        if slots != kept && version > kept {
+            retire_posted(ctx, root, version - kept, posted_wrap(slots, at + slots - kept))
+        }
     }
-    if rt.atomic_load64(root + rt.offset_of(PostedRoot, waiting), SeqCst) != 0 {
+    // Readers take this line for `head`, so it is only written while it is here for that store.
+    rt.store64(root + rt.offset_of(PostedRoot, newest), at)
+    if rt.atomic_load64(root + rt.offset_of(PostedRoot, waiters), SeqCst) != 0 {
         wake_readers(ctx, root)
     }
     version
 }
 
+// The newest version, for a reader that found the plain value of `version` gone. The publisher
+// clears it once its successor is whole and then stores `head`. A reader between the two stores
+// the same, so it never waits for the publisher.
+@private_kernel
+fn posted_newest(root: u64, version: u64) -> u64 noalloc {
+    let next = version + rt.load64(root + rt.offset_of(PostedRoot, kept))
+    let mut head = rt.atomic_load64(root, SeqCst)
+    if head + 1 == next {
+        let _ = rt.atomic_cas64(root, head, next, SeqCst)
+        head = next
+    }
+    head
+}
+
 // Empties the Shared slot of a version that is no longer kept but not yet overwritten.
 @private_kernel
-fn retire_posted(ctx: u64, root: u64, version: u64) noalloc {
+fn retire_posted(ctx: u64, root: u64, version: u64, i: u64) noalloc {
     let empty = posted_lap(root, version) & 7
-    let old = rt.atomic_exchange64(posted_slot(root, version), empty, SeqCst)
+    let old = rt.atomic_exchange64(posted_at(root, i), empty, SeqCst)
     if counted_node(old) != 0 {
         release_posted(ctx, old)
     }
 }
 
-// The one place that reports a ready Posted to those who wait for it. A reader's `watch` is
-// reported here as well, under the same lock.
+// Waiting readers push their tickets and whoever wakes them takes all in one exchange, so no
+// reader holds up the publisher. A taken ticket is read until its `prev` is set. After that its
+// frame and its task may be gone.
 @private_kernel
 fn wake_readers(ctx: u64, root: u64) noalloc {
     progress(ctx)
     let unit = rt.borrow(DirectContext, ctx).unit_root
-    spin_lock(root + rt.offset_of(PostedRoot, lock))
-    let mut owed = 0
-    let mut at = rt.load64(root + rt.offset_of(PostedRoot, waiters))
+    let mut at = rt.atomic_exchange64(root + rt.offset_of(PostedRoot, waiters), 0, SeqCst)
+    let mut oldest = 0
     while at != 0 {
         let next = rt.borrow(RingTicket, at).next
-        if rt.atomic_load64(at + rt.offset_of(RingTicket, word), Acquire) == 0 {
-            owed = owed | signal_ticket(at, 1, true, unit)
-        }
+        rt.store64(at, oldest)
+        oldest = at
         at = next
     }
-    spin_unlock(root + rt.offset_of(PostedRoot, lock))
+    let mut owed = 0
+    while oldest != 0 {
+        let next = rt.borrow(RingTicket, oldest).next
+        owed = owed | signal_ticket(oldest, 1, true, unit)
+        rt.atomic_store64(oldest + rt.offset_of(RingTicket, prev), 1, Release)
+        oldest = next
+    }
     notify_owed(owed)
+}
+
+@private_kernel
+fn push_readers(root: u64, first: u64, last: u64) noalloc {
+    let waiters = root + rt.offset_of(PostedRoot, waiters)
+    let mut top = rt.atomic_load64(waiters, Relaxed)
+    let mut pushed = false
+    while !pushed {
+        rt.store64(last, top)
+        let now = rt.atomic_cas64(waiters, top, first, SeqCst)
+        pushed = now == top
+        top = now
+    }
+}
+
+// Ends the wait of a ticket that may not have been taken. The others go back in their order. One
+// of them may have missed a publication meanwhile, which shows as a newer `head` than the one it
+// waits on.
+@private_kernel
+fn leave_readers(ctx: u64, root: u64, ticket: u64) noalloc {
+    let waiters = root + rt.offset_of(PostedRoot, waiters)
+    let mut left = false
+    let mut spins = 0
+    while !left && rt.atomic_load64(ticket + rt.offset_of(RingTicket, prev), Acquire) == 0 {
+        if rt.atomic_load64(ticket + rt.offset_of(RingTicket, word), Acquire) == 0
+            && rt.atomic_load64(waiters, Relaxed) != 0 {
+            let mut at = rt.atomic_exchange64(waiters, 0, SeqCst)
+            let mut first = 0
+            let mut last = 0
+            let mut seen = 0xffffffffffffffff
+            while at != 0 {
+                let next = rt.borrow(RingTicket, at).next
+                if at == ticket {
+                    left = true
+                } else {
+                    if first == 0 {
+                        first = at
+                    } else {
+                        rt.store64(last, at)
+                    }
+                    last = at
+                    if rt.borrow(RingTicket, at).data < seen {
+                        seen = rt.borrow(RingTicket, at).data
+                    }
+                }
+                at = next
+            }
+            if first != 0 {
+                push_readers(root, first, last)
+                if rt.atomic_load64(root, SeqCst) != seen
+                    || rt.atomic_load64(root + rt.offset_of(PostedRoot, closed), SeqCst) != 0 {
+                    wake_readers(ctx, root)
+                }
+            }
+        }
+        if !left {
+            rt.spin_hint()
+            spins = spins + 1
+            if spins & 63 == 0 {
+                yield_worker()
+            }
+        }
+    }
 }
 
 @private_kernel
@@ -403,7 +542,10 @@ pub fn hirsel_core_posted_read(reader: u64, dest: u64) -> u64 noalloc {
     let mut version = 0
     while version == 0 {
         let head = rt.atomic_load64(root, SeqCst)
-        version = posted_take(root, head, dest)
+        version = posted_take(root, posted_at(root, posted_index(reader, head)), head, dest)
+        if version == 0 && rt.load64(root + rt.offset_of(PostedRoot, shared)) == 0 {
+            let _ = posted_newest(root, head)
+        }
         if version > head && version > rt.atomic_load64(root, SeqCst) {
             if rt.load64(root + rt.offset_of(PostedRoot, slots)) == 1 {
                 // The publisher is between its two stores. Its second one stores the same.
@@ -420,29 +562,40 @@ pub fn hirsel_core_posted_read(reader: u64, dest: u64) -> u64 noalloc {
 // Answers 0 and a version, 1 and the number of values missed, 2 for empty or 3 for closed.
 @private_kernel
 pub fn hirsel_core_posted_try_next(reader: u64, dest: u64) -> Pair noalloc {
-    let root = rt.load64(reader)
-    let seen = rt.load64(reader + rt.offset_of(PostedReader, seen))
-    let mut head = rt.atomic_load64(root, SeqCst)
+    let cell = rt.borrow_mut(PostedReader, reader)
+    let root = cell.root
+    let seen = cell.seen
+    let shared = rt.load64(root + rt.offset_of(PostedRoot, shared)) != 0
+    let kept = rt.load64(root + rt.offset_of(PostedRoot, kept))
+    let mut head = cell.head
     let mut code = 2
-    if head == seen && rt.atomic_load64(root + rt.offset_of(PostedRoot, closed), SeqCst) != 0 {
+    if head == seen || shared || kept == 1 {
         head = rt.atomic_load64(root, SeqCst)
-        code = 3
+        if head == seen && rt.atomic_load64(root + rt.offset_of(PostedRoot, closed), SeqCst) != 0 {
+            head = rt.atomic_load64(root, SeqCst)
+            code = 3
+        }
+        cell.head = head
     }
     let mut number = 0
     if head != seen {
-        let kept = rt.load64(root + rt.offset_of(PostedRoot, kept))
         number = seen + 1
         let mut got = 0
         if head - seen <= kept {
-            got = posted_take(root, number, dest)
+            got = posted_take(root, posted_at(root, posted_index(reader, number)), number, dest)
             if got != number {
-                if got != 0 {
-                    posted_untake(root, dest)
+                if shared {
+                    if got != 0 {
+                        posted_untake(root, dest)
+                    }
+                    head = rt.atomic_load64(root, SeqCst)
+                    if got > head {
+                        head = got
+                    }
+                } else {
+                    head = posted_newest(root, number)
                 }
-                head = rt.atomic_load64(root, SeqCst)
-                if got > head {
-                    head = got
-                }
+                cell.head = head
             }
         }
         code = 0
@@ -452,9 +605,27 @@ pub fn hirsel_core_posted_try_next(reader: u64, dest: u64) -> Pair noalloc {
             moved = head - kept
             number = moved - seen
         }
-        rt.store64(reader + rt.offset_of(PostedReader, seen), moved)
+        cell.slot = posted_index(reader, moved)
+        cell.seen = moved
     }
     Pair(first: code, second: number)
+}
+
+@private_kernel
+fn reader_finds(ctx: u64, reader: u64) -> bool noalloc {
+    let cell = rt.borrow_mut(PostedReader, reader)
+    let pace = cell.pace
+    let found = changes_soon(ctx, cell.root, cell.seen, pace)
+    if found {
+        if rt.atomic_load64(cell.root, Relaxed) - cell.seen > 1 {
+            if pace < 32 {
+                cell.pace = pace * 2
+            }
+        } else if pace > 4 {
+            cell.pace = pace / 2
+        }
+    }
+    found
 }
 
 @private_kernel
@@ -462,13 +633,8 @@ fn park_reader(ctx: u64, root: u64, seen: u64, clock: u64, deadline: u64) noallo
     let ticket = rt.stack_alloc(bytes[RingTicket], 8)
     rt.zero(ticket, bytes[RingTicket])
     rt.store64(ticket + rt.offset_of(RingTicket, ctx), ctx)
-    let waiters = root + rt.offset_of(PostedRoot, waiters)
-    let waiting = root + rt.offset_of(PostedRoot, waiting)
-    let guard = root + rt.offset_of(PostedRoot, lock)
-    spin_lock(guard)
-    dlist_push(waiters, ticket, rt.offset_of(RingTicket, prev))
-    rt.atomic_store64(waiting, rt.load64(waiting) + 1, SeqCst)
-    spin_unlock(guard)
+    rt.store64(ticket + rt.offset_of(RingTicket, data), seen)
+    push_readers(root, ticket, ticket)
     if rt.atomic_load64(root, SeqCst) == seen
         && rt.atomic_load64(root + rt.offset_of(PostedRoot, closed), SeqCst) == 0 {
         trace_park_reader(ctx)
@@ -483,10 +649,7 @@ fn park_reader(ctx: u64, root: u64, seen: u64, clock: u64, deadline: u64) noallo
         }
         trace_run(ctx)
     }
-    spin_lock(guard)
-    dlist_unlink(waiters, ticket, rt.offset_of(RingTicket, prev))
-    rt.atomic_store64(waiting, rt.load64(waiting) - 1, Relaxed)
-    spin_unlock(guard)
+    leave_readers(ctx, root, ticket)
 }
 
 @private_kernel
@@ -532,14 +695,9 @@ pub fn hirsel_core_posted_next_until(
                     }
                     waiting = time < deadline
                 }
-                if waiting {
-                    park_reader(
-                        ctx,
-                        rt.load64(reader),
-                        rt.load64(reader + rt.offset_of(PostedReader, seen)),
-                        mark,
-                        at,
-                    )
+                if waiting && !reader_finds(ctx, reader) {
+                    let root = rt.load64(reader)
+                    park_reader(ctx, root, rt.borrow(PostedReader, reader).seen, mark, at)
                 }
             }
         }
@@ -579,7 +737,7 @@ pub fn hirsel_core_posted_reader_drop(ctx: u64, reader: u64) noalloc {
 @private_kernel
 pub fn hirsel_core_posted_publisher_drop(ctx: u64, root: u64) noalloc {
     rt.atomic_store64(root + rt.offset_of(PostedRoot, closed), 1, SeqCst)
-    if rt.atomic_load64(root + rt.offset_of(PostedRoot, waiting), SeqCst) != 0 {
+    if rt.atomic_load64(root + rt.offset_of(PostedRoot, waiters), SeqCst) != 0 {
         wake_readers(ctx, root)
     }
     posted_root_drop(ctx, root)

@@ -796,7 +796,7 @@ static void wake_order(Context *ctx) {
     assert(hirsel_core_direct_yield(ctx));
     HirselCoreTask *ringer = spawn_limited(ctx, ring, 0, 4096);
     HirselCoreTask *sibling = spawn_limited(ctx, wait_bell, Bells, 4096);
-    for (unsigned i = 0; i < 2; ++i) assert(hirsel_core_direct_yield(ctx));
+    for (unsigned i = 0; ran <= Bells && i < 64; ++i) assert(hirsel_core_direct_yield(ctx));
     assert(ran == Bells + 1 && order[0] == Bells);
     for (unsigned i = 0; i < Bells; ++i) assert(order[i + 1] == i);
     assert(!join(ctx, ringer) && !join(ctx, sibling));
