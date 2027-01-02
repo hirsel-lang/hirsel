@@ -26,7 +26,7 @@ Inventory generated from the current laws contains 237 calls across 212 source l
 | `core/hosts/prof_image/cost_laws.hirsel` | 945 | 1 | branch-specific diagnostic wording check awaiting a reviewed complete-output snapshot | `assert(string.contains(same.handoffs.rows[0].waker, "app/ten"))` |
 | `core/hosts/prof_image/cost_laws.hirsel` | 960 | 1 | branch-specific diagnostic wording check awaiting a reviewed complete-output snapshot | `assert(string.contains(h.waker, "app/ten"))` |
 | `core/hosts/prof_image/cost_laws.hirsel` | 1164 | 1 | branch-specific diagnostic wording check awaiting a reviewed complete-output snapshot | `let f = if line == 0 && !string.contains(path, "/") {` |
-| `core/hosts/prof_image/cost_laws.hirsel` | 1252 | 1 | legacy rendered JSON/text field probe awaiting typed result access or a reviewed case snapshot | `assert(string.contains(json, "\"stack\":\(result.unwrap(std.json.text(stack)))"))` |
+| `core/hosts/prof_image/cost_laws.hirsel` | 1252 | 1 | legacy rendered JSON/text field probe awaiting typed result access or a reviewed case snapshot | `assert(string.contains(json, "\"stack\":\(result.unwrap(std.json.to_string(stack)))"))` |
 | `core/hosts/prof_image/cost_laws.hirsel` | 1255 | 1 | legacy rendered JSON/text field probe awaiting typed result access or a reviewed case snapshot | `assert(string.contains(text, "\(lines)\n"))` |
 | `core/hosts/prof_image/cost_laws.hirsel` | 1333 | 1 | negative or privacy diagnostic check whose absence/presence is the semantic assertion | `string.contains(json, "\"incomplete_stacks_ns\":\(100 * CAUSE_MS)")` |
 | `core/hosts/prof_image/cost_laws.hirsel` | 1334 | 1 | branch-specific diagnostic wording check awaiting a reviewed complete-output snapshot | `&& string.contains(` |

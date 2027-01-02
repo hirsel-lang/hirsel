@@ -121,8 +121,8 @@ tags. Binary value bytes, schema bytes, and codec fingerprints exclude the
 external mapping.
 
 ```hirsel
-type RequestId: codec + readable + buildable = IntId(i64) | StrId(String)
-type Request: codec + readable + buildable {
+type RequestId: codec = IntId(i64) | StrId(String)
+type Request: codec {
     request_id: RequestId,
     metadata: Option[String],
 }
@@ -137,9 +137,8 @@ fn request_format() -> Result[std.json.Format[Request], std.json.TypedError] {
 
 
 Use `json.typed()` with a result type of `Result[json.Format[T], json.TypedError]`
-to prepare a format once. T must have a codec. Reading a T requires `buildable`,
-and writing a value requires `readable`. Private declarations grant each bound
-explicitly. Preparation refuses options
+to prepare a format once. T must have a codec, which also lets these functions
+read and write it. Preparation refuses options
 whose element already admits `null`, lists with zero-byte elements,
 maps with zero-byte entries, and schema cycles that can recur without consuming
 a codec byte. A schema refusal includes the relevant codec opcode.
@@ -167,14 +166,13 @@ uses that element type's input error, with its index in the JSON Pointer.
 `from_string(format, input, byte_limit)` applies the same bound to a borrowed
 String. `from_string_in_scope(format, input)` uses the caller's current
 allocation budget and raises Capacity if that budget refuses an allocation.
-`from_str(input)` prepares `typed()` and decodes one strict JSON value for any
-`codec` type from a borrowed String in one call under the caller's current
-allocation budget (no `buildable` bound required).
+`from_str(input)` prepares `typed()` and decodes one strict JSON value of any
+`codec` type from a borrowed String in one call, under the caller's current
+allocation budget.
 
-`text(value)` (for `codec + readable` types) and `to_string(value)` (for any
-`codec` type, with no `readable` bound required) return the `typed()` JSON of
-one value in a new String. They prepare the format and write the value, and
-their `TextError` keeps both errors: `Unprepared` holds the `TypedError` of a
+`to_string(value)` returns the `typed()` JSON of one value of any `codec` type
+in a new String. It prepares the format and writes the value, and
+its `TextError` keeps both errors: `Unprepared` holds the `TypedError` of a
 type with no such profile, `Unwritten` the `TypedWriteError` of a value that
 cannot be written. Prepare a Format once for repeated calls or another profile,
 and use the functions below.
@@ -210,14 +208,14 @@ A field of type `std.presence.Presence[T]` tells a missing key from an explicit
 builds the record names every field, so it writes `Absent` out:
 
 ```hirsel
-type ProfilePatch: codec + readable + buildable {
+type ProfilePatch: codec {
     name: std.presence.Presence[String],
     email: std.presence.Presence[String],
 }
 
 // {"email":null} leaves the name as it is and clears the address.
 fn clear_email() -> Result[String, std.json.TextError] {
-    std.json.text(ProfilePatch(name: Absent, email: Null))
+    std.json.to_string(ProfilePatch(name: Absent, email: Null))
 }
 ```
 
