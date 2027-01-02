@@ -320,6 +320,140 @@ fn l92_look_last_entry(
     Ok(())
 }
 
+fn l92_column_scan(
+    take cap: SharedCapture,
+    head: u64,
+    first: u64,
+    take ready: Client[Client[()]],
+) -> Result[(), Error] {
+    let source = shared_read_only(cap)?
+    let reader = app_reader(read_only_reader(source, 0)?)
+    let snap = read_only_snapshot(source)
+    let key: std.codec.Key[(u64, u32)] = std.codec.key_of()
+    let cells = read_only_table(source, "columns.cells", key, std.codec.of_bytes())?
+    let (release, start) = result.unwrap(conn.new::[()](1, bytes 0))
+    result.unwrap(conn.send(ready, take release))
+    result.unwrap(conn.receive(start))
+    assert(version(snap) == head)
+    let Seen(
+        Seen(value: take scanned, version: seen, ..),
+    ) = look_scoped(
+        reader,
+        snap,
+        None,
+        scoped fn(tx: Tx) -> Result[(), Error] {
+            let mut rows = range(tx, cells, Included((first, 1)), Excluded((first + 8, 1)))?
+            for chunk in first .. first + 8 {
+                for column in 1u32 .. 3u32 {
+                    let Some((at, value)) = next_in(tx, mut rows)? else {
+                        fail("missing captured column")
+                    }
+                    assert(at == (chunk, column))
+                    let Current(raw) = fetch_current(tx, cells, at)? else {
+                        fail("captured column changed schema or disappeared")
+                    }
+                    assert(list.len(value) == 32768 && list.slice(raw, 4, list.len(raw)) == value)
+                    let expected: u8 = int.truncate(chunk * 2 + int.widen(column))
+                    for byte in value {
+                        assert(byte == expected)
+                    }
+                }
+            }
+            assert(next_in(tx, mut rows)? == None)
+            Ok(())
+        },
+    )? else {
+        fail("shared column scan failed")
+    }
+    assert(seen == head)
+    take scanned
+}
+
+@test
+fn l92_live_columns_across_cores(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    grant: Cores,
+) -> Result[(), Error] {
+    let dir = disk_test_directory(d)
+    let mut settings = default_settings()
+    settings.resident_limit = Some(32 * history.MIB)
+    let opening = writer_opening(Directory, directory_writer_need(settings), settings)
+    let mut db = open(tasks, dir, c, r, clone(opening))?
+    let key: std.codec.Key[(u64, u32)] = std.codec.key_of()
+    let _ = law_table(mut db, "columns.cells", key, std.codec.of_bytes())?
+    let cells = table(mut db, "columns.cells", key, std.codec.of_bytes())?
+    let Committed(
+        done,
+    ) = run(
+        mut db,
+        None,
+        copy_env(cells),
+        fn(mut tx: Tx, t: Table[(u64, u32), Bytes]) -> Result[(), Error] {
+            for i in 0u64 .. 32 {
+                let mut value: Bytes = list.with_capacity(32768)
+                list.fill(mut value, 32768, int.truncate(i + 1))
+                put(mut tx, t, (i / 2, int.narrow(i % 2 + 1)), value)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("column write refused")
+    }
+    let main = main_branch(db)
+    let held = db_share(mut db, main)?
+    let head = version(snapshot(db))
+    assert(ticket_acknowledged(db, done.ticket)? && shared_version(held) == head)
+    let charge = shared_backing_bytes(held)
+    assert(charge > history.MIB)
+    let cap = result.unwrap(
+        bound bytes 262144 {
+            db_share_after(mut db, main, Some(view held))
+        },
+    )?
+    drop(take held)
+    let before = cores.available(grant)
+    let (ready, waiting) = result.unwrap(conn.new::[Client[()]](2, bytes 0))
+    let mut workers: List[Task[Result[(), Error]]] = list.new()
+    for first in [0u64, 8u64] {
+        let worker = task.spawn_unit_on(
+            tasks,
+            grant,
+            bytes 262144,
+            share_capture(cap),
+            head,
+            first,
+            conn.client(ready),
+            l92_column_scan,
+        )
+        list.push(mut workers, take worker)
+    }
+    drop(take ready)
+    drop(take cap)
+    let a = result.unwrap(conn.receive(waiting))
+    let b = result.unwrap(conn.receive(waiting))
+    assert(cores.available(grant) + 2 == before)
+    let dropped = law_drop(mut db, tasks)?
+    durable(mut db, dropped)?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+    let reopened = open(tasks, dir, c, r, opening)?
+    assert(version(snapshot(reopened)) > head)
+    close(take reopened)?
+    let room = follower_law_room()
+    result.unwrap(conn.send(a, ()))
+    result.unwrap(conn.send(b, ()))
+    for take worker in take workers {
+        result.unwrap(task.join(take worker))?
+    }
+    assert(cores.available(grant) == before)
+    assert(follower_law_room() >= room + charge)
+    Ok(())
+}
+
 // S1: Multi-unit zero-copy fan-out across journal-only, clean checkpoint (direct
 // pack-to-slab attach, > 3 MiB backing read from 8 helper units under 256 KiB
 // limits), and checkpoint + suffix + secondary index + L93 visitors.
