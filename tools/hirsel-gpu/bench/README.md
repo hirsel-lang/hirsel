@@ -61,8 +61,9 @@ the reported product, size and digest, and removing it are outside the clock.
 The receipt identifies the product and compiler and records source editions
 and output digests in order, starting with the warmup. A repeat with another
 edition or compiler fails even when the bytes match. The temporary directory
-is removed at the end. Use `spirv`, `msl`, `wgsl`, `wgsl-immediate`, `native`,
-`metal`, `vulkan`, `web` or `web-immediate`.
+is removed at the end. Use `spirv`, `msl`, `hlsl`, `wgsl`, `wgsl-immediate`,
+`native`, `metal`, `vulkan`, `d3d12`, `web` or `web-immediate`. The two
+Direct3D forms measure HLSL generation. Run DXC separately to measure DXIL compilation.
 
 For linked products the runner also checks the map entry, workgroup and edition,
 records a stable `interface_sha256` and verifies that every change produced

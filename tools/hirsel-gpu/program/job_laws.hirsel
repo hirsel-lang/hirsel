@@ -186,12 +186,13 @@ fn gpu_plans_refuse_ambiguous_stages_and_unsafe_paths() -> Result[(), String] {
     for plan in [
         "{\"stage\":\"graphics\",\"entry\":\"v\",\"product\":\"web\",\"sources\":[\"g.hirsel\"]}",
         "{\"stage\":\"graphics\",\"entry\":\"v\",\"fragment\":\"f\",\"product\":\"spirv\",\"sources\":[\"g.hirsel\"]}",
+        "{\"stage\":\"graphics\",\"entry\":\"v\",\"fragment\":\"f\",\"product\":\"hlsl\",\"sources\":[\"g.hirsel\"]}",
         "{\"stage\":\"compute\",\"entry\":\"f\",\"product\":\"spirv\",\"workgroup\":[65536,65536,1],\"sources\":[\"g.hirsel\"]}",
         "{\"stage\":\"vertex\",\"entry\":\"\",\"product\":\"msl\",\"sources\":[\"g.hirsel\"]}",
     ] {
         assert(result.is_err(driver.gpu_plan(string.as_bytes(plan))))
     }
-    for product in ["web", "web-immediate", "vulkan", "metal"] {
+    for product in ["web", "web-immediate", "vulkan", "metal", "d3d12"] {
         for stage in ["vertex", "fragment"] {
             let doc = "{\"stage\":\"\(stage)\",\"entry\":\"f\",\"product\":\"\(product)\",\"sources\":[\"g.hirsel\"]}"
             assert(
@@ -225,6 +226,7 @@ fn check_direct_stage(product: String, stage: std.json.Json, e: Entry, paths: Li
     let b64 = result.unwrap(std.json.text_field(stage, "spirv"))
     let words = result.unwrap(std.base64.decode_to_bytes(b64))
     assert((list.word_le(words, 0) : u32) == 0x07230203u32)
+    assert((list.word_le(words, 4) : u32) == 0x00010300u32)
     assert(words == result.unwrap(shader.emit_spirv_direct(e.program)))
     assert(option.is_none(std.json.field(stage, "source")))
     let rows = result.unwrap(std.json.array_field(stage, "origins"))
@@ -282,12 +284,70 @@ fn native_pairs_reflect_typed_bindings_and_both_direct_modules() -> Result[(), S
 }
 
 @test
+fn d3d12_hashes_the_declared_bindings_and_links_complete_signatures() -> Result[(), String] {
+    let text = post_source()
+    let vs = lower(text, "screen", shader.Vertex)?
+    let fs = lower(text, "grade", shader.Fragment)?
+    let pair = graphics(text, "screen", "grade", "d3d12")?
+    let raw = option.unwrap(string.view_utf8(pair))
+    let mut layout = "d3d12"
+    region r {
+        let doc = result.unwrap(std.json.parse(r, raw))
+        for (
+            name,
+            entry,
+            bindings,
+        ) in [
+            (
+                "vertex",
+                stage_interface(vs),
+                "{\"profile\":\"vs_6_0\",\"space\":0,\"constants\":null,\"draw\":[1,2],\"resources\":[]}",
+            ),
+            (
+                "fragment",
+                stage_interface(fs),
+                "{\"profile\":\"ps_6_0\",\"space\":1,\"constants\":null,\"draw\":null,\"resources\":[[0,\"t\",0],[1,\"s\",1]]}",
+            ),
+        ] {
+            let stage = option.unwrap(std.json.field(doc, name))
+            let fields = string.slice(entry, 0, string.byte_len(entry) - 1)
+            let reflected = "\(fields),\"d3d12\":\(bindings)}"
+            string.push(mut layout, "\n\(reflected)")
+            assert(string.contains(raw, string.slice(reflected, 0, string.byte_len(reflected) - 1)))
+            let expected = if name == "vertex" {
+                result.unwrap(shader.hlsl_direct_mapped(vs.program))
+            } else {
+                result.unwrap(shader.hlsl_fragment_mapped(vs.program, fs.program))
+            }
+            let code = result.unwrap(std.json.text_field(stage, "source"))
+            assert(code == expected.source && string.contains(code, "TEXCOORD0"))
+            assert(option.is_none(std.json.field(stage, "spirv")))
+            let rows = result.unwrap(std.json.array_field(stage, "origins"))
+            assert(!list.is_empty(expected.ranges))
+            assert(std.json.array_len(rows) == Some(list.len(expected.ranges)))
+            for i in 0u64 .. list.len(expected.ranges) {
+                let (_, start, end) = expected.ranges[i]
+                assert(number(cell(rows, i), 0) == start && number(cell(rows, i), 1) == end)
+            }
+        }
+        assert(
+            result.unwrap(std.json.text_field(doc, "interface"))
+                == std.sha256.hex(string.as_bytes(layout)),
+        )
+    }
+    let raw_fs = single(text, "grade", shader.Fragment, "hlsl")?
+    let unpaired = result.unwrap(shader.hlsl_direct_mapped(fs.program))
+    assert(raw_fs == string.as_bytes("\(unpaired.source)\n"))
+    Ok(())
+}
+
+@test
 fn one_checked_pair_owns_its_code_layout_and_source_edition() -> Result[(), String] {
     let raw =
         #|{"stage":"graphics","entry":"screen","fragment":"grade","product":"web","sources":["post.hirsel"]}
     let mut plan = driver.gpu_plan(string.as_bytes(raw))?
     let text = post_source()
-    for product in ["web", "web-immediate", "metal", "vulkan", "native", "msl"] {
+    for product in ["web", "web-immediate", "metal", "vulkan", "d3d12", "native", "msl"] {
         plan.product = clone(product)
         let job = driver.gpu_job(plan, [clone(string.as_bytes(text))])?
         let pair = compile_job(job)?
@@ -374,7 +434,7 @@ fn captured_map_matches_guarded_kernel_across_workgroups() -> Result[(), String]
         let p = guarded_difference(width)
         let expected = result.unwrap(shader.artifact(p))
         assert(e.layout.uses == shader.layout(expected).uses)
-        for product in ["vulkan", "metal"] {
+        for product in ["vulkan", "metal", "d3d12"] {
             plan.product = clone(product)
             let job = driver.gpu_job(plan, files)?
             let direct = compile_job(job)?
@@ -384,7 +444,20 @@ fn captured_map_matches_guarded_kernel_across_workgroups() -> Result[(), String]
                 assert(result.unwrap(std.json.text_field(doc, "edition")) == std.sha256.hex(job))
                 let kernel = option.unwrap(std.json.field(doc, "compute"))
                 assert(result.unwrap(std.json.text_field(kernel, "stage")) == "map")
-                check_direct_stage(product, kernel, e, plan.sources)
+                if product == "d3d12" {
+                    let code = result.unwrap(std.json.text_field(kernel, "source"))
+                    let stage = result.unwrap(shader.hlsl_direct_mapped(e.program))
+                    assert(code == stage.source)
+                    assert(string.contains(
+                        json,
+                        "\"constants\":[0,5],\"draw\":null,\"resources\":[[0,\"t\",0],[2,\"t\",2],[3,\"u\",3]]",
+                    ))
+                    assert(string.contains(code, "packoffset(c0.y)"))
+                    assert(string.contains(code, "packoffset(c1.x)"))
+                    assert(string.contains(code, "[numthreads(\(width), 1, 1)]"))
+                } else {
+                    check_direct_stage(product, kernel, e, plan.sources)
+                }
                 assert(string.contains(json, "\"uses\":[[0,\"read\"],[2,\"read\"],[3,\"write\"]]"))
                 assert(string.contains(json, "\"workgroup\":[\(width),1,1]"))
                 if product == "metal" {

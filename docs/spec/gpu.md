@@ -2,7 +2,7 @@
 
 Language and host contract · 2 January 2027
 
-Use `hirsel check --gpu` and `hirsel build --gpu` to compile ordinary Hirsel functions for Vulkan, Metal or WebGPU. The compiler runs on the CPU. You can produce shaders on a machine without a graphics driver. Only the host application chooses a device and submits work.
+Use `hirsel check --gpu` and `hirsel build --gpu` to compile ordinary Hirsel functions for Vulkan, Direct3D 12, Metal or WebGPU. The compiler runs on the CPU. You can produce shaders on a machine without a graphics driver. Only the host application chooses a device and submits work.
 
 Start with [a shared CPU and GPU function](#a-shared-cpu-and-gpu-function) or [a pair of graphics stages](#a-pair-of-graphics-stages). See also [resource bindings](#entry-points-and-resources), [compute](#writing-a-compute-entry), [editing](#editing-and-replay), [cache and profiling](#source-cache-and-profiling) and [device diagnostics](#mapping-a-device-diagnostic).
 
@@ -63,13 +63,14 @@ A graphics plan names the vertex and fragment entries and assigns the helper to 
 {"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel",["geometry.hirsel","geometry"]]}
 ```
 
-Save this as `post.gpu.json`. Build the browser, Gfx, Vulkan and Metal products from the same graphics pair, then watch the native output.
+Save this as `post.gpu.json`. Build the browser, Gfx, Vulkan, Metal and Direct3D products from the same graphics pair, then watch the native output.
 
 ```sh
 hirsel build . --gpu post.gpu.json -o post.json
 hirsel build . --gpu post.gpu.json --emit native -o post_gpu.hirsel
 hirsel build . --gpu post.gpu.json --emit vulkan -o post.vulkan.json
 hirsel build . --gpu post.gpu.json --emit metal -o post.metal.json
+hirsel build . --gpu post.gpu.json --emit d3d12 -o post.d3d12.json
 hirsel dev . --gpu post.gpu.json --emit native -o post_gpu.hirsel --json
 ```
 
@@ -85,7 +86,7 @@ Each watched check identifies the saved files in `target`, including on a shader
 
 An editor can therefore watch a saved plan without creating a temporary output in the project. Compare the plan and source hashes before showing diagnostics. Suppress stale results while a relevant buffer has unsaved changes. Pass `--report-phases` for timings and use the same compiler digest for `inspect --gpu`.
 
-Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `metal`, `vulkan`, `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
+Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `d3d12`, `metal`, `vulkan`, `web` and `web-immediate`. Any single stage accepts `hlsl`, `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
 
 ### Source, cache and profiling
 
@@ -171,7 +172,9 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 | `native` | One Hirsel module with entry names, SPIR-V bytes, MSL, typed records, no-allocation packers, sizes and applicable dispatch guards |
 | `msl` | Metal source for the Gfx argument buffer, suitable for offline library compilation |
 | `metal` | JSON with Metal source per stage, host fields, direct encoder bindings and source maps |
-| `spirv` | A single binary Vulkan shader module for the Gfx descriptor heap |
+| `hlsl` | One standalone HLSL stage for Shader Model 6.0 |
+| `d3d12` | JSON with HLSL, linked signatures, register and space assignments and source maps |
+| `spirv` | A single SPIR-V 1.6 Vulkan shader module for the Gfx descriptor heap |
 | `vulkan` | JSON with a SPIR-V module per stage, host fields, direct descriptor bindings and source maps |
 | `wgsl` | A single WebGPU module with storage-backed parameters |
 | `wgsl-immediate` | A single WebGPU module for a device supporting immediate data |
@@ -287,13 +290,13 @@ Use `float.narrow`, `float.narrow_saturating`, `float.widen`, `float.from_int`, 
 
 The portable lowering represents the exact `f32` widening as `u32` bits and handles rounding, subnormals, division and special values explicitly. Only finite normal `f32` operands enter floating-point arithmetic, so `bf16` subnormals survive `f32` flush-to-zero devices and no optional `shader-f16` feature is required. Packing reduces bytes transferred when both ends use packed words. Explicit rounding adds instructions. Measure the complete workload before selecting this representation.
 
-### Linked Metal, Vulkan and WebGPU products
+### Linked graphics and compute products
 
-A `metal`, `vulkan`, `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together.
+A `d3d12`, `metal`, `vulkan`, `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together.
 
 Each stage has its own `entry`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses` and `push_bytes`. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
 
-The interface digest is SHA-256 over UTF-8 lines with no final newline. Use the product name followed by one compact JSON shape per stage, vertex before fragment for graphics. Preserve the key order `entry`, `fields`, `ports`, `uses`, `push_bytes`. For compute, append `stage` (`map` or `compute`) and `workgroup` (the three dimensions). A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
+The interface digest is SHA-256 over UTF-8 lines with no final newline. Use the product name followed by one compact JSON shape per stage, vertex before fragment for graphics. Preserve the key order `entry`, `fields`, `ports`, `uses`, `push_bytes`. For compute, append `stage` (`map` or `compute`) and `workgroup` (the three dimensions). For Direct3D 12, append the complete `d3d12` object after those fields, including null values. A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
 
 #### Metal 3
 
@@ -308,9 +311,31 @@ Use each stage's MSL `source` to build a library at runtime or compile it offlin
 
 The 32-word limit includes resources. A direct resource occupies a hole in the block. The encoder can zero the holes and supply the full `push_bytes` with `setBytes`. For example, `[["src","ReadBuffer"],["scale","f32"],["dst","WriteBuffer"]]` uses buffers 1 and 3 and a float at byte 4 in buffer 0. A stage reading no scalar parameters can omit buffer 0. Check the device limits, storage extents and command lifetimes. Supply the reflected `workgroup` as threads per threadgroup. Skip submission if any group count is zero. Metal rejects empty grids.
 
-#### Vulkan 1.3
+#### Direct3D 12
 
-Each stage has a `spirv` string. Decode the base64 into little-endian SPIR-V 1.6 words and select the stage's `entry`. Build a single descriptor set layout from the union of stage `uses`. Each `[word, operation]` uses set 0, binding `word`, descriptor count one. Include every stage using that binding in its visibility mask. Use a storage buffer for `read`, `write` or `atomic`, a sampled image for `sample` or `fetch`, and a separate sampler for `sampler`. Scalar and vector accesses to one buffer share its descriptor. No descriptor indexing is needed.
+Select `d3d12` for a linked pair or a kernel. Compile each `source` separately with [Microsoft DXC](https://github.com/microsoft/DirectXShaderCompiler). Set `-E` to `entry` and `-T` to `d3d12.profile`. For example, given the vertex source above in `vs_main.hlsl`, use the following command.
+
+```sh
+dxc -HV 2021 -Ges -Gis -WX -T vs_6_0 -E vs_main -Fo vs_main.dxil vs_main.hlsl
+```
+
+Hirsel stops at HLSL. The application asset build owns the DXC revision, options, DXIL and root signature. Include the compiler identity, flags, stage and input digest in any downstream binary cache. The Hirsel shader cache covers the returned product only. Ordinary CPU builds and GPU source builds require neither DXC nor a device.
+
+| Key in `d3d12` | Meaning |
+| --- | --- |
+| `profile` | `vs_6_0`, `ps_6_0` or `cs_6_0` |
+| `space` | Register space for this stage, 0 for vertex and compute, 1 for pixel |
+| `constants` | `[bRegister, wordCount]` at b0 through the highest live scalar, or null |
+| `draw` | `[bRegister, 2]` at b1 for the vertex and instance bases if either ID is declared, or null |
+| `resources` | Ordered triples `[fieldWord, registerClass, registerNumber]` |
+
+Build the host bindings from the reflection. The constant block preserves the original 32-bit word offsets, with holes for resources. For the draw block pass the base vertex and base instance as two words, zero for an unshifted draw. The shader adds them to Shader Model 6.0's relative IDs. An unused declared block can disappear from optimized DXIL. A resource at word `i` uses `ti` for a read-only byte address buffer or a 2D texture, `ui` for a writable or atomic byte address buffer, or `si` for a sampler. Select the view using the corresponding push field type. For example, a map with a read buffer at word 0, a scale at 1, output at 2 and count at 3 declares `[[0,"t",0],[2,"u",2]]` and `[0,4]` for its resources and constants.
+
+The paired pixel input signature carries all vertex outputs, including skipped locations, in the same packing order. Use the same packing flags on both DXC invocations. A standalone `hlsl` fragment has only its own inputs and cannot reconstruct omitted vertex outputs. Workgroups may use up to 1,024 threads, at most 64 in Z and up to 32 KiB of shared memory. The host checks device limits and builds the pipeline.
+
+#### Vulkan 1.1 and later
+
+Each stage has a `spirv` string. Decode the base64 into little-endian SPIR-V 1.3 words and select the stage's `entry`. Build a single descriptor set layout from the union of stage `uses`. Each `[word, operation]` uses set 0, binding `word`, descriptor count one. Include every stage using that binding in its visibility mask. Use a storage buffer for `read`, `write` or `atomic`, a sampled image for `sample` or `fetch`, and a separate sampler for `sampler`. Scalar and vector accesses to one buffer share its descriptor. No descriptor indexing or `shaderTerminateInvocation` feature is needed. The direct module uses a shared `OpKill` exit after fragment code. The Gfx descriptor heap in `native` and `spirv` retains its separate Vulkan 1.3 requirements. An application can require additional features for rendering, synchronization or presentation.
 
 Scalar word `i` keeps byte offset `4 * i`. The reported `push_bytes` includes the holes occupied by resource fields. A host may zero those holes and push the whole block for any stage reading scalar data. For example, the fields `[["src","ReadBuffer"],["scale","f32"],["dst","WriteBuffer"]]` require storage buffers at bindings 0 and 2 when both are used. Write the float at offset 4 in a 12-byte block. A stage using only resources requires no push constant update. The host owns descriptor lifetime, synchronization, buffer extents and dispatch bounds.
 
@@ -336,7 +361,7 @@ A map supplies its lane count in `map_count`. A general compute dispatch takes t
 
 ### Mapping a device diagnostic
 
-Every linked Metal, Vulkan or WebGPU stage carries three tables. Indices start at zero. Intervals are half-open byte ranges in the exact UTF-8 source or the decoded SPIR-V module. Source lines and Unicode scalar columns start at one.
+Every linked stage carries three tables. Indices start at zero. Intervals are half-open byte ranges in the exact UTF-8 source or the decoded SPIR-V module. Source lines and Unicode scalar columns start at one.
 
 | Table | Row | Meaning |
 |---|---|---|
@@ -344,7 +369,7 @@ Every linked Metal, Vulkan or WebGPU stage carries three tables. Indices start a
 | `sites` | `[frame, input, start, end, line, column, generated]` | A source expression or the source position responsible for a generated operation. The input index identifies a path, module and digest in the enclosing product. |
 | `origins` | `[start, end, site]` | A nonempty interval in the emitted code and the index of its source site. Intervals are disjoint and ordered by start. |
 
-A declaration or call is `[input, start, end, line, column]`. For a Metal compiler location, find the indicated line and column in the exact stage source. If stages share a file, subtract the byte length of any preceding source and separators. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset.
+A declaration or call is `[input, start, end, line, column]`. For a Metal compiler or DXC location, find the indicated line and column in the exact stage source. If stages share a file, subtract the byte length of any preceding source and separators. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset.
 
 For Vulkan, decode `spirv` first. Byte zero is the first byte of the magic word. Each mapped range covers one complete instruction. The five-word header, shared declarations and control-flow scaffolding can have no mapping. An instruction ordinal from `spirv-val` starts at one at byte 20. Advance by four times the high 16 bits of the little-endian instruction word for each preceding instruction. Reject a zero length, an out-of-bounds step or a missing ordinal. A driver reporting word offsets from the module start needs only a multiplication by four. Use the coordinate convention of the actual diagnostic.
 

@@ -23,6 +23,11 @@ fn emit(e: Entry, product: String, mut out: Bytes) -> Result[(), String] {
             take s
         },
         "msl" => shader.emit_msl(e.program) ?=> |d| entry_diagnostic(e, d),
+        "hlsl" => {
+            let stage = shader.hlsl_direct_mapped(e.program) ?=> |d| entry_diagnostic(e, d)
+            let shader.HlslStage(source: take source, ..) = take stage
+            take source
+        },
         "wgsl"
             | "wgsl-immediate" => shader.wgsl(e.program, product == "wgsl-immediate")
             ?=> |d| entry_diagnostic(e, d),
@@ -216,31 +221,98 @@ fn stage_origins(
     Ok(())
 }
 
-fn direct_stage(
-    e: Entry,
+type StageCode = DirectText(String) | DirectBinary(Bytes)
+
+type DirectStage {
     fields: String,
-    inputs: Map[String, u64],
-    product: String,
-    mut out: String,
-) -> Result[(), String] {
-    string.push(mut out, string.slice(fields, 0, string.byte_len(fields) - 1))
-    stage_frames(inputs, e.source.frames, mut out)
+    ranges: List[(u64, u64, u64)],
+    code: StageCode
+}
+
+fn d3d12_interface(mut out: String, stage: shader.HlslStage) {
+    let end = string.byte_len(out) - 1
+    string.truncate(mut out, end)
+    string.push(mut out, ",\"d3d12\":{\"profile\":")
+    std.json.push_quoted(mut out, stage.profile)
+    string.push(mut out, ",\"space\":\(stage.space),\"constants\":")
+    if let Some((r, words)) = stage.constants {
+        string.push(mut out, "[\(r),\(words)]")
+    } else {
+        string.push(mut out, "null")
+    }
+    string.push(mut out, ",\"draw\":")
+    if let Some(r) = stage.draw {
+        string.push(mut out, "[\(r),2]")
+    } else {
+        string.push(mut out, "null")
+    }
+    string.push(mut out, ",\"resources\":[")
+    for i in 0u64 .. list.len(stage.resources) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let (word, kind, slot) = view stage.resources[i]
+        string.push(mut out, "[\(word),")
+        std.json.push_quoted(mut out, kind)
+        string.push(mut out, ",\(slot)]")
+    }
+    string.push(mut out, "]}}")
+}
+
+fn direct_stage(e: Entry, product: String, primary: shader.Program) -> Result[DirectStage, String] {
+    let mut fields = stage_interface(e)
     if product == "vulkan" {
         let (code, ranges) = shader.spirv_direct_mapped(e.program) ?=> |d| entry_diagnostic(e, d)
-        stage_origins(inputs, e.source.origins, ranges, mut out)?
-        string.push(mut out, ",\"spirv\":\"")
-        std.base64.encode(mut out, code)
-        string.push(mut out, "\"")
-    } else {
-        let stage = if product == "metal" {
-            shader.msl_direct_mapped(e.program)
+        return Ok(DirectStage(
+            fields: take fields,
+            ranges: take ranges,
+            code: DirectBinary(take code),
+        ))
+    }
+    if product == "d3d12" {
+        let result = if e.layout.stage == shader.Fragment {
+            shader.hlsl_fragment_mapped(primary, e.program)
         } else {
-            shader.wgsl_mapped(e.program, product == "web-immediate")
+            shader.hlsl_direct_mapped(e.program)
         }
-        let (source, ranges) = stage ?=> |d| entry_diagnostic(e, d)
-        stage_origins(inputs, e.source.origins, ranges, mut out)?
-        string.push(mut out, ",\"source\":")
-        std.json.push_quoted(mut out, source)
+        let stage = result ?=> |d| entry_diagnostic(e, d)
+        d3d12_interface(mut fields, stage)
+        let shader.HlslStage(source: take source, ranges: take ranges, ..) = take stage
+        return Ok(DirectStage(
+            fields: take fields,
+            ranges: take ranges,
+            code: DirectText(take source),
+        ))
+    }
+    let stage = if product == "metal" {
+        shader.msl_direct_mapped(e.program)
+    } else {
+        shader.wgsl_mapped(e.program, product == "web-immediate")
+    }
+    let (source, ranges) = stage ?=> |d| entry_diagnostic(e, d)
+    Ok(DirectStage(fields: take fields, ranges: take ranges, code: DirectText(take source)))
+}
+
+fn write_direct_stage(
+    e: Entry,
+    stage: DirectStage,
+    inputs: Map[String, u64],
+    mut out: String,
+) -> Result[(), String] {
+    let fields = view stage.fields
+    string.push(mut out, string.slice(fields, 0, string.byte_len(fields) - 1))
+    stage_frames(inputs, e.source.frames, mut out)
+    stage_origins(inputs, e.source.origins, stage.ranges, mut out)?
+    match view stage.code {
+        DirectBinary(code) => {
+            string.push(mut out, ",\"spirv\":\"")
+            std.base64.encode(mut out, code)
+            string.push(mut out, "\"")
+        },
+        DirectText(source) => {
+            string.push(mut out, ",\"source\":")
+            std.json.push_quoted(mut out, source)
+        },
     }
     string.push(mut out, "}")
     Ok(())
@@ -304,12 +376,14 @@ fn emit_product(
 ) -> Result[Bytes, String] {
     let product = view plan.product
     if driver.gpu_linked_product(product) {
-        let first = stage_interface(entry)
-        let mut identity = "\(product)\n\(first)"
-        let mut second = string.new()
-        if let Some(fs) = view fragment {
-            second = stage_interface(fs)
-            string.push(mut identity, "\n\(second)")
+        let first = direct_stage(entry, product, entry.program)?
+        let mut identity = "\(product)\n\(first.fields)"
+        let second = if let Some(fs) = view fragment {
+            let stage = direct_stage(fs, product, entry.program)?
+            string.push(mut identity, "\n\(stage.fields)")
+            Some(take stage)
+        } else {
+            None
         }
         let layout = std.sha256.hex(string.as_bytes(identity))
         let edition = std.sha256.hex(job)
@@ -321,12 +395,12 @@ fn emit_product(
         }
         if let Some(fs) = view fragment {
             string.push(mut json, ",\"vertex\":")
-            direct_stage(entry, first, inputs, product, mut json)?
+            write_direct_stage(entry, first, inputs, mut json)?
             string.push(mut json, ",\"fragment\":")
-            direct_stage(fs, second, inputs, product, mut json)?
+            write_direct_stage(fs, option.unwrap(second), inputs, mut json)?
         } else {
             string.push(mut json, ",\"compute\":")
-            direct_stage(entry, first, inputs, product, mut json)?
+            write_direct_stage(entry, first, inputs, mut json)?
         }
         string.push(mut json, "}\n")
         return Ok(string.into_bytes(take json))
