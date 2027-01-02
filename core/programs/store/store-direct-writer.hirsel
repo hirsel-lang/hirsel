@@ -1,5 +1,18 @@
-// Drafts are read-only and metered. Settle the pack allocator before entering
-// a body that can seal a chunk or populate a Tiered collection.
+// Only an ordinary resident cut can finish between drafting and sealing
+// without changing the roots, the holder set or a pager attempt.
+fn can_defer_chunk_seal(db: Db, slot: u64) -> bool {
+    let Some(flight) = view db.tend.flight else {
+        return false
+    }
+    let NoHolderChange = view flight.delta else {
+        return false
+    }
+    directory_journal(db)
+        && !turn_batch_active(db)
+        && !has_lazy_checkpoint(db)
+        && !call_captures_tiered(db, slot)
+}
+
 fn settle_writer_cut(mut db: Db, slot: u64) -> Result[(), Error] {
     if has_tend_flight(db)
         && pages.packed_collections(
@@ -11,6 +24,37 @@ fn settle_writer_cut(mut db: Db, slot: u64) -> Result[(), Error] {
     Ok(())
 }
 
+fn frame_inline_draft(
+    db: Db,
+    i: u64,
+    track: core.Cell[txn.TxTrack],
+    attempt: Option[core.Cell[pager.TieredTouchSet]],
+    pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    ci: CallInfo,
+    force_frame: bool,
+    take draft: Box[txn.Prepared],
+) -> Result[Box[txn.Prepared], Error] {
+    let mut prepared = take draft
+    let roots = pages.holder_heads(db.holders)[i].roots
+    prepare_writer_pages(db, roots, track, attempt, pins, mut prepared)?
+    types.capacity(frame_draft(db, roots.collections, ci, force_frame, take prepared))
+}
+
+fn finish_inline_draft[R, A](
+    take value: Result[R, A],
+    take framed: Result[Box[txn.Prepared], Error],
+) -> Finished[R, A] {
+    match take framed {
+        Ok(take ready) => Prepared(take value, take ready),
+        Error(take problem) => {
+            if let Full(problem) = view problem {
+                return RolledBack(Refused(problem))
+            }
+            return DraftFault(take problem)
+        },
+    }
+}
+
 fn prepare_writer_pages(
     db: Db,
     base: pages.Roots,
@@ -20,6 +64,7 @@ fn prepare_writer_pages(
     mut prepared: txn.Prepared,
 ) -> Result[(), Error] {
     if pages.draft_has_chunks(prepared.ops) {
+        assert(!has_tend_flight(db))
         let DiskDb(disk) = view db.mode else {
             fail("store: a disk store is required")
         }

@@ -971,7 +971,7 @@ fn stage_with[R, A](
         pages.holder_heads(db.holders)[i].at,
     )
     let perform: scoped[view] fn() -> Finished[R, A] nowait = scoped fn() -> Finished[R, A] {
-        let mut staged = draft_with(
+        let staged = draft_with(
             tx_start(db),
             pages.holder_bases(db.holders),
             db.accounting.tiered,
@@ -986,42 +986,21 @@ fn stage_with[R, A](
             pins,
             body,
         )
-        if let Prepared(_, mut prepared) = staged {
-            match prepare_writer_pages(
-                db,
-                pages.holder_heads(db.holders)[i].roots,
-                track,
-                attempt,
-                pins,
-                mut prepared,
-            ) {
-                Ok(()) => (),
-                Error(take problem) => {
-                    if let Full(problem) = view problem {
-                        return RolledBack(Refused(problem))
-                    } else {
-                        return DraftFault(take problem)
-                    }
-                },
-            }
-        }
-        if let Prepared(_, _) = view staged {
-            let Prepared(take value, take prepared) = take staged else {
-                fail("unreachable")
-            }
-            match frame_draft(
-                db,
-                pages.holder_heads(db.holders)[i].roots.collections,
-                ci,
-                force_frame,
-                take prepared,
-            ) {
-                Ok(take framed) => Prepared(take value, take framed),
-                Error(problem) => RolledBack(Refused(Allocation(problem))),
-            }
+        let frame_now = if let Prepared(_, draft) = view staged {
+            !has_tend_flight(db) || !pages.draft_has_chunks(draft.ops)
         } else {
-            take staged
+            false
         }
+        if !frame_now {
+            return take staged
+        }
+        let Prepared(take value, take pending) = take staged else {
+            fail("unreachable")
+        }
+        finish_inline_draft(
+            take value,
+            frame_inline_draft(db, i, track, attempt, pins, ci, force_frame, take pending),
+        )
     }
     let (take caught, unused) = run_attempt_steps(steps, perform)
     // The latch is read before anything else: a latched attempt's ids and
@@ -1033,6 +1012,69 @@ fn stage_with[R, A](
             return (Over(Stopped(limit)), unused)
         }
         return (Latched, unused)
+    }
+    let waiting = if let Ok(Ok(Ok(Prepared(_, draft)))) = view caught {
+        has_tend_flight(db) && pages.draft_has_chunks(draft.ops)
+    } else {
+        false
+    }
+    let (take caught, unused) = if waiting {
+        let Ok(Ok(Ok(Prepared(take value, take pending)))) = take caught else {
+            fail("store: only a prepared chunk can wait for a pack")
+        }
+        // The cut draws stamps too. Keep both sets of reservations and
+        // resume sealing with the body's remaining grant, without rerunning it.
+        advance_next_node(mut db, txn.tx_track_issued(track))
+        match finish_tended_cut(mut db) {
+            Error(take problem) => {
+                let failed: Result[
+                    Result[Result[Finished[R, A], OutOfTime], Causes],
+                    Capacity,
+                ] = Ok(Ok(Ok(DraftFault(take problem))))
+                (take failed, unused)
+            },
+            Ok(()) => {
+                txn.tx_track_raise_issued(track, pages.holder_next_node(db.holders))
+                let ready = cell.new(Some(take pending))
+                let remaining = if option.is_some(steps) {
+                    Some(unused)
+                } else {
+                    None
+                }
+                let (
+                    take framed,
+                    left,
+                ) = run_attempt_steps(
+                    remaining,
+                    scoped fn() -> Result[Box[txn.Prepared], Error] {
+                        frame_inline_draft(
+                            db,
+                            i,
+                            track,
+                            attempt,
+                            pins,
+                            ci,
+                            force_frame,
+                            option.unwrap(cell.replace(ready, None)),
+                        )
+                    },
+                )
+                let resolved: Result[
+                    Result[Result[Finished[R, A], OutOfTime], Causes],
+                    Capacity,
+                ] = match take framed {
+                    Ok(
+                        Ok(Ok(take sealed)),
+                    ) => Ok(Ok(Ok(finish_inline_draft(take value, take sealed)))),
+                    Ok(Ok(Error(limit))) => Ok(Ok(Error(limit))),
+                    Ok(Error(take causes)) => Ok(Error(take causes)),
+                    Error(c) => Error(c),
+                }
+                (take resolved, left)
+            },
+        }
+    } else {
+        (take caught, unused)
     }
     let high = cell.into_inner(take track).issued
     if high > pages.holder_next_node(db.holders) {

@@ -1,0 +1,254 @@
+fn tend_direct_chunks(mut schema: Declare) -> Result[Blobs[u64], Error] {
+    declare_blobs(mut schema, "chunks", std.codec.key_u64(), BlobLimits(chunk: 1024, max: 4096))
+}
+
+fn direct_cut_prefix(tasks: Tasks, prefix: u64) -> Result[(), Error] {
+    let (time, _) = provide.clock(0, 0)
+    let rng = provide.random(758)
+    let opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let (
+        root,
+        worker,
+    ) = sim_disk_mount(tasks, time, std.sim.fs.new(), std.sim.world.plan(758), 16777216)
+    host.mkdir(root, "store") ?=> Io
+    host.sync_dir(root) ?=> Io
+    let dir = host.open_dir(root, "store") ?=> Io
+    let mut db = open_funded(tasks, dir, time, rng, opts)?
+    let mut schema = declare(db, Migrate)?
+    let files = tend_direct_chunks(mut schema)?
+    let declared: TableDecl[u64, u64] = declare_table(mut schema, "rows")?
+    let rows = finish(mut schema, take declared)?
+    let _ = seal(mut db, take schema)?
+    let upload = blob_law_begin(mut db, files)?
+    let first = manifest.pack_allocation_next(disk_state(db).packs)
+    let _ = blob_law_append(mut db, files, upload, 0, 4, 1024)?
+    let original = blob_law_attach(mut db, files, 71, upload)?
+    let held = snapshot(db)
+    let next = blob_law_begin(mut db, files)?
+    let gen = db.accounting.checkpointed
+    let oldest = journal.first_live(disk_state(db).retention)
+    assert(!atomic_cut(db))
+    tend2_pin(mut db)?
+    let successor = file_seq(db)
+    assert(successor > oldest)
+    for _ in 0u64 .. 32 {
+        let _ = tend_cut(mut db, 1)?
+        if let Some(CutFlight(work: WorkAccount(cursor: Some(_), ..), ..)) = view db.tend.flight {
+            break
+        }
+    }
+    for n in 0u64 .. 4 {
+        let _ = tend_cut(mut db, 1)?
+        let Some(
+            CutFlight(work: WorkAccount(cursor: Some(walk), ..), ..),
+        ) = view db.tend.flight else {
+            fail("direct rows crossed the account quantum")
+        }
+        let seq = page_layout.PackSeq(n: first.n + n)
+        assert(option.is_some(manifest.disk_index_get(walk.known.packs, seq)))
+        if n < 3 {
+            let later = page_layout.PackSeq(n: seq.n + 1)
+            assert(option.is_none(manifest.disk_index_get(walk.known.packs, later)))
+        }
+    }
+    if prefix == 3 {
+        for _ in 0u64 .. 512 {
+            if let Some(CutFlight(work: WorkInstall(..), ..)) = view db.tend.flight {
+                break
+            }
+            let _ = tend_cut(mut db, 1)?
+        }
+        let Some(CutFlight(work: WorkInstall(..), ..)) = view db.tend.flight else {
+            fail("the cut never reached the published prefix")
+        }
+    }
+    let before = version(snapshot(db))
+    let stopped = run(
+        mut db,
+        Some(1u64),
+        (copy_env(files), next),
+        fn(mut tx: Tx, env: (Blobs[u64], BlobUpload)) -> Result[BlobInfo, Error] {
+            blob_append(mut tx, env.0, env.1, blob_law_chunk(0, 1024))
+        },
+    )?
+    let Stopped(_) = stopped else {
+        fail("a chunk sealed over the step grant")
+    }
+    assert(version(snapshot(db)) == before && has_tend_flight(db))
+    bounded_put(mut db, rows, 5, 95)?
+    retirement_put(mut db, rows, 6)?
+    assert(blob_law_erase(mut db, files, 71)?)
+    assert(blob_law_sweep(mut db, files, 0, 8)? == 5)
+    assert(has_tend_flight(db) && db.accounting.checkpointed == gen)
+    assert(journal.first_live(disk_state(db).retention) == oldest)
+    if prefix == 1 {
+        let mut none: Option[Map[u64, page_layout.LocatedFrame]] = None
+        let Error(Full(Allocation(_))) = finish_cut_flight(mut db, refusing_seal, mut none) else {
+            fail("the seal did not refuse the cut")
+        }
+        assert(!has_tend_flight(db) && db.accounting.checkpointed == gen)
+        assert(journal.first_live(disk_state(db).retention) == oldest)
+        assert(std.omap.len(manifest.direct_packs(disk_state(db).packs).rows.values) == 4)
+    }
+    if prefix > 0 {
+        let _ = blob_law_append(mut db, files, next, 0, 2, 1024)?
+        let _ = blob_law_attach(mut db, files, 72, next)?
+        assert(!has_tend_flight(db))
+        if prefix >= 2 {
+            let packs = disk_state(db).packs
+            assert(db.accounting.checkpointed.n == gen.n + 1)
+            assert(journal.first_live(disk_state(db).retention) == successor)
+            assert(queue_accounting(disk_state(db)).uncovered > 0)
+            for n in 0u64 .. 4 {
+                let seq = page_layout.PackSeq(n: first.n + n)
+                let Some(
+                    row,
+                ) = manifest.disk_index_get(manifest.pack_locations(packs).packs, seq) else {
+                    fail("pinned direct pack not adopted")
+                }
+                assert(row.class == 4 && row.frames == 1)
+                assert(row.live == 8 + 6 + 1024)
+                assert(row.index == 72 + 16 + 8 + 6 + 1024)
+            }
+            assert(std.omap.len(manifest.direct_packs(packs).rows.values) == 2)
+            let mut keep = std.omap.range(
+                manifest.direct_packs(packs).rows.values,
+                Unbounded,
+                Unbounded,
+            )
+            while let Some((seq, _)) = std.omap.next(mut keep) forever {
+                assert(seq >= manifest.pack_next(packs))
+            }
+        }
+    }
+    blob_law_reads(reader(db)?, held, files, original, blob_law_widths(4, 1024, 0))?
+    drop(take held)
+    drain_close_journal(mut db)?
+    let acknowledged = version(snapshot(db))
+    drop(take db)
+    let mut image = sim_disk_unmount(take root, take worker)
+    let mut crash = std.sim.world.plan(760 + prefix)
+    std.sim.fs.crash(mut image, mut crash)
+    let (
+        after,
+        restarted,
+    ) = sim_disk_mount(tasks, time, take image, std.sim.world.plan(764), 16777216)
+    let recovered = host.open_dir(after, "store") ?=> Io
+    let mut opened = open_funded(tasks, recovered, time, rng, opts)?
+    assert(version(snapshot(opened)) == acknowledged)
+    assert(get(reader(opened)?, snapshot(opened), rows, 5)? == Some(95))
+    assert(get(reader(opened)?, snapshot(opened), rows, 6)? == Some(106))
+    assert(blob_info(reader(opened)?, snapshot(opened), files, 71)? == None)
+    if prefix == 0 {
+        assert(blob_info(reader(opened)?, snapshot(opened), files, 72)? == None)
+    } else {
+        let value = option.unwrap(blob_info(reader(opened)?, snapshot(opened), files, 72)?)
+        blob_law_reads(
+            reader(opened)?,
+            snapshot(opened),
+            files,
+            value,
+            blob_law_widths(2, 1024, 0),
+        )?
+    }
+    let _ = checkpoint(mut opened)?
+    close(take opened)?
+    let _ = sim_disk_unmount(take after, take restarted)
+    Ok(())
+}
+
+@test
+fn directory_direct_cut_recovers_both_sides_of_the_pin(tasks: Tasks) -> Result[(), Error] {
+    for prefix in 0u64 .. 4 {
+        direct_cut_prefix(tasks, prefix)?
+    }
+    Ok(())
+}
+
+fn direct_projector_fixture(
+    mut db: Db,
+    mode: Mode,
+) -> Result[(ProjectorFixture, Blobs[u64]), Error] {
+    let mut schema = declare(db, mode)?
+    let fixture = projector_tables(mut schema)?
+    let files = tend_direct_chunks(mut schema)?
+    local_projector(
+        mut schema,
+        fixture.decl,
+        fixture.source_table,
+        projector_folds(fixture.image_table),
+        cadence(),
+        PROJECTOR_LAW_STEPS,
+    )?
+    let _ = seal(mut db, take schema)?
+    Ok((take fixture, take files))
+}
+
+@test
+fn directory_direct_projector_journals_holds_and_releases(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] {
+    let dir = disk_test_directory(d)
+    let opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    let (fixture, files) = direct_projector_fixture(mut db, Migrate)?
+    let upload = blob_law_begin(mut db, files)?
+    let first = manifest.pack_allocation_next(disk_state(db).packs)
+    let _ = blob_law_append(mut db, files, upload, 0, 2, 1024)?
+    let value = blob_law_attach(mut db, files, 3, upload)?
+    let gen = db.accounting.checkpointed
+    let seq = file_seq(db)
+    bounded_put(mut db, fixture.source_table, 1, 10)?
+    let requested = step_until_pin_request(mut db, TEND_LAW_LIMITS)?
+    let target = version(snapshot(db))
+    project_until_idle(mut db, TEND_LAW_LIMITS)?
+    let _ = tend_until_idle(mut db)?
+    assert(db.accounting.checkpointed == gen && file_seq(db) == seq)
+    let old = pages.projector_pin_name(
+        "fixture",
+        option.unwrap(read_projection(db, fixture.decl)?.image).slot,
+    )
+    assert(old == requested)
+    assert(version(option.unwrap(owned_pin(db, ProjectorPin, old))) == target)
+    assert(blob_law_erase(mut db, files, 3)?)
+    assert(blob_law_sweep(mut db, files, 0, 8)? == 3)
+    close_without_cut(take db)?
+    let mut reopened = open_funded(tasks, dir, c, r, opts)?
+    let held = option.unwrap(owned_pin(reopened, ProjectorPin, old))
+    assert(version(held) == target)
+    assert(blob_info(reader(reopened)?, snapshot(reopened), files, 3)? == None)
+    blob_law_reads(reader(reopened)?, held, files, value, blob_law_widths(2, 1024, 0))?
+    let _ = checkpoint(mut reopened)?
+    assert(option
+        .is_some(manifest.disk_index_get(
+        manifest.pack_locations(disk_state(reopened).packs).packs,
+        first,
+    )))
+    let (live, _) = direct_projector_fixture(mut reopened, Open)?
+    let installed = reopened.accounting.checkpointed
+    let segment = file_seq(reopened)
+    bounded_put(mut reopened, live.source_table, 2, 20)?
+    project_until_idle(mut reopened, TEND_LAW_LIMITS)?
+    let _ = tend_until_idle(mut reopened)?
+    assert(reopened.accounting.checkpointed == installed && file_seq(reopened) == segment)
+    assert(
+        projector_pin_count(reopened) == 1
+            && option.is_none(owned_pin(reopened, ProjectorPin, old)),
+    )
+    let projection = read_projection(reopened, live.decl)?
+    assert(projected_row(reopened, live.image_table, projection.generations, 2)? == Some(20))
+    blob_law_reads(reader(reopened)?, held, files, value, blob_law_widths(2, 1024, 0))?
+    drop(take held)
+    close_without_cut(take reopened)?
+    let mut final_db = open_funded(tasks, dir, c, r, opts)?
+    assert(
+        projector_pin_count(final_db) == 1
+            && option.is_none(owned_pin(final_db, ProjectorPin, old)),
+    )
+    assert(blob_info(reader(final_db)?, snapshot(final_db), files, 3)? == None)
+    let _ = checkpoint(mut final_db)?
+    close(take final_db)
+}
