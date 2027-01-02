@@ -37,6 +37,8 @@ The second command requires a configured remote client and matching workers.
 
 ```sh
 taskset -c "$CPU" ./gpu-bench edit 31 "$HIRSEL" spirv
+taskset -c "$CPU" ./gpu-bench edit 31 "$HIRSEL" metal
+taskset -c "$CPU" ./gpu-bench edit 31 "$HIRSEL" vulkan
 taskset -c "$CPU" ./gpu-bench edit 11 "$HIRSEL" spirv --remote
 ```
 
@@ -59,6 +61,13 @@ the reported product, size and digest, and removing it are outside the clock.
 The receipt identifies the product and compiler and records source editions
 and output digests in order, starting with the warmup. A repeat with another
 edition or compiler fails even when the bytes match. The temporary directory
-is removed at the end. Use `spirv`, `msl`, `wgsl` or `native`.
+is removed at the end. Use `spirv`, `msl`, `wgsl`, `wgsl-immediate`, `native`,
+`metal`, `vulkan`, `web` or `web-immediate`.
+
+For linked products the runner also checks the map entry, workgroup and edition,
+records a stable `interface_sha256` and verifies that every change produced
+different kernel code. The `kernel_digests` cover the decoded SPIR-V bytes or
+the exact UTF-8 source. A change to the input hash alone fails this check.
+Raw products have a null interface and no separate kernel digests.
 These are timings to a file on disk. Pipeline creation, submission and
 presentation must be measured by the consumer.

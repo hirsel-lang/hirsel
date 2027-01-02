@@ -60,16 +60,17 @@ The plan names a default product. Pass `--emit native` for a single Hirsel file 
 {"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel",["geometry.hirsel","geometry"]]}
 ```
 
-Save this as `post.gpu.json`. Build the browser, Gfx and standalone Vulkan products from the same graphics pair, then watch the native output.
+Save this as `post.gpu.json`. Build the browser, Gfx, Vulkan and Metal products from the same graphics pair, then watch the native output.
 
 ```sh
 hirsel build . --gpu post.gpu.json -o post.json
 hirsel build . --gpu post.gpu.json --emit native -o post_gpu.hirsel
 hirsel build . --gpu post.gpu.json --emit vulkan -o post.vulkan.json
+hirsel build . --gpu post.gpu.json --emit metal -o post.metal.json
 hirsel dev . --gpu post.gpu.json --emit native -o post_gpu.hirsel --json
 ```
 
-Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `vulkan`, `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
+Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `metal`, `vulkan`, `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
 
 ### Source, cache and profiling
 
@@ -141,7 +142,8 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 | Product | Result |
 | --- | --- |
 | `native` | One Hirsel module with entry names, SPIR-V bytes, MSL, typed records, no-allocation packers, sizes and applicable dispatch guards |
-| `msl` | Metal source, suitable for offline library compilation |
+| `msl` | Metal source for the Gfx argument buffer, suitable for offline library compilation |
+| `metal` | JSON with Metal source per stage, host fields, direct encoder bindings and source maps |
 | `spirv` | A single binary Vulkan shader module for the Gfx descriptor heap |
 | `vulkan` | JSON with a SPIR-V module per stage, host fields and direct descriptor bindings |
 | `wgsl` | A single WebGPU module with storage-backed parameters |
@@ -244,13 +246,26 @@ This map reads two values from one word and returns one half in the low bits. Us
 
 The portable lowering represents the exact f32 widening as bits and handles rounding and special values explicitly. It requires no optional device half feature. Packing reduces bytes transferred when both ends use packed words. Explicit rounding adds instructions. Measure the complete workload before selecting this representation.
 
-### Linked Vulkan and WebGPU products
+### Linked Metal, Vulkan and WebGPU products
 
-A `vulkan`, `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together.
+A `metal`, `vulkan`, `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together.
 
 Each stage has its own `entry`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses` and `push_bytes`. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
 
 The interface digest is SHA-256 over UTF-8 lines with no final newline. Use the product name followed by one compact JSON shape per stage, vertex before fragment for graphics. Preserve the key order `entry`, `fields`, `ports`, `uses`, `push_bytes`. For compute, append `stage` (`map` or `compute`) and `workgroup` (the three dimensions). A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
+
+#### Metal 3
+
+Use each stage's MSL `source` to build a library at runtime or compile it offline. Look up the function by `entry`. The two stages of one graphics product can share a library. Use the render encoder's vertex or fragment setters for the stage that declares each binding. A compute stage uses the compute encoder.
+
+| Operation at word `i` | Encoder binding | Allowed words |
+| --- | --- | --- |
+| Scalar data | Buffer 0, byte offset `4 * i` | 0–31 |
+| `read`, `write`, `atomic` | Buffer `i + 1` | 0–29 |
+| `sample`, `fetch` | Texture `i` | 0–31 |
+| `sampler` | Sampler `i` | 0–15 |
+
+The 32-word limit includes resources. A direct resource occupies a hole in the block. The encoder can zero the holes and supply the full `push_bytes` with `setBytes`. For example, `[["src","ReadBuffer"],["scale","f32"],["dst","WriteBuffer"]]` uses buffers 1 and 3 and a float at byte 4 in buffer 0. A stage reading no scalar parameters can omit buffer 0. Check the device limits, storage extents and command lifetimes. Supply the reflected `workgroup` as threads per threadgroup. Skip submission if any group count is zero. Metal rejects empty grids.
 
 #### Vulkan 1.3
 
@@ -278,15 +293,15 @@ A map supplies its lane count in `map_count`. A general compute dispatch takes t
 
 ### Mapping a device diagnostic
 
-Each stage has three tables. Indices start at zero. Byte intervals are half-open in the exact UTF-8 bytes of the input or target. Source lines and Unicode scalar columns start at one.
+Each linked Metal and WebGPU stage has three tables. Indices start at zero. Byte intervals are half-open in the exact UTF-8 bytes of the input or target. Source lines and Unicode scalar columns start at one.
 
 | Table | Row | Meaning |
 |---|---|---|
 | `frames` | `[stack, parent, declaration, call]` | The entry has a null parent and call. Each inlined helper points to an earlier frame and the invocation in its caller. The stack is a display name. |
 | `sites` | `[frame, input, start, end, line, column, generated]` | A source expression or the source position responsible for a generated operation. The input index identifies a path, module and digest in the enclosing product. |
-| `origins` | `[start, end, site]` | A nonempty interval in the emitted WGSL and the index of its source site. Intervals are disjoint and ordered by start. |
+| `origins` | `[start, end, site]` | A nonempty interval in the emitted MSL or WGSL and the index of its source site. Intervals are disjoint and ordered by start. |
 
-A declaration or call is `[input, start, end, line, column]`. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset. Use the first overlapping interval, follow its site, and walk the parent frames to recover the call sites. An unmapped message belongs to generated code. Do not assign it to the previous expression. For a mapped site with `generated` set, label the operation as generated. Use the input digest to avoid highlighting a range in a newer file. A link mismatch identifies both source entries.
+A declaration or call is `[input, start, end, line, column]`. For a Metal compiler location, find the indicated line and column in the exact stage source. If stages share a file, subtract the byte length of any preceding source and separators. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset. Use the first overlapping interval, follow its site, and walk the parent frames to recover the call sites. An unmapped message belongs to generated code. Do not assign it to the previous expression. For a mapped site with `generated` set, label the operation as generated. Use the input digest to avoid highlighting a range in a newer file. A link mismatch identifies both source entries.
 
 ## Example of GPU-assisted source indexing
 

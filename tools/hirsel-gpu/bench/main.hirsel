@@ -312,7 +312,83 @@ type EditReceipt: codec + readable {
     changed_arguments: List[String],
     signed: Option[Series],
     repeat: Series,
-    digests: List[String]
+    digests: List[String],
+    interface_sha256: Option[String],
+    kernel_digests: List[String]
+}
+
+// A new input digest alone will change a linked file. Check its executable part separately.
+type LinkedMap: codec + buildable {
+    product: String,
+    edition: String,
+    interface: String,
+    compute: Kernel
+}
+
+type Kernel: codec + buildable {
+    entry: String,
+    stage: String,
+    workgroup: List[u32],
+    source: Option[String],
+    spirv: Option[String]
+}
+
+fn record_kernel(
+    file: Bytes,
+    product: String,
+    edition: String,
+    mut layout: Option[String],
+    mut codes: List[String],
+) -> Result[(), String] {
+    let Some(text) = string.view_utf8(file) else {
+        return Error("invalid linked shader text")
+    }
+    let fmt: std.json.Format[
+        LinkedMap,
+    ] = std.json.interop(IgnoreUnknown) ?=> |_| "linked map schema"
+    let doc = std.json.from_string_in_scope(fmt, text) ?=> |_| "invalid linked shader"
+    let kernel = view doc.compute
+    if doc.product != product
+        || doc.edition != edition
+        || kernel.stage != "map"
+        || kernel.entry != "transform"
+        || kernel.workgroup != [64u32, 1, 1] {
+        return Error("linked shader differs from requested map")
+    }
+    if result.is_err(std.digest.from_hex(doc.interface)) {
+        return Error("invalid map interface digest")
+    }
+    if let Some(prior) = view layout && prior != doc.interface {
+        return Error("map interface changed after a body edit")
+    }
+    let digest = match (product, view kernel.source, view kernel.spirv) {
+        ("vulkan", None, Some(raw)) => {
+            let words = std.base64.decode_to_bytes(raw) ?=> |_| "invalid SPIR-V encoding"
+            if list.len(words) < 20
+                || list.len(words) % 4 != 0
+                || (list.word_le(words, 0) : u32) != 0x07230203u32 {
+                return Error("invalid SPIR-V module")
+            }
+            std.sha256.hex(words)
+        },
+        ("metal", Some(source), None)
+            | ("web", Some(source), None)
+            | ("web-immediate", Some(source), None) => {
+            if string.is_empty(string.trim(source)) {
+                return Error("empty map source")
+            }
+            std.sha256.hex(string.as_bytes(source))
+        },
+        _ => return Error("wrong code in linked map"),
+    }
+    if list.contains(codes, digest) {
+        return Error("unchanged kernel after a body edit")
+    }
+    if layout == None {
+        layout = Some(clone(doc.interface))
+    }
+    list.push(mut codes, take digest)
+    Ok(())
 }
 
 fn verify_build(
@@ -392,8 +468,9 @@ fn edits(
     cwd: String,
     rounds: u64,
 ) -> Result[EditReceipt, String] {
-    if !list.contains(["spirv", "wgsl", "msl", "native"], product) {
-        return Error("edit needs a code-bearing product: spirv, wgsl, msl or native")
+    let linked = list.contains(["vulkan", "metal", "web", "web-immediate"], product)
+    if !linked && !list.contains(["spirv", "wgsl", "wgsl-immediate", "msl", "native"], product) {
+        return Error("edit needs a shader product")
     }
     let nonce = core.host.mono_ns(h.clock)
     let plan = "{\"product\":\"\(product)\",\"stage\":\"map\",\"entry\":\"transform\",\"workgroup\":[64,1,1],\"sources\":[[\"helper.hirsel\",\"factor\"],\"entry.hirsel\"]}"
@@ -435,6 +512,8 @@ fn edits(
     let mut compiler = ""
     let mut editions: List[String] = []
     let mut digests: List[String] = []
+    let mut layout: Option[String] = None
+    let mut codes: List[String] = []
     for round in 0u64 .. (rounds + 1) {
         let factor = round + 3
         let code = "// run \(nonce)\npub fn scale(i: u32) -> u32 { int.wrapping_mul(i, \(factor)u32) }\n"
@@ -457,6 +536,9 @@ fn edits(
         }
         let b = edit_sample(h, path, arguments, cwd, "cache", product)?
         verify_repeat(a, b)?
+        if linked {
+            record_kernel(a.sample.output, product, a.gpu.edition, mut layout, mut codes)?
+        }
         let digest = std.sha256.hex(a.sample.output)
         if list.contains(digests, digest) {
             return Error("unchanged product after edit \(round)")
@@ -482,5 +564,7 @@ fn edits(
         signed: take signed,
         repeat: take repeat,
         digests: take digests,
+        interface_sha256: take layout,
+        kernel_digests: take codes,
     ))
 }

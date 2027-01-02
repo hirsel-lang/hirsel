@@ -191,7 +191,7 @@ fn gpu_plans_refuse_ambiguous_stages_and_unsafe_paths() -> Result[(), String] {
     ] {
         assert(result.is_err(driver.gpu_plan(string.as_bytes(plan))))
     }
-    for product in ["web", "web-immediate", "vulkan"] {
+    for product in ["web", "web-immediate", "vulkan", "metal"] {
         for stage in ["vertex", "fragment"] {
             let doc = "{\"stage\":\"\(stage)\",\"entry\":\"f\",\"product\":\"\(product)\",\"sources\":[\"g.hirsel\"]}"
             assert(
@@ -212,7 +212,16 @@ fn asset_payload(text: String, mut cursor: u64) -> Bytes {
     result.unwrap(std.base64.decode_to_bytes(string.slice(text, start, end)))
 }
 
-fn check_direct_spirv(stage: std.json.Json, e: Entry) {
+fn check_direct_stage(product: String, stage: std.json.Json, e: Entry) {
+    if product == "metal" {
+        let code = result.unwrap(std.json.text_field(stage, "source"))
+        let (source, ranges) = result.unwrap(shader.msl_direct_mapped(e.program))
+        assert(source == code && !string.contains(code, "heap."))
+        assert(option.is_none(std.json.field(stage, "spirv")))
+        let rows = result.unwrap(std.json.array_field(stage, "origins"))
+        assert(!list.is_empty(ranges) && std.json.array_len(rows) == Some(list.len(ranges)))
+        return
+    }
     let b64 = result.unwrap(std.json.text_field(stage, "spirv"))
     let words = result.unwrap(std.base64.decode_to_bytes(b64))
     assert((list.word_le(words, 0) : u32) == 0x07230203u32)
@@ -222,25 +231,37 @@ fn check_direct_spirv(stage: std.json.Json, e: Entry) {
 }
 
 @test
-fn vulkan_pair_reflects_typed_bindings_and_both_direct_modules() -> Result[(), String] {
+fn native_pairs_reflect_typed_bindings_and_both_direct_modules() -> Result[(), String] {
     let text = post_source()
     let vs = lower(text, "screen", shader.Vertex)?
     let fs = lower(text, "grade", shader.Fragment)?
-    let product = graphics(text, "screen", "grade", "vulkan")?
-    let raw = option.unwrap(string.view_utf8(product))
     let first = stage_interface(vs)
     let second = stage_interface(fs)
     assert(string.contains(second, "\"fields\":[[\"color\",\"Texture\"],[\"linear\",\"Sampler\"]]"))
     assert(string.contains(second, "\"uses\":[[0,\"sample\"],[1,\"sampler\"]]"))
     assert(string.contains(second, "\"push_bytes\":8"))
-    region r {
-        let doc = result.unwrap(std.json.parse(r, raw))
-        assert(result.unwrap(std.json.text_field(doc, "product")) == "vulkan")
-        let fingerprint = result.unwrap(std.json.text_field(doc, "interface"))
-        assert(fingerprint == std.sha256.hex(string.as_bytes("vulkan\n\(first)\n\(second)")))
-        assert(fingerprint != std.sha256.hex(string.as_bytes("web\n\(first)\n\(second)")))
-        check_direct_spirv(option.unwrap(std.json.field(doc, "vertex")), vs)
-        check_direct_spirv(option.unwrap(std.json.field(doc, "fragment")), fs)
+    for product in ["vulkan", "metal"] {
+        let image = graphics(text, "screen", "grade", product)?
+        let raw = option.unwrap(string.view_utf8(image))
+        region r {
+            let doc = result.unwrap(std.json.parse(r, raw))
+            assert(result.unwrap(std.json.text_field(doc, "product")) == product)
+            let fingerprint = result.unwrap(std.json.text_field(doc, "interface"))
+            assert(
+                fingerprint == std.sha256.hex(string.as_bytes("\(product)\n\(first)\n\(second)")),
+            )
+            assert(fingerprint != std.sha256.hex(string.as_bytes("web\n\(first)\n\(second)")))
+            let vertex = option.unwrap(std.json.field(doc, "vertex"))
+            let fragment = option.unwrap(std.json.field(doc, "fragment"))
+            check_direct_stage(product, vertex, vs)
+            check_direct_stage(product, fragment, fs)
+            if product == "metal" {
+                let source = result.unwrap(std.json.text_field(fragment, "source"))
+                assert(string.contains(source, "[[texture(0)]]"))
+                assert(string.contains(source, "[[sampler(1)]]"))
+                assert(!string.contains(source, "[[buffer("))
+            }
+        }
     }
     Ok(())
 }
@@ -251,11 +272,11 @@ fn one_checked_pair_owns_its_code_layout_and_source_edition() -> Result[(), Stri
         #|{"stage":"graphics","entry":"screen","fragment":"grade","product":"web","sources":["post.hirsel"]}
     let mut plan = driver.gpu_plan(string.as_bytes(raw))?
     let text = post_source()
-    for product in ["web", "web-immediate", "native", "msl"] {
+    for product in ["web", "web-immediate", "metal", "vulkan", "native", "msl"] {
         plan.product = clone(product)
         let job = driver.gpu_job(plan, [clone(string.as_bytes(text))])?
         let pair = compile_job(job)?
-        if product == "web" || product == "web-immediate" {
+        if driver.gpu_linked_product(product) {
             let raw = option.unwrap(string.view_utf8(pair))
             region r {
                 let doc = result.unwrap(std.json.parse(r, raw))
@@ -338,18 +359,27 @@ fn captured_map_matches_guarded_kernel_across_workgroups() -> Result[(), String]
         let p = guarded_difference(width)
         let expected = result.unwrap(shader.artifact(p))
         assert(e.layout.uses == shader.layout(expected).uses)
-        plan.product = "vulkan"
-        let job = driver.gpu_job(plan, files)?
-        let direct = compile_job(job)?
-        region r {
-            let json = option.unwrap(string.view_utf8(direct))
-            let doc = result.unwrap(std.json.parse(r, json))
-            assert(result.unwrap(std.json.text_field(doc, "edition")) == std.sha256.hex(job))
-            let kernel = option.unwrap(std.json.field(doc, "compute"))
-            assert(result.unwrap(std.json.text_field(kernel, "stage")) == "map")
-            check_direct_spirv(kernel, e)
-            assert(string.contains(json, "\"uses\":[[0,\"read\"],[2,\"read\"],[3,\"write\"]]"))
-            assert(string.contains(json, "\"workgroup\":[\(width),1,1]"))
+        for product in ["vulkan", "metal"] {
+            plan.product = clone(product)
+            let job = driver.gpu_job(plan, files)?
+            let direct = compile_job(job)?
+            region r {
+                let json = option.unwrap(string.view_utf8(direct))
+                let doc = result.unwrap(std.json.parse(r, json))
+                assert(result.unwrap(std.json.text_field(doc, "edition")) == std.sha256.hex(job))
+                let kernel = option.unwrap(std.json.field(doc, "compute"))
+                assert(result.unwrap(std.json.text_field(kernel, "stage")) == "map")
+                check_direct_stage(product, kernel, e)
+                assert(string.contains(json, "\"uses\":[[0,\"read\"],[2,\"read\"],[3,\"write\"]]"))
+                assert(string.contains(json, "\"workgroup\":[\(width),1,1]"))
+                if product == "metal" {
+                    let code = result.unwrap(std.json.text_field(kernel, "source"))
+                    for slot in [0u32, 1u32, 3u32, 4u32] {
+                        assert(string.contains(code, "[[buffer(\(slot))]]"))
+                    }
+                    assert(!string.contains(code, "[[buffer(2)]]"))
+                }
+            }
         }
         for product in ["spirv", "msl", "wgsl", "wgsl-immediate"] {
             plan.product = clone(product)
