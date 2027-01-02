@@ -2527,7 +2527,7 @@ The bucket's coordinates are public and have one source, the Fleet.
   joined host, `host.fleet.listen` is derived from the pinned enrollment (a conflicting
   explicit value is refused). `host.bucket.cred` has no default, and its only value is
   `sealed:fleet_bucket`. `hirsel host run --joined` sets it, because the enrollment holds
-  that key. Host startup refuses any other value and names the setting.
+  that key, and `hirsel host run --external-controller` defaults it unless explicitly supplied. Host startup refuses any other value and names the setting.
   host-run opens the sealed value when it starts the publish helper. A key it cannot open
   refuses that deploy `CodeMissing`, and no release is recorded.
 

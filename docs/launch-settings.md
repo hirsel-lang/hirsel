@@ -689,7 +689,7 @@ Sets the host's optional, case-sensitive Fleet region label for reader placement
 
 ## `host.bucket.cred`
 
-Says that the host holds the Fleet bucket's key. The only value is `sealed:fleet_bucket`: any other value, or a second row, refuses the launch by name. It has no default, but `hirsel host run --joined` sets it. The launcher never receives the key: host-run opens the sealed value `fleet_bucket` for each `code_publish` it starts, and without that value the deploy is refused with `CodeMissing`. Without this setting the catalog refuses a bucket-backed order with `NoCredentials` before recording its generation.
+Says that the host holds the Fleet bucket's key. The only value is `sealed:fleet_bucket`: any other value, or a second row, refuses the launch by name. It has no default, except that `hirsel host run --joined` and `hirsel host run --external-controller` set it (the latter unless `host.bucket.cred` is supplied explicitly). The launcher never receives the key: host-run opens the sealed value `fleet_bucket` for each `code_publish` it starts, and without that value the deploy is refused with `CodeMissing`. Without this setting the catalog refuses a bucket-backed order with `NoCredentials` before recording its generation.
 
 <a id="host-journal"></a>
 

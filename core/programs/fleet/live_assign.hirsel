@@ -2,6 +2,10 @@ pub const GROUP_BYTES: u64 = 128
 
 const ASSIGN_RESEND_NS: u64 = 50000000
 
+const LOCAL_REFUSAL_INITIAL_NS: u64 = 1000000000
+
+const LOCAL_REFUSAL_MAX_NS: u64 = 10000000000
+
 const CLAIM_RESEND_NS: u64 = 2000000
 
 const SIGNER_PROBE: String = "hirsel fleet assignment key"
@@ -124,6 +128,30 @@ fn resend_due(asked_ns: u64, now: u64) -> u64 noalloc {
     }
 }
 
+fn delivery_resend_wait(hd: HotDelivery) -> u64 noalloc {
+    if hd.resend_wait_ns > ASSIGN_RESEND_NS {
+        hd.resend_wait_ns
+    } else {
+        ASSIGN_RESEND_NS
+    }
+}
+
+fn delivery_resend_due(hd: HotDelivery, now: u64) -> u64 noalloc {
+    if hd.sent_at == 0u64 {
+        now
+    } else {
+        int.saturating_add(hd.sent_at, delivery_resend_wait(hd))
+    }
+}
+
+fn next_local_refusal_wait(current: u64) -> u64 noalloc {
+    if current < LOCAL_REFUSAL_INITIAL_NS {
+        LOCAL_REFUSAL_INITIAL_NS
+    } else {
+        std.order.min(int.saturating_mul(current, 2u64), LOCAL_REFUSAL_MAX_NS)
+    }
+}
+
 pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
     if list.len(d.wants) > 0u64
         || map.len(c.routes.pending) > 0u64
@@ -175,8 +203,9 @@ pub fn control_next_deadline(c: Control, d: Deliveries, now: u64) -> u64 {
             }
         }
         if let Some(hd) = view h.delivery {
-            if hd.row.outcome == None {
-                due = order.min(due, resend_due(hd.sent_at, now))
+            if hd.row.outcome == None
+                && hd.local_inflight_generation != Some(order_generation(hd.row.order)) {
+                due = order.min(due, delivery_resend_due(hd, now))
             }
         }
     }
@@ -874,6 +903,49 @@ fn clear_local_inflight_if_matching(
     }
 }
 
+fn record_local_delivery_refusal(mut c: Control, place: u64, node: u64, now: u64, words: String) {
+    let mut should_log = false
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            if let Some(mut hd) = entry.delivery {
+                hd.sent_at = now
+                hd.resend_wait_ns = next_local_refusal_wait(hd.resend_wait_ns)
+                if hd.last_refusal != Some(clone(words)) {
+                    hd.last_refusal = Some(clone(words))
+                    should_log = true
+                }
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
+    }
+    if should_log {
+        let mut detail = clone(words)
+        string.truncate_fit(mut detail, REFUSAL_BYTES)
+        list.push(
+            mut c
+                .move_log, "hirsel fleet control: host \(node) refused place \(place): \(detail)\n",
+        )
+    }
+}
+
+fn reset_local_delivery_refusal(mut c: Control, place: u64) {
+    match map.remove(mut c.places, place) {
+        Some(Hot(take prev)) => {
+            let mut entry = take prev
+            if let Some(mut hd) = entry.delivery {
+                hd.resend_wait_ns = ASSIGN_RESEND_NS
+                hd.last_refusal = None
+            }
+            map.insert(mut c.places, place, Hot(take entry))
+        },
+        Some(Staging) => map.insert(mut c.places, place, Staging),
+        None => (),
+    }
+}
+
 fn put_delivery(
     mut tx: store.Tx,
     tables: DeliveryTables,
@@ -1258,6 +1330,14 @@ pub fn delivery_pump(
                     if host_requested_place(c, db, place)? {
                         row.outcome = Some(Refusal(take words))
                         order_refused(mut d, mut c, mut db, place, take row)?
+                    } else {
+                        record_local_delivery_refusal(
+                            mut c,
+                            place,
+                            row.order.node,
+                            host.mono_ns(clock),
+                            words,
+                        )
                     }
                 }
             },
@@ -1282,7 +1362,10 @@ pub fn delivery_pump(
                     }
                 }
             },
-            LocalMoveTaken | LocalDeliveryRetry => (),
+            LocalMoveTaken => (),
+            LocalDeliveryRetry => {
+                reset_local_delivery_refusal(mut c, place)
+            },
         }
     }
     let now = host.mono_ns(clock)
@@ -1297,9 +1380,21 @@ pub fn delivery_pump(
         }
     }
     for place in pending_places {
-        let (mut row, sent, inflight) = if let Some(Hot(h)) = map.get(c.places, place) {
+        let (
+            mut row,
+            sent,
+            resend_wait,
+            inflight,
+        ) = if let Some(Hot(h)) = map.get(c.places, place) {
             match view h.delivery {
-                Some(hd) => (clone(hd.row), hd.sent_at, hd.local_inflight_generation),
+                Some(
+                    hd,
+                ) => (
+                    clone(hd.row),
+                    hd.sent_at,
+                    delivery_resend_wait(hd),
+                    hd.local_inflight_generation,
+                ),
                 None => continue,
             }
         } else {
@@ -1319,7 +1414,7 @@ pub fn delivery_pump(
             let Some(net) = d.local_catalog_net else {
                 continue
             }
-            if sent != 0 && now >= sent && now - sent < ASSIGN_RESEND_NS {
+            if sent != 0 && now >= sent && now - sent < resend_wait {
                 continue
             }
             if option.is_some(c.heads.wake) && option.is_some(c.heads.tasks) {
@@ -1411,10 +1506,21 @@ pub fn delivery_pump(
                     save_delivery(mut c, d, mut db, place, take row)?
                 }
             } else if let Some(ErrorAnswer(class, words)) = answer {
-                if platform.operator.order_refusal_final(class)
-                    && host_requested_place(c, db, place)? {
-                    row.outcome = Some(Refusal(clone(words)))
-                    order_refused(mut d, mut c, mut db, place, take row)?
+                if platform.operator.order_refusal_final(class) {
+                    if host_requested_place(c, db, place)? {
+                        row.outcome = Some(Refusal(clone(words)))
+                        order_refused(mut d, mut c, mut db, place, take row)?
+                    } else {
+                        record_local_delivery_refusal(
+                            mut c,
+                            place,
+                            row.order.node,
+                            host.mono_ns(clock),
+                            clone(words),
+                        )
+                    }
+                } else {
+                    reset_local_delivery_refusal(mut c, place)
                 }
             }
         } else {
