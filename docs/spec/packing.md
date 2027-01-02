@@ -1035,7 +1035,11 @@ classes. The concrete host binds row addresses when it loads the module.
    compares one argument may return before that. A leaf that stores nothing reserves no
    stack below the saved frame pointer. On x86-64 Linux, a function that uses the stack only
    for a frame of at most 128 bytes leaves `rsp` at the saved frame pointer and keeps the frame
-   below it, where signal handlers do not write.
+   below it. Linux subtracts 128 bytes from the interrupted stack pointer before building
+   a signal frame. Task switches require a runtime call, and profiling samples read the
+   stack. The frame census and task stack budgets include these bytes even when no stack
+   adjustment is needed. The saved frame pointer and return address still sit at offsets
+   −16 and −8 from the caller’s stack pointer, and spills keep their offsets from `rbp`.
 2. **CFI is not resident.** A module's `cfi` section holds DWARF call frame information
    whose code addresses are offsets into `text`, with one CIE per module and one FDE per
    span. It stays in the content store. The loader does not read it and registers nothing
