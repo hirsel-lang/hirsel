@@ -134,8 +134,55 @@ fn post_transit_unit(w: u64, t: u64, remote: bool) noalloc {
     }
 }
 
+// The donor stays locked until every claim names the new queue. Never wait
+// for a second lock. A notifier seeing the old owner retries under its lock.
+@private_kernel
+fn steal_siblings(w: u64, worker: u64) noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let dest = worker_at(a.pool, worker)
+    if rt.atomic_cas64(dest, 0, 1, SeqCst) == 0 {
+        let b = rt.borrow_mut(Worker, dest)
+        if b.queued == 0 && b.handoffs == 0 {
+            let first = a.ready
+            let mut t = first
+            let mut last = 0
+            let mut n = 0u32
+            let limit = handoff_limit() >> 1u32
+            while n < limit && rt.borrow(DirectTask, t).sp == 0 {
+                let slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+                let claim = rt.atomic_load64(slot, Relaxed)
+                rt.atomic_store64(slot, (claim & 0xffffffffffff0000) | worker, Release)
+                last = t
+                t = rt.borrow(DirectTask, t).waiter
+                n = n + 1u32
+            }
+            if n != 0u32 {
+                let tail = rt.borrow_mut(DirectTask, last)
+                tail.waiter = 0
+                rt.atomic_store64(w + rt.offset_of(Worker, ready), t, Release)
+                rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued - rt.u64(n), Release)
+                b.handoff_depth = n
+                b.handoff_tail = last
+                rt.atomic_store64(dest + rt.offset_of(Worker, handoffs), first, Release)
+                // worker_main notifies the watcher before running the first child.
+                let wake = watch_queue(dest, a.pool)
+            }
+        }
+        spin_unlock(dest)
+    }
+}
+
 @private_kernel
 fn next_unit(w: u64, worker: u64) -> u64 noalloc {
+    if rt.atomic_load64(w + rt.offset_of(Worker, queued), Acquire) == 0 {
+        0
+    } else {
+        take_queued(w, worker)
+    }
+}
+
+@private_kernel
+fn take_queued(w: u64, worker: u64) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
     spin_lock(w)
     let mut t = 0
@@ -155,6 +202,12 @@ fn next_unit(w: u64, worker: u64) -> u64 noalloc {
         let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
         let claim = rt.atomic_load64(claim_slot, Relaxed)
         claim_ready(claim_slot, claim, worker)
+        if a.index != worker
+            && a.queued >= rt.u64(handoff_limit())
+            && a.injected == 0
+            && rt.borrow(DirectTask, t).sp == 0 {
+            steal_siblings(w, worker)
+        }
     }
     spin_unlock(w)
     t

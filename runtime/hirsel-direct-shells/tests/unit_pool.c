@@ -2269,6 +2269,17 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
         assert(budget(ctx) == available);
     }
 
+    // Cancel in submission order while thieves can still be moving the
+    // waiters. All handles must yield the right sibling's result exactly once.
+    atomic_store(&started, 0);
+    atomic_store(&released, 0);
+    for (Word i = 0; i < 2 * HANDOFF_CAPACITY; ++i)
+        children[i] = launch(ctx, i % 4 ? spawn_leaf : parked, i, 4096 + i);
+    for (Word i = 0; i < 2 * HANDOFF_CAPACITY; i += 4) hirsel_core_cancel(ctx, children[i]);
+    for (Word i = 2 * HANDOFF_CAPACITY; i-- > 0;) assert(collect(ctx, children[i]) == i);
+    assert(atomic_load(&started) == HANDOFF_CAPACITY / 2);
+    assert(atomic_load(&released) == HANDOFF_CAPACITY / 2 && budget(ctx) == available);
+
     for (unsigned i = 0; i < RING_UNITS; ++i) {
         ring_ch[i] = conn_open(ctx);
     }
