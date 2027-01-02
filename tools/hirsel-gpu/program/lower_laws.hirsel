@@ -28,6 +28,92 @@ fn lower_uses_checked_helper_identity_and_source_order() -> Result[(), String] {
 }
 
 @test
+fn lower_selects_scalar_values_and_maps_each_logical_operator() -> Result[(), String] {
+    let text =
+        #|pub fn run(i: u32, n: u32, dst: gpu.Write) {
+        #|    let fits = i < n && n != 0u32
+        #|    let take_it = fits || i == 7u32
+        #|    let word = if take_it { i } else { n }
+        #|    gpu.store(dst, i, word)
+        #|}
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    let e = lower(text, "run", stage)?
+    let mut p = shader.strict(shader.program("run", stage, 2))
+    let i = shader.lane(shader.input(GridId, shader.U3, mut p), 0, mut p)
+    let n = shader.push(0, mut p)
+    let dst = shader.push(1, mut p)
+    let less = shader.binary(Lt, i, n, mut p)
+    let nonzero = shader.binary(Ne, n, shader.uint(0, mut p), mut p)
+    let fits = shader.binary(And, less, nonzero, mut p)
+    let seven = shader.binary(Eq, i, shader.uint(7, mut p), mut p)
+    let take_it = shader.binary(Or, fits, seven, mut p)
+    shader.store(dst, i, shader.ternary(Choose, take_it, i, n, mut p), mut p)
+    assert(result.unwrap(shader.emit_spirv(e.program)) == result.unwrap(shader.emit_spirv(p)))
+    let (code, ranges) = shader.wgsl_mapped(e.program, false) ?=> |d| entry_diagnostic(e, d)
+    assert(!string.contains(code, "if ("))
+    for (
+        token,
+        source_text,
+    ) in [
+        (" & ", "i < n && n != 0u32"),
+        (" | ", "fits || i == 7u32"),
+        ("select(", "if take_it { i } else { n }"),
+    ] {
+        let at = option.unwrap(string.find(code, 0, token))
+        let mut found = false
+        for (id, start, end) in ranges {
+            if start <= at && at < end {
+                let origin = option.unwrap(instruction_origin(e.source, id))
+                assert(!origin.generated)
+                assert(string.slice(text, origin.site.start, origin.site.end) == source_text)
+                found = true
+            }
+        }
+        assert(found)
+    }
+    let fragment =
+        #|pub fn run(uv: gpu.F2) -> gpu.F4 {
+        #|    let x = if uv.x < uv.y { uv.x } else { -1.0f32 }
+        #|    gpu.vec4(x, x, x, x)
+        #|}
+    let metal = emitted_metal(lower(fragment, "run", shader.Fragment)?)?
+    assert(string.contains(metal, " ? ") && !string.contains(metal, "if ("))
+    Ok(())
+}
+
+@test
+fn lower_keeps_effects_and_expensive_values_guarded() -> Result[(), String] {
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    for (
+        body,
+        operation,
+    ) in [
+        ("let _ = if i < n { gpu.load(src, i) } else { n }", "hRes1["),
+        ("let _ = i >= n || gpu.atomic_add(bins, i, 1u32) != 0u32", "atomicAdd("),
+        ("let _ = if i < n { gpu.pow(gpu.to_float(i), 2.0f32) } else { 0.0f32 }", "pow("),
+        ("let x = gpu.to_float(i); let _ = if i != 0u32 { 1.0f32 / x } else { 0.0f32 }", " / "),
+    ] {
+        let text = "pub fn run(i: u32, n: u32, src: gpu.Read, bins: gpu.Atomic) { \(body) }"
+        let payload = single(text, "run", stage, "wgsl")?
+        let code = option.unwrap(string.view_utf8(payload))
+        let guard = option.unwrap(string.find(code, 0, "if ("))
+        let at = option.unwrap(string.find(code, 0, operation))
+        assert(guard < at && at < option.unwrap(string.find(code, guard, "}")))
+    }
+    let fragment =
+        #|pub fn run(uv: gpu.F2, tex: gpu.Texture, samp: gpu.Sampler) -> gpu.F4 {
+        #|    let x = if uv.x < uv.y { uv.y } else { gpu.sample_lod(tex, samp, uv, 0.0f32).x }
+        #|    gpu.vec4(x, x, x, x)
+        #|}
+    let payload = single(fragment, "run", shader.Fragment, "wgsl")?
+    let code = option.unwrap(string.view_utf8(payload))
+    let guard = option.unwrap(string.find(code, 0, "else {"))
+    let at = option.unwrap(string.find(code, 0, "textureSampleLevel("))
+    assert(guard < at && at < option.unwrap(string.find(code, guard, "}")))
+    Ok(())
+}
+
+@test
 fn lower_keeps_lazy_reads_inside_their_guard_and_returns_inside_the_helper() -> Result[(), String] {
     let text =
         #|fn present(i: u32, n: u32, words: gpu.Read) -> bool {
@@ -125,6 +211,27 @@ fn histogram_shares_grid_and_preserves_returned_and_ignored_atomics() -> Result[
     let reference = result.unwrap(shader.artifact(p))
     assert(e.layout.local_size == [8, 4, 2] && e.layout.push_bytes == 24)
     assert(e.layout.uses == shader.layout(reference).uses)
+    let raw =
+        #|{"product":"vulkan","stage":"compute","entry":"histogram","workgroup":[8,4,2],"sources":["bins.hirsel"]}
+    let plan = driver.gpu_plan(string.as_bytes(raw))?
+    let job = driver.gpu_job(plan, [clone(string.as_bytes(text))])?
+    let bundle = compile_job(job)?
+    region r {
+        let json = option.unwrap(string.view_utf8(bundle))
+        let doc = result.unwrap(std.json.parse(r, json))
+        let kernel = option.unwrap(std.json.field(doc, "compute"))
+        assert(result.unwrap(std.json.text_field(doc, "edition")) == std.sha256.hex(job))
+        assert(string.contains(json, "\"uses\":[[3,\"read\"],[4,\"atomic\"],[5,\"write\"]]"))
+        assert(string.contains(
+            json,
+            "\"push_bytes\":24,\"stage\":\"compute\",\"workgroup\":[8,4,2]",
+        ))
+        let code = result.unwrap(std.json.text_field(kernel, "spirv"))
+        assert(
+            result.unwrap(std.base64.decode_to_bytes(code))
+                == result.unwrap(shader.emit_spirv_direct(p)),
+        )
+    }
     for product in ["spirv", "msl", "wgsl", "wgsl-immediate"] {
         let mut payload: Bytes = []
         emit(e, product, mut payload)?
@@ -215,6 +322,8 @@ fn workgroup_shuffle_requires_convergence_at_the_original_call() -> Result[(), S
         "if i != 0u32 { let _ = relay(i) }",
         "if i == 0u32 { return }\nlet _ = relay(i)",
         "let _ = i == 0u32 || relay(i) != 0u32",
+        "let _ = if i == 0u32 { relay(i) } else { i }",
+        "let x = if i == 0u32 { 1u32 } else { 0u32 }\nif x != 0u32 { let _ = relay(i) }",
         "if relay(i) == 1u32 { let _ = relay(i) }",
         "let mut n = 0u32\nwhile n < 8u32 { let _ = relay(i)\nif i == n { break }\nn = n +% 1u32 }",
         "let mut n = 0u32\nwhile n < 8u32 { n = n +% 1u32\nif i == n { continue }\nlet _ = relay(i) }",
@@ -572,6 +681,8 @@ fn lower_refuses_unsafe_or_host_only_paths_at_their_source() -> Result[(), Strin
     ) in [
         ("let _ = v + 1u32", "may trap"),
         ("let _ = v / v", "may trap"),
+        ("let _ = v != 0u32 && 1u32 / v > 0u32", "may trap"),
+        ("let _ = if v > 0u32 { v + 1u32 } else { v }", "may trap"),
         ("child(v)", "recursive call"),
         ("let _: List[u32] = [v]", "allocation"),
         ("fail(\"host only\")", "unsupported device call"),

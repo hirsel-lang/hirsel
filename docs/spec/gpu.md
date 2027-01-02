@@ -60,15 +60,16 @@ The plan names a default product. Pass `--emit native` for a single Hirsel file 
 {"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel",["geometry.hirsel","geometry"]]}
 ```
 
-Save this as `post.gpu.json`. Build both hosts from the same graphics pair, then watch the native output.
+Save this as `post.gpu.json`. Build the browser, Gfx and standalone Vulkan products from the same graphics pair, then watch the native output.
 
 ```sh
 hirsel build . --gpu post.gpu.json -o post.json
 hirsel build . --gpu post.gpu.json --emit native -o post_gpu.hirsel
+hirsel build . --gpu post.gpu.json --emit vulkan -o post.vulkan.json
 hirsel dev . --gpu post.gpu.json --emit native -o post_gpu.hirsel --json
 ```
 
-Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
+Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `vulkan`, `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
 
 ### Source, cache and profiling
 
@@ -141,7 +142,8 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 | --- | --- |
 | `native` | One Hirsel module with entry names, SPIR-V bytes, MSL, typed records, no-allocation packers, sizes and applicable dispatch guards |
 | `msl` | Metal source, suitable for offline library compilation |
-| `spirv` | A single binary Vulkan shader module |
+| `spirv` | A single binary Vulkan shader module for the Gfx descriptor heap |
+| `vulkan` | JSON with a SPIR-V module per stage, host fields and direct descriptor bindings |
 | `wgsl` | A single WebGPU module with storage-backed parameters |
 | `wgsl-immediate` | A single WebGPU module for a device supporting immediate data |
 | `web` or `web-immediate` | JSON with one WGSL module per stage, host fields, resource uses and source maps, using storage or immediate data |
@@ -242,11 +244,23 @@ This map reads two values from one word and returns one half in the low bits. Us
 
 The portable lowering represents the exact f32 widening as bits and handles rounding and special values explicitly. It requires no optional device half feature. Packing reduces bytes transferred when both ends use packed words. Explicit rounding adds instructions. Measure the complete workload before selecting this representation.
 
-### Linked browser products
+### Linked Vulkan and WebGPU products
 
-A `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together. Each stage has its own `entry`, WGSL `source`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses`, `push_bytes` and a source map. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
+A `vulkan`, `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together.
+
+Each stage has its own `entry`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses` and `push_bytes`. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
 
 The interface digest is SHA-256 over UTF-8 lines with no final newline. Use the product name followed by one compact JSON shape per stage, vertex before fragment for graphics. Preserve the key order `entry`, `fields`, `ports`, `uses`, `push_bytes`. For compute, append `stage` (`map` or `compute`) and `workgroup` (the three dimensions). A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
+
+#### Vulkan 1.3
+
+Each stage has a `spirv` string. Decode the base64 into little-endian SPIR-V 1.6 words and select the stage's `entry`. Build a single descriptor set layout from the union of stage `uses`. Each `[word, operation]` uses set 0, binding `word`, descriptor count one. Include every stage using that binding in its visibility mask. Use a storage buffer for `read`, `write` or `atomic`, a sampled image for `sample` or `fetch`, and a separate sampler for `sampler`. Scalar and vector accesses to one buffer share its descriptor. No descriptor indexing is needed.
+
+Scalar word `i` keeps byte offset `4 * i`. The reported `push_bytes` includes the holes occupied by resource fields. A host may zero those holes and push the whole block for any stage reading scalar data. For example, the fields `[["src","ReadBuffer"],["scale","f32"],["dst","WriteBuffer"]]` require storage buffers at bindings 0 and 2 when both are used. Write the float at offset 4 in a 12-byte block. A stage using only resources requires no push constant update. The host owns descriptor lifetime, synchronization, buffer extents and dispatch bounds.
+
+#### WebGPU
+
+Each browser stage includes WGSL `source` and a source map.
 
 The Gfx WebGPU backend takes the parsed product directly. For the map above, pass a read-only table and a separate output buffer. Provide at least four bytes per active lane in each. Gfx checks the output capacity and device limits. The application establishes the input extent.
 
