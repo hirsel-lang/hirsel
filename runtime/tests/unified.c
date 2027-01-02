@@ -234,8 +234,94 @@ static void profile(uint64_t lo, uint64_t hi) {
     assert(0 && "no sampled CRC frame");
 }
 
+static ht_result empty_drain(ht_connection *c, ht_output out) {
+    (void)c; (void)out;
+    return (ht_result){.status = HT_READY};
+}
+
+static ht_result bad_drain_consumed(ht_connection *c, ht_output out) {
+    (void)c; (void)out;
+    return (ht_result){.status = HT_READY, .consumed = 1};
+}
+
+static ht_result wrap_open(ht_connection *c, ht_input in, ht_output plain, ht_output out) {
+    (void)c; (void)in; (void)plain; (void)out;
+    return (ht_result){.status = HT_READY, .consumed = UINT64_MAX, .produced = 1};
+}
+
+static ht_result need_input_open(ht_connection *c, ht_input in, ht_output plain, ht_output out) {
+    (void)c; (void)in; (void)plain; (void)out;
+    return (ht_result){.status = HT_NEED_INPUT};
+}
+
+static void tls_pump_bounds(void) {
+    uint8_t rx[16] = {0}, tx[16] = {0}, plain[16] = {0};
+    // NULL stream is refused without dereference.
+    assert((int64_t)hirsel_core_tls_pump(NULL, NULL, HIRSEL_HANDSHAKE, (ht_output){0}, NULL) == -EINVAL);
+
+    hirsel_tls_stream base = {
+        .token = 1,
+        .rx = OUT(rx),
+        .tx = OUT(tx),
+        .drain = empty_drain,
+        .handshake = handshake,
+        .seal = send_span,
+        .open = wrap_open,
+    };
+
+    // NULL/wrapping spans and out-of-bounds cursors/pending state are rejected before mutating s.
+    hirsel_tls_stream s = base;
+    s.rx = (ht_output){.p = NULL, .n = 16};
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+
+    s = base;
+    s.tx = (ht_output){.p = (uint8_t *)(uintptr_t)UINT64_MAX, .n = 2};
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+
+    s = base;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, (ht_output){.p = NULL, .n = 4}, NULL) == -EINVAL);
+
+    s = base;
+    s.start = 8; s.end = 4;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+    assert(s.start == 8 && s.end == 4);
+
+    s = base;
+    s.end = sizeof rx + 1;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+
+    s = base;
+    s.pending = 99;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+
+    s = base;
+    s.drain = NULL;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+
+    s = base;
+    s.open = NULL;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+
+    // Checked s.start + step.consumed rejects u64 wraparound (UINT64_MAX) with -EPROTO.
+    s = base;
+    s.start = 4; s.end = 8;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EPROTO);
+    assert(s.start == 4 && s.end == 8);
+
+    // drain reporting non-zero consumed/produced is rejected with -EPROTO.
+    s = base;
+    s.drain = bad_drain_consumed;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EPROTO);
+
+    // NULL reactor when scheduling I/O is needed fails closed with -EINVAL.
+    s = base;
+    s.open = need_input_open;
+    assert((int64_t)hirsel_core_tls_pump(NULL, &s, HIRSEL_READ, OUT(plain), NULL) == -EINVAL);
+}
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
+    tls_pump_bounds();
     containment();
     loopback(1);
     loopback(2);

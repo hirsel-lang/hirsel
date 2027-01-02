@@ -152,6 +152,7 @@ fn catalog_wrong_profile(c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
         tasks,
         deadline: host.mono_ns(c) + 5000000000,
         route: take route,
+        peers: [V4(127, 0, 0, 1)],
         input: (None : Option[Surface]),
     )
     let Error(Http(Connect(Tls(UnsupportedProfile)))) = catalog_fetch(take job) else {
@@ -207,6 +208,7 @@ fn catalog_bearer_requires_tls_and_redacts(c: Clock, r: Random, tasks: Tasks) ->
         tasks,
         deadline: host.mono_ns(c) + 5000000000,
         route: take route,
+        peers: [V4(127, 0, 0, 1)],
         input: Some(clone(surface)),
     )
     let Error(WrongRoute) = catalog_fetch(take job) else {
@@ -254,5 +256,110 @@ fn catalog_bearer_requires_tls_and_redacts(c: Clock, r: Random, tasks: Tasks) ->
     let anon = Surface(origin: "https://app.example", credential: None)
     let anon_headers = result.unwrap(catalog_headers(plain_site, Some(take anon)))
     assert(list.len(anon_headers) == 2)
+    Ok(())
+}
+
+fn check_place_no_reresolve(take job: client_scope.Job[()]) -> bool {
+    let mut again: List[Ip] = list.with_capacity(1)
+    let Error(
+        Denied,
+    ) = host.resolve(job.network, "place.example", mut again, At(job.clock, job.deadline)) else {
+        return false
+    }
+    job.peers == [V4(192, 0, 2, 10)]
+}
+
+@test
+fn catalog_resolves_once_without_reresolve(c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] {
+    let name = "place.example"
+    let admitted = Addr(ip: V4(192, 0, 2, 10), port: 443)
+    let (n, take port) = provide.net(bytes 4096)
+    let parent = result
+        .unwrap(net.narrow(
+        n,
+        [
+            Resolve(names: clone(name)),
+            Tls(names: clone(name), ports: (443, 443), trust: SystemPin),
+            Rule(dir: Connect, prefix: V4(192, 0, 2, 0), bits: 24, ports: (443, 443), except: []),
+        ],
+    ))
+    let scope = client_scope.Scope(
+        network: parent,
+        clock: c,
+        random: r,
+        tasks,
+        budget: 4194304,
+        deadline: host.mono_ns(c) + 5000000000,
+    )
+    let route = client_scope.Route(
+        target: Place("https://place.example/manifest?v=1", BridgeHybrid1),
+        proxy: None,
+        trust: System,
+    )
+
+    // 1. start_place delivers admitted IPs in Job.peers and strips Resolve from job.network.
+    let probe = result
+        .unwrap(client_scope.start_place(scope, route, clone(route), (), check_place_no_reresolve))
+    let mut server = take port
+    let mut lookup = option.unwrap(provide.next(mut server))
+    let Resolve(..) = provide.net_op(lookup) else {
+        fail("expected initial resolve in narrow")
+    }
+    let address: Bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 10]
+    assert(provide.fill(mut server, mut lookup, address) == 17)
+    result.unwrap(provide.reply(mut server, take lookup, provide.net_reply(Count(1))))
+    assert(result.unwrap(result.unwrap(task.join(take probe))))
+
+    // 2. call_open resolves once in narrow and connects directly without a second Resolve.
+    let child = result.unwrap(call_open(scope, route, clone(route), None))
+    let mut lookup2 = option.unwrap(provide.next(mut server))
+    let Resolve(..) = provide.net_op(lookup2) else {
+        fail("expected single resolve in narrow")
+    }
+    assert(provide.fill(mut server, mut lookup2, address) == 17)
+    result.unwrap(provide.reply(mut server, take lookup2, provide.net_reply(Count(1))))
+    // Next op must be Connect directly to the admitted IP, never a second Resolve.
+    let dial = option.unwrap(provide.next(mut server))
+    let Connect(addr, ..) = provide.net_op(dial) else {
+        fail("catalog_fetch re-resolved DNS instead of dialing admitted job.peers")
+    }
+    assert(addr == admitted)
+    result.unwrap(provide.reply(mut server, take dial, provide.net_reply(Failed(Refused))))
+    let Ok(Ok(Error(Http(Connect(Refused))))) = task.join(take child) else {
+        fail("unexpected result after mocked connect refusal")
+    }
+    let None = provide.next(mut server) else {
+        fail("unexpected extra network operation")
+    }
+    Ok(())
+}
+
+@test
+fn catalog_authority_and_target_parsing() -> Result[(), ()] {
+    for (
+        url,
+        want_auth,
+        want_target,
+    ) in [
+        ("https://place.example/manifest", "place.example", "/manifest"),
+        ("https://place.example:8443/manifest?a=1", "place.example:8443", "/manifest?a=1"),
+        ("https://place.example:443", "place.example:443", "/"),
+        ("http://127.0.0.1:8080/place/manifest?from=test", "127.0.0.1:8080", "/place/manifest?from=test"),
+        ("https://[::1]/manifest", "[::1]", "/manifest"),
+        ("https://[::1]:8443/manifest?k=v", "[::1]:8443", "/manifest?k=v"),
+    ] {
+        let site = result.unwrap(client.endpoint(Place(clone(url), BridgeHybrid1)))
+        let uri = result.unwrap(std.uri.parse(url))
+        assert(result.unwrap(authority_of(uri, site)) == want_auth)
+        assert(target_of(url, uri) == want_target)
+    }
+    // Missing host, userinfo, and fragment are rejected by authority_of.
+    let dummy_site = client.Endpoint(name: "place.example", port: 443, secure: true)
+    for bad in ["/relative/path", "https://user@place.example/m", "https://place.example/m#frag"] {
+        let uri = result.unwrap(std.uri.parse(bad))
+        let Error(WrongRoute) = authority_of(uri, dummy_site) else {
+            fail("admitted malformed authority URI")
+        }
+    }
     Ok(())
 }
