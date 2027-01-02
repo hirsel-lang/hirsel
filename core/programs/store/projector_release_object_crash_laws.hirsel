@@ -1,10 +1,8 @@
-// O5 on objects@1 (STORE-SPEC §1.14 "Driving", TEND-5): the cut releasing a
-// dropped projector's pin on a Bucket writer, with the wire cut at each of
-// its requests, applied without a reply or dropped. On a Bucket `tend_cut`
-// releases through `cut_install` and the object cut, whose head advance is
-// the only publication. Recovery through the uncut address still holds the
-// pin until a head advance after the drop applied, and after the same
-// declaration every projector pin is a declared projector's image pin.
+// O5 on objects@1. Drop the last slot through a checkpoint, or switch
+// images through the journal. Cut each write before or after it applies.
+type ObjectPinChange = DropProjector | ReplaceImage
+
+type ObjectPinProgress = KeptImage | HeldNext | SwitchedImage | ReleasedImage
 
 const OBJECT_DROP_SEED: u64 = 3990
 
@@ -38,10 +36,35 @@ fn object_drop_steps(mut db: Db, s: s3.bucket.Bucket, tasks: Tasks) -> Result[()
     Ok(())
 }
 
+fn object_fold_steps(mut db: Db, s: s3.bucket.Bucket, tasks: Tasks) -> Result[(), Error] {
+    let single = single_projector_fixture(
+        mut db,
+        Migrate,
+        Cadence(tail: 1, ratio: 0, generations: 16),
+    )?
+    bounded_put(mut db, single.source_table, 1, 10)?
+    let _ = tend_until_idle(mut db)?
+    assert(option.unwrap(read_projection(db, single.decl)?.image).slot == 0)
+    bounded_put(mut db, single.source_table, 1, 11)?
+    let before = Ticket(store: db.store, open: open_token(db), mark: Journal(db.frame_seq, 0, 0))
+    durable(mut db, before)?
+    let generation = db.accounting.checkpointed
+    df_marker(s, tasks, "spare.test", string.from(OBJECT_DROP_MARKER))?
+    let _ = tend_until_idle(mut db)?
+    assert(db.accounting.checkpointed == generation)
+    assert(projector_pin_count(db) == 1)
+    assert(option.unwrap(read_projection(db, single.decl)?.image).slot == 1)
+    Ok(())
+}
+
 // The writer, through the cut address. Its run stops at the wire cut. Each
 // run draws from the same seed, so a cut run repeats the control's requests
 // up to its cut.
-fn object_drop_writer(tasks: Tasks, s: s3.bucket.Bucket) -> Result[(), Error] {
+fn object_pin_writer(
+    tasks: Tasks,
+    s: s3.bucket.Bucket,
+    change: ObjectPinChange,
+) -> Result[(), Error] {
     let r = provide.random(OBJECT_DROP_SEED)
     let authority = bucket_law_authority(s, tasks, "s3.test", 1)?
     // One commit per group, so each run makes the control's requests.
@@ -49,7 +72,14 @@ fn object_drop_writer(tasks: Tasks, s: s3.bucket.Bucket) -> Result[(), Error] {
     options.group_commits = 1
     let mut db = open_authority_funded(tasks, take authority, s.time, r, options)
         ?=> |Refusal(error: take problem, ..)| take problem
-    let ran = object_drop_steps(mut db, s, tasks)
+    let ran = match change {
+        DropProjector => object_drop_steps(mut db, s, tasks),
+        ReplaceImage => object_fold_steps(mut db, s, tasks),
+    }
+    if let ReplaceImage = change && (result.is_err(ran)) {
+        assert(option.is_none(journal_poison(db)))
+        assert(result.is_err(object_writer_healthy(db)))
+    }
     let _ = close(take db)
     ran
 }
@@ -89,9 +119,10 @@ fn object_drop_writes(report: s3.sim.Report) -> Result[List[(String, String, u64
 }
 
 // A head PUT from the cut address applied after the marker.
-fn object_drop_advanced(report: s3.sim.Report) -> bool {
+fn object_pin_advances(report: s3.sim.Report) -> u64 {
     let spare = bucket_law_wire_cut(0, false).spare
     let mut seen = false
+    let mut advances = 0u64
     for request in report.requests {
         if request.key == OBJECT_DROP_MARKER {
             seen = true
@@ -103,15 +134,47 @@ fn object_drop_advanced(report: s3.sim.Report) -> bool {
             && request.key == "head"
             && request.method == "PUT"
             && request.applied {
-            return true
+            advances += 1
         }
     }
-    false
+    advances
 }
 
-// Recovers through the uncut address: whether the dropped pin was still held
-// at reopen.
-fn object_drop_recover(tasks: Tasks, s: s3.bucket.Bucket) -> Result[bool, Error] {
+fn object_fold_recover(mut db: Db, old: bool) -> Result[ObjectPinProgress, Error] {
+    let next = option.is_some(owned_pin(db, ProjectorPin, pages.projector_pin_name("fixture", 1)))
+    let single = single_projector_fixture(
+        mut db,
+        Open,
+        Cadence(tail: 1, ratio: 0, generations: 16),
+    )?
+    let row = read_projection(db, single.decl)?
+    let slot = option.unwrap(row.image).slot
+    let progress = match (old, next, slot) {
+        (true, false, 0) => KeptImage,
+        (true, true, 0) => HeldNext,
+        (true, true, 1) => SwitchedImage,
+        (false, true, 1) => ReleasedImage,
+        _ => fail("O5 object fold: recovery selected an image without its base"),
+    }
+    let value = projected_row(db, single.image_table, row.generations, 1)?
+    let tail = read_single_tail(reader(db)?, snapshot(db), single.decl, single.source_table, None)?
+    if slot == 0 {
+        assert(value == Some(10u64) && tail == Some([(1u64, Some(11u64))]))
+    } else {
+        assert(value == Some(11u64) && tail == Some(list.new()))
+    }
+    let _ = tend_until_idle(mut db)?
+    let final_row = read_projection(db, single.decl)?
+    assert(projected_row(db, single.image_table, final_row.generations, 1)? == Some(11u64))
+    assert(pins_are_images(db, [clone(single.decl)])?)
+    Ok(progress)
+}
+
+fn object_pin_recover(
+    tasks: Tasks,
+    s: s3.bucket.Bucket,
+    change: ObjectPinChange,
+) -> Result[ObjectPinProgress, Error] {
     let r = provide.random(OBJECT_DROP_SEED + 7)
     let limits = Limits(rows: 16, byte_limit: 65536, postings: 4096)
     let dropped = pages.projector_pin_name("fixture", 0)
@@ -119,6 +182,11 @@ fn object_drop_recover(tasks: Tasks, s: s3.bucket.Bucket) -> Result[bool, Error]
     let mut db = open_authority_funded(tasks, take authority, s.time, r, bucket_law_options(false))
         ?=> |Refusal(error: take problem, ..)| take problem
     let held = option.is_some(owned_pin(db, ProjectorPin, dropped))
+    if let ReplaceImage = change {
+        let progress = object_fold_recover(mut db, held)?
+        close(take db)?
+        return Ok(progress)
+    }
     let whole = whole_only_projector(mut db)?
     project_until_idle(mut db, limits)?
     let _ = tend_until_idle(mut db)?
@@ -128,21 +196,21 @@ fn object_drop_recover(tasks: Tasks, s: s3.bucket.Bucket) -> Result[bool, Error]
         fail("O5 object drop: a pin no declared projector owns remained after the wire cut")
     }
     close(take db)?
-    Ok(held)
+    if held {
+        Ok(KeptImage)
+    } else {
+        Ok(ReleasedImage)
+    }
 }
 
-@test
-fn dropped_projector_release_survives_object_wire_cut(
-    c: Clock,
-    tasks: Tasks,
-) -> Result[(), Error] {
+fn object_pin_wire_cuts(c: Clock, tasks: Tasks, change: ObjectPinChange) -> Result[(), Error] {
     let mut control_spec = s3.bucket.spec(OBJECT_DROP_SEED)
     control_spec.cut = Some(bucket_law_wire_cut(0xffffffffffffffffu64, false))
     let control = s3.bucket.start(tasks, c, take control_spec)
-    let ran = object_drop_writer(tasks, control)
+    let ran = object_pin_writer(tasks, control, change)
     let trace = bucket_law_finish(take control)
     ran?
-    if !object_drop_advanced(trace) {
+    if object_pin_advances(trace) == 0 {
         fail("O5 object drop: the release cut made no head advance")
     }
     let writes = object_drop_writes(trace)?
@@ -151,6 +219,7 @@ fn dropped_projector_release_survives_object_wire_cut(
     }
     let mut kept = 0u64
     let mut released = 0u64
+    let mut between = 0u64
     for (method, key, nth) in writes {
         for apply in [false, true] {
             let mut holds: List[s3.sim.Hold] = list.new()
@@ -170,12 +239,12 @@ fn dropped_projector_release_survives_object_wire_cut(
             spec.holds = take holds
             let s = s3.bucket.start(tasks, c, take spec)
             // Reclaim's DELETEs are the only writes the writer does not wait on.
-            if let Ok(()) = object_drop_writer(tasks, s) && method != "DELETE" {
+            if let Ok(()) = object_pin_writer(tasks, s, change) && method != "DELETE" {
                 fail("O5 object drop: the writer finished across a wire cut at \(method) \(key)")
             }
-            let recovered = object_drop_recover(tasks, s)
+            let recovered = object_pin_recover(tasks, s, change)
             let report = bucket_law_finish(take s)
-            let held = recovered?
+            let progress = recovered?
             let mut occurrences = 0u64
             let mut reached = false
             for witness in report.requests {
@@ -194,18 +263,50 @@ fn dropped_projector_release_survives_object_wire_cut(
             if !reached {
                 fail("O5 object drop: the cut run never made \(method) \(key)")
             }
-            if !held && !object_drop_advanced(report) {
-                fail("O5 object drop: the pin was released with no head advance after the drop")
+            let advances = object_pin_advances(report)
+            if let ReplaceImage = change {
+                // One frame per group. Only the writer's successful HEADs
+                // decide the prefix, including a write whose reply was lost.
+                let expected = match progress {
+                    KeptImage => 0u64,
+                    HeldNext => 1u64,
+                    SwitchedImage => 2u64,
+                    ReleasedImage => 3u64,
+                }
+                assert(advances == expected)
             }
-            if held {
-                kept += 1
-            } else {
-                released += 1
+            match progress {
+                KeptImage => {
+                    kept += 1
+                },
+                HeldNext => {
+                    between |= 1
+                },
+                SwitchedImage => {
+                    between |= 2
+                },
+                ReleasedImage => {
+                    assert(advances > 0)
+                    released += 1
+                },
             }
         }
     }
     if kept == 0 || released == 0 {
         fail("O5 object drop: the cuts did not fall on both sides of the release")
     }
+    if let ReplaceImage = change {
+        assert(between == 3)
+    }
     Ok(())
+}
+
+@test
+fn dropped_projector_release_survives_object_wire_cut(c: Clock, tasks: Tasks) -> Result[(), Error] {
+    object_pin_wire_cuts(c, tasks, DropProjector)
+}
+
+@test
+fn projector_image_switch_survives_object_wire_cut(c: Clock, tasks: Tasks) -> Result[(), Error] {
+    object_pin_wire_cuts(c, tasks, ReplaceImage)
 }

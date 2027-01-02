@@ -3,26 +3,31 @@
 // projector is the one dropped; "whole" is always kept, so a rule that drops
 // every projector pin fails these laws too.
 
-// Stop at the durable prefixes on both sides of the image commit. Normal
-// close checkpoints the suffix, so these opens deliberately use the journal.
+// Stop at each durable prefix. The last case makes a real cut due as
+// the release arrives, so it must carry the release instead of journaling it.
 fn journal_projector_prefix(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
     prefix: u64,
+    tiered: bool,
+    open_store: scoped fn(bool) -> Result[Db, Error],
+    directory: Option[(Dir, Clock, OpenPlan)],
 ) -> Result[(), Error] {
-    let dir = disk_test_directory(d)
-    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
     // One row a page, so the pass is open with its target held before its image.
     let limits = Limits(rows: 1, byte_limit: 65536, postings: 4096)
-    let mut db = open_funded(tasks, dir, c, r, options)?
+    let steps = if tiered {
+        Some(PROJECTOR_LAW_STEPS)
+    } else {
+        None
+    }
+    let mut db = open_store(true)?
     let single = single_projector_fixture(mut db, Migrate, cadence())?
     let zero = pages.projector_pin_name("fixture", 0)
     let empty = snapshot(db)
     let _ = pin(mut db, zero, empty)?
     let _ = tend_until_idle(mut db)?
     bounded_put(mut db, single.source_table, 1, 10)?
+    if tiered {
+        set_residency(mut db, single.source_table.id, Tiered(compress: true))?
+    }
     project_until_idle(mut db, limits)?
     let _ = tend_until_idle(mut db)?
     let Some(initial) = read_projection(db, single.decl)?.image else {
@@ -30,6 +35,15 @@ fn journal_projector_prefix(
     }
     let next = pages.projector_pin_name("fixture", 1u8 - initial.slot)
     let old = pages.projector_pin_name("fixture", initial.slot)
+    if tiered {
+        let held = option.unwrap(owned_pin(db, ProjectorPin, old))
+        let key = catalog.prefix(single.source_table.id)?
+        if let Some(
+            (ColdPage(_), _),
+        ) = page_layout.collection_slot(held.roots.collections.root, key) {} else {
+            fail("the original projector base must include the cold source")
+        }
+    }
     let first = journal.first_live(disk_state(db).retention)
     let gen = db.accounting.checkpointed
     let seq = file_seq(db)
@@ -47,45 +61,62 @@ fn journal_projector_prefix(
             }
         }
         assert(pin_release_queued(db.tend.pin_releases, old))
-        if prefix == 2 {
+        if prefix >= 2 {
             let after_image = file_end(db)
-            let released = tend(mut db, limits) ?=> projector_refusal
+            let released = if prefix == 3 {
+                tend_release_with_checkpoint(mut db, limits)?
+            } else {
+                tend(mut db, limits) ?=> projector_refusal
+            }
             if let Cut(Install) = released.did {} else {
                 fail("the stale release did not install in one holder quantum")
             }
-            assert(file_end(db) == after_image + 35 + string.byte_len(old))
+            if prefix == 3 {
+                assert(db.accounting.checkpointed.n == gen.n + 1)
+            } else {
+                assert(file_end(db) == after_image + 35 + string.byte_len(old))
+            }
             assert(projector_pin_count(db) == 1)
         }
     }
-    assert(file_seq(db) == seq && db.accounting.checkpointed == gen)
-    assert(journal.first_live(disk_state(db).retention) == first && file_end(db) > start)
+    if prefix != 3 {
+        assert(file_seq(db) == seq && db.accounting.checkpointed == gen)
+        assert(journal.first_live(disk_state(db).retention) == first && file_end(db) > start)
+    }
+    let checkpointed = db.accounting.checkpointed
     let expected: List[(u64, Option[u64])] = if prefix == 0 {
         [(2u64, Some(20u64)), (3u64, Some(30u64))]
     } else {
         list.new()
     }
-    let old_tail = read_single_tail(reader(db)?, target, single.decl, single.source_table, None)?
+    let old_tail = read_single_tail(reader(db)?, target, single.decl, single.source_table, steps)?
     assert(old_tail == Some([(2u64, Some(20u64)), (3u64, Some(30u64))]))
     close_without_cut(take db)?
-    let checked = scrub_directory(dir, c)?
-    assert(checked.faults == 0 && checked.journal > 0)
-    capture_test_check_cover(dir, c, checked.repeats)?
-    {
+    if let Some((dir, c, options)) = directory {
+        let checked = scrub_directory(dir, c)?
+        assert(checked.faults == 0)
+        assert(prefix == 3 || checked.journal > 0)
+        capture_test_check_cover(dir, c, checked.repeats)?
         let ro = open_read_only_funded(dir, c, options)?
+        let pin_bytes = if tiered {
+            READER_PIN_MIN
+        } else {
+            0u64
+        }
         let tail = read_single_tail(
-            read_only_reader(ro, 0)?,
+            read_only_reader(ro, pin_bytes)?,
             read_only_snapshot(ro),
             single.decl,
             single.source_table,
-            None,
+            steps,
         )?
         assert(tail == Some(clone(expected)))
     }
-    let mut recovered = open_funded(tasks, dir, c, r, options)?
-    assert(recovered.accounting.checkpointed == gen)
+    let mut recovered = open_store(false)?
+    assert(recovered.accounting.checkpointed == checkpointed)
     assert(
         projector_pin_count(recovered)
-            == if prefix == 2 {
+            == if prefix >= 2 {
                 1u64
             } else {
                 2u64
@@ -102,7 +133,7 @@ fn journal_projector_prefix(
         snapshot(recovered),
         loaded.decl,
         loaded.source_table,
-        None,
+        steps,
     )?
     assert(rows == Some(take expected))
     project_until_idle(mut recovered, limits)?
@@ -110,9 +141,10 @@ fn journal_projector_prefix(
     assert(projector_pin_count(recovered) == 1)
     let _ = checkpoint(mut recovered)?
     close(take recovered)?
-    let mut final_db = open_funded(tasks, dir, c, r, options)?
+    let mut final_db = open_store(false)?
     let latest = single_projector_fixture(mut final_db, Open, cadence())?
     let committed = read_projection(final_db, latest.decl)?
+    assert(projected_row(final_db, latest.image_table, committed.generations, 1)? == Some(10u64))
     assert(projected_row(final_db, latest.image_table, committed.generations, 2)? == Some(20u64))
     assert(projected_row(final_db, latest.image_table, committed.generations, 3)? == Some(30u64))
     assert(projector_pin_count(final_db) == 1 && option.is_some(pinned(final_db, zero)))
@@ -126,8 +158,72 @@ fn projector_base_journal_recovers_every_publication_prefix(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] {
-    for prefix in 0u64 .. 3 {
-        journal_projector_prefix(d, c, r, tasks, prefix)?
+    for tiered in [false, true] {
+        let count = if tiered {
+            4u64
+        } else {
+            3u64
+        }
+        for prefix in 0u64 .. count {
+            let dir = disk_test_directory(d)
+            let options = if tiered {
+                l70_source_plan(l70_open_options(300000000)?, 4096)
+            } else {
+                result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+            }
+            journal_projector_prefix(
+                prefix,
+                tiered,
+                scoped fn(_: bool) -> Result[Db, Error] {
+                    open_funded(tasks, dir, c, r, options)
+                },
+                Some((dir, c, options)),
+            )?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn bucket_projector_base_journal_recovers_every_publication_prefix(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] {
+    for mode in 0u64 .. 2 {
+        for prefix in 0u64 .. 4 {
+            let sim = df_complete_expired_sim(tasks, c, 375940 + 4 * mode + prefix)
+            let mut world = level_world(tasks, sim.time, list.new(), 1048576)?
+            let mut service = df_start_service_host(
+                sim,
+                tasks,
+                r,
+                "spare.test",
+                70,
+                df_sid_a(),
+                4,
+                0,
+                DF_OP_MS,
+            )?
+            let checked = journal_projector_prefix(
+                prefix,
+                true,
+                scoped fn(create: bool) -> Result[Db, Error] {
+                    let (
+                        take db,
+                        _,
+                    ) = l70_bucket_open(sim, tasks, r, mode, mut world, mut service, create)?
+                    Ok(take db)
+                },
+                None,
+            )
+            let closed = close_journal_service(take service)
+            let events = level_log(take world)
+            let _ = s3.bucket.finish(take sim)
+            checked?
+            closed?
+            let _ = events?
+        }
     }
     Ok(())
 }
@@ -449,14 +545,16 @@ fn law_redeclared_projector_pins(
     if before_tail != Some(clone(expected_tail)) {
         fail("redeclared pins: the Snapshot's tail is not the two writes")
     }
-    if !tiered {
-        let _ = step_until_pin_request(mut db, limits)?
-        // The extra commit makes the requested target historical. It must
-        // now reach WorkInstall through the full cut, even on Directory.
-        bounded_put(mut db, fixture.second_table, 7, 77)?
-    }
+    let _ = step_until_pin_request(mut db, limits)?
+    // Both cut paths must install a historical target through a checkpoint.
+    bounded_put(mut db, fixture.second_table, 7, 77)?
+    let generation = db.accounting.checkpointed
     if !drive_to_fixture_pin(mut db, limits, tiered)? {
         fail("redeclared pins: never held the next image's pin ahead of its publish")
+    }
+    if tiered {
+        assert(db.accounting.checkpointed.n > generation.n)
+        assert(option.unwrap(read_projection(db, fixture.decl)?.image).slot == 0)
     }
     if keep {
         let _ = projector_fixture(mut db, Open, Own, cadence())?
