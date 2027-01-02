@@ -1,4 +1,4 @@
-# Embedding and Apple mobile targets
+# Embedding and mobile targets
 
 An embedded Place is a static library, with Swift bindings packaged in a static
 XCFramework. `hirsel build` does not emit that library yet
@@ -15,8 +15,8 @@ and which are pending.
 ## EMB-1: Output kinds
 
 [CLI output kinds](cli.md#output-kinds) defines what `hirsel build` can emit and how
-it selects its output. The command line in this version refuses `--emit staticlib` and
-`--emit module` for an ordinary build, so it builds no static library of an embedded Place yet.
+it selects its output. An ordinary program can be built as a static library for
+[phone hosts](#ordinary-phone-programs). Embedded Places use `hirsel sdk swift`.
 Commands that execute the built program require executable output.
 `hirsel sdk swift` builds its own static archives and refuses an explicit `--emit`.
 A [native compute library](sdk.md#native-compute-library) is a separate experimental
@@ -24,14 +24,75 @@ product, built with `--product compute --emit staticlib`. It exports no [EMB-4](
 Request validation checks the command and target before installation lookup, front work
 or output creation (EMB-8).
 
-**Ordinary archive entry.** The internal archive start routine takes a Place
-flag from the program object. With the flag clear it runs ordinary main
-synchronously on the calling thread, tears down the guest before returning
-and leaves the generation at zero. Success requires a successful main and
-no Frame Pipe transport. There is no client credit requirement or later stop
-call. A host should use a worker thread for this call. With the flag set, and
-for every public v4 start, a Place transport is required. The internal call
-does not enable ordinary static library output in the CLI.
+### Ordinary phone programs
+
+With the phone SDK installed, build one directory for each target.
+
+```sh
+hirsel build app --emit staticlib --target aarch64-apple-ios-sim -o out/simulator
+hirsel build app --emit staticlib --target aarch64-apple-ios -o out/device
+hirsel build app --emit staticlib --target aarch64-linux-android -o out/arm64-v8a
+hirsel build app --emit staticlib --target x86_64-linux-android -o out/x86_64
+```
+
+An SDK builder stages these four objects once with
+`make -f runtime/tests/Makefile phone HIRSEL=/path/to/hirsel PHONE_OUT=/path/to/toolchain`
+in the matching source checkout. Use a writable staging directory. The CLI
+reads `targets/TRIPLE/phone.o` there. An explicit `--runtime FILE` selects a
+matching object instead. Link `libhirsel_phone.a` into the app or JNI shared
+library and include `hirsel_phone.h`. Android uses the existing Linux program
+ABI for its architecture, including the language's `target.os`. It links
+against Bionic. Link the final shared library with `-Wl,-z,max-page-size=16384`
+and align uncompressed APK libraries to 16 KiB. Apple slices require iOS 26+.
+
+```c
+typedef struct { const uint8_t *data; uint64_t len; } hirsel_phone_view;
+typedef struct {
+    uint32_t size, abi;
+    uint64_t limit;
+    hirsel_phone_view directory, grants;
+} hirsel_phone_start;
+hirsel_phone_view hirsel_embed_phone_v1_manifest(void);
+int32_t hirsel_embed_phone_v1_run(const hirsel_phone_start *);
+```
+
+The manifest is a borrowed UTF-8 JSON view valid for the life of the image.
+The identical `manifest.json` records ABI 1, the target, recipe hash, maximum
+root limit and ordered parameter names and kinds. This product accepts an
+ordinary main with at most one Dir, plus Tasks, Clock, Net, Random and Stderr.
+It rejects Place activation, foreign libraries and grants bound at build time.
+
+Pass `sizeof(hirsel_phone_start)`, ABI 1, a positive byte limit at most
+`root_limit`, and views that stay readable and unchanged through return.
+Empty views have length zero. The host supplies its app directory for Dir
+(read/write), and explicit embed grant text for the remaining capabilities.
+For a guest taking Tasks, Clock, Dir and Net, use e.g.
+`"Tasks Clock\nNet=Connect 127.0.0.1/32 43219-43219"`. App permissions alone
+grant nothing. Timed connect, split-stream bounded read and paired write
+use the granted monotonic clock. An expired wait returns TimedOut.
+
+Run on a host worker. One run owns the guest until synchronous return.
+The UI thread owns drawing, input and accessibility. Pause, resume and stop
+are cooperative messages over the app's chosen channel. Stop submitting input,
+send pause and await an acknowledgement after quiescence. Resume with fresh
+state and deadlines. On stop, have main finish its work and return. Join the
+worker before starting the next generation. There is no forced suspension
+or kill of arbitrary code. Persist before suspension because the OS can kill
+an app without calling it again.
+
+The return value is terminal for that call. Zero means success, 1 malformed
+start, 2 refused policy or limit, 3 failed main (including an assertion or
+Exit), 4 already running, 7 launch capacity, 11 a reported allocation failure.
+Invalid C pointers are outside the contract. The runtime installs no process
+signal handlers. Hardware faults, guard-page faults, internal fatal stops
+and allocation failure outside a recoverable boundary can terminate the
+process. There is no promised record after process death.
+
+### Embedded Place archives
+
+The v4 ABI below requires a Place transport. The internal archive start routine
+also accepts an ordinary entry with its Place flag clear. This synchronous
+case returns after cleanup with generation zero and has no credit or stop call.
 
 **What a static library holds.** A static library contains:
 

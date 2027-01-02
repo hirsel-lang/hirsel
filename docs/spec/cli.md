@@ -1377,8 +1377,9 @@ recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with
 `--recipe supplies its target`.
 With `--json`, it writes a `hirsel-progress packed N` line to standard error each time a part of the
 build is complete, and N only rises.
-For ordinary native builds, the standalone compiler refuses `--emit staticlib`
-and `--emit module`. Under `--product compute`, it accepts `--emit wasm` for
+For ordinary programs the four [phone targets](embed.md#ordinary-phone-programs)
+accept `--emit staticlib -o DIR`. Other ordinary builds refuse static libraries.
+The standalone compiler refuses `--emit module`. Under `--product compute`, it accepts `--emit wasm` for
 [Wasm compute](#wasm-compute) and `--emit staticlib` for
 [native compute libraries](sdk.md#native-compute-library). See
 [embedding](embed.md#emb-1-output-kinds) for embedded Place kits.

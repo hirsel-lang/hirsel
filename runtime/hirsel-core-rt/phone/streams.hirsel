@@ -1,0 +1,142 @@
+extern fn poll(fds: u64, count: u32, millis: i32) -> i32 noalloc
+
+@private_kernel
+fn phone_deadline(ctx: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let mut r = success(25, 0)
+    if hirsel_core_check_cancel(ctx, site) != 0u8 { r = cancelled() }
+    else if kind != 0u8 {
+        if kind != 1u8 || clock != 3 || !granted(ctx, clock) { r = denied() }
+        else {
+            let now = core_now()
+            if rt.sys_errno(now) != 0 { r = io_error(now) }
+            else if now >= at { r.error = 6 }
+            else if at - now < 25000000 { r.value = 1 + quotient(at - now - 1, 1000000) }
+        }
+    }
+    r
+}
+
+@private_kernel
+fn phone_wait(ctx: u64, fd: u64, events: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let fds = rt.stack_alloc(8, 8)
+    let mut r = phone_deadline(ctx, kind, clock, at, site)
+    let mut ready = false
+    while !ready && r.error == 0 && r.status == 0u8 {
+        rt.store64(fds, fd | (events << 32))
+        let n = c.poll(fds, 1u32, rt.i32(r.value))
+        let err = if n < 0i32 { rt.errno() } else { 0 }
+        if err != 0 && err != 4 { r = io_error(0 - err) }
+        else {
+            r = phone_deadline(ctx, kind, clock, at, site)
+            ready = n > 0i32
+        }
+    }
+    r
+}
+
+@private_kernel
+pub fn hirsel_core_phone_connect(ctx: u64, handle: u64, family: u8, hi: u64, lo: u64,
+    port: u16, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut r = denied()
+    if live_net(state, handle) && allows_ip(state, 0, rt.u64(family), hi, lo, rt.u64(port)) {
+        r = phone_deadline(ctx, kind, clock, at, site)
+        if r.error == 0 && r.status == 0u8 {
+            let linux = core_family() == 2
+            let domain = if family == 0u8 { 2 } else if linux { 10 } else { 30 }
+            let addr = rt.stack_alloc(bytes[NetSocketArgs], 8)
+            let size = ip_address(addr, rt.u64(family), hi, lo, rt.u64(port))
+            let fd = hirsel_core_host_socket(domain, 0x80801, 0)
+            if rt.sys_errno(fd) != 0 { r = io_error(fd) }
+            else {
+                let mut rc = hirsel_core_host_sys_connect(fd, addr, size)
+                if rc == 0 - (if linux { 115 } else { 36 }) || rc == 0 - 4 {
+                    r = phone_wait(ctx, fd, 4, kind, clock, at, site)
+                    if r.error == 0 && r.status == 0u8 {
+                        rt.store32(addr + 4, 4)
+                        rc = hirsel_core_host_getsockopt(fd, if linux { 1 } else { 65535 },
+                            if linux { 4 } else { 0x1007 }, addr, addr + 4)
+                        if rc == 0 { rc = 0 - rt.load32(addr) }
+                    }
+                }
+                if rc == 0 && r.status == 0u8 && r.error == 0 {
+                    let token = new_handle()
+                    rc = keep_socket(state, fd, 0, rt.u64(family), token, false)
+                    r = if rc == 0 { success(token, 0) } else { io_error(rc) }
+                } else {
+                    if r.error == 0 && r.status == 0u8 { r = io_error(rc) }
+                    let closed = hirsel_core_host_close(fd)
+                }
+            }
+        }
+    }
+    r
+}
+
+@private_kernel
+fn phone_transfer(ctx: u64, fd: u64, data: u64, size: u64, send: bool,
+    kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let linux = core_family() == 2
+    let mut r = phone_deadline(ctx, kind, clock, at, site)
+    let mut pending = true
+    while pending && r.error == 0 && r.status == 0u8 {
+        let n = if send { c.sendmsg(rt.i32(fd), data, if linux { 0x4040i32 } else { 128i32 }) }
+            else { c.recv(rt.i32(fd), data, size, if linux { 64i32 } else { 128i32 }) }
+        if n >= 0i64 {
+            r = success(rt.u64(n), rt.u64(n))
+            pending = false
+        } else {
+            let err = rt.errno()
+            if err == 4 { r = phone_deadline(ctx, kind, clock, at, site) }
+            else if err == (if linux { 11 } else { 35 }) {
+                r = phone_wait(ctx, fd, if send { 4 } else { 1 }, kind, clock, at, site)
+            } else { r = io_error(0 - err) }
+        }
+    }
+    r
+}
+
+@private_kernel
+pub fn hirsel_core_host_recv_bounded(ctx: u64, key: u64, buf: u64, max: u64,
+    kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut r = denied()
+    if state != 0 && buf != 0 {
+        let p = hold_socket(state, key, 20, 20)
+        if p != 0 {
+            let b = rt.borrow_mut(NetBuffer, buf)
+            if b.len < b.capacity && max != 0 && valid_span(b.data, b.capacity) {
+                let room = b.capacity - b.len
+                r = phone_transfer(ctx, rt.borrow(NetSocket, p).fd, b.data + b.len,
+                    if max < room { max } else { room }, false, kind, clock, at, site)
+                if r.error == 0 && r.status == 0u8 { b.len = b.len + r.value }
+            } else { r.error = 14 }
+            drop_socket(p)
+        }
+    }
+    r
+}
+
+@private_kernel
+pub fn hirsel_core_host_send_pair(ctx: u64, key: u64, prefix: u64, tail: u64,
+    kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut r = denied()
+    if state != 0 && buffer_valid(prefix) && buffer_valid(tail) {
+        let p = hold_socket(state, key, 21, 21)
+        if p != 0 {
+            let vectors = rt.stack_alloc(32, 8)
+            rt.copy(vectors, prefix, 16)
+            rt.copy(vectors + 16, tail, 16)
+            // Both LP64 headers put msg_iov at 16. The following count is
+            // size_t on Android and int on Darwin, with the other fields zero.
+            let msg = rt.stack_alloc(56, 8)
+            rt.zero(msg, 56)
+            rt.store64(msg + 16, vectors)
+            rt.store64(msg + 24, 2)
+            r = phone_transfer(ctx, rt.borrow(NetSocket, p).fd, msg, 0, true, kind, clock, at, site)
+            drop_socket(p)
+        }
+    }
+    r
+}
