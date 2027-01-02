@@ -89,12 +89,12 @@ A library's root digest covers its source paths, so a published library gets a n
 
 ## Browsing and adding packages
 
-You can inspect versions and public interfaces directly in the browser. Open [Decimal 1.0.3](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/1.0.3) or [search the catalog](https://pkg.hirsel.ai/search); Hirsel points at `https://pkg.hirsel.ai` out of the box.
+You can inspect versions and public interfaces directly in the browser. Open [Archive 1.1.0](https://pkg.hirsel.ai/p/hirsel.ai/archive@1) or [search the catalog](https://pkg.hirsel.ai/search); Hirsel points at `https://pkg.hirsel.ai` out of the box.
 
-Publishers can attach a `README.md` or `USAGE.md` to a version (for example, [the Archive README](https://pkg.hirsel.ai/p/hirsel.ai/archive@1/1.0.2/README.html)). The service authenticates those bytes with the version and labels them as untrusted publisher text.
+Publishers can attach a `README.md` or `USAGE.md` to a version. The service authenticates those bytes with the version and labels them as untrusted publisher text.
 
 ```sh
-hirsel add hirsel.ai/archive@1.0.2
+hirsel add hirsel.ai/archive@1.1.0
 ```
 
 `hirsel add` binds a library in the current package. Adding a major (`hirsel.ai/archive@1`) selects the newest version that has cleared the 72-hour cooldown. Pin an exact version when you want a newly published build right away.
@@ -112,7 +112,7 @@ Use `hirsel update` to advance existing bindings:
 
 ```sh
 hirsel update
-hirsel update hirsel.ai/archive@1.0.3
+hirsel update hirsel.ai/archive@1.1.0
 ```
 
 With no argument, `hirsel update` re-reads each binding and selects the newest root every edge accepts. Naming an exact release updates every workspace member that binds `hirsel.ai/archive@1` together — when `hirsel add` refuses a version because another member pins the current one, it prints the exact `hirsel update` command to run.

@@ -508,7 +508,7 @@ tape needs `--key-file`. `MOMENT` is `UNIT@N+K`.
 | `show TAPE [MOMENT] --json`, not built | Adds the stack, the bindings in scope and the Store head as `version:BRANCH,V`. |
 | `step TAPE MOMENT in|over|out|continue [--back] [--break LOC]... --json`, not built | Steps by statement and adds `out`. `continue` also stops at a `--break`<!-- doc-ref: planned --> location `FILE:LINE`, the exactness bound or the verdict position. |
 | `find TAPE QUESTION [--probe EXPR] --json`, not built | Adds the source questions below. `--probe EXPR`<!-- doc-ref: planned --> adds the value of a pure expression at each moment. |
-| `hirsel debug diff TAPE (--candidate DIR\|BUNDLE \| TAPE-B) [--json]`<!-- doc-ref: planned --> | Extends frame comparison to source moments and candidate revisions. Prints the first moment either run enters changed code and the diverging frame of each. The candidate kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
+| `diff TAPE (--candidate DIR\|BUNDLE \| TAPE-B) [--json]`, not built | Extends frame comparison to source moments and candidate revisions. Prints the first moment either run enters changed code and the diverging frame of each. The candidate kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
 | `hirsel debug note TAPE MOMENT TEXT`<!-- doc-ref: planned --> | Appends the moment and one line of text to the tape's notes file. |
 | `hirsel debug anchors TAPE [--unit NAME] [--out DIR]`<!-- doc-ref: planned --> | Replays the unit on a capture build and writes its [anchors](../recording.md#native-fast-forward) to `DIR`. |
 
