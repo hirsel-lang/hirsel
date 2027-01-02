@@ -657,6 +657,31 @@ fn unmap_leaving(blocks: u64, p: u64, extent: u64) noalloc {
     )
 }
 
+// The outermost synchronous release dates all its kept mappings at completion.
+// While it runs, a tagged owner in the trim word cancels an older waiter. Only
+// the last writer may replace its tag with a time.
+@private_kernel
+fn begin_page_release() -> u64 noalloc {
+    let ctx = rt.tls_get()
+    if ctx == 0 || (ctx & 1) != 0 || rt.borrow(DirectContext, ctx).page_release != 0u8 {
+        0
+    } else {
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        cx.page_release = 1u8
+        ctx
+    }
+}
+
+@private_kernel
+fn end_page_release(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let kept = cx.page_release == 2u8
+    cx.page_release = 0u8
+    if kept {
+        stamp_cache(deep_stacks(task_stack_cache(cx.root)), ctx)
+    }
+}
+
 // Each turn either settles the block or makes room by unmapping the oldest one
 // outside the lock.
 @private_kernel
@@ -665,7 +690,7 @@ fn release_block_pages(root: u64, p: u64, extent: u64) noalloc {
     let b = rt.borrow_mut(LargeBlocks, blocks)
     let leaving = blocks + rt.offset_of(LargeBlocks, leaving)
     let mut settled = extent > b.cap
-    let mut kept = false
+    let mut stamp = 0
     if settled {
         unmap(p, extent)
     }
@@ -682,10 +707,18 @@ fn release_block_pages(root: u64, p: u64, extent: u64) noalloc {
             b.kept = b.kept - size
         } else {
             settled = true
-            kept = extent <= b.proven
-            let mapping = if kept {
+            let mapping = if extent <= b.proven {
                 gone = 0
                 b.kept = b.kept + extent
+                let deep = deep_stacks(task_stack_cache(root))
+                let ctx = rt.tls_get()
+                let cx = rt.borrow_mut(DirectContext, ctx)
+                rt.atomic_store64(deep, trim_owner(ctx), Release)
+                if cx.page_release == 0u8 {
+                    stamp = ctx
+                } else {
+                    cx.page_release = 2u8
+                }
                 p
             } else {
                 0
@@ -706,37 +739,40 @@ fn release_block_pages(root: u64, p: u64, extent: u64) noalloc {
             unmap_leaving(blocks, gone, size)
         }
     }
-    if kept {
-        rt.atomic_store64(deep_stacks(task_stack_cache(root)), host_nanos(1) | 1, Release)
+    if stamp != 0 {
+        stamp_cache(deep_stacks(task_stack_cache(root)), stamp)
     }
 }
 
 // Unmaps the oldest kept block. With none left it forgets what was proven
 // and returns the unused end of the slab batch as well.
 @private_kernel
-fn give_back_block(root: u64) -> bool noalloc {
+fn give_back_block(root: u64, idle: bool) -> bool noalloc {
     let blocks = large_blocks(root)
     let b = rt.borrow_mut(LargeBlocks, blocks)
     let mut p = 0
     let mut extent = 0
     lock(blocks)
-    let i = oldest_row(blocks, true)
-    if i == b.state.count {
-        b.state.count = 0
-        b.proven = 0
-    } else {
-        p = rt.load64(block_row(blocks, i))
-        extent = rt.load64(block_row(blocks, i) + 8)
-        b.kept = b.kept - extent
-        remove_row(blocks, i)
-        let before = rt.atomic_fetch_add64(
-            blocks + rt.offset_of(LargeBlocks, leaving),
-            extent,
-            Relaxed,
-        )
+    let reclaim = !idle || rt.atomic_load64(deep_stacks(task_stack_cache(root)), Acquire) == 0
+    if reclaim {
+        let i = oldest_row(blocks, true)
+        if i == b.state.count {
+            b.state.count = 0
+            b.proven = 0
+        } else {
+            p = rt.load64(block_row(blocks, i))
+            extent = rt.load64(block_row(blocks, i) + 8)
+            b.kept = b.kept - extent
+            remove_row(blocks, i)
+            let before = rt.atomic_fetch_add64(
+                blocks + rt.offset_of(LargeBlocks, leaving),
+                extent,
+                Relaxed,
+            )
+        }
     }
     unlock(blocks)
-    if p == 0 {
+    if reclaim && p == 0 {
         let bin = page_bin(root, 2)
         lock(bin)
         let batch = rt.borrow_mut(SlabPageCache, bin)
@@ -761,7 +797,7 @@ fn give_back_block(root: u64) -> bool noalloc {
 @private_kernel
 fn return_blocks(root: u64) -> bool noalloc {
     let mut freed = false
-    while give_back_block(root) {
+    while give_back_block(root, false) {
         freed = true
     }
     freed
@@ -874,7 +910,7 @@ fn fresh_batch(root: u64, bin: u64) -> u64 noalloc {
         if spare {
             unmap(p + 16384, size - 16384)
         } else {
-            rt.atomic_store64(deep_stacks(task_stack_cache(root)), host_nanos(1) | 1, Release)
+            cache_activity(task_stack_cache(root))
         }
         p
     }

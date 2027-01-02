@@ -615,12 +615,29 @@ fn trim_own_stack(ctx: u64) noalloc {
     }
 }
 
-// When a stack with a slice over 16 KiB or a block over 2 MiB was last cached,
-// or 0 once they have all been trimmed. Bit 0 is clear while a dispatcher
-// waits to trim them.
+// When a deep stack, slab batch or large block was last cached, or 0 once
+// trimmed. Bit 0 is clear for a waiting dispatcher or a pending release.
 @private_kernel
 fn deep_stacks(bin: u64) -> u64 noalloc {
     bin + rt.offset_of(TaskStackCache, deep)
+}
+
+@private_kernel
+fn trim_owner(owner: u64) -> u64 noalloc {
+    owner | (1 << 63)
+}
+
+@private_kernel
+fn stamp_cache(deep: u64, owner: u64) noalloc {
+    let prior = rt.atomic_cas64(deep, trim_owner(owner), host_nanos(1) | 1, AcqRel)
+}
+
+@private_kernel
+fn cache_activity(bin: u64) noalloc {
+    let owner = rt.stack_alloc(8, 8)
+    let deep = deep_stacks(bin)
+    rt.atomic_store64(deep, trim_owner(owner), Release)
+    stamp_cache(deep, owner)
 }
 
 @private_kernel
@@ -651,11 +668,13 @@ fn park_trimming(root: u64, p: u64, signal: u64, ticket: u64, at: u64) noalloc {
             if host_nanos(1) < due {
                 let prior = rt.atomic_cas64(deep, used - 1, used, AcqRel)
             } else {
-                if rt.atomic_cas64(deep, used - 1, 0, AcqRel) == used - 1
-                    && !(trim_blocks(root, p, signal, ticket) && trim_stacks(root, p, signal, ticket)) {
-                    let prior = rt.atomic_cas64(deep, 0, used, AcqRel)
+                if rt.atomic_cas64(deep, used - 1, 0, AcqRel) == used - 1 {
+                    if trim_blocks(root, p, signal, ticket) && trim_stacks(root, p, signal, ticket) {
+                        park_at(p, signal, ticket, at)
+                    } else {
+                        let prior = rt.atomic_cas64(deep, 0, used, AcqRel)
+                    }
                 }
-                park_at(p, signal, ticket, at)
             }
         }
     }
@@ -667,9 +686,9 @@ fn trim_blocks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
     let mut more = true
     while idle && more {
         idle = rt.atomic_load32(signal, Acquire) == ticket && (p == 0 || !poll_backend(p, 0))
-        more = idle && give_back_block(root)
+        more = idle && give_back_block(root, true)
     }
-    idle
+    idle && rt.atomic_load64(deep_stacks(task_stack_cache(root)), Acquire) == 0
 }
 
 // Cached stacks are already clean, so this only frees memory. Hold them all
@@ -1067,7 +1086,7 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
                     observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
                 }
                 if warm > 16384 {
-                    rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                    cache_activity(bin)
                 }
                 if flush_n != 0 {
                     let ignored = flush_dirty_batch(
@@ -1125,7 +1144,7 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
                     observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
                 }
                 if warm > 16384 {
-                    rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                    cache_activity(bin)
                 }
             }
         }

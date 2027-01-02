@@ -328,6 +328,11 @@ static Word resident(Word end) {
 
 static int silent[2];
 static Word silent_end, ahead;
+static _Thread_local struct {
+    Context *ctx;
+    Word reads;
+    void *later;
+} release_clock;
 
 // A link that wraps the runtime's clock can move it forward.
 extern Word __real_hirsel_core_host_clock_gettime(Word, struct timespec *) __attribute__((weak));
@@ -335,6 +340,16 @@ Word __wrap_hirsel_core_host_clock_gettime(Word which, struct timespec *ts);
 Word __wrap_hirsel_core_host_clock_gettime(Word which, struct timespec *ts) {
     Word rc = __real_hirsel_core_host_clock_gettime(which, ts);
     if (!rc) ts->tv_sec += (time_t)ahead;
+    if (!rc && which == CLOCK_MONOTONIC && release_clock.ctx) {
+        ++release_clock.reads;
+        if (release_clock.later) {
+            // Finish another release after the first sample, before it is published.
+            void *node = release_clock.later;
+            release_clock.later = NULL;
+            ahead += 15;
+            hirsel_core_shared_release(release_clock.ctx, node);
+        }
+    }
     return rc;
 }
 
@@ -1021,6 +1036,91 @@ static Word remaining(Context *ctx) {
     return over.capacity.available;
 }
 
+static void *shared_lists(Context *ctx, Word n, Word bytes, void **pages) {
+    Word lists[16][3], rows[16][4] = {0};
+    assert(n <= 16 && bytes % 8 == 0);
+    for (Word i = 0; i < n; ++i) {
+        Word *p = hirsel_core_alloc_dirty(ctx, NULL, bytes, 16, bytes, false, 0).pointer;
+        assert(p);
+        p[0] = i;
+        p[bytes / 8 - 1] = ~i;
+        pages[i] = (void *)((Word)p & -(Word)sysconf(_SC_PAGESIZE));
+        lists[i][0] = (Word)p;
+        lists[i][1] = lists[i][2] = bytes / 8;
+        rows[i][0] = i * sizeof *lists;
+        rows[i][2] = rows[i][3] = 8;
+    }
+    Word cross[5] = {n * sizeof *lists, (Word)rows, n};
+    void *node = hirsel_core_shared_new(ctx, lists, cross, cross[0] + 40).node;
+    assert(node);
+    return node;
+}
+
+static void release_measured(Context *ctx, void *node, Word reads) {
+    release_clock.ctx = ctx;
+    release_clock.reads = 0;
+    hirsel_core_shared_release(ctx, node);
+    release_clock.ctx = NULL;
+    assert(release_clock.reads == reads);
+}
+
+static uint8_t release_clock_law(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                 HirselCoreMainResult *out) {
+    assert(cfg && out && __real_hirsel_core_host_clock_gettime);
+    Word cross[] = {8, 0, 0}, value = 0;
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    Word room = remaining(ctx);
+    enum { Count = 16, Bytes = 256 << 10 };
+    void *pages[Count];
+    release_measured(ctx, shared_lists(ctx, Count, 64, pages), 0);
+    release_measured(ctx, shared_lists(ctx, Count, Bytes, pages), 0);
+    for (Word i = 0; i < Count; ++i) assert(!mapped(pages[i]));
+    for (Word n = 1; n <= Count; n *= 2) {
+        void *node = shared_lists(ctx, n, Bytes, pages);
+        release_measured(ctx, hirsel_core_shared_share(node), 0);
+        assert(remaining(ctx) < room);
+        release_measured(ctx, node, 1);
+        hirsel_core_refunds_drain(ctx);
+        assert(remaining(ctx) == room);
+        for (Word i = 0; i < n; ++i) assert(mapped(pages[i]));
+    }
+    Word holders[2][4] = {{0, 3}, {8, 3}};
+    Word pair[] = {16, (Word)holders, 2}, single[] = {8, (Word)holders, 1};
+    void *children[] = {shared_lists(ctx, Count / 2, Bytes, pages),
+                        shared_lists(ctx, Count / 2, Bytes, pages + Count / 2)};
+    void *parent = hirsel_core_shared_new(ctx, children, pair, 56).node;
+    assert(parent);
+    void *root = hirsel_core_shared_new(ctx, &parent, single, 48).node;
+    assert(root);
+    release_measured(ctx, root, 1);
+    hirsel_core_refunds_drain(ctx);
+    assert(remaining(ctx) == room);
+    void *first = shared_lists(ctx, Count / 2, Bytes, pages);
+    release_clock.later = shared_lists(ctx, Count / 2, Bytes, pages + Count / 2);
+    release_measured(ctx, first, 2);
+    assert(!release_clock.later);
+    hirsel_core_refunds_drain(ctx);
+    assert(remaining(ctx) == room);
+    for (int expired = 0; expired <= 1; ++expired) {
+        Word until = nanos(CLOCK_MONOTONIC) + ahead * 1000000000 + 50000000;
+        assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
+        for (Word i = 0; i < Count; ++i) assert(mapped(pages[i]) == !expired);
+        ahead += 2;
+    }
+    ahead = 0;
+    // The headers push sixteen 512 KiB lists over the 8 MiB retention cap.
+    Word fit = (8UL << 20) / (2 * Bytes + sysconf(_SC_PAGESIZE));
+    release_measured(ctx, shared_lists(ctx, Count, 2 * Bytes, pages), 0);
+    release_measured(ctx, shared_lists(ctx, Count, 2 * Bytes, pages), 1);
+    for (Word i = 0; i < Count; ++i) assert(mapped(pages[i]) == (i + fit >= Count));
+    hirsel_core_refunds_drain(ctx);
+    assert(remaining(ctx) == room);
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    return 0;
+}
+
 static uint8_t completed_reservations(Context *ctx, const HirselCoreProcessConfig *cfg,
                                       HirselCoreMainResult *out) {
     assert(cfg && out);
@@ -1399,6 +1499,12 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--release-clock")) {
+        HirselCoreOsConfig input = {.root_limit = 32UL << 20};
+        assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, release_clock_law));
+        puts("release clock, refunds and idle expiry passed");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "emulated")) fault_windows = 32;
 #ifndef __SANITIZE_ADDRESS__ // Its shadow alone is larger.
     struct rlimit data;
@@ -1424,6 +1530,8 @@ int main(int argc, char **argv) {
     HirselCoreEntryRequirement grants[] = {{.kind = 2}, {.kind = 12}};
     HirselCoreOsConfig input = {.root_limit = 32UL << 20, .grant_mask = 1UL << 2 | 1UL << 12,
                                 .parameters = grants, .parameters_len = 2};
+    if (__real_hirsel_core_host_clock_gettime)
+        assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, release_clock_law));
 #if defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, batch_room));
     batch_release = GrantPressure;
