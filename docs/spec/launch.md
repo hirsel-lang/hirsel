@@ -1565,7 +1565,7 @@ Swift SDK outputs (`app.sdk`) for a serving Place or a configuration with a pack
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--link] [--no-reload] [--state DIR] [--fresh] [--review \| --plan] [--driver-provider PATH] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--link] [--no-reload] [--state DIR] [--fresh] [--review \| --plan] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |
