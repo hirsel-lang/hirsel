@@ -1,13 +1,93 @@
 const N: u64 = 128
 
+const WARM: u64 = 4
+
 const ITERS: u64 = 16
 
-pub fn main(
-    argv: Args,
-    out: Stdout,
-    clock: Clock,
-    f: Foreign[gfx.Gfx],
-) -> Result[(), String] {
+type Step {
+    results: List[List[f32]],
+    traffic: Option[gpu.Transfers]
+}
+
+fn carry_row(row: String) -> bool noalloc {
+    row == "carry-each" || row == "carry-final"
+}
+
+fn observe(row: String, step: u64) -> bool noalloc {
+    row != "carry-final" || step + 1 == ITERS
+}
+
+fn verify(
+    row: String,
+    steps: List[Step],
+    elements: u64,
+    expected: f32,
+) -> Result[(u64, u64, u64), String] {
+    if list.len(steps) != ITERS {
+        return Error("incomplete step sequence")
+    }
+    let mut submitted = 0u64
+    let mut downloaded = 0u64
+    let mut observed = 0u64
+    for i in 0u64 .. ITERS {
+        let step = view steps[i]
+        let n = if observe(row, i) {
+            1u64
+        } else {
+            0u64
+        }
+        if list.len(step.results) != n {
+            return Error("unexpected result count at step \(i)")
+        }
+        if let Some(stats) = step.traffic {
+            if stats.generation != WARM + i + 1
+                || stats.submissions == 0
+                || stats.upload_bytes != 0
+                || stats.download_bytes != 4 * n * elements
+                || (stats.download_chunks == 0) != (n == 0) {
+                return Error("unexpected transfer at step \(i)")
+            }
+            submitted += stats.submissions
+            downloaded += stats.download_bytes
+        }
+        if n == 0 {
+            continue
+        }
+        observed += 1
+        let result = view step.results[0]
+        if list.len(result) != elements {
+            return Error("output size mismatch")
+        }
+        for j in 0u64 .. elements {
+            let want = if carry_row(row) {
+                let v: f32 = float.from_int(j + (WARM + i + 1) * (1 + j % 7))
+                v * 0.00006103515625f32
+            } else {
+                expected
+            }
+            if !float.eq(result[j], want) {
+                return Error("step \(i) element \(j) expected \(want), found \(result[j])")
+            }
+        }
+    }
+    Ok((observed, submitted, downloaded))
+}
+
+fn inputs(row: String, n: u64) -> (List[f32], List[f32]) {
+    let mut a = list.filled(n, 0.25f32)
+    let mut b = list.filled(n, 0.5f32)
+    if carry_row(row) {
+        for j in 0u64 .. n {
+            let state: f32 = float.from_int(j)
+            let delta: f32 = float.from_int(1 + j % 7)
+            a[j] = state / 16384.0f32
+            b[j] = delta / 16384.0f32
+        }
+    }
+    (take a, take b)
+}
+
+pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Result[(), String] {
     let Some(row) = args.get(argv, 0) else {
         return Error("missing operation")
     }
@@ -15,57 +95,68 @@ pub fn main(
         return Error("missing engine")
     }
     let (g, z, pair, expected, elements) = graph(row, N)?
-    let a = list.filled(N * N, 0.25f32)
-    let b = list.filled(N * N, 0.5f32)
+    let (a, b) = inputs(row, N * N)
     let mut vendor = 0u32
     let mut driver = 0u32
-    let (result, elapsed) = if engine == "gpu" {
+    let mut steps: List[Step] = list.with_capacity(ITERS)
+    let elapsed = if engine == "gpu" {
         let device = gpu.adapter(f, true)?
         vendor = device.vendor_id
         driver = device.driver_version
         let config = gpu.Config(require_gpu: true, timeout_ns: 0)
         let mut p = gpu.plan(f, g, [z], config)?
+        if carry_row(row) {
+            gpu.carry(mut p, "x", 0)?
+        }
         gpu.feed(mut p, "x", a)?
         if pair {
             gpu.feed(mut p, "y", b)?
         }
-        for _ in 0u64 .. 4 {
-            gpu.run(mut p, clock)?
+        for _ in 0u64 .. WARM {
+            let _ = gpu.run(mut p, clock, [0])?
         }
         let start = host.mono_ns(clock)
-        for _ in 0u64 .. ITERS {
-            gpu.run(mut p, clock)?
+        for i in 0u64 .. ITERS {
+            let requested: List[u64] = if observe(row, i) {
+                [0]
+            } else {
+                []
+            }
+            let batch = gpu.run(mut p, clock, requested)?
+            let stats = gpu.transfers(batch)
+            let results = gpu.into_values(p, take batch)?
+            list.push(mut steps, Step(results: take results, traffic: Some(stats)))
         }
-        let time = host.mono_ns(clock) - start
-        (gpu.output(mut p, clock, 0)?, time)
+        host.mono_ns(clock) - start
     } else if engine == "cpu" {
         let mut p = tensor.plan(g, [z])?
+        if carry_row(row) {
+            tensor.carry(mut p, "x", 0)?
+        }
         tensor.feed(mut p, "x", a)?
         if pair {
             tensor.feed(mut p, "y", b)?
         }
-        for _ in 0u64 .. 4 {
+        for _ in 0u64 .. WARM {
             tensor.run(mut p)?
         }
         let start = host.mono_ns(clock)
-        for _ in 0u64 .. ITERS {
+        for i in 0u64 .. ITERS {
             tensor.run(mut p)?
+            let results: List[List[f32]] = if observe(row, i) {
+                [tensor.output(p, 0)?]
+            } else {
+                []
+            }
+            list.push(mut steps, Step(results: take results, traffic: None))
         }
-        let time = host.mono_ns(clock) - start
-        (tensor.output(p, 0)?, time)
+        host.mono_ns(clock) - start
     } else {
         return Error("unknown engine")
     }
-    if list.len(result) != elements {
-        return Error("output size mismatch")
-    }
-    for value in result {
-        if !float.eq(value, expected) {
-            return Error("expected \(expected), found \(value)")
-        }
-    }
+    let (observations, submissions, downloaded) = verify(row, steps, elements, expected)?
     stdout.write_line(
-        out, "{\"row\":\"\(row)\",\"iters\":\(ITERS),\"kernel_ns\":\(elapsed),\"vendor\":\(vendor),\"driver\":\(driver),\"elements\":\(elements)}",
+        out, "{\"row\":\"\(row)\",\"iters\":\(ITERS),\"run_ns\":\(elapsed),\"vendor\":\(vendor),\"driver\":\(driver),\"elements\":\(elements),\"observations\":\(observations),\"submissions\":\(submissions),\"download_bytes\":\(downloaded)}",
     )
         ?=> |_| "stdout failed"
     Ok(())
@@ -74,12 +165,14 @@ pub fn main(
 fn graph(row: String, side: u64) -> Result[(tensor.Graph, tensor.Value, bool, f32, u64), String] {
     let mut g = tensor.new()
     let x = tensor.input(mut g, "x", [side, side])?
-    let pair = row == "matmul" || row == "chain"
+    let pair = row == "matmul" || row == "chain" || carry_row(row)
     let n: f32 = float.from_int(side)
     let (z, expected, elements) = if pair {
         let y = tensor.input(mut g, "y", [side, side])?
         if row == "matmul" {
             (tensor.matmul(mut g, x, y)?, n * 0.125f32, side * side)
+        } else if carry_row(row) {
+            (tensor.binary(mut g, tensor.Add, x, y)?, 0.0f32, side * side)
         } else {
             let v = tensor.binary(mut g, tensor.Add, x, y)?
             let w = tensor.binary(mut g, tensor.Mul, v, y)?
