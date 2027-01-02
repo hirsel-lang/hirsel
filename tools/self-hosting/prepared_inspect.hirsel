@@ -432,7 +432,7 @@ type UnusedQuery: key {
 }
 
 type Question =
-    Interface(selection: interface_view.Selection, source: bool)
+    Interface(selection: interface_view.Selection, source: bool, include_tests: bool)
     | OwnershipQuery(String)
     | EffectsQuery(save: Option[String], since: Option[String])
     | References(query: ReferenceQuery)
@@ -468,7 +468,7 @@ fn question(commands: List[table.Command], request: parse.Request) -> Result[Que
     if effects || option.is_some(view ownership_at) {
         for flag in ["--std", "--core", "--foreign-header", "--foreign-abi"] {
             if parse.has_option(commands, request, flag) {
-                return Error("conflicting inspect modes")
+                return Error("inspect \(flag) cannot be combined with --effects or --ownership")
             }
         }
     }
@@ -495,17 +495,29 @@ fn question(commands: List[table.Command], request: parse.Request) -> Result[Que
         || effects
         || option.is_some(dependents)
         || option.is_some(view ownership_at)
-    if mode_count > 1
-        || (library && !unused_family)
-        || (include_tests && !unused_family)
-        || (workspace && !unused_family)
-        || (transitive && option.is_none(dependents))
-        || (
-            references
-                && (
-                    parse.has_option(commands, request, "--interface")
-                        || parse.has_option(commands, request, "--source")
-                )
+    if mode_count > 1 {
+        return Error("conflicting inspect modes")
+    }
+    if library && !unused_family {
+        return Error("inspect --library requires --unused, --why-live, --why-dead, or --why-grant")
+    }
+    if workspace && !unused_family {
+        return Error(
+            "inspect --workspace requires --unused, --why-live, --why-dead, or --why-grant",
+        )
+    }
+    if include_tests && references && !unused_family {
+        return Error(
+            "inspect --include-tests cannot be combined with --effects, --ownership, or --dependents",
+        )
+    }
+    if transitive && option.is_none(dependents) {
+        return Error("inspect --transitive requires --dependents")
+    }
+    if references
+        && (
+            parse.has_option(commands, request, "--interface")
+                || parse.has_option(commands, request, "--source")
         ) {
         return Error("conflicting inspect modes")
     }
@@ -577,6 +589,7 @@ fn question(commands: List[table.Command], request: parse.Request) -> Result[Que
         Ok(Interface(
             selection: interface_view.selection(commands, request)?,
             source: interface_view.wants_source(commands, request)?,
+            include_tests: include_tests,
         ))
     }
 }
@@ -622,13 +635,17 @@ fn inspect_package(
     }
     let answer = match asked {
         OwnershipQuery(selector) => ownership_answer(d, t, e, path, packages, selector, json),
-        EffectsQuery(save: save, since: since) => effects_answer(d, t, e, path, packages, save, since, json),
+        EffectsQuery(
+            save: save,
+            since: since,
+        ) => effects_answer(d, t, e, path, packages, save, since, json),
         References(query: query) => reference_answer(d, t, e, path, packages, query, json),
         UnusedAnalysis(query: query) => unused_answer(d, t, e, path, packages, query, json),
         Interface(
             selection: selection,
             source: source,
-        ) => operand_view(d, t, e, path, packages, selection, source, json),
+            include_tests: include_tests,
+        ) => operand_view(d, t, e, path, packages, selection, source, include_tests, json),
     }
     match take answer {
         Ok(take output) => take output,
@@ -660,9 +677,10 @@ fn operand_view(
     packages: compiler_flags_core.PackageSource,
     selection: interface_view.Selection,
     source: bool,
+    include_tests: bool,
     json: bool,
 ) -> Result[render.Output, String] {
-    let held = operand(d, t, e, path, packages)?
+    let held = operand(d, t, e, path, packages, include_tests)?
     if source {
         let (id, files) = match held {
             Content(content) => (clone(content.id), content_files(content)),
@@ -689,6 +707,32 @@ fn operand_view(
     interface_view.show(shown, selection, json)
 }
 
+fn find_alias(input: check.MemberInput, name: String) -> Option[u32] {
+    let owner = view input.packages[int.widen(input.selected)]
+    for binding in owner.aliases {
+        if binding.alias == name {
+            return Some(binding.package)
+        }
+    }
+    None
+}
+
+fn resolve_alias_operand(
+    raw: Bytes,
+    take input: check.MemberInput,
+    found: u32,
+) -> Result[Operand, String] {
+    if found == check.STD_PACKAGE {
+        return Ok(Standard)
+    }
+    if let Some(take content) = captured_content(raw, input.packages[int.widen(found)].id)? {
+        return Ok(Content(take content))
+    }
+    let mut input = take input
+    input.selected = found
+    Ok(Checkout(input: take input, package: found))
+}
+
 // An archive and a dependency hold verified content, so they are read from that content alone.
 // A directory wins over a dependency of the same name.
 fn operand(
@@ -697,6 +741,7 @@ fn operand(
     e: driver_call.Backend,
     path: String,
     packages: compiler_flags_core.PackageSource,
+    include_tests: bool,
 ) -> Result[Operand, String] {
     if string.ends_with(path, ".hpkg") {
         let raw = compiler_flags_cli.read_any_file(d, path, pkg_archive_core.ARCHIVE_LIMIT)?
@@ -727,27 +772,39 @@ fn operand(
     if option.is_some(alias) && !holds_manifest(d, ".") {
         return Error("cannot open package directory \(path)")
     }
+    if include_tests {
+        let (raw, dir, std_raw) = compiler_flags_cli.capture_test_sources(d, t, e, from, packages)?
+        let input = check.member_test_list_input(raw, dir, std_raw)?
+        let package = input.selected
+        if let Some(name) = alias {
+            let Some(found) = find_alias(input, name) else {
+                let owner_id = clone(input.packages[int.widen(input.selected)].id)
+                return Error(
+                    "no package directory \(name), and \(owner_id) has no dependency \(name)",
+                )
+            }
+            return resolve_alias_operand(raw, take input, found)
+        }
+        return Ok(Checkout(input: take input, package))
+    }
     let (raw, dir, std_raw) = compiler_flags_cli.capture_sources(d, t, e, from, packages)?
     let input = check.member_check_input(raw, dir, std_raw)?
-    let mut package = input.selected
+    let package = input.selected
     if let Some(name) = alias {
-        let owner = view input.packages[int.widen(input.selected)]
-        let mut bound: Option[u32] = None
-        for binding in owner.aliases {
-            if binding.alias == name {
-                bound = Some(binding.package)
-            }
+        if let Some(found) = find_alias(input, name) {
+            return resolve_alias_operand(raw, take input, found)
         }
-        let Some(found) = bound else {
-            return Error("no package directory \(name), and \(owner.id) has no dependency \(name)")
+        let owner_id = clone(input.packages[int.widen(input.selected)].id)
+        let (
+            test_raw,
+            test_dir,
+            test_std,
+        ) = compiler_flags_cli.capture_test_sources(d, t, e, from, packages)?
+        let test_input = check.member_test_list_input(test_raw, test_dir, test_std)?
+        if let Some(found) = find_alias(test_input, name) {
+            return resolve_alias_operand(test_raw, take test_input, found)
         }
-        package = found
-        if found == check.STD_PACKAGE {
-            return Ok(Standard)
-        }
-        if let Some(take content) = captured_content(raw, input.packages[int.widen(found)].id)? {
-            return Ok(Content(take content))
-        }
+        return Error("no package directory \(name), and \(owner_id) has no dependency \(name)")
     }
     Ok(Checkout(input: take input, package))
 }

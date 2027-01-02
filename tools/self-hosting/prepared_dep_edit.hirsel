@@ -642,6 +642,7 @@ fn check_member_with_fallback(
     member: u64,
     with_tests: bool,
     report_ids: List[String],
+    allow_caller_errors: bool,
     std_bytes: Bytes,
     full_cards: bool,
     mut reads: check.SourceReads,
@@ -670,14 +671,10 @@ fn check_member_with_fallback(
         full_cards,
         mut reads,
     )
-    // Only add supplies focus identities. An unbound qualifier in the consumer leaves
-    // every declared dependency, including path members, subject to its own check.
+    // `hirsel add` never blocks on WIP compile errors in the caller's own sources or tests;
+    // every added dependency and its authority ceiling are still checked strictly.
     let m = view ws.members[member]
-    if let Error(
-        failure,
-    ) = view checked && !list.is_empty(report_ids)
-        && failure.unbound_in == Some(clone(m.id))
-        && !list.contains(report_ids, m.id) {
+    if let Error(_) = view checked && allow_caller_errors && !list.contains(report_ids, m.id) {
         let edges = member_edges(ws, m, with_tests)
             ?=> |why| dep_edit_core.failed("package_check_failed", why)
         let mut roots: List[String] = []
@@ -700,6 +697,35 @@ fn check_member_with_fallback(
             full_cards,
             mut reads,
         )
+        if let Error(_) = view checked {
+            let mut dep_roots: List[String] = []
+            let mut dep_bounds: List[(String, Edge)] = []
+            let mut skipped_local = false
+            for edge in edges {
+                if map.contains(ws.by_id, edge.id) && !list.contains(report_ids, edge.id) {
+                    skipped_local = true
+                    continue
+                }
+                list.push(mut dep_roots, clone(edge.id))
+                list.push(mut dep_bounds, (clone(m.manifest_rel), clone(edge)))
+            }
+            if skipped_local {
+                checked = check_trial_graph(
+                    d,
+                    mut reference,
+                    overrides,
+                    ws,
+                    libraries,
+                    dep_roots,
+                    map.new(),
+                    dep_bounds,
+                    report_ids,
+                    std_bytes,
+                    full_cards,
+                    mut reads,
+                )
+            }
+        }
     }
     let found = match checked {
         Ok(take found) => take found,
@@ -752,6 +778,7 @@ fn trial(
     focus_ids: List[String],
     tests: bool,
     full_cards: bool,
+    allow_caller_errors: bool,
     opts: EditOptions,
     store: Option[Dir],
     mut acquired: pkg_archive.Acquisition,
@@ -1051,6 +1078,7 @@ fn trial(
                         i,
                         true,
                         focus_ids,
+                        allow_caller_errors,
                         std_bytes,
                         full_cards,
                         mut reads,
@@ -1073,6 +1101,7 @@ fn trial(
                         i,
                         with_tests,
                         focus_ids,
+                        allow_caller_errors,
                         std_bytes,
                         full_cards,
                         mut reads,
@@ -1093,6 +1122,7 @@ fn trial(
                         i,
                         with_tests,
                         focus_ids,
+                        allow_caller_errors,
                         std_bytes,
                         full_cards,
                         mut reads,
@@ -1149,6 +1179,7 @@ fn trial(
                         i,
                         with_tests,
                         focus_ids,
+                        allow_caller_errors,
                         std_bytes,
                         full_cards,
                         mut reads,
@@ -1548,6 +1579,104 @@ fn registry_minimum(
     Ok(minimum)
 }
 
+fn locked_provider(root_rel: String, locator: source.lock.LockSource) -> source.lock.LockSource {
+    match locator {
+        source.lock.Via(_) | source.lock.Url(_) | source.lock.Store => source.lock.Store,
+        source.lock.Archive(path) => source.lock.Archive(dep_join_rel(root_rel, path)),
+        source.lock.Git(
+            url: url,
+            rev: rev,
+            dir: dir,
+        ) => source.lock.Git(url: clone(url), rev: clone(rev), dir: clone(dir)),
+        source.lock.Registry(origin) => source.lock.Registry(clone(origin)),
+    }
+}
+
+fn locked_offer(
+    d: Dir,
+    tools: Result[Dir, String],
+    ws: pkg_resolve.DepWorkspace,
+    given: String,
+    opts: EditOptions,
+    store: Option[Dir],
+) -> Result[Option[pkg_resolve.Offer], dep_edit_core.Refusal] {
+    let mut lock_names: List[String] = ["hirsel.lock"]
+    if opts.tests {
+        list.push(mut lock_names, "hirsel.test.lock")
+    }
+    let short_ok = !string.contains(given, "/") && !string.contains(given, "@")
+    let mut seen: Map[String, bool] = map.new()
+    let mut matches: List[(source.lock.LockRow, Inline[u8, 32])] = []
+    for name in lock_names {
+        let path = dep_join_rel(ws.root_rel, name)
+        let Some(
+            raw,
+        ) = dep_read_optional(d, map.new(), path, dep_hdata_limits().bytes)
+            ?=> |why| dep_edit_core.failed("filesystem", why) else {
+            continue
+        }
+        let Ok(rows) = source.lock.read(raw) else {
+            continue
+        }
+        for row in rows {
+            if !source.lock.published(row) {
+                continue
+            }
+            let Some(root) = row.root else {
+                continue
+            }
+            let key = "\(row.id)\n\(source.lock.root_display(root))"
+            if map.contains(seen, key) {
+                continue
+            }
+            let Some((pkg_name, _)) = source.lock.identity(row.id) else {
+                continue
+            }
+            let tail = match string.rsplit_once(pkg_name, "/") {
+                Some((_, part)) => clone(part),
+                None => clone(pkg_name),
+            }
+            let matched = row.id == given || pkg_name == given || (short_ok && tail == given)
+            if matched {
+                map.insert(mut seen, take key, true)
+                list.push(mut matches, (clone(row), root))
+            }
+        }
+    }
+    if list.is_empty(matches) {
+        return Ok(None)
+    }
+    if list.len(matches) > 1 {
+        let mut ids: List[String] = []
+        for (row, _) in matches {
+            list.push(mut ids, clone(row.id))
+        }
+        let mut joined = ""
+        string.join(mut joined, ids, ", ")
+        return Error(dep_edit_core.invalid(
+            "\(given) matches multiple locked packages (\(joined)); name the full package identity (e.g. \(matches[0].0.id))",
+        ))
+    }
+    let (row, root) = clone(matches[0])
+    let Ok(take content) = stored_library(tools, store, root) else {
+        return Error(dep_edit_core.unresolved(
+            "\(row.id) \(source.lock.root_display(root)) is not in the package store; run hirsel fetch .",
+        ))
+    }
+    let source.lock.Published(raw_loc) = row.kind else {
+        return Ok(None)
+    }
+    Ok(Some(pkg_resolve.Offer(
+        given: clone(given),
+        id: clone(content.id),
+        name: clone(content.name),
+        major: content.major,
+        root: Some(root),
+        provider: Pinned(locked_provider(ws.root_rel, raw_loc)),
+        reference: None,
+    )))
+}
+
 fn offer(
     d: Dir,
     here: String,
@@ -1601,32 +1730,40 @@ fn offer(
         },
         ArchiveFile(path) => archive_operand(d, here, path, mut acquired),
         Supplied(id) => supplied_offer(given, id, tools),
-        Directory(_) => if registry {
-            if option.is_some(opts.policy.offline) {
-                return Error(dep_edit_core.failed("network", "cannot select \(given) offline"))
+        Directory(_) => {
+            if map.contains(ws.by_dir, dir) {
+                return pkg_resolve.member_offer(ws, given, dir)
             }
-            let minimum = registry_minimum(
-                ws,
-                if opts.workspace {
-                    None
-                } else {
-                    ws.selected_idx
-                },
-            )?
-            let query = pkg_registry.query(given, minimum) ?=> |why| dep_edit_core.invalid(why)
-            let item = pkg_archive.select_registry(d, mut acquired, query, None, store)
-                ?=> |why| dep_edit_core.unresolved("\(given): \(why)")
-            Ok(pkg_resolve.Offer(
-                given: clone(given),
-                id: "\(item.name)@\(item.major)",
-                name: clone(item.name),
-                major: item.major,
-                root: Some(item.root),
-                provider: Pinned(Registry(clone(item.origin))),
-                reference: None,
-            ))
-        } else {
-            pkg_resolve.member_offer(ws, given, dir)
+            if let Some(take found) = locked_offer(d, tools, ws, given, opts, store)? {
+                return Ok(take found)
+            }
+            if registry {
+                if option.is_some(opts.policy.offline) {
+                    return Error(dep_edit_core.failed("network", "cannot select \(given) offline"))
+                }
+                let minimum = registry_minimum(
+                    ws,
+                    if opts.workspace {
+                        None
+                    } else {
+                        ws.selected_idx
+                    },
+                )?
+                let query = pkg_registry.query(given, minimum) ?=> |why| dep_edit_core.invalid(why)
+                let item = pkg_archive.select_registry(d, mut acquired, query, None, store)
+                    ?=> |why| dep_edit_core.unresolved("\(given): \(why)")
+                Ok(pkg_resolve.Offer(
+                    given: clone(given),
+                    id: "\(item.name)@\(item.major)",
+                    name: clone(item.name),
+                    major: item.major,
+                    root: Some(item.root),
+                    provider: Pinned(Registry(clone(item.origin))),
+                    reference: None,
+                ))
+            } else {
+                pkg_resolve.member_offer(ws, given, dir)
+            }
         },
     }
 }
@@ -1832,6 +1969,7 @@ fn add(
         focus_ids,
         opts.tests,
         false,
+        true,
         opts,
         store,
         mut acquired,
@@ -2047,6 +2185,7 @@ fn remove(
         [(clone(m.manifest_rel), Some(take before), take after)],
         [],
         opts.tests,
+        false,
         false,
         opts,
         store,
