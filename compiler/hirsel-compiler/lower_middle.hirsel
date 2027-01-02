@@ -1806,8 +1806,62 @@ fn fold_low_word(
     Some((input, fold_resize(mut tree, result, ir.U64)))
 }
 
+fn distance_index(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    stay: u64,
+    back: u64,
+    count: ir.ValueId,
+    limit: ir.ValueId,
+) -> Option[(u64, Option[ir.ValueId], u64)] {
+    for t in f.order {
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            let ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, left: base, right: i, result: j,
+                fail: None) = b.insts[k] else { continue }
+            if i != count || !pr_dominates(f.idom, stay, t) || !pr_dominates(f.idom, t, back) { continue }
+            if base != limit {
+                let ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, left: end, right: one, ..) =
+                    crc_def(b, defs, base)? else { return None }
+                if end != limit || word_const(b, defs, one) != Some(1) { return None }
+                return Some((k, Some(one), k))
+            }
+            for block in f.order {
+                let row = b.blocks[block].insts
+                for other in int.widen(row.start) .. ir.end(row) {
+                    if let ir.Binary(op: ir.Sub, ty: ty, left: value, right: one, fail: fail, ..) =
+                        b.insts[other] && (ty == ir.U64 || ty == ir.I64 && fail == None)
+                        && value == j && word_const(b, defs, one) == Some(1)
+                        && pr_dominates(f.idom, t, block) && pr_dominates(f.idom, block, back) {
+                        return Some((k, Some(one), other))
+                    }
+                }
+            }
+            return Some((k, None, PR_NONE))
+        }
+    }
+    None
+}
+
+fn count_distances(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.len(b.blocks) < 3 || list.len(b.insts) > UNROLL_MAX_RAW_INSTS {
+        return None
+    }
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, fail: None, ..) = inst {
+            return remaining_turns(b, mut known, true)
+        }
+    }
+    None
+}
+
 fn count_remaining(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 || list.is_empty(b.calls) || list.len(b.blocks) < 3 { return None }
+    remaining_turns(b, mut known, false)
+}
+
+fn remaining_turns(b: ir.Body, mut known: Known, distance: bool) -> Option[ir.Body] {
     let mut possible = false
     for block in b.blocks {
         if block.params.len == 0 || block.insts.len == 0 { continue }
@@ -1823,6 +1877,9 @@ fn count_remaining(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut uses: List[u64] = []
     let mut into: List[List[u64]] = []
     let mut defs: List[u64] = []
+    let mut to: List[u64] = []
+    let mut gone: List[bool] = []
+    let mut budget = 32u64
     for t in f.order {
         let block = b.blocks[t]
         if t == 0 || !f.headers[t] || f.exc[t] || block.params.len == 0 || block.insts.len == 0 {
@@ -1835,8 +1892,9 @@ fn count_remaining(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let pos = pr_param_index(b, t, i)
         if pos == PR_NONE || ok != test || pr_param_index(b, t, cap) != PR_NONE { continue }
         if list.is_empty(uses) { uses = pr_uses(b) }
-        if uses[ir.value_name(i)] != 2 || uses[ir.value_name(test)] != 1
-            || uses[ir.value_name(cap)] != 1 { continue }
+        let expected = if distance { 3u64 } else { 2u64 }
+        if uses[ir.value_name(i)] != expected || uses[ir.value_name(test)] != 1
+            || !distance && uses[ir.value_name(cap)] != 1 { continue }
         if list.is_empty(into) { into = pk_incoming_edges(b, f) }
         if list.len(into[t]) != 2 { continue }
         let mut start = into[t][0]
@@ -1852,11 +1910,34 @@ fn count_remaining(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let zero = value_of(block_arg(b, start, pos))
         let step = block_arg(b, back, pos)
         if list.is_empty(defs) { defs = made_at(b) }
-        if defs[ir.value_name(cap)] != PR_NONE || uses[step] != 1 || defs[step] == PR_NONE
+        let bound = defs[ir.value_name(cap)]
+        if bound != PR_NONE && (!distance || room_inside(b, t, bound))
+            || uses[step] != 1 || defs[step] == PR_NONE
             || word_const(b, defs, zero) != Some(0) { continue }
         let ir.Binary(op: ir.Add, ty: ir.I64, left: l, right: r, fail: None, ..) =
             b.insts[defs[step]] else { continue }
         if l != i || word_const(b, defs, r) != Some(1) { continue }
+        if distance {
+            if block.params.len > 2 { continue }
+            if budget == 0 { break }
+            budget -= 1
+            let Some((site, unit, dec)) = distance_index(b, f, defs, stay, f.src[back], i, cap)
+                else { continue }
+            if list.is_empty(to) {
+                to = identity_names(ir.names(b))
+                ir.fill(mut gone, list.len(b.insts), false)
+            }
+            if site != dec {
+                to[word_result(b, b.insts[site])] = ir.value_name(i)
+                gone[site] = true
+            }
+            if let Some(one) = unit {
+                let name = word_result(b, b.insts[dec])
+                set_inst(b, mut owned, dec, word_op(ir.Sub, value_of(name), i, one))
+                to[step] = name
+                gone[defs[step]] = true
+            }
+        }
         set_inst(b, mut owned, at, ir.Compare(op: ir.Ne, ty: ir.U64, result: ok, left: i, right: zero))
         set_inst(b, mut owned, defs[step], word_op(ir.Sub, value_of(step), i, r))
         if let Some(mut w) = owned {
@@ -1869,6 +1950,15 @@ fn count_remaining(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             let incoming = pk_pool(mut w, values)
             w.edges[start].args = incoming
         }
+    }
+    if distance {
+        let Some(take w) = take owned else { return None }
+        let mut out = take w
+        pr_apply(mut out, to, gone)
+        let mut clean = keep_reached(out, reached_blocks(out))
+        let flow = pr_flow(pr_exits(clean))?
+        let _ = drop_unused(mut clean, flow)
+        return Some(take clean)
     }
     take owned
 }
