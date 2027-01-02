@@ -165,7 +165,7 @@ fn so_layout_and_validation_laws(probe_fd: u64, cwd: u64) noalloc {
     )
     so_assert(bytes[ResolverEnv] == 72 && rt.align_of(ResolverEnv) == 8, 12)
     so_assert(rt.offset_of(ResolverEnv, entry) == 0 && rt.offset_of(ResolverEnv, text) == 8, 13)
-    so_assert(bytes[LinuxLaunchState] == 328 && rt.align_of(LinuxLaunchState) == 8, 14)
+    so_assert(bytes[LinuxLaunchState] == 360 && rt.align_of(LinuxLaunchState) == 8, 14)
     so_assert(
         rt.offset_of(LinuxLaunchState, resolver) == 0
             && rt.offset_of(LinuxLaunchState, resolver_fd) == 72
@@ -831,6 +831,103 @@ fn so_deadline_laws() noalloc {
 }
 
 @private_kernel
+fn so_p2_11_laws(probe_fd: u64, cwd: u64) noalloc {
+    // 1. start_env saturates at 7 (never wraps u64 back into <= 6).
+    let opts = rt.stack_alloc(bytes[StartOptions], 8)
+    init_start_options(opts)
+    let mut k = 0
+    while k < 10 {
+        start_env(opts, rt.global(so_custom_extra))
+        k = k + 1
+    }
+    so_assert(rt.borrow(StartOptions, opts).env_count == 7, 170)
+    so_assert(!start_options_valid(opts), 171)
+
+    // 2. session_bindings under profiler mode must be prefixed with `=` just like initial_env.
+    // Bindings buffer: "LD_PRELOAD=/evil\0FOO=1\0KEY\0" (27 bytes).
+    let bind_buf = rt.stack_alloc(32, 8)
+    // "LD_PRELOAD=/evil\0" (17 bytes)
+    rt.store64(bind_buf, 0x4f4c4552505f444c)
+    rt.store64(bind_buf + 8, 0x6976652f3d4441)
+    rt.store8(bind_buf + 15, 108)
+    rt.store8(bind_buf + 16, 0)
+    // "FOO=1\0" (6 bytes at offset 17)
+    rt.store8(bind_buf + 17, 70)
+    rt.store8(bind_buf + 18, 79)
+    rt.store8(bind_buf + 19, 79)
+    rt.store8(bind_buf + 20, 61)
+    rt.store8(bind_buf + 21, 49)
+    rt.store8(bind_buf + 22, 0)
+    // "KEY\0" (4 bytes at offset 23)
+    rt.store8(bind_buf + 23, 75)
+    rt.store8(bind_buf + 24, 69)
+    rt.store8(bind_buf + 25, 89)
+    rt.store8(bind_buf + 26, 0)
+
+    let saved_prof = rt.load64(rt.global(profiler))
+    let saved_sess = rt.load64(rt.global(session))
+    let saved_b = rt.load64(rt.global(session_bindings))
+    let saved_be = rt.load64(rt.global(session_bindings_end))
+    let saved_env = rt.load64(rt.global(initial_env))
+
+    let fake_env = [rt.global(so_key), rt.global(so_keys), 0]
+    let own = [rt.global(so_custom_extra), 0]
+    rt.store64(rt.global(profiler), 1)
+    rt.store64(rt.global(session), 5)
+    rt.store64(rt.global(session_bindings), bind_buf)
+    rt.store64(rt.global(session_bindings_end), bind_buf + 27)
+    rt.store64(rt.global(initial_env), rt.ptr(fake_env))
+
+    let envp = session_envp(rt.ptr(own), 0)
+    so_assert(!failed(envp) && envp != rt.ptr(own), 172)
+    // Entry 0: own ("CUSTOM_EXTRA=yes")
+    so_assert(same(rt.load64(envp), rt.global(so_custom_extra), 16), 173)
+    // Entry 1: "=LD_PRELOAD=/evil\0"
+    let e1 = rt.load64(envp + 8)
+    so_assert(rt.load8(e1) == 61 && same(e1 + 1, bind_buf, 17), 174)
+    // Entry 2: "=FOO=1\0"
+    let e2 = rt.load64(envp + 16)
+    so_assert(rt.load8(e2) == 61 && same(e2 + 1, bind_buf + 17, 6), 175)
+    // Entry 3: "=KEYS=no\0" (KEY=Jefe was removed by binding "KEY")
+    let e3 = rt.load64(envp + 24)
+    so_assert(rt.load8(e3) == 61 && same(e3 + 1, rt.global(so_keys), 8), 176)
+    so_assert(rt.load64(envp + 32) == 0, 177)
+    session_release(envp, rt.ptr(own))
+
+    // 3. FD 3-4 overlap under profiler mode is rejected fail-closed.
+    let saved_cs = rt.load64(rt.global(caller_stream))
+    let saved_sl = rt.load64(rt.global(session_listener))
+    rt.store64(rt.global(caller_stream), 10)
+    rt.store64(rt.global(session_listener), 11)
+    so_assert(fd_slots_conflict(0), 178)
+    let streams = [0, 1, 2]
+    let argv = [rt.global(so_matrix_arg0), 0]
+    init_start_options(opts)
+    rt.borrow_mut(StartOptions, opts).resolver_mode = ResolverNone
+    so_assert(os_start(probe_fd, cwd, rt.ptr(argv), rt.ptr(streams), opts) == 0 - 22, 179)
+
+    // Without profiler or without listener, fd 3 does not conflict.
+    rt.store64(rt.global(session_listener), 0)
+    so_assert(!fd_slots_conflict(0), 180)
+    // Simulate caller_errors() on fd 4 if fd 4 is currently unused.
+    let saved_fd4 = rt.syscall(72, 4, 1)
+    if failed(saved_fd4) {
+        so_assert(rt.syscall(292, 2, 4, 0) == 4, 181)
+        so_assert(caller_errors() && fd_slots_conflict(9), 182)
+        so_assert(!fd_slots_conflict(0), 183)
+        close_fd(4)
+    }
+
+    rt.store64(rt.global(caller_stream), saved_cs)
+    rt.store64(rt.global(session_listener), saved_sl)
+    rt.store64(rt.global(profiler), saved_prof)
+    rt.store64(rt.global(session), saved_sess)
+    rt.store64(rt.global(session_bindings), saved_b)
+    rt.store64(rt.global(session_bindings_end), saved_be)
+    rt.store64(rt.global(initial_env), saved_env)
+}
+
+@private_kernel
 pub fn hirsel_core_start_options_slot(argc: i32, argv: u64, env: u64) -> i32 noalloc {
     hirsel_core_boot(env, 0, 0)
     so_assert(argc == 3i32, 2)
@@ -844,6 +941,7 @@ pub fn hirsel_core_start_options_slot(argc: i32, argv: u64, env: u64) -> i32 noa
     let second = rt.load8(mode_p + 1)
     if first == 109 {
         // "matrix"
+        so_p2_11_laws(probe_fd, cwd)
         so_matrix_laws(probe_fd, cwd)
         so_deadline_laws()
     } else if first == 112 {
