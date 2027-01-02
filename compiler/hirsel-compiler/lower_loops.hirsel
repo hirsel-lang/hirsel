@@ -13585,6 +13585,7 @@ type Front {
     tested: List[Bound],
     strides: List[StrideBound],
     windows: List[(u64, u64)],
+    interior: bool,
     rows: List[SteadyRow],
     // The address computation, base and byte stride for the copy.
     row_bases: List[(u64, u64, u64, u64)],
@@ -13678,6 +13679,7 @@ fn fresh_front(b: ir.Body, q: Turning) -> Front {
         tested: ir.empty_list(),
         strides: ir.empty_list(),
         windows: ir.empty_list(),
+        interior: false,
         rows: ir.empty_list(),
         row_bases: ir.empty_list(),
         row_offsets: ir.empty_list(),
@@ -14340,7 +14342,28 @@ fn try_split(
     } else {
         let words = unchanged_words(b, q, bounds.way)
         hold_unchanged(b, q, words, mut g)
-        let found = lane_work(b, f, s, bounds, q, u, c, g, walked, settled, t)
+        let mut found = lane_work(b, f, s, bounds, q, u, c, g, walked, settled, t)
+        if option.is_none(found) && list.len(g.params) == 1 && list.len(u.stores) == 1
+            && u.stores[0].width == 1 && option.is_none(turns_miss(b, q, u, c, t))
+            && has_wrapped_access(b, s, q, u, c) {
+            let saved = body_sizes(w)
+            let (args, calls, arms) = (list.len(w.args), list.len(w.calls), list.len(w.arms))
+            let mut middle = clone(g)
+            let mut checked = clone(settled)
+            middle.interior = true
+            test_due(b, s, u, c, false, mut middle, mut w)
+            peel_first(b, q, u, c, checked, mut middle, mut w)
+            peeled_headers(b, s, q, u, c, t, mut checked, mut middle, mut w)
+            found = tree_plan(b, s, q, u, c, middle, walked, checked, t)
+            if option.is_none(found) {
+                discard_front(mut w, saved)
+                ir.truncate(mut w.args, args)
+                ir.truncate(mut w.calls, calls)
+                ir.truncate(mut w.arms, arms)
+            } else {
+                g = take middle
+            }
+        }
         if option.is_none(found) {
             for (v, _) in words {
                 g.moved[v] = PR_NONE
@@ -14350,6 +14373,12 @@ fn try_split(
     }
     if let Some((stream, work)) = lanes {
         test_due(b, s, u, c, false, mut g, mut w)
+        if g.interior {
+            let one = front_constant(mut w, mut g, 1)
+            let last = g.last
+            let interior = front_word(mut w, mut g, ir.Sub, last, one)
+            g.last = interior
+        }
         let mut strided: Option[ir.EdgeId] = None
         vector_prefix(b, f, s, q, u, c, stream, work, mut strided, mut g, mut w)
         if let Some(edge) = strided && b.task_base == 0 && !exact && saved_tests(b, q, settled) > 0 {
@@ -16300,6 +16329,45 @@ fn joined_scale(
     None
 }
 
+fn wrapped_neighbor(b: ir.Body, s: Sums, u: Turned, c: Counted, v: u64) -> Option[i64] {
+    let FixedStep(1) = c.step else { return None }
+    if b.task_base != 0 || c.lead != 1 || c.wraps {
+        return None
+    }
+    let Some(ir.Call(call: call)) = lane_def(b, u, v) else {
+        return None
+    }
+    if !machine.inline_select(b, def_in(u, v)) {
+        return None
+    }
+    let args = b.calls[int.widen(call.id)]
+    let pred = pk_arg(b, args, 0)
+    let Some(ir.Compare(op: op, ty: ir.U64 | ir.I64, left: l, right: r, ..)) = lane_def(b, u, pred) else {
+        return None
+    }
+    let (edge, middle) = if op == ir.Eq {
+        (pk_arg(b, args, 1), pk_arg(b, args, 2))
+    } else if op == ir.Ne {
+        (pk_arg(b, args, 2), pk_arg(b, args, 1))
+    } else {
+        return None
+    }
+    if s.root[middle] != c.count {
+        return None
+    }
+    for (x, y) in [(ir.value_name(l), ir.value_name(r)), (ir.value_name(r), ir.value_name(l))] {
+        if s.offset[middle] == 1 && x == middle && y == c.limit && word_is(words_of(s), edge, 0) {
+            return Some(1)
+        }
+        if s.offset[middle] == int.U64_MAX && x == c.count && word_is(words_of(s), y, 0)
+            && s.root[edge] == s.root[c.limit]
+            && int.wrapping_add(s.offset[edge], 1) == s.offset[c.limit] {
+            return Some(-1)
+        }
+    }
+    None
+}
+
 fn counted_line(
     b: ir.Body,
     s: Sums,
@@ -16397,6 +16465,17 @@ fn counted_line(
     }
     if depth == 0 || def_in(u, root) == PR_NONE {
         return None
+    }
+    if wrapped_neighbor(b, s, u, c, root) != None {
+        return Some(Line(
+            from: PR_NONE,
+            other: PR_NONE,
+            cursor: PR_NONE,
+            scale: 1,
+            offset: offset,
+            right: 0,
+            loose: true,
+        ))
     }
     let ir.Binary(
         op: op,
@@ -17578,5 +17657,77 @@ fn start_count(
             g.last = last
             true
         }
+    }
+}
+
+fn has_wrapped_access(b: ir.Body, s: Sums, q: Turning, u: Turned, c: Counted) -> bool {
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Call(call: call) = b.insts[i] && machine.inline_select(b, i) {
+                let v = ir.value_name(b.pool[int.widen(b.calls[int.widen(call.id)].results.start)])
+                if wrapped_neighbor(b, s, u, c, v) != None {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn peel_first(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    settled: List[Option[bool]],
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let first = list.len(w.blocks) + 1
+    let into = fresh_edge(mut w, first, g.params)
+    close_block(mut w, mut g, ir.Jump(into))
+    let start = list.len(w.edges)
+    let _ = copy_loop(b, q, u, c, g, settled, None, mut w)
+    for i in start .. list.len(w.edges) {
+        if int.widen(w.edges[i].target.id) == first {
+            w.edges[i].target = ir.BlockId(id: ir.narrow(list.len(w.blocks)))
+        }
+    }
+    let count = fresh_value(mut w)
+    g.params = [count]
+    g.opening = pk_pool(mut w, g.params)
+    g.minimum_inst = PR_NONE
+}
+
+fn peeled_headers(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    start: u64,
+    mut settled: List[Option[bool]],
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let mut t = start
+    for _ in q.blocks {
+        if t == q.head || !q.inside[t] {
+            return
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(result: r, address: a) = b.insts[i] {
+                if let Some(at) = lasting(b, s, u, r, a) && at.root < int.widen(b.values)
+                    && !made_in(u, at.root) {
+                    let _ = lead(b, s, q, u, c, t, i, true, mut settled, mut g, mut w)
+                }
+            } else if let ir.Compare(..) = b.insts[i] && settled[i] == None {
+                let _ = lead(b, s, q, u, c, t, i, false, mut settled, mut g, mut w)
+            }
+        }
+        let Some(e) = sure_edge(b, u, settled, t) else {
+            return
+        }
+        t = int.widen(b.edges[e].target.id)
     }
 }
