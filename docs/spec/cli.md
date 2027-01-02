@@ -2081,10 +2081,27 @@ Workspace JSON is available for tests, including
 `--metrics`, `--manifest`,
 and `--logical-charge-report`, which name one package or one output.
 
+### Inspecting GPU declarations
+
+`hirsel inspect --gpu [--interface] [--module gpu] [--filter TEXT] [--json]`
+lists the device types and function overloads available to [GPU code](gpu.md).
+It requires the toolchain's pinned `hirsel-gpu` program. It works outside a package
+and needs no plan, shader source or graphics device.
+
+```console
+$ hirsel inspect --gpu --filter vec2
+gpu@1/gpu/vec2	pub fn vec2(x: f32, y: f32) -> F2
+```
+
+In the v2 JSON reply, `result.modules[0].items` holds the matching signatures
+and `result.compiler` gives the same SHA-256 digest as `result.gpu.compiler`
+on a GPU build. A filter with no matches yields an empty `result.modules` array.
+GPU inspection refuses `--source`, `--libraries` and other inspection targets.
+
 ### Inspecting source
 
 `hirsel inspect --source` prints source text where `--interface` prints signatures. It takes the
-same operands and `--module`, `--filter` and `--json`. Each top-level declaration, private ones
+same package, core and std operands and `--module`, `--filter` and `--json`. Each top-level declaration, private ones
 included, is printed whole with its documentation comment and attributes, after a
 `// FILE:LINE` line. `--filter` reads a declaration's path, documentation, attributes and
 signature, not its body. FILE is relative to the library root for `std` and `core`. With

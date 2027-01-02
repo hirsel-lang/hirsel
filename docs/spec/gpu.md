@@ -111,6 +111,17 @@ hirsel build . --gpu triple.gpu.json --emit job -o triple.job
 
 A job is a version-specific replay of the exact plan and sources, including their contents. Capture reads the selected tree, skips caches and compilation, and reports `origin=capture`. Use the same kit to replay it. The helper writes optional local timings to standard error. The [process benchmark](../../tools/hirsel-gpu/bench/README.md) uses this path.
 
+### Looking up the device API
+
+Run `hirsel inspect --gpu` to see the checked types and functions available in a shader. Narrow the result with `--filter` or read signatures and the compiler digest with `--json`.
+
+```sh
+hirsel inspect --gpu --filter vec2
+hirsel inspect --gpu --json
+```
+
+The [inspection command](cli.md) reads declarations from the installed shader compiler. The digest in `result.compiler` identifies that executable. An editor can use its signatures in captured files while that digest matches the watch. The compiler still checks whether each call is valid for the selected stage. A missing or mismatched executable fails inspection.
+
 ### Entry points and resources
 
 The map adds `map_output` and `map_count` after the ordinary parameters. Each invocation with global x less than the count evaluates the body and stores exactly one word at x. The tail does no reads. Dispatch in x only. Pass the output capacity in bytes to `groups_triple(args, capacity)`, reject `None` and skip a zero result. Validate the returned group count against the device before dispatch. One group has eight invocations in this example. Additional parameters can supply read-only buffers and scalar values. A map cannot supply extra writable buffers or atomic targets.
