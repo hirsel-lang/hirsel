@@ -126,7 +126,9 @@ fn promote_to_tiered(mut db: store.Db, collection_id: u32) -> Result[(), store.E
 
 ### Incremental projectors (`store.projector`)
 
-A projector keeps derived tables current with a source `Table[K, V]`, either `Local` inside the same Store or across Places via `Follower(f)`:
+A projector keeps derived tables current with a source `Table[K, V]`. Use `Local` for a source inside the same Store or `Follower(f)` for a source on another Place.
+
+In the fold's `apply` callback, call `store.fold_is_delta(page)` before consuming changes with `store.next_change(mut page, written)`. It returns true for changes since a published image and false for a whole-source build or rebuild. The answer is available on the first page, even when the stored projection has no open pass, and stays the same on resumed pages.
 
 1. Declare the reserved cursor table with `store.projection(mut d, "search_index")?` and register the projector with `store.projector(mut d, decl, source, Local, fold, store.cadence(), steps)?`.
 2. Each `Fold` supplies three capture-free `StaticFn` callbacks (`apply`, `merge`, `drop`) over an `inert + send` environment.

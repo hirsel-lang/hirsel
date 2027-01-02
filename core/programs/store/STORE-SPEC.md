@@ -1175,6 +1175,7 @@ pub type Fold[E: inert + send, K, V, A]: send { env: E,                         
         merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A] nowait],
         drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A] nowait] }
 pub opaque type FoldPage[K, V]                                                  // one page of a pass's changes, in key order
+pub fn fold_is_delta[K, V](page: FoldPage[K, V]) -> bool noalloc                 // true for changes since a published image, false for the whole source
 pub fn next_change[K, V](mut page: FoldPage[K, V], written: u64) -> Result[Option[Delta[K, V]], Error]   // None at the page's end or, after the first, once `written` reaches P (TEND-3)
 pub type Stepped = Folded(u64) | Paged(u64) | Published(u64) | Merging | Merged(u32) | Dropped(u32) | Reloaded | Idle   // one step, run as a `tend` quantum (TEND-1)
 pub type ProjectError[A] = Store(Error) | Apply(A) | Stopped(OutOfTime) | Raised(Causes)   // Stopped is a commit past the steps bound; Raised a fold that trapped
@@ -2945,6 +2946,7 @@ When ready work runs out, call `tend` even if the cut is waiting. Handle any err
 
 <a id="tend-3"></a>**TEND-3. A page is bounded by rows, bytes and postings.** `Limits` gains `postings` (P). Every reader built on `Limits` bounds rows and bytes and ignores `postings`: `scan_page`, `find_page`, `scan_next`, `find_next`, `changes_page`, `read_tail` and `sweep_expired`. P reaches only a projector's fold:
 - `apply` folds a whole page: `apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A] nowait]`. It takes the page's changes with `next_change(mut page, written)`, where `written` is the postings it has written for the changes taken so far. A posting is the consumer's unit of derived output: what one change adds to the derived rows, counted so that P bounds a page's writes (search counts one per distinct term per passage, vector one per code).
+- `fold_is_delta(page)` reads the kind of pass that supplied this page. It returns true for a delta from a published image and false for a whole-source fold, including an initial build, a lost base or an explicit rebuild. The answer is available before the first `next_change` and stays the same on resumed pages. On the first page the stored projection row can still have `pass: None`.
 - A pass page stops before the next change once the postings it has written reach P: `next_change` returns None, and the pass resumes at the first change not taken.
 - `merge` and `drop` receive `limits` and stop between keys once their written postings reach P.
 - Masked keys count as rows (`merge_generations` visits each distinct key once, whether Present or Masked). `merge_generations(tx, t, inputs, start, limits, visit)` takes the merge's `limits`: its visitor returns the postings it wrote for the key, and the page ends after `limits.rows` keys or once they reach P, after at least one key.
