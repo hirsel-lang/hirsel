@@ -44,7 +44,7 @@ typedef struct { Word marker, fact, release, refusal, rows; } Table;
 static Word fact_word, release_word, transfer_word, dispatch_word;
 static Word refusal;
 static unsigned entered, released, dropped;
-static int front, control;
+static int front, control, compiler_peer;
 
 static void refused(Word ctx, uint8_t status, const char *text) {
     assert(status == 1);
@@ -533,6 +533,311 @@ static void bootstrap(enum Scenario mode, const char *diagnostic) {
     close(other[0]);
 }
 
+static void answer_compiler(int peer) {
+    unsigned char tag = 0;
+    struct iovec vec = {&tag, 1};
+    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(int))]; } rights;
+    struct msghdr msg = {.msg_iov=&vec, .msg_iovlen=1, .msg_control=rights.data, .msg_controllen=sizeof rights};
+    assert(recvmsg(peer, &msg, 0) == 1 && tag == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    assert(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)));
+    int call_fd;
+    memcpy(&call_fd, CMSG_DATA(c), sizeof call_fd);
+    assert(write(call_fd, "ok", 2) == 2);
+    close(call_fd);
+}
+
+static void compiler_roundtrip(Word ctx, Word cfg, int peer) {
+    assert(!getenv("HIRSEL_COMPILER") && (fcntl(6, F_GETFD) & FD_CLOEXEC));
+    Word grant = hirsel_core_entry_grant(cfg, 15, 0);
+    assert(grant == 16);
+    Outcome opened = hirsel_core_host_io(ctx, 252, grant, 0, 1, 0);
+    assert(!opened.status && !opened.error && opened.value && !opened.written);
+    if (peer >= 0) answer_compiler(peer);
+    Outcome halves = hirsel_core_net_split(ctx, opened.value, 0);
+    assert(!halves.status && !halves.error && halves.value && halves.written);
+    unsigned char buf[4] = {0};
+    Bytes out = {buf, 0, sizeof buf};
+    Outcome got = hirsel_core_host_recv_bounded(ctx, halves.value, &out, 2, 0, 0, 0, 0);
+    assert(!got.status && !got.error && got.value == 2 && out.len == 2 && !memcmp(buf, "ok", 2));
+    hirsel_core_live_socket_drop(ctx, halves.value);
+    hirsel_core_live_socket_drop(ctx, halves.written);
+}
+
+static uint8_t compiles_place(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    entered++;
+    uint8_t factory = 9;
+    assert(!enter(ctx, &factory) && factory == 1);
+    Word entry = hirsel_core_serving_entry(ctx, 4);
+    assert(entry);
+    compiler_roundtrip(ctx, cfg, compiler_peer);
+    return hirsel_core_place_leave(ctx);
+}
+
+static uint8_t compiles_program(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    entered++;
+    assert(!hirsel_core_serving_entry(ctx, 4) && !hirsel_core_prepare_session(ctx));
+    compiler_roundtrip(ctx, cfg, compiler_peer);
+    return 0;
+}
+
+static uint8_t compiles_prepare(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    entered++;
+    assert(!hirsel_core_serving_entry(ctx, 4));
+    Word session = hirsel_core_prepare_session(ctx);
+    assert(session && !hirsel_core_prepare_session(ctx));
+    hirsel_core_live_socket_drop(ctx, session);
+    compiler_roundtrip(ctx, cfg, compiler_peer);
+    return 0;
+}
+
+static uint8_t lookup_and_compile(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    assert(write(1, "guest", 5) == 5);
+    uint8_t factory;
+    assert(!enter(ctx, &factory) && factory);
+    Word entry = hirsel_core_serving_entry(ctx, 4);
+    Word life = hirsel_core_lifecycle_session(ctx, entry);
+    Outcome halves = hirsel_core_net_split(ctx, life, 0);
+    assert(!halves.status && !halves.error);
+    Word net = hirsel_core_entry_grant(cfg, 1, 0);
+    lifecycle_byte(ctx, halves.value, 'a');
+    for (unsigned i = 0; i < 2; i++) {
+        uint16_t address[9];
+        Bytes name = {(unsigned char *)"a.test", 6, 0}, ip = {(unsigned char *)address, 0, 1};
+        Outcome r = hirsel_core_host_resolve(ctx, net, &name, &ip, 0, 0, 0, 0);
+        assert(!r.status && !r.error && r.value == 1 && ip.len == 1);
+        assert(!ip.data[0] && !memcmp(ip.data + 2, (uint8_t[]){192, 0, 2, 7 + i}, 4));
+        lifecycle_byte(ctx, halves.value, 'b' + i);
+    }
+    compiler_roundtrip(ctx, cfg, -1);
+    return hirsel_core_place_leave(ctx);
+}
+
+static void serving_compiler_cases(const char *cwd) {
+    // 1. Hosted serving Place with Compiler on fd 6.
+    {
+        int comp[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, comp));
+        compiler_peer = fcntl(comp[1], F_DUPFD, 30);
+        int child_end = fcntl(comp[0], F_DUPFD, 30);
+        close(comp[0]), close(comp[1]);
+        assert(compiler_peer >= 0 && child_end >= 0 && dup2(child_end, 6) == 6);
+        close(child_end);
+        assert(!setenv("HIRSEL_COMPILER", "6", 1));
+        int a[2], b[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
+        control = fcntl(a[1], F_DUPFD, 20);
+        front = fcntl(b[1], F_DUPFD, 20);
+        int left = fcntl(a[0], F_DUPFD, 20), right = fcntl(b[0], F_DUPFD, 20);
+        for (int i = 0; i < 2; i++) close(a[i]), close(b[i]);
+        assert(dup2(left, 4) == 4 && dup2(right, 7) == 7);
+        close(left), close(right);
+        assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1) && !setenv("HIRSEL_LOG", OP, 1));
+        Word views[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
+        Word params[] = {15, 0}, names[] = {(Word)"judge", 5};
+        Word input[40] = {1048576, (Word)views, 2, [5]=(Word)1 << 15, [7]=(Word)params, 1, [28]=1};
+        entered = released = dropped = 0;
+        assert(hirsel_core_os_run(input, (Word)names, compiles_place) == 0 && entered == 1);
+        assert(!open_end(front) && !open_end(control) && !open_end(compiler_peer));
+        close(4), close(6), close(7), close(front), close(control), close(compiler_peer);
+    }
+
+    // 2. Hosted serving non-Place program with Compiler on fd 6.
+    {
+        int comp[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, comp));
+        compiler_peer = fcntl(comp[1], F_DUPFD, 30);
+        int child_end = fcntl(comp[0], F_DUPFD, 30);
+        close(comp[0]), close(comp[1]);
+        assert(compiler_peer >= 0 && child_end >= 0 && dup2(child_end, 6) == 6);
+        close(child_end);
+        assert(!setenv("HIRSEL_COMPILER", "6", 1));
+        int a[2], b[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
+        control = fcntl(a[1], F_DUPFD, 20);
+        front = fcntl(b[1], F_DUPFD, 20);
+        int left = fcntl(a[0], F_DUPFD, 20), right = fcntl(b[0], F_DUPFD, 20);
+        for (int i = 0; i < 2; i++) close(a[i]), close(b[i]);
+        assert(dup2(left, 4) == 4 && dup2(right, 7) == 7);
+        close(left), close(right);
+        assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1) && !setenv("HIRSEL_LOG", OP, 1));
+        Word views[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
+        Word params[] = {15, 0}, names[] = {(Word)"judge", 5};
+        Word input[40] = {1048576, (Word)views, 2, [5]=(Word)1 << 15, [7]=(Word)params, 1, [28]=0};
+        entered = 0;
+        assert(hirsel_core_os_run(input, (Word)names, compiles_program) == 0 && entered == 1);
+        assert(!open_end(front) && !open_end(control) && !open_end(compiler_peer));
+        close(4), close(6), close(7), close(front), close(control), close(compiler_peer);
+    }
+
+    // 3. Hosted Prepare on a Place with Compiler on fd 6.
+    {
+        int comp[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, comp));
+        compiler_peer = fcntl(comp[1], F_DUPFD, 30);
+        int child_end = fcntl(comp[0], F_DUPFD, 30);
+        close(comp[0]), close(comp[1]);
+        assert(compiler_peer >= 0 && child_end >= 0 && dup2(child_end, 6) == 6);
+        close(child_end);
+        assert(!setenv("HIRSEL_COMPILER", "6", 1));
+        int a[2], b[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, a) && !socketpair(AF_UNIX, SOCK_STREAM, 0, b));
+        control = fcntl(a[1], F_DUPFD, 20);
+        front = fcntl(b[1], F_DUPFD, 20);
+        int left = fcntl(a[0], F_DUPFD, 20), right = fcntl(b[0], F_DUPFD, 20);
+        for (int i = 0; i < 2; i++) close(a[i]), close(b[i]);
+        assert(dup2(left, 4) == 4 && dup2(right, 7) == 7);
+        close(left), close(right);
+        assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1) && !setenv("HIRSEL_LOG", OP, 1));
+        const char *prep_argv[] = {"--hirsel-n-place=321", "--hirsel-prepare", cwd,
+            "0123456789abcdef0000000000000001", GENERATION, "ff00", NULL};
+        Word views[12], count = 0;
+        for (; prep_argv[count]; count++) {
+            views[2 * count] = (Word)prep_argv[count];
+            views[2 * count + 1] = strlen(prep_argv[count]);
+        }
+        Word dirs[] = {(Word)".", 1}, params[] = {15, 0}, names[] = {(Word)"judge", 5};
+        Word input[40] = {1048576, (Word)views, count, (Word)dirs, 1, (Word)1 << 15, [7]=(Word)params, 1, [28]=1};
+        entered = 0;
+        assert(hirsel_core_os_run(input, (Word)names, compiles_prepare) == 0 && entered == 1);
+        assert(!open_end(front) && !open_end(control) && !open_end(compiler_peer));
+        close(4), close(6), close(7), close(front), close(control), close(compiler_peer);
+    }
+
+    // 4. Full Fleet Place layout: fd 4 lifecycle+resolver channel, fd 6 compiler, fd 7 front, fd 8 places.
+    {
+        FILE *out = tmpfile(), *err = tmpfile();
+        int channel[2], fr[2], life[2], dns[2], comp[2], pl[2];
+        assert(out && err
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, channel)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, fr)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, life)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, dns)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, comp)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, pl));
+        int streams[] = {life[1], dns[1]};
+        unsigned char version = 1;
+        offer_rights(channel[0], &version, 1, streams, sizeof streams);
+        close(life[1]), close(dns[1]);
+        assert(write(life[0], "a", 1) == 1);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            alarm(10);
+            assert(dup2(fileno(out), 1) == 1 && dup2(fileno(err), 2) == 2);
+            fclose(out), fclose(err);
+            int c4 = fcntl(channel[1], F_DUPFD, 30), c6 = fcntl(comp[1], F_DUPFD, 30);
+            int c7 = fcntl(fr[1], F_DUPFD, 30), c8 = fcntl(pl[1], F_DUPFD, 30);
+            assert(c4 >= 0 && c6 >= 0 && c7 >= 0 && c8 >= 0);
+            close(channel[0]), close(channel[1]), close(fr[0]), close(fr[1]);
+            close(life[0]), close(dns[0]), close(comp[0]), close(comp[1]), close(pl[0]), close(pl[1]);
+            assert(dup2(c4, 4) == 4 && dup2(c6, 6) == 6 && dup2(c7, 7) == 7 && dup2(c8, 8) == 8);
+            close(c4), close(c6), close(c7), close(c8);
+            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1)
+                && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1)
+                && !setenv("HIRSEL_LOG", OP, 1)
+                && !setenv("HIRSEL_COMPILER", "6", 1)
+                && !setenv("HIRSEL_PLACES", "8:7", 1)
+                && !setenv("HIRSEL_RESOLVER_INSTANCE", "00112233445566778899aabbccddeeff", 1));
+            Word params[] = {1, 0, 15, 0}, rule[11] = {3, [4]=(Word)"a.test", 6};
+            Word names[] = {(Word)"net", 3, (Word)"judge", 5};
+            Word args[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
+            Word input[40] = {1048576, (Word)args, 2, [5]=2 | ((Word)1 << 15),
+                [7]=(Word)params, 2, (Word)rule, 1, [28]=1};
+            _exit(hirsel_core_os_run(input, (Word)names, lookup_and_compile));
+        }
+        close(channel[0]), close(channel[1]), close(fr[1]), close(comp[1]), close(pl[1]);
+        answer_lookup(dns[0], life[0], 0);
+        answer_lookup(dns[0], life[0], 1);
+        answer_compiler(comp[0]);
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        char text[256];
+        rewind(out), rewind(err);
+        assert(fread(text, 1, sizeof text, out) == 5u && !memcmp(text, "guest", 5));
+        assert(fread(text, 1, sizeof text, err) == 0u);
+        fclose(out), fclose(err);
+        close(life[0]), close(dns[0]), close(fr[0]), close(comp[0]), close(pl[0]);
+    }
+
+    // 5. Refusals: compiler colliding with fd 4, fd 7, places fd 8, handover fd 18, unused or missing.
+    static const struct {
+        const char *comp_env;
+        bool with_places;
+        bool with_handover;
+        bool granted;
+        const char *want_err;
+    } bad[] = {
+        {"4", false, false, true, "not started: serving descriptors failed\n"},
+        {"7", false, false, true, "not started: serving descriptors failed\n"},
+        {"8", true, false, true, "not started: launcher descriptor separation failed\n"},
+        {"18", false, true, true, "not started: handover descriptor failed\n"},
+        {"6", false, false, false,
+            "not started: the launcher's compiler worker is malformed: "
+            "HIRSEL_COMPILER is set, but this program has no grant that uses it; "
+            "start it with `hirsel launcher run IMAGE`\n"},
+        {NULL, false, false, true,
+            "not started: grant `judge` needs the launcher's compiler worker; "
+            "start it with `hirsel launcher run IMAGE`\n"},
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        FILE *err = tmpfile();
+        int a[2], b[2], extra[2];
+        assert(err
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, a)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, b)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, extra));
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            alarm(10);
+            assert(dup2(fileno(err), 2) == 2);
+            fclose(err);
+            int c4 = fcntl(a[1], F_DUPFD, 30), c7 = fcntl(b[1], F_DUPFD, 30), ce = fcntl(extra[1], F_DUPFD, 30);
+            close(a[0]), close(a[1]), close(b[0]), close(b[1]), close(extra[0]), close(extra[1]);
+            assert(dup2(c4, 4) == 4 && dup2(c7, 7) == 7);
+            close(c4), close(c7);
+            if (bad[i].with_places) {
+                assert(dup2(ce, 8) == 8 && !setenv("HIRSEL_PLACES", "8:7", 1));
+            } else if (bad[i].with_handover) {
+                char h[32];
+                snprintf(h, sizeof h, "%d:18:0", getppid());
+                assert(dup2(ce, 18) == 18 && !setenv("HIRSEL_HANDOVER", h, 1));
+            } else {
+                assert(dup2(ce, 6) == 6);
+            }
+            close(ce);
+            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1)
+                && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1)
+                && !setenv("HIRSEL_LOG", OP, 1));
+            if (bad[i].comp_env) assert(!setenv("HIRSEL_COMPILER", bad[i].comp_env, 1));
+            else assert(!unsetenv("HIRSEL_COMPILER"));
+            Word args[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
+            Word params[] = {15, 0}, names[] = {(Word)"judge", 5};
+            Word input[40] = {1048576, (Word)args, 2, [28]=1};
+            if (bad[i].granted) {
+                input[5] = (Word)1 << 15;
+                input[7] = (Word)params;
+                input[8] = 1;
+            }
+            _exit(hirsel_core_os_run(input, bad[i].granted ? (Word)names : 0, compiles_place));
+        }
+        close(a[1]), close(b[1]), close(extra[1]);
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 103);
+        close(a[0]), close(b[0]), close(extra[0]);
+        char got[256] = {0};
+        rewind(err);
+        size_t n = fread(got, 1, sizeof got - 1, err);
+        fclose(err);
+        assert(n == strlen(bad[i].want_err) && !strcmp(got, bad[i].want_err));
+    }
+}
+
 static const char *log_op = OP;
 static void launch(Entry entry, const char *fd, const char *host, const char **argv, uint8_t expected) {
     static uint8_t revision[32] = {0x7f, [31] = 0xff};
@@ -717,6 +1022,7 @@ int main(void) {
     launch(serve, "4", IMAGE, (const char *[]){"--hirsel-n-place=321", NULL}, 103);
     launch(serve, "4", IMAGE, (const char *[]){"--hirsel-generation=0", NULL}, 103);
     launch(serve, "4", IMAGE, (const char *[]){"--hirsel-generation=7", "--hirsel-describe", NULL}, 103);
+    serving_compiler_cases(cwd);
     assert(!chdir("..") && !rmdir(dir));
     puts("Serving start rights, fields, bindings and refusals passed");
     return 0;
