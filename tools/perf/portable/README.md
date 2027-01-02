@@ -209,7 +209,7 @@ same logical visit count as a runtime-bound loop.
 | [`std_sha256_sha512_hmac`](workloads/std_sha256_sha512_hmac/README.md) | SHA-256, SHA-512 and HMAC-SHA256 on short messages, irregular chunks and 64 MiB streams against RustCrypto with default dispatch and portable compression |
 | [`std_memmem_simd_search`](workloads/std_memmem_simd_search/README.md) | SIMD single-byte forward/reverse scanning, prepared substring search and streaming hit iteration on prose, pathological and short header corpora against BurntSushi/memchr 2.8.4 |
 | [`std_hex_simd_codec`](workloads/std_hex_simd_codec/README.md) | Standard library SIMD lowercase/uppercase hex encoding and validating mixed-case decoding across 32-byte digests, odd lengths (1..255 B) and bulk buffers (4 KiB..1 MiB) against `nervosnetwork/faster-hex` v2.2.0 |
-| `vector` | Vectorized kernels |
+| [`vector`](workloads/vector/README.md) | Reductions, scaling and independent loop exits on one core or four with ordered tasks |
 | `memory` | Allocation, reuse and pointer chasing |
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
