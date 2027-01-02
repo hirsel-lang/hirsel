@@ -291,7 +291,8 @@ a pending request only at a **cancellation point**: the entry of every waiting c
 operation (`send`, `receive`, `join` and the waiting provider operations of
 [CAP-5](capabilities.md#cap-5-provider-operations)), the entry of every waiting foreign
 call ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)), each moment such an operation or call
-would wait before its issue, the Wasm checkpoints below and `task.check_cancel()`.
+would wait before its issue, the Wasm checkpoints below, `task.check_cancel()` and the
+entry of `task.yield()`.
 A foreign release
 ([FFI-6](foreign.md#ffi-6-handles)) is the exception: its entry and its waits are not
 cancellation points, so a reached release is always issued. An issued native archive call is beyond
@@ -383,7 +384,7 @@ cleaned ([T7.7](ownership.md#own-26-the-transition-table)).
 Each unit ([CONC-15](#conc-15-units)) has one total order of **events**, over the tasks of
 that unit; a program that never starts a helper is one unit, so its run has one
 order. The events are: spawn, task end, cancellation requests and their
-observation, every `task.check_cancel()`, publication by `send`, every `try_send` decision, delivery by `receive`, every `try_receive` decision, the `Closed` outcome of a blocking `send` or `receive`, every
+observation, every `task.check_cancel()`, every `task.yield()`, publication by `send`, every `try_send` decision, delivery by `receive`, every `try_receive` decision, the `Closed` outcome of a blocking `send` or `receive`, every
 change of a channel's sender count, `join`, every `try_join` decision, channel close, every `latest.publish` and
 `latest.read` and every change of a `Latest` root's handle count (CONC-13), every turn point ([MEM-30](budgets.md#mem-30-step-bounds)), every `task.widen` and
 `task.give_back` ([MEM-19](budgets.md#mem-19-limits)), every refund or hand-over that
@@ -451,8 +452,20 @@ Drop and growth take no steps,
 flow stages run within their item bounds, fixed work weights are indivisible and
 audited native foreign code can run indefinitely ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)).
 Waiting takes no steps, so a run whose tasks all wait still stops with `Deadlock`
-([FAIL-15](failure.md#fail-15-run-stops)). Each `Full`
-below is a poll, so the parent that drains the gate runs while the child polls:
+([FAIL-15](failure.md#fail-15-run-stops)).
+
+`task.yield()` puts the caller behind every task of its unit that is ready when it is called,
+the unit's root and tasks that a wake has already readied included. Each of them that stays
+ready takes a turn before the caller runs again. A task that becomes ready later can run before
+or after the caller. With no other task ready the caller goes on at once. The call fails
+`Cancelled` at its entry if a request is pending (CONC-7). It allocates nothing. The caller
+stays ready, so a run in which a task yields does not stop with `Deadlock`, but other tasks run
+during the call, so a `nowait` function cannot make it
+([LANG-8](language.md#lang-8-signatures)). Other units are not affected. The order among the
+ready tasks stays the scheduler's choice, and a simulated run and a replay keep this rule.
+
+Each `Full` in the next example is a poll, so the parent that drains the gate runs while the
+child polls:
 
 ```hirsel
 fn wait_gate(tx: Sender[()]) {

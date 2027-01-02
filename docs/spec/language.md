@@ -1415,8 +1415,8 @@ except these:
     whose key material a provider holds outside the run;
   - `channel.new`, `channel.sender`, `conn.new`, `conn.client`, `latest.new`,
     `latest.handle` and `flow.new`, which make task objects ([tasks](tasks.md));
-  - `runtime.root_limit`, which reads the run's limit; `task.check_cancel`, which reads its
-    cancellation; `unique.new`, which makes a fresh identity; and `code.revision`, whose
+  - `runtime.root_limit`, which reads the run's limit; `task.check_cancel` and `task.yield`,
+    which read its cancellation; `unique.new`, which makes a fresh identity; and `code.revision`, whose
     value depends on how the compiler lowers code
     ([PROG-9](programs.md#prog-9-code-descriptors)).
 

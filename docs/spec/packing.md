@@ -254,7 +254,8 @@ function the site of the call that reached it (FAIL-2). ABI revision 27 adds
 routines for small blocks. ABI revision 28 passes
 `hirsel_core_finalizer_begin` a slot for the finalizer's step account (MEM-30). ABI revision 29
 passes the slot to `hirsel_core_finalizer_end` too, which restores the stack limit from it
-(FAIL-17). Installation requires the matching ABI digest. Older identities are not rewritten.
+(FAIL-17). ABI revision 30 adds `hirsel_core_yield`, the turn change of `task.yield`.
+Installation requires the matching ABI digest. Older identities are not rewritten.
 
 ### Fixups
 

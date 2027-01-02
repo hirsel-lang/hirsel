@@ -306,6 +306,106 @@ fn test_watching(t: u64) -> bool noalloc {
         && hirsel_core_cancel_visible(ctx) == 0u8
 }
 
+// Marks of a queued task, in `DirectTask.virtual_next`, which otherwise links only units that
+// are parked on a clock. This one: it gave up its turn.
+@private_kernel
+fn yielded() -> u64 noalloc {
+    1
+}
+
+// A yielding root waits for its turn.
+@private_kernel
+fn owed() -> u64 noalloc {
+    2
+}
+
+@private_kernel
+fn can_run(t: u64, clock: u64) -> bool noalloc {
+    !sleeping(t, clock) && ended_turn(t) == t
+}
+
+// The end of the tasks of `ctx`'s unit in `q` that can be ready.
+@private_kernel
+fn ready_end(ctx: u64) -> u64 noalloc {
+    if indexed_queue(ctx) {
+        rt.borrow(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root)).blocked
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn mark_owed(ctx: u64, q: u64) -> bool noalloc {
+    let clock = rt.stack_alloc(8, 8)
+    rt.store64(clock, 0)
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let end = ready_end(ctx)
+    let mut found = false
+    let mut t = rt.load64(q)
+    while t != end {
+        let d = rt.borrow_mut(DirectTask, t)
+        if rt.borrow(DirectContext, d.child).unit_root == unit && can_run(t, clock) {
+            d.virtual_next = (d.virtual_next & yielded()) | owed()
+            found = true
+        }
+        t = d.next
+    }
+    found
+}
+
+@private_kernel
+fn owed_turn(ctx: u64, q: u64) -> bool noalloc {
+    let clock = rt.stack_alloc(8, 8)
+    rt.store64(clock, 0)
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let end = ready_end(ctx)
+    let mut found = false
+    let mut t = rt.load64(q)
+    while !found && t != end {
+        let d = rt.borrow(DirectTask, t)
+        found = (d.virtual_next & owed()) != 0
+            && rt.borrow(DirectContext, d.child).unit_root == unit
+            && can_run(t, clock)
+        t = d.next
+    }
+    found
+}
+
+// Whether the root of a unit that no dispatcher queue holds still waits.
+@private_kernel
+fn root_waits(root: u64) -> bool noalloc {
+    if rt.borrow(DirectContext, root).task != 0 {
+        true
+    } else {
+        let node = rt.borrow(IdleTask, idle_task(root))
+        let word = node.word
+        word != 0
+            && rt.atomic_load64(word, Acquire) == node.expected
+            && ((node.predicate != 1 && node.predicate != 3) || !predicate_ready(word))
+            && !shared_pending(root)
+            && hirsel_core_cancel_visible(root) == 0u8
+    }
+}
+
+// Whether `t` gave up its turn and a marked task of its unit is still ahead of it.
+@private_kernel
+fn yields_to(q: u64, t: u64) -> bool noalloc {
+    let d = rt.borrow(DirectTask, t)
+    let unit = rt.borrow(DirectContext, d.child).unit_root
+    let mut found = false
+    let mut p = if (d.virtual_next & yielded()) != 0 {
+        d.prev
+    } else {
+        q
+    }
+    while !found && p != q {
+        let pv = rt.borrow(DirectTask, p)
+        found = test_marked(p) && rt.borrow(DirectContext, pv.child).unit_root == unit
+        p = pv.prev
+    }
+    found
+}
+
 @private_kernel
 fn test_marked(t: u64) -> bool noalloc {
     rt.borrow(SimTask, t).idle_round & 1 != 0
@@ -323,9 +423,9 @@ fn test_mark(q: u64, round: u64) -> u64 noalloc {
         let d = rt.borrow(DirectTask, t)
         let st = rt.borrow_mut(SimTask, t)
         let polled = st.idle_round >> 1
-        let ready = !sleeping(t, clock)
-            && ended_turn(t) == t
+        let ready = can_run(t, clock)
             && (!test_watching(t) || (round != 0 && polled != round))
+            && !yields_to(q, t)
         st.idle_round = polled << 1
         if ready {
             st.idle_round = (polled << 1) | 1
@@ -381,9 +481,7 @@ fn test_idle(ctx: u64, q: u64) -> bool noalloc {
             )
         // A root that serves can yield its end to a joined server. The new round
         // below then gives that server its turn.
-        moved = blocked
-            && idle_round(node.predicate)
-            && run_quiet(ctx, node.predicate == 5)
+        moved = blocked && idle_round(node.predicate) && run_quiet(ctx, node.predicate == 5)
         if blocked && !moved {
             let mut at = if sim.due == 0 {
                 0xffffffffffffffff

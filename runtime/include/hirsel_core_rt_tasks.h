@@ -27,6 +27,7 @@ void hirsel_core_cancel(HirselCoreContext *, HirselCoreTask *);
 typedef struct { uint64_t admitted; uint64_t available; } HirselCoreResize;
 HirselCoreResize hirsel_core_widen(HirselCoreContext *, HirselCoreTask *, uint64_t bytes);
 HirselCoreResize hirsel_core_give_back(HirselCoreContext *, uint64_t bytes);
+void hirsel_core_yield(HirselCoreContext *);
 typedef struct { uint8_t kind; HirselCoreCauseCell *causes; uint8_t status; } HirselCoreJoin;
 /* kind: 0 result, 1 Failed(chain), 2 Cancelled(chain).
    status 1 means the joiner failed, still owns the handle for cleanup. */

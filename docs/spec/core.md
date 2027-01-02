@@ -1203,7 +1203,7 @@ Outcome: success.
   `Invalid` holds a byte position. A
   `Box`, `Rc` or `Arc` is read through its payload where its own type does not fit
   ([OWN-8](ownership.md#own-8-views)).
-  `task.check_cancel()` fails with `Cancelled` when a request is pending, and
+  `task.check_cancel()` and `task.yield()` fail with `Cancelled` when a request is pending, and
   `channel.new(0)` fails with `Bounds`.
 - **Built-in forms.** `dest.put(mut d, L)` and `emit(take w, L)` accept only a construction
   literal `L` ([MEM-4](memory.md#mem-4-sized-destinations)). `clone` and `clone_in` are
