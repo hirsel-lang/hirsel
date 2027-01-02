@@ -742,6 +742,9 @@ fn modified(dir: Dir, path: String) -> Option[i64] {
 /// replaces an index it cannot open.
 pub const HISTORY: String = "history.v22"
 
+// The number in that name.
+const HISTORY_FORMAT: u64 = 22
+
 // The history has its own lock. The parse index and its 256 shards use the store lock.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
     "\(cache.cache_rel)/packs/\(HISTORY)"
@@ -750,6 +753,9 @@ pub fn history_rel(cache: self_host.BuildCache) -> String {
 // In the shared store the history may fill one half of the capacity and the other packs the rest,
 // an equal part for each of their shards. A pack this recent may belong to a running build.
 const STORE_SHARE: u64 = 2
+
+// The part that the history's file may fill. The rest of its half is for the copy that replaces it.
+const HISTORY_SHARE: u64 = 4
 
 const TRIMMED_PACKS: u64 = 16
 
@@ -845,7 +851,7 @@ fn clean_history(store: self_host.BuildCache, dir: Dir, shard: u64, mut seen: Op
         }
     }
     clean_temporaries(dir)
-    clean_other_versions(store, dir)
+    clean_older_formats(store, dir)
     self_host.release_lock(take lock)
 }
 
@@ -951,46 +957,67 @@ fn retire_history(
     drop(take held)
 }
 
-// Empties the histories of kits with another format, a few files a save, once a day has passed
-// since their last save. A kit that still only read one checks afresh.
-fn clean_other_versions(store: self_host.BuildCache, dir: Dir) {
-    let Some(now) = modified(dir, HBIN) else {
+// Empties the histories of older formats, a few files a save and the longest unused first. One goes
+// a day after its last save, or an hour after it while all histories together are over the limit of
+// one. A kit that still only read one checks afresh.
+fn clean_older_formats(store: self_host.BuildCache, dir: Dir) {
+    let Ok(Stat(size, modified_ns: now, ..)) = host.stat(dir, HBIN) else {
         return
     }
     let packs = "\(store.cache_rel)/packs"
-    let before = now - RETIRED_AGE_NS
-    for entry in some_entries(store.workspace, Some(clone(packs)), 64) {
-        if !entry.folder
-            || entry.name == HISTORY
-            || entry.name != "history" && !string.starts_with(entry.name, "history.v") {
-            continue
+    let mut total = size
+    let mut older: List[(i64, String)] = []
+    for format in 0u64 .. HISTORY_FORMAT + 1 {
+        let at = if format == HISTORY_FORMAT {
+            "\(packs)/history"
+        } else {
+            "\(packs)/history.v\(format)"
         }
-        let at = "\(packs)/\(entry.name)"
-        let mut used = false
-        for index in [HBIN, PARSE_INDEX] {
-            match host.stat(store.workspace, "\(at)/\(index)") {
-                Ok(stat) => {
-                    used = used || stat.modified_ns >= before
-                },
-                Error(NotFound) => {},
-                Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
-                    used = true
-                },
-            }
+        if let Some((saved, taken)) = history_use(store.workspace, at) {
+            total = int.saturating_add(total, taken)
+            list.push(mut older, (saved, take at))
         }
-        if used {
-            continue
-        }
-        let mut names: List[String] = [HBIN, HBIN_COPY]
-        for number in 0u64 .. PUBLICATION_SLOTS {
-            list.push(mut names, "\(SLOT_NAME)\(number)")
-        }
-        let Some(take held) = retirement_locks(store.workspace, at, names, before) else {
-            continue
-        }
-        retire_history(store.workspace, at, names, take held)
-        return
     }
+    let before = now - if total > history_capacity(store) {
+        STRAY_AGE_NS
+    } else {
+        RETIRED_AGE_NS
+    }
+    list.sort_ordered(mut older)
+    let mut names: List[String] = [HBIN, HBIN_COPY]
+    for number in 0u64 .. PUBLICATION_SLOTS {
+        list.push(mut names, "\(SLOT_NAME)\(number)")
+    }
+    for (saved, at) in older {
+        if saved >= before {
+            return
+        }
+        if let Some(take held) = retirement_locks(store.workspace, at, names, before) {
+            retire_history(store.workspace, at, names, take held)
+            return
+        }
+    }
+}
+
+// When the history in the folder `at` was last saved to, or zero without its indexes, and their
+// size. None if there is no such folder or it cannot be read.
+fn history_use(root: Dir, at: String) -> Option[(i64, u64)] {
+    let Ok(Stat(kind: Directory, ..)) = host.stat(root, at) else {
+        return None
+    }
+    let mut saved = 0i64
+    let mut size = 0u64
+    for index in [HBIN, PARSE_INDEX] {
+        match host.stat(root, "\(at)/\(index)") {
+            Ok(stat) => {
+                saved = order.max(saved, stat.modified_ns)
+                size = int.saturating_add(size, stat.size)
+            },
+            Error(NotFound) => {},
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
+        }
+    }
+    Some((saved, size))
 }
 
 // Removes up to `room` files below `at`, and `at` once empty. A new lock can appear
@@ -1057,7 +1084,7 @@ const COLLECTED_FILES: u64 = 512
 /// Drops the oldest saved compiles until the rest fit the saved history's part of `limit`. A history
 /// that this process cannot read stays. Returns the bytes freed and the compiles dropped.
 pub fn trim_history(store: self_host.BuildCache, limit: u64) -> Result[(u64, u64), String] {
-    let part = limit / STORE_SHARE
+    let part = limit / HISTORY_SHARE
     let before = history_bytes(store)?
     if before <= part {
         return Ok((0, 0))
@@ -1401,7 +1428,7 @@ fn kept_bytes(capacity: u64) -> u64 {
 
 fn history_capacity(store: self_host.BuildCache) -> u64 {
     if store.shared {
-        store.capacity / STORE_SHARE
+        store.capacity / HISTORY_SHARE
     } else {
         store.capacity
     }

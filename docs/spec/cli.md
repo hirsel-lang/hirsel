@@ -3313,8 +3313,8 @@ never reads it, nor does applying a saved plan: each checks every body itself.
 `hirsel cache gc [--max-bytes N | --capacity N]` first removes the files of the saved history
 that no index names and that are over an hour older than the last save. It holds the store's
 lock for a few hundred files at a time, and leaves a history alone when one of its indexes
-cannot be read. If the saved history takes more than half of the capacity, `gc` next drops the
-oldest saved compiles, and what only they use, until the rest fit in that half. It then evicts
+cannot be read. If the saved history takes more than a quarter of the capacity, `gc` next drops the
+oldest saved compiles, and what only they use, until the rest fit in that quarter. It then evicts
 sealed build packs from `native-build-cache` until the whole directory fits its capacity, then files from `guest-archives` until that directory fits
 10 GiB. Each goes longest unused first. A read of a pack counts as use, and a read of an archive
 does not. It prints, for each
@@ -3322,10 +3322,12 @@ directory, the bytes and files freed and the bytes kept, and says when the kept 
 compiles, packs and archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
 files, nor the shared parts of a proof, which only `cache clean` removes. Sizes are file sizes, as in `cache stats`.
 The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.
-Commands keep the shared store to it by themselves. Its saved history takes at most half, and
-a save keeps older compiles only while they fit in three quarters of that half. What no saved
+Commands keep the shared store to it by themselves. Its saved history takes at most a quarter, and
+a save keeps older compiles only while they fit in three quarters of that. What no saved
 compile uses is removed by copying the rest to a new file, once in many saves and while other
-commands go on reading and saving.
+commands go on reading and saving. The copy never takes the history over half of the capacity.
+A save also removes the history of an older format: a day after its last save, or an hour after it
+while the histories together take more than that quarter.
 A command holds `native-build-cache.lock` only while it publishes a file or an index, or
 removes a few hundred files, and never while it compiles, sends or receives, or writes the saved
 history, which has a lock of its own. A command waits for a lock as long as another holds it. After
