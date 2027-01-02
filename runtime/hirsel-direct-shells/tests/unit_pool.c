@@ -2233,6 +2233,43 @@ static uint8_t spawn_joiner(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static atomic_uint room_ended;
+
+static uint8_t room_leaf(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    atomic_fetch_add(&room_ended, 1);
+    return 0;
+}
+
+// An ended child holds only its own record until the join. Each child takes
+// three quarters of the room, so a spawn succeeds only when the one before has
+// given all of it back.
+static uint8_t unjoined_rooms(Word ctx, Word *result, Word *input) {
+    Word before = budget(ctx), share = before / 4 * 3, record = 0, tasks[48];
+    Unit unit = {.bridge=room_leaf, .layout=words, .input={8}, .output={8}};
+    for (unsigned wave = 0; wave < 3; ++wave) {
+        atomic_store(&room_ended, 0);
+        for (Word i = 0; i < 48; ++i) {
+            UnitSpawn s;
+            Word end = monotonic() + 5000000000;
+            while (!(s = hirsel_core_spawn_unit(ctx, 10, share, &i, &unit, 0)).task) {
+                assert(!s.status && s.available < s.requested && monotonic() < end);
+                if (!hirsel_core_direct_yield(ctx)) sched_yield();
+            }
+            tasks[i] = s.task;
+            while (atomic_load(&room_ended) <= i) if (!hirsel_core_direct_yield(ctx)) sched_yield();
+            if (!record) record = width == 1 ? before - budget(ctx) : 1;
+            assert(record < 1024 && (width > 1 || budget(ctx) == before - record * (i + 1)));
+        }
+        for (Word i = 48; i-- > 0;) assert(collect(ctx, tasks[i]) == i);
+        hirsel_core_refunds_drain(ctx);
+        assert(budget(ctx) == before);
+    }
+    *result = *input;
+    return 0;
+}
+
 // Channel handoffs lose no wake, and a pair that keeps waking each other cannot
 // starve ready units. Every other worker is held while the pair runs, so one
 // worker must also reach the units queued on its peers. The round count then
@@ -2254,6 +2291,8 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     conn_close(ctx, pre_req);
     conn_close(ctx, pre_rep);
     unit_refunds(ctx);
+
+    assert(collect(ctx, launch(ctx, unjoined_rooms, 5, 65536)) == 5);
 
     // Cross two publication boundaries and drain while other workers can
     // still be returning unused grants. Each join must restore its own share.
