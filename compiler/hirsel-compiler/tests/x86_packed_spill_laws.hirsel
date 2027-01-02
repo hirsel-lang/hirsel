@@ -3284,6 +3284,120 @@ fn quads(xs: List[f32], at: u64) -> Inline[Lane4, 4] {
     [list.lanes(xs, at), list.lanes(xs, at + 4), list.lanes(xs, at + 8), list.lanes(xs, at + 12)]
 }
 
+// What each register holds after one VEX instruction: the number of a sum, or 99. A new sum takes
+// the next number, and a stored one goes to `stored`.
+fn sum_step(code: Bytes, at: u64, mut held: List[u64], mut sums: u64, mut stored: List[u64]) {
+    if code[at] != 0xC5 {
+        return
+    }
+    let op = code[at + 2]
+    let m = code[at + 3]
+    let r: u64 = int.widen((m >> 3) & 7)
+    let second: u64 = int.widen((~code[at + 1] >> 3) & 15)
+    if m >> 6 != 3 {
+        assert(op == 0x11 || op == 0x29 || op == 0x7F, "memory \(op)")
+        list.push(mut stored, held[r])
+    } else if op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E {
+        held[r] = sums
+        sums += 1
+    } else if op == 0x28 || op == 0xDF {
+        held[r] = held[int.widen(m & 7)]
+    } else if op == 0xEB {
+        held[r] = held[second]
+    } else if op == 0x72 {
+        held[second] = 99
+    } else {
+        held[r] = 99
+    }
+}
+
+// A packed result waits in xmm0 for its store. Neither the branch that several tests share nor the
+// path that clears NaN lanes may use that register for anything else.
+@test
+fn x86_shared_nan_tests_keep_a_sum_that_waits_in_xmm0() {
+    let b = lowered_first_body("fn f(x: u64) -> u64 { x }\n")
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("base selection")
+    }
+    // Four operations, which no wider one can join.
+    let kinds = [machine.PackAddF32, machine.PackSubF32, machine.PackMulF32, machine.PackDivF32]
+    for turn in 0u64 .. 16 {
+        let (others, place) = (turn / 4, turn % 4)
+        if others == 0 || place > others {
+            continue
+        }
+        let mut ops: List[machine.Op] = [machine.Term]
+        let mut tests: List[machine.Op] = []
+        let mut stores: List[machine.Op] = []
+        let mut want: List[u64] = [others]
+        for k in 0u64 .. others + 1 {
+            let r = if k == others {
+                machine.XMM0
+            } else {
+                int.truncate(18 + k)
+            }
+            let to = machine.Sum(
+                base: machine.RDI,
+                index: machine.NO_REG,
+                shift: 0,
+                offset: int.truncate(k * 16),
+            )
+            let test = machine.Pack(op: machine.PackCanonicalF32, count: Some(0), dst: r, left: r, right: r)
+            let store = machine.StoreAt(src: r, at: to, width: 16)
+            list.push(mut ops, machine.Pack(op: kinds[k], count: None, dst: r, left: 22, right: 23))
+            if k == others {
+                list.insert(mut tests, place, test)
+                list.insert(mut stores, 0, store)
+            } else {
+                list.push(mut tests, test)
+                list.push(mut stores, store)
+                list.push(mut want, k)
+            }
+        }
+        list.append(mut ops, tests)
+        list.append(mut ops, stores)
+        list.push(mut ops, machine.Ret)
+        let mut p = frame_plan(512, 504)
+        p.blocks[1].ops = take ops
+        let code = code_of(result.unwrap(x86_64.encode_target(b, clone(live), take p, 0, true)))
+        let insns = decoded(code)
+        for nan in [false, true] {
+            let mut held = list.filled(8, 99u64)
+            let mut sums = 0u64
+            let mut stored: List[u64] = []
+            for ins in insns {
+                if code[ins.at] == 0xC3 {
+                    break
+                }
+                if nan && code[ins.at] == 0x0F && code[ins.at + 1] == 0x85 {
+                    let Some(rel) = ins.rel else {
+                        fail("branch without a target")
+                    }
+                    let end = int.narrow::[u64, i64](ins.at + ins.len)
+                    let start = int.narrow::[i64, u64](end + rel)
+                    for out in insns {
+                        if out.at >= start {
+                            if code[out.at] == 0xEB || code[out.at] == 0xE9 {
+                                break
+                            }
+                            sum_step(code, out.at, mut held, mut sums, mut stored)
+                        }
+                    }
+                } else {
+                    sum_step(code, ins.at, mut held, mut sums, mut stored)
+                }
+            }
+            assert(list.len(stored) == others + 1, "\(list.len(stored)) stores")
+            for k in 0u64 .. others + 1 {
+                assert(
+                    stored[k] == want[k],
+                    "\(others) others, place \(place), NaN \(nan): store \(k) got \(stored[k])",
+                )
+            }
+        }
+    }
+}
+
 // Adding opposite infinities leaves a NaN with its sign set, which memory must never hold. One lane
 // in each turn has it, and its neighbours hold both zeros.
 @test
