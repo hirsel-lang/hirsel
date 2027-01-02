@@ -253,12 +253,13 @@ On `x86_64-pc-windows-msvc` Windows can call a **decision**, a pure function of 
 through a generated C function. The decision gets a copy of what it may read and answers with a
 value. The runtime then does what the answer asks for. No decision calls Windows itself.
 
-Two bindings take a contract, `com.open` for COM objects and `win32.session.open` for the messages
-of a window. The `callbacks: Some([...])` list of the row holds them. A contract starts with a row
+Three bindings take a contract, `com.open` for COM objects, `win32.session.open` for the messages
+of a window and `system32.call` for calls of the package's own. The `callbacks: Some([...])` list of
+the row holds them. A contract starts with a row
 equal to the binding ID and ends before the next such row. Each bound one needs exactly one
-contract, and a contract for an unbound one is refused. The list has 3 to 512 nonempty strings of
+contract, and a contract for an unbound one is refused. The list has 2 to 512 nonempty strings of
 at most 1,024 bytes each. A row cannot contain LF or a vertical bar. A space separates its fields.
-The second row of each contract names a public monomorphic decision as `module/function` in the
+The second row of the first two names a public monomorphic decision as `module/function` in the
 same package. Every function named in a contract is an export of a System32 library, loaded at run
 time. The package is responsible for its actual signature.
 
@@ -299,6 +300,11 @@ Examples are the [text field](../../tools/windows_callbacks/field/hirsel.hdata),
    words of the callback and constants.
 3. `on value [call...]` rows, the messages that reach the decision. The listed calls, at most
    eight, are made first and take no word of the decision. Any other message makes call 0 alone.
+
+**Calls of the package's own.** The contract of `system32.call` has no decision. Each of its rows is
+`call library function`, a function that the package may call, and its place in the list from zero
+is its number. A package uses it for an interface that Hirsel has no binding for, such as Direct3D.
+The [D3D12 test package](../../tools/windows_callbacks/direct/hirsel.hdata) is an example.
 
 ### FFI-3: Archives are admitted by their pin, before linking
 
@@ -743,8 +749,9 @@ For `System`, the header after the grant must match the selected plan's argument
 count and order, scalar widths and signs, loan element types and mutability, handle
 roles and ownership, return type and minimum blocking mode. `Dir` is excluded. The plan
 controls the native projection of a loan, including its length, layout and direction.
-It can supply hidden operands or copy an aggregate by value. The package cannot pass a
-native address or specify a dispatch slot. The C column below describes the archive ABI.
+It can supply hidden operands or copy an aggregate by value. Except through `system32.call`
+(FFI-7), the package cannot pass a native address or specify a dispatch slot. The C column below
+describes the archive ABI.
 
 | Hirsel | C (System V for the target) | rule |
 |---|---|---|
@@ -1183,6 +1190,28 @@ completed nested edit.
 
 Release detaches before it disconnects. The last reader retires the state, and the final COM Release
 frees the shell. QueryInterface, AddRef and Release still work after detach.
+
+**Calls of the package's own.** `system32.call` takes a batch of calls as
+`calls: List[u64], mut data: Bytes, mut results: List[u64]` and returns how many it made. A call is a
+word and then its arguments, at most 16. The word holds
+
+| bits | |
+|---|---|
+| 0 to 14 | the number of the function in the contract, or a slot below 1,024 of a COM object |
+| 15 | set for a slot. The object is argument 0 |
+| 16 to 23 | the number of arguments |
+| 24 | end the batch after this call when its result is a failing HRESULT |
+| 25 | end the batch after this call when the low 32 bits of its result are zero |
+| 32 to 47 | the arguments that are offsets into `data`, argument 0 in bit 32. Each becomes an address |
+
+Every other argument is passed as it is, and the first four also in the vector registers, so a
+floating-point argument is its bits. Each call puts its raw result word in `results`. The whole batch
+is checked before its first call. A malformed batch returns -22 and one that names a function that
+this Windows does not have returns -38, and neither makes a call. An offset past the end of `data` is
+malformed. What a call does with an address, an object or a structure in `data` is as unchecked as
+it is in an archive, and the grant covers it. An address in `data` ends with the batch, so memory
+that Windows keeps comes from Windows. The header can be `nowait` in an `Any` module, for a function
+that is safe on every thread and returns at once.
 
 **The window callback.** `win32.packet` 340 copies 108 bytes: the HWND, the DPI and the 24 words of
 the last reaction. Packet 334 places the window. Placement 3 gives an exclusive display back and

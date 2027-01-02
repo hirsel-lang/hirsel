@@ -646,7 +646,8 @@ For both native providers, `Thread` is `Any`, `Own` or `Initial`, and an omitted
 Each `SystemTarget` requires `target: String`, `system: List[String]` and
 `bindings: List[(String, String)]`, and takes `bundle: Option[List[BundleLibrary]]`, its
 bundle libraries, empty when omitted. The optional field `callbacks: Option[List[String]]`
-declares the ordered contracts of the Windows `com.open` and `win32.session.open` bindings (FFI-2).
+declares the ordered contracts of the Windows `com.open`, `system32.call` and `win32.session.open`
+bindings (FFI-2).
 The target is a full triple. Each pair names a local
 header and its exact toolchain binding ID. The system list names all libraries its plans
 require, including hidden imports. Rows, libraries and bindings are ordered bytewise by
