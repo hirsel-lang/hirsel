@@ -978,11 +978,12 @@ fn clean_older_formats(store: self_host.BuildCache, dir: Dir) {
             list.push(mut older, (saved, take at))
         }
     }
-    let before = now - if total > history_capacity(store) {
-        STRAY_AGE_NS
-    } else {
-        RETIRED_AGE_NS
-    }
+    let before = now -
+        if total > history_capacity(store) {
+            STRAY_AGE_NS
+        } else {
+            RETIRED_AGE_NS
+        }
     list.sort_ordered(mut older)
     let mut names: List[String] = [HBIN, HBIN_COPY]
     for number in 0u64 .. PUBLICATION_SLOTS {
@@ -1046,36 +1047,59 @@ fn empty_folder(root: Dir, at: String, room: u64, skipped: List[String]) -> u64 
     left
 }
 
-// The live parses by name, and when the history or the index of parses last changed.
-fn named_files(store: self_host.BuildCache) -> Option[(Map[String, bool], i64)] {
-    let mut live: Map[String, bool] = map.new()
+type CachedParseIndex {
+    stamp: Option[(i64, u64, u64)],
+    live: Map[String, bool],
+}
+
+// Refreshes the cached live-parse set when `PARSE_INDEX` changed, and returns the newest
+// modification timestamp across `HBIN` and `PARSE_INDEX`.
+fn named_files_cached(store: self_host.BuildCache, mut cached: CachedParseIndex) -> Option[i64] {
     let mut newest: Option[i64] = None
-    for name in [HBIN, PARSE_INDEX] {
-        let path = "\(history_rel(store))/\(name)"
-        let written = match host.stat(store.workspace, clone(path)) {
-            Ok(stat) => stat.modified_ns,
-            Error(NotFound) => continue,
-            Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
-        }
-        if name == PARSE_INDEX {
-            let limit = cache_auth.MAX_PACK_BYTES
-            let Ok(take raw) = self_host.read_regular_bounded(store.workspace, path, limit) else {
-                return None
-            }
-            let scope = parse_scope()
-            let Ok(
-                take data,
-            ) = cache_auth.open_sealed_record(store.master, scope, scope, raw, limit) else {
-                return None
-            }
-            let Ok(take rows) = decode_parse_index(data, all_parse_rows) else {
-                return None
-            }
-            let _ = charge_parses(mut live, rows)
-        }
-        newest = Some(order.max(option.unwrap_or(newest, written), written))
+    let hbin_path = "\(history_rel(store))/\(HBIN)"
+    match host.stat(store.workspace, hbin_path) {
+        Ok(stat) => {
+            newest = Some(stat.modified_ns)
+        },
+        Error(NotFound) => {},
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
     }
-    Some((take live, newest?))
+    let parse_path = "\(history_rel(store))/\(PARSE_INDEX)"
+    match host.stat(store.workspace, clone(parse_path)) {
+        Ok(stat) => {
+            let stamp = Some((stat.modified_ns, stat.size, stat.inode))
+            if cached.stamp != stamp {
+                let limit = cache_auth.MAX_PACK_BYTES
+                let Ok(
+                    take raw,
+                ) = self_host.read_regular_bounded(store.workspace, parse_path, limit) else {
+                    return None
+                }
+                let scope = parse_scope()
+                let Ok(
+                    take data,
+                ) = cache_auth.open_sealed_record(store.master, scope, scope, raw, limit) else {
+                    return None
+                }
+                let Ok(take rows) = decode_parse_index(data, all_parse_rows) else {
+                    return None
+                }
+                let mut live: Map[String, bool] = map.new()
+                let _ = charge_parses(mut live, rows)
+                cached.stamp = stamp
+                cached.live = take live
+            }
+            newest = Some(order.max(option.unwrap_or(newest, stat.modified_ns), stat.modified_ns))
+        },
+        Error(NotFound) => {
+            if option.is_some(cached.stamp) {
+                cached.stamp = None
+                cached.live = map.new()
+            }
+        },
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return None,
+    }
+    newest
 }
 
 // How many files one hold of the lock may remove, so that saves can go between.
@@ -1123,6 +1147,7 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) {
     let mut removed = 0u64
     let mut names: List[String] = []
     let mut buf: Bytes = list.with_capacity(ENTRY_BUFFER)
+    let mut cached = CachedParseIndex(stamp: None, live: map.new())
     for i in 0u64 .. SHARDS {
         let shard = shard_name(i)
         let path = "\(history_rel(store))/\(shard)"
@@ -1140,7 +1165,7 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) {
                 }
                 list.push(mut names, "\(shard)/\(entry.name)")
                 if list.len(names) == COLLECTED_FILES {
-                    let Some((size, files)) = collect_batch(store, names) else {
+                    let Some((size, files)) = collect_batch(store, names, mut cached) else {
                         return (freed, removed)
                     }
                     freed += size
@@ -1151,7 +1176,7 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) {
         }
     }
     if !list.is_empty(names) {
-        if let Some((size, files)) = collect_batch(store, names) {
+        if let Some((size, files)) = collect_batch(store, names, mut cached) {
             freed += size
             removed += files
         }
@@ -1159,18 +1184,22 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) {
     (freed, removed)
 }
 
-fn collect_batch(store: self_host.BuildCache, names: List[String]) -> Option[(u64, u64)] {
+fn collect_batch(
+    store: self_host.BuildCache,
+    names: List[String],
+    mut cached: CachedParseIndex,
+) -> Option[(u64, u64)] {
     let Ok(lock) = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true) else {
         return None
     }
-    let Some((live, newest)) = named_files(store) else {
+    let Some(newest) = named_files_cached(store, mut cached) else {
         self_host.release_lock(take lock)
         return None
     }
     let mut freed = 0u64
     let mut removed = 0u64
     for name in names {
-        if map.contains(live, name) {
+        if map.contains(cached.live, name) {
             continue
         }
         let path = "\(history_rel(store))/\(name)"

@@ -1,17 +1,26 @@
 fn trusted_input(tools: Dir, name: String, pin: Bytes) -> Result[Bytes, PrepareError] {
-    let data = match name {
-        "std@1.capture" => embedded_standard(),
-        "shell" => embedded_shell(),
+    match name {
+        "std@1.capture" => {
+            if embedded_standard_digest() != pin {
+                return Error(Refused)
+            }
+            Ok(embedded_standard())
+        },
+        "shell" => {
+            if embedded_shell_digest() != pin {
+                return Error(Refused)
+            }
+            Ok(embedded_shell())
+        },
         _ => {
             let mut raw: Bytes = []
             std.file.read(tools, mut raw, clone(name)) ?=> |_| Refused
-            take raw
+            if standalone.sha256_bytes(raw) != pin {
+                return Error(Refused)
+            }
+            Ok(take raw)
         },
     }
-    if standalone.sha256_bytes(data) != pin {
-        return Error(Refused)
-    }
-    Ok(take data)
 }
 
 type CasePlan {
@@ -25,7 +34,7 @@ type CasePlan {
 }
 
 pub fn host_triple() -> String {
-    standalone.shell_triple(embedded_shell())
+    embedded_shell_triple()
 }
 
 pub fn native_tools() -> List[(String, String)] {
@@ -289,19 +298,50 @@ pub fn exact_definitions(
     runs: List[driver.FrozenTests],
     exact: List[String],
 ) -> Option[List[String]] {
+    let mut wanted: Map[String, bool] = map.new()
+    for path in exact {
+        map.insert(mut wanted, clone(path), true)
+    }
+    let Ok(take shell) = trusted_input(launcher.toolchain, "shell", shell_pin()) else {
+        return None
+    }
+    let store = opened(user_store(launcher, ReadSaved))
+    let mut cached_std: Option[Bytes] = None
     let mut defined: List[String] = []
+    let mut seen: Map[String, bool] = map.new()
     for run in runs {
-        let Ok(
-            (input, _, shell),
-        ) = source_input(launcher.toolchain, clone(run.capture), clone(run.member), true) else {
+        let Ok(uses_std) = check.requested_std(run.capture, run.member, true) else {
             return None
         }
-        let Ok(m) = read_target(launcher, input, shell) else {
+        let made = if uses_std {
+            if option.is_none(view cached_std) {
+                let Ok(
+                    take data,
+                ) = trusted_input(launcher.toolchain, "std@1.capture", standard_pin()) else {
+                    return None
+                }
+                cached_std = Some(take data)
+            }
+            let Some(std_bytes) = view cached_std else {
+                return None
+            }
+            check.member_test_input(run.capture, run.member, std_bytes)
+        } else {
+            check.member_test_input(run.capture, run.member, b"")
+        }
+        let Ok(mut input) = take made else {
+            return None
+        }
+        add_direct_cases(mut input)
+        let mut untimed = compile_stats.sections(false)
+        let (mut next, _) = target_reads(store, input, mut untimed)
+        let Ok(m) = read_target_into(launcher, input, shell, mut next) else {
             return None
         }
         for i in 0u64 .. list.len(m.functions) {
             let path = check.def_path(m, i)
-            if list.contains(exact, path) && !list.contains(defined, path) {
+            if map.contains(wanted, path) && !map.contains(seen, path) {
+                map.insert(mut seen, clone(path), true)
                 list.push(mut defined, take path)
             }
         }
@@ -316,13 +356,110 @@ pub fn previous_failures(
 ) -> Result[List[(String, Option[u64])], driver.TestFault] {
     let mut selected: List[(String, Option[u64])] = []
     if let Some(store) = test_store(launcher, opts, false) ?=> problem {
+        let mut wanted: Map[String, bool] = map.new()
+        for name in names {
+            map.insert(mut wanted, clone(name), true)
+        }
         for (name, seed, _) in recorded_failures(store) ?=> problem {
-            if list.contains(names, name) {
+            if map.contains(wanted, name) {
                 list.push(mut selected, (clone(name), seed))
             }
         }
     }
     Ok(take selected)
+}
+
+pub fn previous_failures_batch(
+    launcher: Launcher,
+    opts: driver.TestOptions,
+    requests: List[(String, List[String])],
+) -> Result[List[List[(String, Option[u64])]], driver.TestFault] {
+    let mut out: List[List[(String, Option[u64])]] = list.with_capacity(list.len(requests))
+    let Some(mut store) = test_store(launcher, opts, false) ?=> problem else {
+        for _ in requests {
+            list.push(mut out, [])
+        }
+        return Ok(take out)
+    }
+    let mut by_location: Map[String, List[(String, Option[u64], bool)]] = map.new()
+    for (location, names) in requests {
+        if !map.contains(by_location, location) {
+            store
+                .scope = standalone
+                .sha256_bytes(string.as_bytes("hirsel.test.direct.v1/\(location)"))
+            let recorded = recorded_failures(store) ?=> problem
+            map.insert(mut by_location, clone(location), take recorded)
+        }
+        let mut wanted: Map[String, bool] = map.new()
+        for name in names {
+            map.insert(mut wanted, clone(name), true)
+        }
+        let mut selected: List[(String, Option[u64])] = []
+        if let Some(recorded) = map.get(by_location, location) {
+            for (name, seed, _) in recorded {
+                if map.contains(wanted, name) {
+                    list.push(mut selected, (clone(name), seed))
+                }
+            }
+        }
+        list.push(mut out, take selected)
+    }
+    Ok(take out)
+}
+
+pub type AncestorVisit = Continue | KeepAndContinue | Stop | KeepAndStop
+
+// Walks `start` (when `include_start`) and its `/..` ancestors up to `max_steps` times, stopping
+// when a directory repeats `(dev, ino)` or cannot be opened. Every opened `Dir` is closed before
+// returning unless `visit` returns `KeepAndContinue` or `KeepAndStop`.
+pub fn walk_ancestors(
+    anchor: Dir,
+    start: String,
+    include_start: bool,
+    max_steps: u64,
+    visit: scoped fn(Dir, u64, u64, String) -> Result[AncestorVisit, String],
+) -> Result[Option[(IoError, String)], String] {
+    let mut scope = generation_platform.directory_scope(anchor)
+    let mut seen: Map[(u64, u64), bool] = map.new()
+    let mut at = if include_start {
+        clone(start)
+    } else if string.is_empty(start) {
+        ".."
+    } else {
+        "\(start)/.."
+    }
+    let mut out: Result[Option[(IoError, String)], String] = Ok(None)
+    for step in 0u64 .. max_steps {
+        if step > 0 {
+            string.push(mut at, "/..")
+        }
+        let (dir, dev, ino) = match readonly_dir(at) {
+            Ok(found) => found,
+            Error(e) => {
+                out = Ok(Some((e, take at)))
+                break
+            },
+        }
+        if map.contains(seen, (dev, ino)) {
+            break
+        }
+        map.insert(mut seen, (dev, ino), true)
+        match visit(dir, dev, ino, at) {
+            Ok(Continue) => {},
+            Ok(KeepAndContinue) => generation_platform.keep_directory(mut scope, dir),
+            Ok(Stop) => break,
+            Ok(KeepAndStop) => {
+                generation_platform.keep_directory(mut scope, dir)
+                break
+            },
+            Error(take err) => {
+                out = Error(take err)
+                break
+            },
+        }
+    }
+    generation_platform.release_directories(take scope, anchor)
+    take out
 }
 
 // Resolves an operand to the capability that may write it and the path beneath it. Only the
@@ -332,11 +469,14 @@ pub fn writable_place(workspace: Dir, path: String) -> Result[Option[(Dir, Strin
         return Ok(Some((workspace, clone(path))))
     }
     let here = dir_identity(workspace, ".") ?=> |_| "cannot identify workspace"
+    let mut scope = generation_platform.directory_scope(workspace)
     let user = user_cache_identity()
     let mut prefix = clone(path)
+    let mut out: Result[Option[(Dir, String)], String] = Ok(None)
     while prefix != "/" && prefix != ".." {
         let Some((take parent, _)) = compiler_flags_core.split_parent_leaf(prefix) else {
-            return Error("invalid path \(path)")
+            out = Error("invalid path \(path)")
+            break
         }
         prefix = take parent
         match readonly_dir(prefix) {
@@ -347,21 +487,25 @@ pub fn writable_place(workspace: Dir, path: String) -> Result[Option[(Dir, Strin
                     writable_root(user, dev, ino)
                 }
                 if let Some(root) = owner {
+                    generation_platform.keep_directory(mut scope, root)
                     let start = if prefix == "/" {
                         1u64
                     } else {
                         string.byte_len(prefix) + 1
                     }
-                    return Ok(Some((root, clone(string.slice(path, start, string.byte_len(path))))))
+                    out = Ok(Some((root, clone(string.slice(path, start, string.byte_len(path))))))
+                    break
                 }
             },
             Error(NotFound) => {},
-            Error(
-                Denied | Exists | Closed | Other(..) | NoSpace,
-            ) => return Error("cannot open \(prefix)"),
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
+                out = Error("cannot open \(prefix)")
+                break
+            },
         }
     }
-    Ok(None)
+    generation_platform.release_directories(take scope, workspace)
+    take out
 }
 
 pkg fn discovery_store(
@@ -842,7 +986,15 @@ pub fn discover_tests(
         take row,
         take parsed,
     ) = plan_member(
-        launcher, capture, revision, member, fixtures, options, store, mut observed, mut resident,
+        launcher,
+        capture,
+        revision,
+        member,
+        fixtures,
+        options,
+        store,
+        mut observed,
+        mut resident,
     )?
     if let Some(cache) = view store && !cache.lent {
         let mut data: Bytes = []
@@ -866,14 +1018,16 @@ fn plan_member(
     mut observed: Observed,
     mut resident: Option[ResidentTests],
 ) -> Result[(MemberPlan, Parsed), driver.TestFault] {
-    let (
-        mut input,
-        take standard,
-        take shell,
-    ) = if let Some(mut held) = resident {
+    let (mut input, take standard, take shell) = if let Some(mut held) = resident {
         let standard = option.unwrap_or(replace(mut held.standard, None), b"")
         let made = check.member_request_input(
-            check.source_reads(false), mut held.reads, capture, member, standard, true, false,
+            check.source_reads(false),
+            mut held.reads,
+            capture,
+            member,
+            standard,
+            true,
+            false,
         )
         if !list.is_empty(standard) {
             held.standard = Some(take standard)
@@ -1069,6 +1223,13 @@ fn index_rows(raw: Bytes) -> Result[List[(String, String, String)], PrepareError
     Ok(take rows)
 }
 
+fn hash_length_prefixed(mut hash: std.sha256.Sha256, mut len_buf: Bytes, part: Bytes) {
+    list.clear(mut len_buf)
+    list.put_word_le(mut len_buf, list.len(part))
+    std.sha256.add(mut hash, len_buf, 0, 8)
+    std.sha256.add(mut hash, part, 0, list.len(part))
+}
+
 fn installed_indexes(launcher: Launcher) -> Result[List[(String, String, Bytes)], PrepareError] {
     let path = "hirsel-core-toolchain.json"
     match host.stat(launcher.toolchain, clone(path)) {
@@ -1081,20 +1242,16 @@ fn installed_indexes(launcher: Launcher) -> Result[List[(String, String, Bytes)]
     let raw = read_installed(launcher, path, check.STATIC_ROOM)?
     let mut records: List[(String, String, Bytes)] = []
     let mut room = check.STATIC_ROOM
+    let mut len_buf: Bytes = list.with_capacity(8)
     for (target, digest, image) in index_rows(raw)? {
         let data = read_installed(launcher, "core-packages/prepared/\(digest)", room)?
         room -= list.len(data)
-        let mut parts: Bytes = []
-        for part in [
-            b"hirsel.prepared-library.v9",
-            clone(launcher.compiler),
-            clone(string.as_bytes(target)),
-            clone(data),
-        ] {
-            list.put_word_le(mut parts, list.len(part))
-            list.append(mut parts, part)
-        }
-        if hex_lower(standalone.sha256_bytes(parts)) != digest
+        let mut hash = std.sha256.start()
+        hash_length_prefixed(mut hash, mut len_buf, b"hirsel.prepared-library.v9")
+        hash_length_prefixed(mut hash, mut len_buf, launcher.compiler)
+        hash_length_prefixed(mut hash, mut len_buf, string.as_bytes(target))
+        hash_length_prefixed(mut hash, mut len_buf, data)
+        if std.sha256.hex_of(std.sha256.finish(hash)) != digest
             || list.len(data) < 70
             || list.word_le::[u32](data, 0) != 9
             || hex_lower(list.slice(data, 4, 36)) != image
@@ -2121,11 +2278,20 @@ fn emit_image(
     } else {
         if let Some(mut held) = progress.resident {
             let _ = native.plan_image(
-                mut code, mut m, mut checked, pin.target, mut held.checkpoint,
-                scoped fn(mut saved: check.Checkpoint, _: List[bool], mut timed: compile_stats.Sections) -> bool {
+                mut code,
+                mut m,
+                mut checked,
+                pin.target,
+                mut held.checkpoint,
+                scoped fn(
+                    mut saved: check.Checkpoint,
+                    _: List[bool],
+                    mut timed: compile_stats.Sections,
+                ) -> bool {
                     true
                 },
-            ) ?=> |why| Compile(clone(why))
+            )
+                ?=> |why| Compile(clone(why))
         }
         standalone.compile_for_launch(mut code, m, checked, grants, active_shell, pin, foreign)
     }
@@ -2981,7 +3147,7 @@ pub fn exec_runtime(tools: Dir) -> Result[(Bytes, Bytes), String] {
     let raw = trusted_input(tools, "exec-shell", list.slice(pins, 0, 32))
         ?=> |_| "untrusted Exec shell"
     let helper = list.slice(pins, 32, 64)
-    let target = standalone.shell_target(embedded_shell())
+    let target = embedded_shell_target()
     let path = "\(exec_helper_dir(target, helper))/hirsel-exec-helper"
     let image = trusted_input(tools, path, helper)
         ?=> |_| "the staged Exec helper is missing or changed"
@@ -2999,7 +3165,7 @@ pub fn exec_shell(
         checked.exec_helper = Some(darwin_input(tools, DARWIN_HELPER)?)
         return Ok((take raw, clone(shell.descriptor_digest)))
     }
-    if target != standalone.shell_target(embedded_shell()) {
+    if target != embedded_shell_target() {
         return Error("a program that takes Exec builds only on its own Linux target")
     }
     let (take raw, take helper) = exec_runtime(tools)?
@@ -3263,4 +3429,25 @@ pub fn run_place_client(launcher: Launcher, argv: List[String]) -> Result[u8, Pr
         5u64,
         268435456,
     )
+}
+
+// Bootstrap seed: replaced by `prepared_self_host_stage` with compile-time constants.
+pub fn embedded_standard_len() -> u64 {
+    list.len(embedded_standard())
+}
+
+pub fn embedded_standard_digest() -> Bytes {
+    standalone.sha256_bytes(embedded_standard())
+}
+
+pub fn embedded_shell_digest() -> Bytes {
+    standalone.sha256_bytes(embedded_shell())
+}
+
+pub fn embedded_shell_triple() -> String {
+    standalone.shell_triple(embedded_shell())
+}
+
+pub fn embedded_shell_target() -> member.Target {
+    standalone.shell_target(embedded_shell())
 }

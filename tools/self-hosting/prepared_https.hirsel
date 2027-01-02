@@ -126,12 +126,27 @@ fn send_wire(ch: Channel, data: Bytes) -> Result[(), LineFailure] {
     wire(ch, mut empty, 1, data, "the server closed the connection", None)
 }
 
-fn read_wire(ch: Channel, n: u64, first: Option[u64]) -> Result[Bytes, LineFailure] {
-    let mut result: Bytes = list.with_capacity(n)
-    wire(ch, mut result, 2, b"", "the server closed the connection early", first)?
-    if list.len(result) != n {
+fn read_wire_into(
+    ch: Channel,
+    mut out: Bytes,
+    n: u64,
+    first: Option[u64],
+) -> Result[(), LineFailure] {
+    if list.capacity(out) != n {
+        out = list.with_capacity(n)
+    } else {
+        list.clear(mut out)
+    }
+    wire(ch, mut out, 2, b"", "the server closed the connection early", first)?
+    if list.len(out) != n {
         return Error(ConnectionClosed("the server closed the connection early"))
     }
+    Ok(())
+}
+
+fn read_wire(ch: Channel, n: u64, first: Option[u64]) -> Result[Bytes, LineFailure] {
+    let mut result: Bytes = list.with_capacity(n)
+    read_wire_into(ch, mut result, n, first)?
     Ok(take result)
 }
 
@@ -418,6 +433,44 @@ fn handshake(
     ))
 }
 
+fn decode_body(
+    mut decoder: std.http.Decoder,
+    head: std.http1.Head,
+    source: Bytes,
+    start: u64,
+    keep: bool,
+    part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
+) -> Result[Option[bool], LineFailure] {
+    let mut at = start
+    loop {
+        let progress = std.http.decode(mut decoder, list.slice(source, at, list.len(source)))
+        match progress {
+            Data(span) => {
+                if !(
+                    part(head, false, list.slice(source, at + span.start, at + span.end))
+                        ?=> |why| RequestFailed(clone(why))
+                ) {
+                    return Ok(Some(false))
+                }
+                at += decoder.used
+            },
+            Done => {
+                if at + decoder.used != list.len(source) {
+                    return Error(RequestFailed("excess HTTP data"))
+                }
+                return Ok(Some(keep))
+            },
+            More => return Ok(None),
+            Failed(e) => {
+                if e.status == 413 {
+                    return Error(RequestFailed("chunked response too large"))
+                }
+                return Error(RequestFailed("invalid chunked response"))
+            },
+        }
+    }
+}
+
 // Reads one response through `part`, which gets the head with every byte read so far, then
 // each piece of the body. It returns false when it wants no more. The result says whether the
 // connection can carry another request.
@@ -430,24 +483,74 @@ fn response(
     part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
 ) -> Result[bool, LineFailure] {
     let mut first = first_byte
-    let mut buffer: Bytes = []
+    let mut buffer: Bytes = list.with_capacity(1024)
+    let mut one_byte: Bytes = list.with_capacity(1)
+    let mut full_chunk: Bytes = []
     let mut head = std.http1.head()
     let mut cursor = std.http1.response_cursor()
     let mut pending = std.tls_record.handshake_buffer()
     let mut decoder = std.http.decoder(Empty, head, limit, std.http1.HEAD_MAX)
     let mut headers = true
     let mut keep = false
+    let plain = list.is_empty(rx.key)
     loop {
-        let (kind, data) = if list.is_empty(rx.key) {
-            // Never read past this response: a line without records has no other boundary.
+        if plain {
+            // `registry_io` op 2 is an exact read (`recv_exact`), so plain HTTP reads at most
+            // the known body payload window (up to 64 KiB) or 1 byte for unframed headers/chunks
+            // to avoid blocking past end-of-response on keep-alive connections.
             let window = match std.http.body_payload(decoder) {
                 Some(left) if !headers => order.clamp(left, 1, 65536),
                 None | Some(..) => 1u64,
             }
-            (23u8, read_wire(ch, window, first)?)
-        } else {
-            read_record(ch, mut rx, false, first)?
+            if headers {
+                read_wire_into(ch, mut one_byte, 1, first)?
+                first = None
+                list.push(mut buffer, one_byte[0])
+                match std.http1.resume(buffer, mut head, mut cursor) {
+                    Partial => continue,
+                    Complete => {},
+                    std.http1.Bad
+                        | std.http1.TooLarge => return Error(RequestFailed(
+                        "invalid HTTP response",
+                    )),
+                }
+                if !(part(head, true, buffer) ?=> |why| RequestFailed(clone(why))) {
+                    return Ok(false)
+                }
+                let frame = std.http.response_framing(buffer, view head, bodiless, limit)
+                    ?=> |_| RequestFailed("invalid HTTP framing or response too large")
+                if frame == CloseDelimited {
+                    return Error(RequestFailed("missing HTTP length or chunked encoding"))
+                }
+                decoder = std.http.decoder(frame, head, limit, std.http1.HEAD_MAX)
+                headers = false
+                keep = http_answer.persists(buffer, head)
+                if let Some(done) = decode_body(mut decoder, head, buffer, head.end, keep, part)? {
+                    return Ok(done)
+                }
+                list.clear(mut buffer)
+            } else if window == 1 {
+                read_wire_into(ch, mut one_byte, 1, first)?
+                first = None
+                if let Some(done) = decode_body(mut decoder, head, one_byte, 0, keep, part)? {
+                    return Ok(done)
+                }
+            } else if window == 65536 {
+                read_wire_into(ch, mut full_chunk, 65536, first)?
+                first = None
+                if let Some(done) = decode_body(mut decoder, head, full_chunk, 0, keep, part)? {
+                    return Ok(done)
+                }
+            } else {
+                let data = read_wire(ch, window, first)?
+                first = None
+                if let Some(done) = decode_body(mut decoder, head, data, 0, keep, part)? {
+                    return Ok(done)
+                }
+            }
+            continue
         }
+        let (kind, data) = read_record(ch, mut rx, false, first)?
         if kind == 22 {
             std.tls_record.handshake_push(mut pending, data)
                 ?=> |_| RequestFailed("invalid TLS control")
@@ -466,9 +569,8 @@ fn response(
         if !list.is_empty(data) {
             first = None
         }
-        list.append(mut buffer, data)
-        let mut at = 0u64
         if headers {
+            list.append(mut buffer, data)
             match std.http1.resume(buffer, mut head, mut cursor) {
                 Partial => continue,
                 Complete => {},
@@ -486,36 +588,13 @@ fn response(
             decoder = std.http.decoder(frame, head, limit, std.http1.HEAD_MAX)
             headers = false
             keep = http_answer.persists(buffer, head)
-            at = head.end
-        }
-        loop {
-            let progress = std.http.decode(mut decoder, list.slice(buffer, at, list.len(buffer)))
-            match progress {
-                Data(span) => {
-                    if !(
-                        part(head, false, list.slice(buffer, at + span.start, at + span.end))
-                            ?=> |why| RequestFailed(clone(why))
-                    ) {
-                        return Ok(false)
-                    }
-                    at += decoder.used
-                },
-                Done => {
-                    if at + decoder.used != list.len(buffer) {
-                        return Error(RequestFailed("excess HTTP data"))
-                    }
-                    return Ok(keep)
-                },
-                More => break,
-                Failed(e) => {
-                    if e.status == 413 {
-                        return Error(RequestFailed("chunked response too large"))
-                    }
-                    return Error(RequestFailed("invalid chunked response"))
-                },
+            if let Some(done) = decode_body(mut decoder, head, buffer, head.end, keep, part)? {
+                return Ok(done)
             }
+            list.clear(mut buffer)
+        } else if let Some(done) = decode_body(mut decoder, head, data, 0, keep, part)? {
+            return Ok(done)
         }
-        list.clear(mut buffer)
     }
 }
 

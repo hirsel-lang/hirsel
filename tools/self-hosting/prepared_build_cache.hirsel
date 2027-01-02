@@ -211,15 +211,24 @@ fn load_cli_units(
     settings_data: Bytes,
 ) -> Result[List[(String, Bytes)], String] {
     let mut out: List[(String, Bytes)] = clone(unreached)
+    let mut seen = unit_index(out)
     let fmt_units = load_package_units(d, "compiler/hirsel-format")?
     for take fu in fmt_units {
-        if !has_unit(out, fu) {
+        let key = unit_key(fu)
+        if !map.contains(seen, key) {
+            map.insert(mut seen, take key, true)
             list.push(mut out, take fu)
         }
     }
-    list.push(mut out, ("diag_data", clone(diag_data)))
-    list.push(mut out, ("lock_witness_data", clone(lock_witness_data)))
-    list.push(mut out, ("settings_data", clone(settings_data)))
+    let diag_unit = ("diag_data", clone(diag_data))
+    map.insert(mut seen, unit_key(diag_unit), true)
+    list.push(mut out, take diag_unit)
+    let lock_unit = ("lock_witness_data", clone(lock_witness_data))
+    map.insert(mut seen, unit_key(lock_unit), true)
+    list.push(mut out, take lock_unit)
+    let settings_unit = ("settings_data", clone(settings_data))
+    map.insert(mut seen, unit_key(settings_unit), true)
+    list.push(mut out, take settings_unit)
 
     let cli_cfg_raw = read_regular_bounded(
         d,
@@ -231,6 +240,7 @@ fn load_cli_units(
         Error(_) => return Error("failed to parse compiler/hirsel-cli-args/hirsel.hdata"),
     }
     for take unit in git_units(d, cli_doc, generation_platform.release())? {
+        map.insert(mut seen, unit_key(unit), true)
         list.push(mut out, take unit)
     }
     let cli_sources = hdata_read_sources(cli_doc, source.hdata.root())?
@@ -246,7 +256,9 @@ fn load_cli_units(
             SOURCE_FILE_LIMIT_BYTES,
         )?
         let unit = (file_unit("", src.1, src.0), take data)
-        if !has_unit(out, unit) {
+        let key = unit_key(unit)
+        if !map.contains(seen, key) {
+            map.insert(mut seen, take key, true)
             list.push(mut out, take unit)
         }
     }
@@ -1453,6 +1465,98 @@ pub fn product_input(d: Dir, path: String, limit: u64) -> Result[Bytes, String] 
     read_regular_bounded(dir, clone(string.slice(path, i, list.len(b))), limit)
 }
 
+// Streams a regular file in 64 KiB chunks into a staged temp file beside `dst_leaf`, optionally
+// verifying SHA-256 on the fly, then sets `mode`, syncs, and atomically renames over `dst_leaf`.
+fn stream_stage_regular(
+    src_dir: Dir,
+    src_rel: String,
+    dst_dir: Dir,
+    dst_leaf: String,
+    limit: u64,
+    mode: u64,
+    expected_sha256: Option[String],
+    stage_label: String,
+) -> Result[(), String] {
+    let mut src = match host.open(src_dir, clone(src_rel), Read) {
+        Ok(take f) => take f,
+        Error(NotFound) => return Error("missing file: \(src_rel)"),
+        Error(
+            Denied | Exists | Closed | Other(..) | NoSpace,
+        ) => return Error("cannot open file: \(src_rel)"),
+    }
+    match host.stat_file(mut src) {
+        Ok(Stat(kind: File, size, ..)) => {
+            if size > limit {
+                let _ = host.close(take src)
+                return Error("file exceeds limit: \(src_rel)")
+            }
+        },
+        Ok(Stat(kind: File | Directory | Symlink | Other, ..)) | Error(..) => {
+            let _ = host.close(take src)
+            return Error("expected regular file: \(src_rel)")
+        },
+    }
+    let mut tmp_name = string.with_capacity(7 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut tmp_name, ".stage.")
+    let mut dst = match host.mkstemp(dst_dir, mut tmp_name) {
+        Ok(take f) => take f,
+        Error(_) => {
+            let _ = host.close(take src)
+            return Error("cannot write staged file \(stage_label)")
+        },
+    }
+    let verify = option.is_some(view expected_sha256)
+    let mut hash = std.sha256.start()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    let mut total = 0u64
+    let mut fault: Option[String] = None
+    loop {
+        list.clear(mut chunk)
+        match host.read(mut src, mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n
+                if total > limit {
+                    fault = Some("file grew past limit: \(src_rel)")
+                    break
+                }
+                if verify {
+                    std.sha256.add(mut hash, chunk, 0, n)
+                }
+                if result.is_err(host.write(mut dst, list.slice(chunk, 0, n))) {
+                    fault = Some("cannot write staged file \(stage_label)")
+                    break
+                }
+            },
+            Error(_) => {
+                fault = Some("cannot read file: \(src_rel)")
+                break
+            },
+        }
+    }
+    let _ = host.close(take src)
+    if let Some(take why) = take fault {
+        let _ = host.close(take dst)
+        let _ = host.remove(dst_dir, tmp_name)
+        return Error(take why)
+    }
+    if let Some(want) = view expected_sha256 {
+        if std.sha256.hex_of(std.sha256.finish(hash)) != want {
+            let _ = host.close(take dst)
+            let _ = host.remove(dst_dir, tmp_name)
+            return Error("link kit hash mismatch: \(src_rel)")
+        }
+    }
+    let ok = result.is_ok(host.set_mode(mut dst, int.narrow::[u64, u16](mode)))
+        && result.is_ok(host.sync(mut dst))
+    let closed = result.is_ok(host.close(take dst))
+    if !ok || !closed || result.is_err(host.rename(dst_dir, clone(tmp_name), dst_leaf)) {
+        let _ = host.remove(dst_dir, tmp_name)
+        return Error("cannot write staged file \(stage_label)")
+    }
+    Ok(())
+}
+
 pub fn install_companions(source: Dir, dest: Dir) -> Result[(), String] {
     let output = prepared_run.dir_identity(dest, ".") ?=> |_| "cannot identify install prefix"
     let mut dirs: List[String] = [""]
@@ -1499,9 +1603,17 @@ pub fn install_companions(source: Dir, dest: Dir) -> Result[(), String] {
                     } else {
                         MODE_STAGE_DATA
                     }
-                    let data = read_regular_bounded(source, rel, LAUNCHER_LIMIT_BYTES)?
-                    prepared_run.write_staged(out_dir, e.name, data, mode)
-                        ?=> |_| "cannot write staged file toolchain/\(rel)"
+                    let label = "toolchain/\(rel)"
+                    stream_stage_regular(
+                        source,
+                        rel,
+                        out_dir,
+                        e.name,
+                        LAUNCHER_LIMIT_BYTES,
+                        mode,
+                        None,
+                        label,
+                    )?
                 },
                 Symlink | Other => return Error("unexpected toolchain entry \(rel)"),
             }
@@ -1540,11 +1652,20 @@ pub fn install_link_kit(root: Dir, path: String, target: String) -> Result[(), S
         let Some(_) = split_rel_parts(rel) else {
             return Error("invalid link kit path")
         }
-        let data = read_regular_bounded(kit, rel, 268435456)?
-        if std.sha256.hex(data) != expected {
-            return Error("link kit hash mismatch: \(rel)")
+        let Some((parent_rel, leaf)) = split_parent_leaf(clone(destination)) else {
+            return Error("invalid staged output path: \(destination)")
         }
-        write_staged_rel(root, destination, data, MODE_STAGE_DATA)?
+        let parent_dir = ensure_dir_all(root, parent_rel)?
+        stream_stage_regular(
+            kit,
+            rel,
+            parent_dir,
+            leaf,
+            268435456,
+            MODE_STAGE_DATA,
+            Some(clone(expected)),
+            destination,
+        )?
     }
     write_staged_rel(root, "link/\(target).json", manifest, MODE_STAGE_DATA)
 }
