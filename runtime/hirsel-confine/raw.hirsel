@@ -2,11 +2,15 @@ struct Raw {
     call: fn(u64, u64, u64, u64, u64, u64) -> u64 nowait,
 }
 
+struct CloneRaw {
+    call: fn(u64, u64, fn() nowait) -> u64 nowait,
+}
+
 // Numbers the shared table lacks on ARM64 go through a mapped page of code.
-// x86-64 adds vfork, whose child must not return, and int 0x80.
+// x86-64 adds vfork, whose child must not return, int 0x80, and clone_thread.
 const raw_amd: Inline[
     u64,
-    11,
+    18,
 ] = [
     0x8948f78948f88948,
     0x4dc2894dca8948d6,
@@ -19,14 +23,34 @@ const raw_amd: Inline[
     0xcdd187f389f88953,
     0xc398485b80,
     0x0,
+    0x0,
+    0x3116894810ee8348,
+    0xb8c03145d23145d2,
+    0x8548050f00000038,
+    0x2414ffed310e75c0,
+    0xf0000003cb8ff31,
+    0xc305,
 ]
 
+// Offset 0: raw syscall. Offset 32: clone_thread(flags, child_stack, child_fn).
 const raw_arm: Inline[
     u64,
-    4,
-] = [0xaa0103e0aa0003e8, 0xaa0303e2aa0203e1, 0xaa0503e4aa0403e3, 0xd65f03c0d4000001]
+    11,
+] = [
+    0xaa0103e0aa0003e8,
+    0xaa0303e2aa0203e1,
+    0xaa0503e4aa0403e3,
+    0xd65f03c0d4000001,
+    0xaa1f03e2f81f0c22,
+    0xaa1f03e4aa1f03e3,
+    0xd4000001d2801b88,
+    0xaa1f03fdb50000e0,
+    0xd63f0120f94003e9,
+    0xd2800ba8aa1f03e0,
+    0xd65f03c0d4000001,
+]
 
-const raw_slot: Inline[u64, 3] = [0, 0, 0]
+const raw_slot: Inline[u64, 4] = [0, 0, 0, 0]
 
 const thread_stack: u64 = 0
 
@@ -40,14 +64,22 @@ fn map_raw() -> bool noalloc {
     let mut ok = rt.sys_errno(page) == 0
     if ok {
         if rt.linux_arm64() == 1 {
-            rt.copy(page, rt.global(raw_arm), 32)
+            rt.copy(page, rt.global(raw_arm), 88)
         } else {
-            rt.copy(page, rt.global(raw_amd), 88)
+            rt.copy(page, rt.global(raw_amd), 144)
         }
         ok = rt.syscall(10, page, 4096, 5) == 0
         rt.store64(rt.global(raw_slot), page)
         rt.store64(rt.global(raw_slot) + 8, page + 32)
         rt.store64(rt.global(raw_slot) + 16, page + 64)
+        rt.store64(
+            rt.global(raw_slot) + 24,
+            if rt.linux_arm64() == 1 {
+                page + 32
+            } else {
+                page + 96
+            },
+        )
     }
     ok
 }
@@ -72,28 +104,23 @@ fn set_word(word: u64, value: u64) noalloc {
     let woken = rt.syscall(202, word, 129, 1)
 }
 
-// Both threads come back from clone in the same frame. The new one runs on its
-// own stack, touches nothing in that frame and never returns from `split`. The
-// old one waits until the new one has left the frame.
+// The new thread enters directly on its own stack from the mapped clone stub,
+// never returning into `start_thread` or touching the parent frame.
 @private_kernel
-fn split() noalloc {
-    if rt.frame_pointer() - rt.load64(rt.global(thread_stack)) >= 65536 {
-        wait_word(rt.global(thread_ready))
+fn run_thread() noalloc {
+    set_word(rt.global(thread_ready), 1)
+    if rt.load64(rt.global(thread_job)) == 0 {
+        approve()
     } else {
-        set_word(rt.global(thread_ready), 1)
-        if rt.load64(rt.global(thread_job)) == 0 {
-            approve()
-        } else {
-            call_foreign()
-        }
-        while true {
-            let ended = rt.syscall(60, 0)
-        }
+        call_foreign()
     }
 }
 
 @private_kernel
 fn start_thread(job: u64) noalloc {
+    if rt.load64(rt.global(raw_slot)) == 0 {
+        need(map_raw(), 121, rt.global(off_thread))
+    }
     if rt.load64(rt.global(thread_stack)) == 0 {
         let stack = rt.syscall(9, 0, 65536, 3, 0x20022, 0 - 1, 0)
         need(rt.sys_errno(stack) == 0, 121, rt.global(off_thread))
@@ -101,9 +128,10 @@ fn start_thread(job: u64) noalloc {
     }
     rt.store64(rt.global(thread_job), job)
     rt.store64(rt.global(thread_ready), 0)
-    let rc = rt.syscall(56, 0x10f00, rt.load64(rt.global(thread_stack)) + 65536, 0)
+    let clone = rt.borrow(CloneRaw, rt.global(raw_slot) + 24)
+    let rc = clone.call(0x10f00, rt.load64(rt.global(thread_stack)) + 65536, run_thread)
     if rt.sys_errno(rc) == 0 {
-        split()
+        wait_word(rt.global(thread_ready))
     } else {
         refuse(121, rt.global(off_thread))
     }
