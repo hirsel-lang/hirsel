@@ -95,6 +95,7 @@ extern Catch hirsel_core_step_catch(Word);
 extern void hirsel_core_step_leave(Word);
 extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
+extern void hirsel_core_before_block(Word);
 static unsigned width, refuse;
 static atomic_uint created, joined, denied;
 static void (*on_denied)(void);
@@ -2525,9 +2526,74 @@ static uint8_t handoff_spread(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static uint8_t block_pipe_read(Word ctx, Word *result, Word *input) {
+    int fd = (int)*input;
+    char byte = 0;
+    hirsel_core_before_block(ctx);
+    ssize_t n = read(fd, &byte, 1);
+    assert(n == 1 && byte == 'x');
+    *result = 1;
+    return 0;
+}
+
+static uint8_t noop_unit_body(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    return 0;
+}
+
+// A pooled unit sleeps >1ms while two peer units block on host I/O via
+// hirsel_core_before_block. Without waking an idle peer to cover the pool
+// timer, every remaining worker stays asleep in futex and the run deadlocks.
+static uint8_t blocked_timer_driver(Word ctx, Word *result, Word *input) {
+    (void)input;
+    Word w1 = launch(ctx, noop_unit_body, 1, 65536);
+    Word w2 = launch(ctx, noop_unit_body, 2, 65536);
+    assert(collect(ctx, w1) == 1 && collect(ctx, w2) == 2);
+    Outcome warm = hirsel_core_host_wait_until(ctx, 3, monotonic() + 10000000, 0);
+    assert(!warm.status && !warm.error);
+    for (unsigned i = 0; i < 8; ++i) {
+        int p1[2], p2[2];
+        assert(!pipe(p1) && !pipe(p2));
+        Word b1 = launch(ctx, block_pipe_read, (Word)p1[0], 65536);
+        Word b2 = launch(ctx, block_pipe_read, (Word)p2[0], 65536);
+        Outcome r = hirsel_core_host_wait_until(ctx, 3, monotonic() + 25000000, 0);
+        assert(!r.status && !r.error);
+        assert(write(p1[1], "x", 1) == 1 && write(p2[1], "x", 1) == 1);
+        assert(collect(ctx, b1) == 1 && collect(ctx, b2) == 1);
+        assert(!close(p1[0]) && !close(p1[1]) && !close(p2[0]) && !close(p2[1]));
+    }
+    *result = 1;
+    return 0;
+}
+
+static uint8_t blocked_timer_entry(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    assert(collect(ctx, launch(ctx, blocked_timer_driver, 0, 524288)) == 1);
+    return 0;
+}
+
+static void blocked_timer_cover(void) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        alarm(4);
+        Word params[] = {9, 0, 2, 0};
+        Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2, [35]=3};
+        width = 3;
+        created = joined = 0;
+        assert(!hirsel_core_os_run_with_units(input, 0, 0, blocked_timer_entry, false));
+        assert(created == joined && created > 0);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void) {
     initial_thread = pthread_self();
     fd_table_grow();
+    blocked_timer_cover();
     unmapped();
     startup();
     core_grants();
