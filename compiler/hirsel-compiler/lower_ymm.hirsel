@@ -38,7 +38,9 @@ type Ymm {
     of: List[u64],
     twice: List[u64],
     // The pair whose two halves an instruction stores, and the later store of the two.
-    stores: List[(u64, u64, u64)]
+    stores: List[(u64, u64, u64)],
+    // Narrow result to the pair it reduces and the instruction to rewrite.
+    reduced: Map[u64, (u64, u64)]
 }
 
 pkg fn doubled_vectors(b: ir.Body) -> Option[ir.Body] {
@@ -294,6 +296,7 @@ fn ymm_facts(b: ir.Body) -> Option[Ymm] {
         of: take of,
         twice: take twice,
         stores: ir.empty_list(),
+        reduced: map.new(),
     ))
 }
 
@@ -636,6 +639,54 @@ fn ymm_follow(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm, p: u64
     true
 }
 
+// Both arguments are halves of the same pair. The OR of their sign bits
+// has the same truth value as the eight-bit mask, but different bits.
+// A count sum must keep each of its four lane sums for the task charge.
+fn ymm_reduce(b: ir.Body, mut y: Ymm, p: u64, k: u64) -> bool {
+    let Some((op, row)) = ymm_call(b, k) else {
+        return false
+    }
+    if op != machine.PackOr && op != machine.PackAddI32 {
+        return false
+    }
+    let x = ir.value_name(b.pool[int.widen(row.results.start)])
+    let uses = view y.uses[x - y.base]
+    if y.left[x] != list.len(uses) {
+        return false
+    }
+    if op == machine.PackAddI32 {
+        if list.len(uses) != 2
+            || uses[0].site >= list.len(b.insts)
+            || uses[1].site >= list.len(b.insts) {
+            return false
+        }
+        let l = machine.vector_pack(b, uses[0].site)
+        let h = machine.vector_pack(b, uses[1].site)
+        if !(l == Some(machine.PackLow) && h == Some(machine.PackHigh)
+            || h == Some(machine.PackLow) && l == Some(machine.PackHigh)) {
+            return false
+        }
+        ir.map_insert(mut y.reduced, x, (p, k))
+        return true
+    }
+    if list.len(uses) != 1 || uses[0].site >= list.len(b.insts) {
+        return false
+    }
+    let at = uses[0].site
+    let Some((machine.PackMaskI32, mask)) = ymm_call(b, at) else {
+        return false
+    }
+    let flags = b.pool[int.widen(mask.results.start)]
+    let ir.Branch(condition: test, ..) = b.blocks[y.home[at]].term else {
+        return false
+    }
+    if flags != test || y.left[ir.value_name(flags)] != 1 {
+        return false
+    }
+    ir.map_insert(mut y.reduced, x, (p, at))
+    true
+}
+
 // Whether use `u` of the low half and `v` of the high half are one use of the pair.
 fn ymm_use(
     b: ir.Body,
@@ -656,6 +707,9 @@ fn ymm_use(
         let l = ir.value_name(b.pool[base + u.arg])
         let h = ir.value_name(b.pool[base + v.arg])
         return ymm_link(b, words, quiet, mut y, p, l, h)
+    }
+    if u.site == v.site && u.arg != v.arg {
+        return ymm_reduce(b, mut y, p, u.site)
     }
     if v.site >= insts || u.arg != v.arg {
         return false
@@ -700,6 +754,11 @@ fn ymm_worth(b: ir.Body, mut y: Ymm, depth: List[u64]) -> bool {
         if ymm_lives(mut y, y.of[i]) {
             any = true
         } else if depth[y.block[x]] != 0 && y.twice[i] == PR_NONE {
+            if let Some((p, _)) = ir.map_get(y.reduced, x) {
+                if ymm_lives(mut y, p) {
+                    continue
+                }
+            }
             return false
         }
     }
@@ -749,6 +808,25 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
                 doubled += 1
             }
         }
+    }
+    for (x, (p, at)) in y.reduced {
+        if made[p] == PR_NONE {
+            continue
+        }
+        let Some((_, row)) = ymm_call(b, at) else {
+            continue
+        }
+        let name = if at == y.at[x] {
+            machine.ADD_HALVES
+        } else {
+            gone[y.at[x]] = true
+            machine.MASK_EIGHT
+        }
+        let callee = intrinsic_name(mut w, name)
+        let args: List[ir.ValueId] = [pk_value(made[p], true)]
+        let result = b.pool[int.widen(row.results.start)]
+        let reduction = pk_call(mut w, callee, args, result)
+        w.insts[at] = reduction
     }
     let mut stored: List[(u64, u64, u64)] = ir.empty_list()
     ir.fill(mut stored, list.len(b.insts), (PR_NONE, PR_NONE, PR_NONE))
@@ -827,7 +905,7 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
         let mut held: List[u64] = ir.empty_list()
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let origin = b.origins[k]
-            let mut next = b.insts[k]
+            let mut next = w.insts[k]
             let mut from = PR_NONE
             if out[k] != PR_NONE {
                 let p = out[k]
