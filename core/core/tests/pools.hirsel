@@ -1,0 +1,250 @@
+type Counter: send {
+    n: u64
+}
+
+fn bump(mut c: Counter) {
+    c.n += 1
+}
+
+fn worker(take p: ItemPool[Counter]) -> u64 {
+    let mut l = result.unwrap(pools.acquire(p))
+    bump(mut l)
+    l.n
+}
+
+@test
+fn transfer(tasks: Tasks) {
+    let p = pools.new([Counter(n: 7)])
+    let c = task.spawn(tasks, bytes 65536, pools.handle(p), worker)
+    let n = result.unwrap(task.join(take c))
+    let l = result.unwrap(pools.acquire(p))
+    assert(n == 8 && l.n == n)
+    let x = pools.keep(take l)
+    let Error(Closed) = pools.try_acquire(p) else {
+        fail("open")
+    }
+    result.unwrap(pools.give(p, take x))
+    let Error(Full(y)) = pools.give(p, Counter(n: 17)) else {
+        fail("overfull")
+    }
+    assert(y.n == 17)
+    assert(pools.full_until(p, Never))
+}
+
+fn dirty(take p: ItemPool[Counter], take permits: ItemPool[()]) {
+    let mut c = result.unwrap(pools.acquire(p))
+    let guard = result.unwrap(pools.acquire_many(permits, 2))
+    c.n += 1
+    fail("broken")
+}
+
+@test
+fn failure(tasks: Tasks) {
+    let p = pools.new([Counter(n: 1)])
+    let sem = pools.permits(2)
+    let child = task.spawn(tasks, bytes 65536, pools.handle(p), pools.handle(sem), dirty)
+    let Error(Failed(_)) = task.join(take child) else {
+        fail("success")
+    }
+    let Error(Closed) = pools.try_acquire(p) else {
+        fail("dirty")
+    }
+    let both = result.unwrap(pools.acquire_many(sem, 2))
+    let Error(Empty) = pools.try_acquire(sem) else {
+        fail("stolen")
+    }
+    drop(take both)
+    assert(pools.full_until(sem, Never))
+}
+
+fn borrow(take p: ItemPool[()], count: u64, take ready: Sender[u64], take order: Sender[u64]) {
+    result.unwrap(channel.try_send(ready, count))
+    let l = result.unwrap(pools.acquire_many(p, count))
+    result.unwrap(channel.try_send(order, count))
+    drop(take l)
+}
+
+@test
+fn fifo(tasks: Tasks) {
+    let p = pools.permits(2)
+    let held = result.unwrap(pools.acquire(p))
+    let (ready, rx) = channel.new::[u64](2)
+    let (order, done) = channel.new::[u64](2)
+    let a = task.spawn(
+        tasks,
+        bytes 65536,
+        pools.handle(p),
+        2u64,
+        channel.sender(ready),
+        channel.sender(order),
+        borrow,
+    )
+    assert(result.unwrap(channel.receive(rx)) == 2)
+    let Error(Empty) = pools.try_acquire(p) else {
+        fail("barged ahead of a large request")
+    }
+    let b = task.spawn(tasks, bytes 65536, pools.handle(p), 1u64, take ready, take order, borrow)
+    assert(result.unwrap(channel.receive(rx)) == 1)
+    drop(take held)
+    assert(result.unwrap(channel.receive(done)) == 2)
+    assert(result.unwrap(channel.receive(done)) == 1)
+    result.unwrap(task.join(take a))
+    result.unwrap(task.join(take b))
+    assert(pools.full_until(p, Never))
+}
+
+fn holding(
+    take p: ItemPool[Counter],
+    take sem: ItemPool[()],
+    take ready: Sender[()],
+    take gate: Receiver[()],
+) {
+    let mut dirty = result.unwrap(pools.acquire(p))
+    let held = result.unwrap(pools.acquire(sem))
+    dirty.n += 100
+    result.unwrap(channel.try_send(ready, ()))
+    result.unwrap(channel.receive(gate))
+    drop(take held)
+    drop(take dirty)
+}
+
+@test
+fn cancelled(tasks: Tasks) {
+    let p = pools.permits(2)
+    let held = result.unwrap(pools.acquire(p))
+    let (ready, rx) = channel.new::[u64](1)
+    let (order, done) = channel.new::[u64](1)
+    let mut a = task.spawn(
+        tasks,
+        bytes 65536,
+        pools.handle(p),
+        2u64,
+        take ready,
+        take order,
+        borrow,
+    )
+    assert(result.unwrap(channel.receive(rx)) == 2)
+    task.cancel(mut a)
+    let Error(Cancelled(_)) = task.join(take a) else {
+        fail("did not cancel waiter")
+    }
+    let remaining = result.unwrap(pools.try_acquire(p))
+    drop(take remaining)
+    drop(take held)
+    let q = pools.new([Counter(n: 2)])
+    let (ack, ack_rx) = channel.new::[()](1)
+    let (gate, gate_rx) = channel.new::[()](1)
+    let mut b = task.spawn(
+        tasks,
+        bytes 65536,
+        pools.handle(q),
+        pools.handle(p),
+        take ack,
+        take gate_rx,
+        holding,
+    )
+    result.unwrap(channel.receive(ack_rx))
+    task.cancel(mut b)
+    let Error(Cancelled(_)) = task.join(take b) else {
+        fail("did not cancel holder")
+    }
+    let Error(Closed) = pools.try_acquire(q) else {
+        fail("reused a cancelled item")
+    }
+    assert(pools.full_until(p, Never))
+    drop(take gate)
+    drop(take done)
+}
+
+@test
+fn deadlines(clock: Clock) {
+    let p = pools.permits(1)
+    let l = result.unwrap(pools.acquire(p))
+    let Error(Empty) = pools.acquire_until(p, At(clock, 0)) else {
+        fail("deadline")
+    }
+    assert(!pools.full_until(p, At(clock, 0)))
+    drop(take l)
+    let next = result.unwrap(pools.acquire_until(p, At(clock, 0)))
+    drop(take next)
+    assert(pools.full_until(p, At(clock, 0)))
+}
+
+@test
+fn refunds() {
+    let r = bound bytes 72 {
+        for _ in 0u64 .. 20 {
+            let p: ItemPool[Counter] = pools.empty(1)
+            result.unwrap(pools.give(p, Counter(n: 0)))
+            let held = result.unwrap(pools.acquire(p))
+            drop(take p)
+            drop(take held)
+        }
+    }
+    assert(result.is_ok(r))
+}
+
+fn edit_after_wait(take p: ItemPool[Counter], take ack: Sender[()], take resume: Receiver[()]) {
+    let mut value = result.unwrap(pools.acquire(p))
+    bump(mut value)
+    result.unwrap(channel.try_send(ack, ()))
+    result.unwrap(channel.receive(resume))
+    bump(mut value)
+}
+
+@test
+fn exclusive_across_wait(tasks: Tasks) {
+    let p = pools.new([Counter(n: 4)])
+    let (ack, started) = channel.new::[()](1)
+    let (resume, gate) = channel.new::[()](1)
+    let child = task.spawn(
+        tasks,
+        bytes 65536,
+        pools.handle(p),
+        take ack,
+        take gate,
+        edit_after_wait,
+    )
+    result.unwrap(channel.receive(started))
+    let Error(Empty) = pools.try_acquire(p) else {
+        fail("exposed a held item")
+    }
+    result.unwrap(channel.try_send(resume, ()))
+    assert(pools.full_until(p, Never))
+    let item = result.unwrap(pools.acquire(p))
+    assert(item.n == 6)
+    result.unwrap(task.join(take child))
+}
+
+type Marker: send {}
+
+fn failed_marker(take p: ItemPool[Marker]) {
+    let l = result.unwrap(pools.acquire(p))
+    fail("stop")
+}
+
+fn failed_sender(take p: ItemPool[Sender[u64]]) {
+    let l = result.unwrap(pools.acquire(p))
+    fail("stop")
+}
+
+@test
+fn empty_record_and_owned_item_are_not_permits(tasks: Tasks) {
+    let p = pools.new([Marker()])
+    let child = task.spawn(tasks, bytes 65536, pools.handle(p), failed_marker)
+    let Error(Failed(_)) = task.join(take child) else {
+        fail("unexpected result")
+    }
+    let Error(Closed) = pools.try_acquire(p) else {
+        fail("reused an empty record")
+    }
+    let (a, ar) = channel.new::[u64](1)
+    let q = pools.new([take a])
+    let b = task.spawn(tasks, bytes 65536, pools.handle(q), failed_sender)
+    let Error(Failed(_)) = task.join(take b) else {
+        fail("unexpected result")
+    }
+    let Error(Closed) = channel.try_receive(ar) else {
+        fail("missed cleanup")
+    }
+}

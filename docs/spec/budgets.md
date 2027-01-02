@@ -183,6 +183,7 @@ is the most any build charges for the allocation (MEM-28):
 | `main`'s task at startup | 256 + 32, from the root limit before `main` runs; a root limit smaller than this does not start the run |
 | channel | capacity × item size + 64 |
 | connection ([CONC-17](tasks.md#conc-17-connections)) | 64 + capacity × item size + its room, up to `2^22 − 1` slots and `2^40 − 1` bytes of room |
+| `ItemPool` ([CONC-18](tasks.md#conc-18-item-pools)) | 64 + capacity × item size. A permit has size zero. |
 | `Latest` root | 32 |
 | `Posted` root ([CONC-15](tasks.md#conc-15-units)) | 64 |
 | `Shared` node ([CONC-15](tasks.md#conc-15-units)) | the payload's size + 40, rounded up to 8; the buffers the payload holds keep their own charges |
@@ -213,7 +214,7 @@ Creating a resource admits its cause cell, and can therefore be refused; then
 nothing was admitted, so nothing is refunded, and the literal's fields come back in its
 error ([T1.2](ownership.md#own-26-the-transition-table)). This holds unless
 it is **mechanical**: its cleanup can never add a cause. These mechanical resources have no cause cell: `Sender`, `Receiver`, `Task`,
-`Latest`, `Publisher`, `Reader`, `Client`, `Inbox`, `Flow`, `HostFile`, `HostEntries`, `HostDir` and the four socket resources described in
+`ItemPool`, `PoolLease`, `Latest`, `Publisher`, `Reader`, `Client`, `Inbox`, `Flow`, `HostFile`, `HostEntries`, `HostDir` and the four socket resources described in
 [Net](net.md). The channel and task handles close a channel or end a child. A `Latest`
 handle or `Posted` handle releases its root. If cleaning a queued item or result raises a cause, the
 value's finalizer owns that cause. A `Flow` discards its entries and refunds every
@@ -436,6 +437,7 @@ pub fn task(result: u64, limit: u64) -> Option[u64]                    // 256 + 
 pub fn task_set(capacity: u64) -> Option[u64]                          // 88 + 48 × capacity
 pub fn block(fields: u64, grant: u64) -> Option[u64]                   // a resource value's block: fields + 32 + grant
 pub fn port(item: u64, capacity: u64) -> Option[u64]                   // a flow port
+pub fn pool(item: u64, capacity: u64) -> Option[u64]
 pub fn latest() -> Option[u64]                                       // a Latest root
 pub fn posted() -> Option[u64]                                       // a Posted register root
 ```

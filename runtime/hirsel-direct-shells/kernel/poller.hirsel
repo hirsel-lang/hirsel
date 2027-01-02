@@ -1,12 +1,9 @@
 // One readiness-only reactor per run. Its lock serializes nonblocking
-// turns with registration and retirement. A dispatcher with nothing to run
-// sleeps on the backend descriptor, so an event wakes the thread that runs its
-// waiter. While it is busy it looks at the descriptor between turns. No other
-// thread could run the waiter sooner.
-// A run with several dispatchers leaves the descriptor to a helper. The helper
-// never enters a task, owns a guest buffer or submits a write. It reads a socket
-// only into a UDP group's own intake. Stack and member tickets can detach before
-// a late CQE.
+// turns with registration and retirement. One dispatcher with nothing to run
+// sleeps on the backend descriptor, so an event wakes a thread that can run its
+// waiter. The others sleep on their own signals. While nobody sleeps there, busy
+// dispatchers look at the descriptor between turns. Stack and member tickets can
+// detach before a late CQE.
 //
 // Lock order: the lock that opens the reactor, the poll lock, the list of units on supplied
 // clocks, a worker, the timer heap, a unit's child notices. Nothing
@@ -16,7 +13,6 @@
 // its own, such as the launcher's rights, because nothing under the poll lock takes one.
 type DirectPoll {
     lock: u64,
-    thread: u64,
     size: u64,
     backend: u64,
     descriptor: u64,
@@ -32,18 +28,18 @@ type DirectPoll {
     groups: u64,
     fired: u64,
     root: u64,
-    waker: u64,
-    watching: u64,
-    closing: u64,
-    spent: u64,
     wake_pool: u64,
-    wake_count: u64,
+    wake_backend: u64,
     wake_root: u64,
     wake_clocks: u64,
     dedicated: u64,
     queued_parked: u64,
     rows: Inline[u64, 512],
-    ready: u64
+    ready: u64,
+    holder_padding: Inline[u64, 7],
+    holder: u64,
+    spent: u64,
+    spent_padding: Inline[u64, 7]
 }
 
 // Laid out as a supplied clock whose time counts the moments when the last
@@ -89,15 +85,8 @@ fn poll_destroy(p: u64) noalloc {
     let state = rt.borrow(DirectPoll, p)
     let r = p + bytes[DirectPoll]
     if rt.borrow(Reactor, r).interrupt_fd != 0xffffffffffffffff {
-        rt.atomic_store64(p + rt.offset_of(DirectPoll, closing), 1, Release)
         let interrupted = c.hirsel_core_reactor_interrupt(r, true)
-        if state.thread != 0 {
-            join_thread(state.thread)
-        }
         let closed = c.hirsel_core_host_close(rt.borrow(Reactor, r).interrupt_fd)
-        if state.waker != 0 {
-            let waker = c.hirsel_core_host_close(state.waker)
-        }
     }
     // The run's teardown closes the groups a program leaves open after this.
     let mut group = rt.atomic_exchange64(p + rt.offset_of(DirectPoll, groups), 0, AcqRel)
@@ -234,7 +223,6 @@ fn poll_open(root: u64, location: u64, mode: u64) -> u64 noalloc {
             let rr = rt.borrow_mut(Reactor, r)
             rr.interrupt_fd = fd
             state.root = root
-            state.waker = open_backend_sleep(r)
             rt.atomic_store64(location, p, Release)
             // Pairs with the fence in hirsel_core_io_closed.
             rt.fence(SeqCst)
@@ -321,18 +309,4 @@ fn poll_reuse(report: u64, watches: u64, identity: u64, fd: u64) noalloc {
         rt.store64(record + 8, inode)
         rt.store64(record + 16, identity)
     }
-}
-
-@private_kernel
-fn poll_start(p: u64) -> u64 noalloc {
-    let state = rt.borrow_mut(DirectPoll, p)
-    let mut rc = 0
-    if state.thread == 0 {
-        let err = hirsel_core_thread_start(p + rt.offset_of(DirectPoll, thread), 0, poll_thread, p)
-        if err != 0 {
-            state.thread = 0
-            rc = 0 - err
-        }
-    }
-    rc
 }

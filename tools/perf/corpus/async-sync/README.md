@@ -27,3 +27,22 @@ The runner builds all three binaries with `-C target-cpu=x86-64-v3` (Rust/Hirsel
 ## Held-out rule
 
 A kernel is held out when the last hex digit of `SHA-256(name)` is even. All kernels are timed, but held-out kernel names are omitted from `gaps.tsv` (only their aggregate geometric mean ratio is reported).
+
+## Single-unit pool operations
+
+The five `pool_*_ready_c1` cases run one caller on one core. Each reports
+one complete operation per round, with creation outside the timed interval.
+These cases measure the ready path. They make no claim about contention,
+fairness or multiple simultaneous consumers.
+
+| Operation | Work per round | Tokio | Go |
+| --- | --- | --- | --- |
+| semaphore | borrow and return one of four permits | Semaphore | bounded channel |
+| mutex | take exclusive access, increment a word, release | Mutex | sync.Mutex |
+| resource | borrow the oldest of eight counters, increment, sum and return | mpsc | bounded channel |
+| work_queue | give and remove one word, sum it | mpsc | bounded channel |
+| wait_group | add one outstanding job, finish it and observe all done | Semaphore | sync.WaitGroup |
+
+The resource counters start at 0 through 7. The queue receives the round
+number starting at zero. The mutex reports the final word. The semaphore
+and wait-group report completed rounds and check that all permits returned.

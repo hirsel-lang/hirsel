@@ -1,14 +1,6 @@
-// Whether the run's dispatcher may sleep on the backend. A pool has several
-// dispatchers, a UDP group's intake must drain while they all run, and a
-// simulator never sleeps, so there the helper always watches it.
-@private_kernel
-fn poll_direct(p: u64) -> bool noalloc {
-    let root = rt.borrow(DirectPoll, p).root
-    rt.borrow(DirectPoll, p).waker != 0
-        && rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire) == 0
-        && rt.atomic_load64(p + rt.offset_of(DirectPoll, groups), Acquire) == 0
-        && test_sim(root) == 0
-}
+// `holder` says who sleeps on the backend, so one thread at a time does.
+// 0 is nobody, 1 a dispatcher with a ticket of its own or a holder that is awake,
+// 2 a sleeping pool worker, and 3 that worker once a wake is on its way.
 
 // Deliver the events that a wait outside the lock returned.
 @private_kernel
@@ -26,18 +18,23 @@ fn take_rows(p: u64, rows: u64, n: u64) noalloc {
 }
 
 // A busy dispatcher looks at the backend after one full step window, or after 16
-// short turns. So ready tasks cannot keep a descriptor waiting without bound.
+// short turns, unless someone sleeps on it. So ready tasks cannot keep a
+// descriptor waiting without bound. Busy workers share the count, and a lost
+// update only moves the next look.
 @private_kernel
 fn poll_turn(root: u64, used: u64) noalloc {
     let p = rt.atomic_load64(poll_location(root), Acquire)
     if p != 0
         && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
-        && poll_direct(p) {
-        let state = rt.borrow_mut(DirectPoll, p)
-        state.spent = state.spent + 4096 + used
-        if state.spent >= 65536 {
-            state.spent = 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, holder), Relaxed) == 0
+        && test_sim(root) == 0 {
+        let slot = p + rt.offset_of(DirectPoll, spent)
+        let spent = rt.atomic_load64(slot, Relaxed) + 4096 + used
+        if spent >= 65536 {
+            rt.atomic_store64(slot, 0, Relaxed)
             poll_harvest(p)
+        } else {
+            rt.atomic_store64(slot, spent, Relaxed)
         }
     }
 }
@@ -53,22 +50,70 @@ fn write_wake(fd: u64) noalloc {
     }
 }
 
-// The run stops being poll_direct, so the helper has to look again.
+// Only a sleeper that is sure of a wake reads it, and it stays until it has. So
+// neither the reactor nor its descriptors can go away under a late notifier.
 @private_kernel
-fn claim_backend(ctx: u64) noalloc {
+fn take_wake(p: u64) noalloc {
+    let fd = rt.borrow(Reactor, p + bytes[DirectPoll]).interrupt_fd
+    let count = [0]
+    let mut rc = c.hirsel_core_host_read(fd, rt.ptr(count), 8)
+    while rc != 8 {
+        if rc == (0 - 11) || rc == (0 - 35) {
+            yield_worker()
+        } else if rc != (0 - 4) {
+            stop(102)
+        }
+        rc = c.hirsel_core_host_read(fd, rt.ptr(count), 8)
+    }
+}
+
+// The notifier that finds bit 1 in a ticket owes the sleeper one wake.
+@private_kernel
+fn end_backend_sleep(ctx: u64) noalloc {
     let p = rt.atomic_load64(poll_location(ctx), Acquire)
-    if p != 0 && rt.borrow(DirectPoll, p).waker != 0 {
+    write_wake(interrupt_writer(p + bytes[DirectPoll]))
+}
+
+// Whether a pool worker sleeps on the backend.
+@private_kernel
+fn worker_on_backend(root: u64) -> bool noalloc {
+    let p = rt.atomic_load64(poll_location(root), Acquire)
+    p != 0 && rt.atomic_load64(p + rt.offset_of(DirectPoll, holder), SeqCst) == 2
+}
+
+// Ends that worker's sleep. The caller has changed the pool's ticket first.
+@private_kernel
+fn wake_backend_worker(root: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(root), Acquire)
+    if p != 0 && rt.atomic_cas64(p + rt.offset_of(DirectPoll, holder), 2, 3, SeqCst) == 2 {
         write_wake(interrupt_writer(p + bytes[DirectPoll]))
     }
 }
 
-// The notifier that finds bit 1 in a ticket writes the counter once, and the
-// sleeper stays until it has read that write. So neither the reactor nor its
-// descriptors can go away under a late notifier.
+// The poller of `root` if a descriptor is waited on and nobody sleeps there.
 @private_kernel
-fn end_backend_sleep(ctx: u64) noalloc {
-    let p = rt.atomic_load64(poll_location(ctx), Acquire)
-    write_wake(rt.borrow(DirectPoll, p).waker)
+fn claim_backend(root: u64, mark: u64) -> u64 noalloc {
+    let p = rt.atomic_load64(poll_location(root), Acquire)
+    if p != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, holder), Relaxed) == 0
+        && rt.atomic_cas64(p + rt.offset_of(DirectPoll, holder), 0, mark, SeqCst) == 0 {
+        p
+    } else {
+        0
+    }
+}
+
+// A dispatcher outside the pool ends. If it was the one to look at the backend,
+// a worker takes that over.
+@private_kernel
+fn pass_backend(pool: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(rt.load64(pool)), Acquire)
+    if p != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), SeqCst) != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, holder), SeqCst) == 0 {
+        notify_pool(pool)
+    }
 }
 
 // Waits for the backend, the waker or a signal, and keeps the events in `rows`
@@ -100,92 +145,64 @@ fn poll_backend(p: u64, ns: u64) -> bool noalloc {
     woken
 }
 
+// Delivers what the holder's sleep returned, then lets go of the backend.
+@private_kernel
+fn leave_backend(p: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    let n = state.ready
+    if n != 0 {
+        state.ready = 0
+        rt.atomic_store64(p + rt.offset_of(DirectPoll, spent), 0, Relaxed)
+        take_rows(p, p + rt.offset_of(DirectPoll, rows), n)
+    }
+    rt.atomic_store64(p + rt.offset_of(DirectPoll, holder), 0, SeqCst)
+}
+
 // False means the caller parks on the ticket alone.
 @private_kernel
 fn park_on_backend(ctx: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc {
-    let p = rt.atomic_load64(poll_location(ctx), Acquire)
-    let direct = p != 0
-        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
-        && poll_direct(p)
-    if direct {
+    let root = rt.borrow(DirectContext, ctx).root
+    let p = claim_backend(root, 1)
+    if p != 0 {
         recheck_parking()
-        let state = rt.borrow_mut(DirectPoll, p)
         let marked = ticket | 3
-        if rt.atomic_load64(p + rt.offset_of(DirectPoll, watching), SeqCst) != 0 {
-            write_wake(interrupt_writer(p + bytes[DirectPoll]))
-        }
         if rt.atomic_cas32(signal, ticket, marked, AcqRel) == ticket {
-            park_trimming(rt.borrow(DirectContext, ctx).root, p, signal, marked, at)
+            park_trimming(root, p, signal, marked, at)
             if rt.atomic_cas32(signal, marked, ticket & 0xfffffffc, AcqRel) != marked {
-                let count = [0]
-                let mut rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
-                while rc == (0 - 4) {
-                    rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
-                }
-                if rc != 8 {
-                    stop(102)
-                }
+                take_wake(p)
             }
         }
-        let n = state.ready
-        if n != 0 {
-            state.ready = 0
-            state.spent = 0
-            take_rows(p, p + rt.offset_of(DirectPoll, rows), n)
-        }
+        leave_backend(p)
     }
-    direct
+    p != 0
 }
 
-// The helper watches the backend unless the run's dispatcher does. A change
-// either way kicks it, and it reads the kick before it looks again.
+// An idle pool worker sleeps on the backend if nobody else does, and otherwise on
+// the pool's signal. A wake changes the signal and then reads `holder`, while the
+// worker sets `holder` and then reads the signal. All four steps are SeqCst, so
+// either the worker stays awake or the wake finds it. Returns whether events came.
 @private_kernel
-fn poll_thread(p: u64) -> u64 noalloc {
-    let r = p + bytes[DirectPoll]
-    let closing = p + rt.offset_of(DirectPoll, closing)
-    let watching = p + rt.offset_of(DirectPoll, watching)
-    let kicks = rt.borrow(Reactor, r).interrupt_fd
-    let rows = rt.stack_alloc(4096, 8)
-    let ready = readiness_only(r)
-    let cap = if ready {
-        256
+fn park_idle_worker(pool: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc {
+    let root = rt.load64(pool)
+    let p = claim_backend(root, 2)
+    let mut events = false
+    if p == 0 {
+        park_trimming(root, 0, signal, ticket, at)
     } else {
-        64
-    }
-    let count = [0]
-    let mut live = true
-    while live {
-        let watch = !poll_direct(p)
-        rt.atomic_store64(watching, rt.u64(watch), SeqCst)
-        let n = if watch {
-            if ready {
-                wait_readiness(r, rows, 256, 0xffffffffffffffff)
-            } else {
-                wait_backend(r, rows, 0xffffffffffffffff)
-            }
-        } else {
-            let pair = [kicks | (1 << 32)]
-            let rc = wait_descriptors(rt.ptr(pair), 1, 0xffffffffffffffff)
-            if rc == 1 {
-                rt.store64(rows + 4, 2)
-            }
-            rc
+        if rt.atomic_load32(signal, SeqCst) == ticket {
+            park_trimming(root, p, signal, ticket, at)
         }
-        if n <= cap {
-            let mut i = 0
-            while i < n {
-                if rt.load64(rows + 12 * i + 4) == 2 {
-                    let drained = c.hirsel_core_host_read(kicks, rt.ptr(count), 8)
-                }
-                i = i + 1
-            }
-            live = rt.atomic_load64(closing, Acquire) == 0
-            if live && watch {
-                take_rows(p, rows, n)
-            }
-        } else if n != (0 - 4) {
-            stop(102)
+        if rt.atomic_exchange64(p + rt.offset_of(DirectPoll, holder), 1, SeqCst) == 3 {
+            take_wake(p)
         }
+        events = rt.borrow(DirectPoll, p).ready != 0
+        if events {
+            // This worker takes the first unit itself. The reservation keeps the
+            // delivery from waking a peer for it, and `leave_idle` wakes one if
+            // more is ready.
+            let old = rt.atomic_fetch_or64(pool + rt.offset_of(Pool, idle), 1, SeqCst)
+        }
+        leave_backend(p)
     }
-    0
+    events
 }

@@ -983,6 +983,11 @@ func runTimerClockNowC1(rounds uint64) benchResult {
 }
 
 var cases = []benchCase{
+	{"pool_semaphore_ready_c1", 500000, 1, 0, poolSemaphore},
+	{"pool_mutex_ready_c1", 500000, 1, 0, poolMutex},
+	{"pool_resource_ready_c1", 500000, 1, 0, poolResource},
+	{"pool_work_queue_ready_c1", 500000, 1, 0, poolWorkQueue},
+	{"pool_wait_group_ready_c1", 500000, 1, 0, poolWaitGroup},
 	{"chan_spsc_ready_word_c1", 2000, 1, 0, runChanSpscReadyWordC1},
 	{"chan_spsc_pingpong_word_c1", 20000, 1, 1, runChanSpscPingpongWord},
 	{"chan_spsc_stream_word_c1", 4000, 1, 0, runChanSpscStreamWordC1},

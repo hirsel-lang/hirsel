@@ -1,0 +1,213 @@
+@private_kernel
+fn watch_word(source: u64, kind: u64) -> u64 noalloc {
+    if kind == 10 {
+        source + rt.offset_of(PlainChannel, watch)
+    } else if kind == 11 {
+        source + rt.offset_of(ConnChannel, source_watch)
+    } else {
+        source + rt.offset_of(ReadySet, watch)
+    }
+}
+
+@private_kernel
+fn lock_source(ctx: u64, source: u64, kind: u64) noalloc {
+    if kind == 11 {
+        spin_lock(channel_lock(source))
+    } else if kind == 12 {
+        lock(task_lock(rt.borrow(DirectContext, ctx).root))
+    }
+}
+
+@private_kernel
+fn unlock_source(ctx: u64, source: u64, kind: u64) noalloc {
+    if kind == 11 {
+        spin_unlock(channel_lock(source))
+    } else if kind == 12 {
+        unlock(task_lock(rt.borrow(DirectContext, ctx).root))
+    }
+}
+
+@private_kernel
+fn source_ready(source: u64, kind: u64) -> bool noalloc {
+    if kind == 12 {
+        rt.borrow(ReadySet, source).ready != 0
+    } else {
+        hirsel_core_channel_depth(source) != 0
+            || rt.atomic_load64(source + rt.offset_of(ChannelCommon, refs), Acquire) == 1
+    }
+}
+
+@private_kernel
+fn watch_source(ctx: u64, p: u64, source: u64, key: u64, kind: u64, site: u64) -> u8 noalloc {
+    let set = rt.borrow_mut(ReadySet, p)
+    let word = watch_word(source, kind)
+    lock_source(ctx, source, kind)
+    let refused = set.count == set.capacity || rt.load64(word) != 0
+    if !refused {
+        let slot = if set.free == 0 {
+            p + bytes[ReadySet] + set.count * bytes[WatchSlot]
+        } else {
+            let at = set.free
+            set.free = rt.load64(at)
+            at
+        }
+        let w = rt.borrow_mut(WatchSlot, slot)
+        w.owner = p
+        w.kind = kind
+        w.member.task = source
+        w.member.id = key
+        w.member.previous = 0
+        w.member.next = set.head
+        w.member.links.before = 0
+        w.member.links.after = 0
+        if set.head != 0 {
+            rt.store64(set.head + rt.offset_of(ReadySlot, previous), slot)
+        } else {
+            set.tail = slot
+        }
+        set.head = slot
+        set.count = set.count + 1
+        rt.store64(word, slot)
+        if source_ready(source, kind) {
+            let owed = wake_source(slot)
+        }
+    }
+    unlock_source(ctx, source, kind)
+    if refused {
+        bounds(ctx, site)
+    } else {
+        0u8
+    }
+}
+
+@private_kernel
+fn withdraw_ready(slot: u64) noalloc {
+    let p = rt.borrow(WatchSlot, slot).owner
+    let guard = p + rt.offset_of(ReadySet, guard)
+    spin_lock(guard)
+    let member = rt.borrow_mut(ReadySlot, slot)
+    if rt.borrow(ReadySet, p).ready == slot || member.links.before != 0 {
+        unlink_ready(p, slot)
+        member.links.before = 0
+        member.links.after = 0
+    }
+    spin_unlock(guard)
+}
+
+@private_kernel
+fn source_drained(p: u64, watch: u64) noalloc {
+    if watch != 0 && !source_ready(p, 10) {
+        withdraw_ready(watch)
+    }
+}
+
+@private_kernel
+fn unwatch_source(word: u64) -> u64 noalloc {
+    let slot = rt.load64(word)
+    let mut owed = 0
+    if slot != 0 {
+        rt.store64(word, 0)
+        let p = rt.borrow(WatchSlot, slot).owner
+        let guard = p + rt.offset_of(ReadySet, guard)
+        spin_lock(guard)
+        let set = rt.borrow_mut(ReadySet, p)
+        if set.ready == slot || rt.borrow(ReadySlot, slot).links.before != 0 {
+            unlink_ready(p, slot)
+        }
+        release_member(p, slot)
+        if set.count == 0 && set.waiter != 0 {
+            let waiter = set.waiter
+            rt.atomic_store64(waiter, 1, Release)
+            owed = notify_ready(rt.load64(waiter + 24), 0)
+        }
+        spin_unlock(guard)
+    }
+    owed
+}
+
+@private_kernel
+fn wait_set_drop(ctx: u64, p: u64) noalloc {
+    let set = rt.borrow(ReadySet, p)
+    while set.head != 0 {
+        let w = rt.borrow(WatchSlot, set.head)
+        let source = w.member.task
+        let kind = w.kind
+        lock_source(ctx, source, kind)
+        let owed = unwatch_source(watch_word(source, kind))
+        unlock_source(ctx, source, kind)
+    }
+    hirsel_core_free(p, rt.load64(p - 16))
+}
+
+@private_kernel
+fn choose_source(ctx: u64, p: u64, word: u64, expired: bool) -> Join noalloc {
+    let guard = p + rt.offset_of(ReadySet, guard)
+    spin_lock(guard)
+    let set = rt.borrow_mut(ReadySet, p)
+    set.waiter = 0
+    let mut answer = Join(kind: 3u8, causes: 0, status: 0u8)
+    if hirsel_core_cancel_visible(ctx) != 0u8 {
+        answer.status = 1u8
+    } else {
+        while answer.kind == 3u8 && set.ready != 0 {
+            let slot = set.ready
+            let w = rt.borrow_mut(WatchSlot, slot)
+            unlink_ready(p, slot)
+            w.member.links.before = 0
+            w.member.links.after = 0
+            if source_ready(w.member.task, w.kind) {
+                answer.kind = 0u8
+                answer.causes = w.member.id
+                let owed = post_ready(p, slot)
+            }
+        }
+        if answer.kind == 3u8 {
+            if set.count == 0 {
+                answer.kind = 2u8
+            } else if expired {
+                answer.kind = 1u8
+            } else {
+                rt.atomic_store64(word, 0, Release)
+                set.waiter = word
+            }
+        }
+    }
+    spin_unlock(guard)
+    answer
+}
+
+@private_kernel
+fn wait_next(ctx: u64, p: u64, args: u64, site: u64) -> Join noalloc {
+    let word = rt.stack_alloc(32, 8)
+    rt.store64(word + 24, ctx)
+    let ticket = rt.stack_alloc(bytes[ClockTicket], 8)
+    let timed = rt.load64(args + 16) != 0
+    let clock = if timed {
+        rt.load64(args + 24)
+    } else {
+        0
+    }
+    let deadline = if timed {
+        rt.load64(args + 32)
+    } else {
+        0xffffffffffffffff
+    }
+    let virtual = pin_timer(ctx, clock)
+    let mark = if virtual != 0 {
+        arm(ctx, virtual, ticket, deadline, false)
+    } else {
+        0
+    }
+    let mut answer = Join(kind: 3u8, causes: 0, status: 0u8)
+    while answer.kind == 3u8 && answer.status == 0u8 {
+        answer = wait_turn(ctx, p, word, clock, virtual, mark, deadline, site)
+    }
+    if virtual != 0 {
+        retire(virtual, ticket)
+        hirsel_core_provider_unpin(virtual)
+    }
+    if answer.status != 0u8 {
+        answer.status = hirsel_core_poll_cancel(ctx, site)
+    }
+    answer
+}

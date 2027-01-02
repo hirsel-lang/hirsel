@@ -1,3 +1,4 @@
+mod pools;
 use std::env;
 use std::process;
 use std::sync::Arc;
@@ -25,6 +26,11 @@ struct Case {
 }
 
 const CASES: &[Case] = &[
+    Case { name: "pool_semaphore_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
+    Case { name: "pool_mutex_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
+    Case { name: "pool_resource_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
+    Case { name: "pool_work_queue_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
+    Case { name: "pool_wait_group_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
     Case { name: "chan_spsc_ready_word_c1", rounds: 2000, cores: 1, has_latency: 0 },
     Case { name: "chan_spsc_pingpong_word_c1", rounds: 20000, cores: 1, has_latency: 1 },
     Case { name: "chan_spsc_stream_word_c1", rounds: 4000, cores: 1, has_latency: 0 },
@@ -933,6 +939,11 @@ fn main() {
     let rt = make_rt(cores);
     let res = rt.block_on(async {
         match name {
+            "pool_semaphore_ready_c1" => pools::semaphore(rounds).await,
+            "pool_mutex_ready_c1" => pools::mutex(rounds).await,
+            "pool_resource_ready_c1" => pools::resource(rounds).await,
+            "pool_work_queue_ready_c1" => pools::work_queue(rounds).await,
+            "pool_wait_group_ready_c1" => pools::wait_group(rounds).await,
             "chan_spsc_ready_word_c1" => run_chan_spsc_ready_word_c1(rounds).await,
             "chan_spsc_pingpong_word_c1" => run_chan_spsc_pingpong_word(rounds).await,
             "chan_spsc_stream_word_c1" => run_chan_spsc_stream_word_c1(rounds).await,

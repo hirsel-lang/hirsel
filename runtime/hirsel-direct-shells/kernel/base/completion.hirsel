@@ -1,4 +1,4 @@
-type CompletionSet {
+type ReadySet {
     count: u64,
     capacity: u64,
     ordinal: u64,
@@ -7,8 +7,8 @@ type CompletionSet {
     tail: u64,
     ready: u64,
     last: u64,
-    incoming: u64,
-    posted: u64,
+    watch: u64,
+    guard: u64,
     waiter: u64
 }
 
@@ -18,46 +18,77 @@ type PendingCompletion {
     reserved: u64
 }
 
-type ReadyCompletion {
+type ReadyLinks {
     before: u64,
     after: u64
 }
 
-type CompletionSlot {
+type ReadySlot {
     task: u64,
     id: u64,
     previous: u64,
     next: u64,
-    links: ReadyCompletion
+    links: ReadyLinks
+}
+
+type WatchSlot {
+    member: ReadySlot,
+    owner: u64,
+    kind: u64
 }
 
 type SingleCompletion {
-    set: CompletionSet,
-    slot: CompletionSlot
+    set: ReadySet,
+    slot: ReadySlot
 }
 
 @private_kernel
-fn init_completions(p: u64, n: u64) noalloc {
-    rt.zero(p, bytes[CompletionSet])
-    let set = rt.borrow_mut(CompletionSet, p)
+fn init_ready_set(p: u64, n: u64) noalloc {
+    rt.zero(p, bytes[ReadySet])
+    let set = rt.borrow_mut(ReadySet, p)
     set.capacity = n
 }
 
 @private_kernel
 fn post_completion(slot: u64) -> u64 noalloc {
-    let links = slot + rt.offset_of(CompletionSlot, links)
-    let owner = rt.borrow(PendingCompletion, links).owner
-    let set = rt.borrow_mut(CompletionSet, owner)
-    let ready = rt.borrow_mut(ReadyCompletion, links)
-    ready.before = set.posted
-    ready.after = 0
-    if set.posted == 0 {
-        set.incoming = slot
+    let owner = rt.borrow(PendingCompletion, slot + rt.offset_of(ReadySlot, links)).owner
+    let owed = post_ready(owner, slot)
+    let watch = rt.borrow(ReadySet, owner).watch
+    if watch != 0 {
+        owed | wake_source(watch)
     } else {
-        let posted = rt.borrow_mut(CompletionSlot, set.posted)
-        posted.links.after = slot
+        owed
     }
-    set.posted = slot
+}
+
+@private_kernel
+fn wake_source(watch: u64) -> u64 noalloc {
+    let owner = rt.borrow(WatchSlot, watch).owner
+    let guard = owner + rt.offset_of(ReadySet, guard)
+    spin_lock(guard)
+    let owed = if rt.borrow(ReadySet, owner).ready == watch
+        || rt.borrow(ReadySlot, watch).links.before != 0 {
+        0
+    } else {
+        post_ready(owner, watch)
+    }
+    spin_unlock(guard)
+    owed
+}
+
+@private_kernel
+fn post_ready(p: u64, slot: u64) -> u64 noalloc {
+    let set = rt.borrow_mut(ReadySet, p)
+    let member = rt.borrow_mut(ReadySlot, slot)
+    member.links.before = set.last
+    member.links.after = 0
+    if set.last == 0 {
+        set.ready = slot
+    } else {
+        let last = rt.borrow_mut(ReadySlot, set.last)
+        last.links.after = slot
+    }
+    set.last = slot
     let word = set.waiter
     if word != 0 {
         rt.atomic_store64(word, 1, Release)
@@ -68,67 +99,71 @@ fn post_completion(slot: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn take_completions(p: u64) noalloc {
-    let set = rt.borrow_mut(CompletionSet, p)
-    if set.incoming != 0 {
-        if set.last == 0 {
-            set.ready = set.incoming
-        } else {
-            let last = rt.borrow_mut(CompletionSlot, set.last)
-            last.links.after = set.incoming
-            let incoming = rt.borrow_mut(CompletionSlot, set.incoming)
-            incoming.links.before = set.last
-        }
-        set.last = set.posted
-        set.incoming = 0
-        set.posted = 0
+fn unlink_ready(p: u64, slot: u64) noalloc {
+    let set = rt.borrow_mut(ReadySet, p)
+    let member = rt.borrow(ReadySlot, slot)
+    if member.links.before == 0 {
+        set.ready = member.links.after
+    } else {
+        let before = rt.borrow_mut(ReadySlot, member.links.before)
+        before.links.after = member.links.after
+    }
+    if member.links.after == 0 {
+        set.last = member.links.before
+    } else {
+        let after = rt.borrow_mut(ReadySlot, member.links.after)
+        after.links.before = member.links.before
     }
 }
 
 @private_kernel
 fn detach_completion(p: u64, slot: u64) -> u64 noalloc {
-    let set = rt.borrow_mut(CompletionSet, p)
-    let member = rt.borrow(CompletionSlot, slot)
+    let set = rt.borrow_mut(ReadySet, p)
+    let member = rt.borrow(ReadySlot, slot)
     let t = member.task
     if rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 1 {
-        if member.links.before == 0 {
-            set.ready = member.links.after
-        } else {
-            let before = rt.borrow_mut(CompletionSlot, member.links.before)
-            before.links.after = member.links.after
-        }
-        if member.links.after == 0 {
-            set.last = member.links.before
-        } else {
-            let after = rt.borrow_mut(CompletionSlot, member.links.after)
-            after.links.before = member.links.before
+        unlink_ready(p, slot)
+        if set.watch != 0 && set.ready == 0 {
+            withdraw_ready(set.watch)
         }
     } else {
         rt.atomic_store64(t + rt.offset_of(DirectTask, completion_slot), 0, Release)
     }
-    if member.previous == 0 {
-        set.head = member.next
-    } else {
-        rt.store64(member.previous + rt.offset_of(CompletionSlot, next), member.next)
-    }
-    if member.next == 0 {
-        set.tail = member.previous
-    } else {
-        rt.store64(member.next + rt.offset_of(CompletionSlot, previous), member.previous)
-    }
-    rt.store64(slot, set.free)
-    set.free = slot
-    set.count = set.count - 1
+    release_member(p, slot)
     t
 }
 
 @private_kernel
+fn release_member(p: u64, slot: u64) noalloc {
+    let set = rt.borrow_mut(ReadySet, p)
+    let member = rt.borrow(ReadySlot, slot)
+    if member.previous == 0 {
+        set.head = member.next
+    } else {
+        rt.store64(member.previous + rt.offset_of(ReadySlot, next), member.next)
+    }
+    if member.next == 0 {
+        set.tail = member.previous
+    } else {
+        rt.store64(member.next + rt.offset_of(ReadySlot, previous), member.previous)
+    }
+    rt.store64(slot, set.free)
+    set.free = slot
+    set.count = set.count - 1
+}
+
+@private_kernel
 fn task_set_drop(ctx: u64, p: u64) -> u8 noalloc {
+    let mutex = task_lock(rt.borrow(DirectContext, ctx).root)
+    lock(mutex)
+    let owed = unwatch_source(p + rt.offset_of(ReadySet, watch))
+    unlock(mutex)
+    notify_owed(owed)
     cancel_completions(ctx, p)
     let mut status = 0u8
-    while rt.borrow(CompletionSet, p).count != 0 {
-        let slot = rt.borrow(CompletionSet, p).head
-        let t = remove_completion(ctx, p, rt.borrow(CompletionSlot, slot).id)
+    while rt.borrow(ReadySet, p).count != 0 {
+        let slot = rt.borrow(ReadySet, p).head
+        let t = remove_completion(ctx, p, rt.borrow(ReadySlot, slot).id)
         await_drop(ctx, t)
         let r = consume(ctx, t, 0, true)
         hirsel_core_causes_drop(r.causes)
@@ -145,15 +180,20 @@ pub fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Ou
     let op = rt.u64(mode)
     let p = rt.load64(args)
     let mut result = Join(kind: 0u8, causes: 0, status: 0u8)
-    if op == 0 {
+    if op == 0 || op == 9 {
         if p == 0 {
             result.status = bounds(ctx, site)
         } else {
-            let n = bytes[CompletionSet] + p * bytes[CompletionSlot]
+            let stride = if op == 9 {
+                bytes[WatchSlot]
+            } else {
+                bytes[ReadySlot]
+            }
+            let n = bytes[ReadySet] + p * stride
             let r = debit(
                 rt.load64(ctx),
                 n,
-                product_overflows(p, bytes[CompletionSlot], bytes[CompletionSet]),
+                product_overflows(p, stride, bytes[ReadySet]),
             )
             if r.ptr == 0 {
                 result.kind = 1u8
@@ -161,10 +201,16 @@ pub fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Ou
                 rt.store64(args, r.available)
             } else {
                 result.causes = block(ctx, r.ptr, n, 8, n)
-                init_completions(result.causes, p)
+                init_ready_set(result.causes, p)
                 rt.store64(args, 0)
             }
         }
+    } else if op >= 10 && op <= 12 {
+        result.status = watch_source(ctx, p, rt.load64(args + 8), rt.load64(args + 16), op, site)
+    } else if op == 13 {
+        result = wait_next(ctx, p, args, site)
+    } else if op == 14 {
+        wait_set_drop(ctx, args)
     } else if op == 1 {
         let id = add_completion(ctx, p, rt.load64(args + 8))
         if id == 0xffffffffffffffff {
@@ -181,12 +227,12 @@ pub fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Ou
     } else if op == 3 {
         cancel_completions(ctx, p)
     } else if op == 8 {
-        result.causes = rt.borrow(CompletionSet, p).count
+        result.causes = rt.borrow(ReadySet, p).count
     } else if op == 7 {
         result.status = task_set_drop(ctx, args)
     } else if op == 6 {
         let single = rt.stack_alloc(bytes[SingleCompletion], 8)
-        init_completions(single, 1)
+        init_ready_set(single, 1)
         let id = add_completion(ctx, single, p)
         result = next_completion(ctx, single, args, site, true)
         if result.kind == 5u8 || result.status != 0u8 {

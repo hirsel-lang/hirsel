@@ -7,7 +7,7 @@ created only through a `Tasks` capability ([CAP-1](capabilities.md#cap-1-authori
 A task's handle is a resource that is not `send`, so it stays in the task that spawned it,
 and a task ends only after cleaning its handles (CONC-8): no task outlives its spawner.
 A value passes from one task to another by moving through a spawn, channel,
-[connection](#conc-17-connections) or join. A [flow stage](#conc-14-flows) receives and
+[item pool](#conc-18-item-pools), [connection](#conc-17-connections) or join. A [flow stage](#conc-14-flows) receives and
 sends plain values through its ports. Tasks can read immutable counted payloads through
 [`Arc`](#conc-11-arc-across-tasks) within a unit and [`Shared`](#conc-15-units) across units.
 Whether tasks and stages run in parallel is the engine's choice
@@ -32,7 +32,8 @@ A handle of a Wasm foreign kind is plain but not `send`
 ([FFI-12](foreign.md#ffi-12-the-wasm-abi)).
 A plain `fn` is `send`; an owning closure is `own[send] fn` when every capture is `send`
 ([LANG-13](language.md#lang-13-callables)). Never `send`: `Rc`, region values, regions,
-scoped values, builders and task handles. The check reads declarations and capture lists only.
+scoped values, builders, task handles and pool leases. An `ItemPool[T]` handle is `send`
+when `T` is `send` and cannot cross units ([CONC-18](#conc-18-item-pools)). The check reads declarations and capture lists only.
 
 `cross` is the narrower bound of values that may move to another unit
 ([CONC-15](#conc-15-units)); declaring `cross` also declares `send`. These are `cross`: the
@@ -386,7 +387,8 @@ that unit; a program that never starts a helper is one unit, so its run has one
 order. The events are: spawn, task end, cancellation requests and their
 observation, every `task.check_cancel()`, every `task.yield()`, publication by `send`, every `try_send` decision, delivery by `receive`, every `try_receive` decision, the `Closed` outcome of a blocking `send` or `receive`, every
 change of a channel's sender count, `join`, every `try_join` decision, channel close, every `latest.publish` and
-`latest.read` and every change of a `Latest` root's handle count (CONC-13), every turn point ([MEM-30](budgets.md#mem-30-step-bounds)), every `task.widen` and
+`latest.read` and every change of a `Latest` root's handle count (CONC-13), each change of a pool handle count, each pool request,
+assignment, return, withdrawal, give and full test (CONC-18), every turn point ([MEM-30](budgets.md#mem-30-step-bounds)), every `task.widen` and
 `task.give_back` ([MEM-19](budgets.md#mem-19-limits)), every refund or hand-over that
 crosses tasks ([MEM-20](budgets.md#mem-20-limit-records-and-hand-over)), every `Arc`
 creation, share, release, `try_unwrap` and `with_unique` test, and every refused admission
@@ -484,12 +486,16 @@ count tests. The last release refunds the creating limit under
 
 ### CONC-12: No shared mutable state
 
-v1 has no mutable value reachable from two tasks, except a `Latest` root (CONC-13), which
-holds an `Arc`, and across units a `Posted` register root (CONC-15), which holds a `Shared`: no mutable statics, no cell reachable from two tasks (a `Cell`,
-[MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells), is never `send`), no mutexes, no atomics, and no write through
-the view an `Arc` gives ([OWN-12](ownership.md#own-12-assignment)). `arc.with_unique`
-writes an `Arc` payload only while its count is 1, when no other task reaches it
-([MEM-15](memory.md#mem-15-arc)). Top-level `const` values are plain and immutable.
+No mutable application value is reachable from two tasks at once. A pool
+([CONC-18](#conc-18-item-pools)) moves exclusive access to an item between tasks.
+Only its current holder can reach the item. Handles give access to pool operations.
+A one-item pool thus gives mutual exclusion, including across waits.
+
+There are no mutable statics or user atomics. A `Cell` ([MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells))
+is never `send`. `Latest` and `Posted` publish immutable counted values. A task cannot
+write through an `Arc` view ([OWN-12](ownership.md#own-12-assignment)).
+`arc.with_unique` writes only with a count of one ([MEM-15](memory.md#mem-15-arc)).
+Top-level `const` values are plain and immutable.
 
 ```hirsel
 const LIMIT: u64 = 64
@@ -1016,3 +1022,45 @@ fn open() {
   let r: Result[(Client[Arc[u64]], Inbox[Arc[u64]]), Capacity] = conn.new(1, bytes 0)
 }                                                          // refused: LANG-12, Arc is not cross
 ```
+
+### CONC-18: Item pools
+
+`pools.new(take items)` moves a list of `send` values into an `ItemPool[T]` in
+list order. Its capacity is the list length. `pools.empty(capacity)` starts with
+vacant slots and `pools.permits(count)` starts with that many units of `()`.
+Zero capacity raises `Bounds`. Creation admits the whole pool
+([MEM-24](budgets.md#mem-24-logical-charges)). Later operations need no allocation.
+`pools.handle(p)` adds a handle within the same unit. The last handle or lease
+cleans remaining items in queue order and refunds the pool.
+
+`pools.acquire(p)` waits for the oldest available item and returns
+`Ok(lease)`. The lease has type `PoolLease[T]`. Like a `Box[T]`, it lends
+the item to a read or a mutable parameter and permits field assignment through
+a mutable binding. It can stay live over a wait. Only this task can reach the
+item until the lease ends. The usual loan rules prevent a move or cleanup
+during a loan.
+
+Cleaning the lease puts the item at the back. During failure or cancellation
+cleanup the task drops the item instead, leaving a vacancy. A permit always
+returns, since it carries no state. `pools.acquire_many(p, n)` requests a
+single lease for exactly `n` permits. Zero or more than capacity raises
+`Bounds`. Requests are first come, first served. A smaller request cannot
+pass an older request even when enough permits for the smaller one are free.
+
+`pools.keep(take lease)` removes the item permanently, returning it to the
+caller and freeing its slot. Keeping a permit lease retires its whole count.
+`pools.give(p, take x)` fills one vacancy or returns `Error(Full(x))`.
+Held slots still count against capacity. An empty pool with no leases and
+no remaining giver returns `Error(Closed(()))` on a blocking acquisition.
+`pools.try_acquire(p)` returns immediately with a lease, `Error(Closed)` or
+`Error(Empty)`. `pools.acquire_until(p, until)` waits like a timed receive
+and returns `Error(Empty)` on expiry. `pools.full_until(p, until)` returns
+true when every slot is available and false on expiry. Readiness wins over
+an expired deadline. Waiting operations observe cancellation under CONC-7.
+An abandoned request leaves the queue without taking anything.
+
+The unit's event order determines all assignments and observations. A
+deadline on a host clock uses the clock inputs of CONC-10. No pool handle
+can cross a unit boundary. Two tasks can deadlock by borrowing from two
+pools in opposite order. If all tasks inside one unit are then waiting
+with no possible wake, the run stops with `Deadlock`.

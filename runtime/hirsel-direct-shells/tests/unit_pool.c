@@ -531,17 +531,6 @@ static void completion_credit(Word ctx, Word n) {
     assert(budget(ctx) == initial);
 }
 
-static void recorded_completion(Word ctx) {
-    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40);
-    Word own = *slot, tape[6] = {0};
-    *slot = (Word)tape;
-    for (uint8_t mode = 0; mode <= 7; ++mode) {
-        Outcome r = hirsel_core_host_io(ctx, 255, 0, 1, mode, 11);
-        assert(!r.status && !r.value && !r.written && r.error == 0x4000000300000008);
-    }
-    *slot = own;
-}
-
 static uint8_t placement(Word ctx, Word config, Word out) {
     (void)out;
     ++entries;
@@ -565,7 +554,6 @@ static uint8_t placement(Word ctx, Word config, Word out) {
         return 0;
     }
     if (expected != 1) return 0;
-    recorded_completion(ctx);
 
     assert(hirsel_core_limit_enter(ctx, 63).ptr);
     r = cores(ctx, root, 1, 0);

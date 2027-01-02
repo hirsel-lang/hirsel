@@ -38,7 +38,8 @@ type PlainChannel {
     try_sends: u64,
     clean: u64,
     senders: u64,
-    padding: Inline[u64, 3],
+    watch: u64,
+    padding: Inline[u64, 2],
 }
 
 // Connections derive their write slot from (head + depth) % capacity and place
@@ -57,6 +58,7 @@ type ConnChannel {
     copy_only: u32,
     tail: u32,
     slots: u64,
+    source_watch: u64,
 }
 
 type RingTicket {
@@ -107,8 +109,10 @@ fn channel_layout_ok() -> bool noalloc {
         && rt.offset_of(PlainChannel, try_sends) == 80
         && rt.offset_of(PlainChannel, clean) == 88
         && rt.offset_of(PlainChannel, senders) == 96
-        && rt.offset_of(PlainChannel, padding) == 104
-        && bytes[ConnChannel] == 128
+        && rt.offset_of(PlainChannel, watch) == 104
+        && rt.offset_of(PlainChannel, padding) == 112
+        && bytes[ConnChannel] == 136
+        && rt.offset_of(ConnChannel, source_watch) == 128
         && rt.offset_of(ConnChannel, common) == 0
         && rt.offset_of(ConnChannel, limit) == 48
         && rt.offset_of(ConnChannel, ring) == 56
@@ -560,8 +564,16 @@ fn release_plain(p: u64) noalloc {
         progress(rt.tls_get())
         if left == 0 {
             hirsel_core_free(p, rt.load64(p - 16))
-        } else if rt.load64(channel_receivers(p)) != 0 {
-            notify_owed(channel_wake(p, false, true, 0))
+        } else {
+            let watch = rt.borrow(PlainChannel, p).watch
+            let mut owed = 0
+            if watch != 0 {
+                owed = wake_source(watch)
+            }
+            if rt.load64(channel_receivers(p)) != 0 {
+                owed = owed | channel_wake(p, false, true, 0)
+            }
+            notify_owed(owed)
         }
     }
 }
@@ -760,7 +772,7 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
 @private_kernel
 fn plain_waiters(p: u64) -> u64 noalloc {
     let plain = rt.borrow(PlainChannel, p)
-    plain.ring.receivers | plain.senders
+    plain.ring.receivers | plain.senders | plain.watch
 }
 
 @private_kernel
@@ -773,12 +785,20 @@ fn pending_ticket(at: u64) -> bool noalloc {
 @private_kernel
 fn pending_plain(p: u64) -> bool noalloc {
     let plain = rt.borrow(PlainChannel, p)
-    pending_ticket(plain.ring.receivers) || pending_ticket(plain.senders)
+    plain.watch != 0 || pending_ticket(plain.ring.receivers) || pending_ticket(plain.senders)
 }
 
 @private_kernel
 fn wake_plain(p: u64, send: bool, unit: u64) -> u64 noalloc {
     let mut owed = 0
+    let watch = rt.borrow(PlainChannel, p).watch
+    if watch != 0 {
+        if send {
+            owed = wake_source(watch)
+        } else {
+            source_drained(p, watch)
+        }
+    }
     let other = rt.load64(
         if send {
             channel_receivers(p)
@@ -787,7 +807,7 @@ fn wake_plain(p: u64, send: bool, unit: u64) -> u64 noalloc {
         },
     )
     if pending_ticket(other) {
-        owed = channel_wake(p, !send, false, unit)
+        owed = owed | channel_wake(p, !send, false, unit)
     }
     let same = rt.load64(
         if send {
@@ -889,14 +909,20 @@ pub fn hirsel_core_receiver_close(p: u64) noalloc {
     let mut owed = 0
     rt.atomic_store64(p + rt.offset_of(ChannelCommon, open), 0, Release)
     if connection {
+        owed = unwatch_source(p + rt.offset_of(ConnChannel, source_watch))
         let watched = rt.borrow(ConnChannel, p).watch
         unwatch(p)
         if watched != 0 {
-            owed = signal_shared_wait_deferred(rt.borrow(InboxWatch, watched).unit, 0)
+            owed = owed | signal_shared_wait_deferred(rt.borrow(InboxWatch, watched).unit, 0)
         }
         owed = owed | wake_room(p)
-    } else if rt.borrow(PlainChannel, p).senders != 0 {
-        owed = channel_wake(p, true, true, 0)
+    } else {
+        if rt.borrow(PlainChannel, p).watch != 0 {
+            owed = unwatch_source(p + rt.offset_of(PlainChannel, watch))
+        }
+        if rt.borrow(PlainChannel, p).senders != 0 {
+            owed = owed | channel_wake(p, true, true, 0)
+        }
     }
     if connection {
         spin_unlock(channel_lock(p))
@@ -1020,7 +1046,8 @@ fn move_ready(ctx: u64, p: u64, data: u64, n: u64, send: bool) noalloc {
     if activity_watchers(ctx) != 0 {
         publish_progress(ctx)
     }
-    if pending_plain(p) {
+    let level = n == if send { 0 } else { 1 }
+    if plain_waiters(p) != 0 && (level || pending_plain(p)) {
         notify_owed(wake_plain(p, send, rt.borrow(DirectContext, ctx).unit_root))
     }
 }
@@ -1231,7 +1258,7 @@ pub fn hirsel_core_conn_send(
                         copy_other_item(item + 8, data, size)
                     }
                     rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
-                    if (front | conn.watch) != 0 {
+                    if (front | conn.watch | conn.source_watch) != 0 {
                         wake_after_send(ctx, p)
                     } else {
                         spin_unlock(channel_lock(p))
@@ -1291,7 +1318,7 @@ fn send_packed(ctx: u64, p: u64, data: u64, cost: u64) -> bool noalloc {
         if conn.ring.receivers != 0 {
             owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
         }
-        if conn.watch != 0 {
+        if (conn.watch | conn.source_watch) != 0 {
             owed = owed | wake_watch(p)
         }
         unlock_connection(p, owed)
@@ -1334,6 +1361,7 @@ fn take_packed(ctx: u64, p: u64, data: u64, n: u64) -> ReceiveOutcome noalloc {
         }
         rt.atomic_store64(p + rt.offset_of(ConnChannel, room), conn.room + cost, Release)
         rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), depth - 1, Release)
+        source_drained(p, conn.source_watch)
         progress(ctx)
         if conn.room_waiters != 0 {
             owed = wake_room(p)
@@ -1368,7 +1396,7 @@ fn wake_after_send(ctx: u64, p: u64) noalloc {
     if conn.ring.receivers != 0 {
         owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
     }
-    if conn.watch != 0 {
+    if (conn.watch | conn.source_watch) != 0 {
         owed = owed | wake_watch(p)
     }
     unlock_ring(p, owed)
@@ -1430,6 +1458,7 @@ fn receive_item(
                 let item = ring_step(p, channel_head(p), bytes[ConnChannel])
                 copy_item(data, item + 8, conn.common.stride - 8)
                 rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
+                source_drained(p, conn.source_watch)
                 progress(ctx)
                 owed = wake_room(p)
                 if n > 1 && conn.ring.receivers != 0 {
@@ -1524,6 +1553,7 @@ pub fn hirsel_core_conn_receive(
                     copy_other_item(data, item + 8, size)
                 }
                 rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
+                source_drained(p, rt.borrow(ConnChannel, p).source_watch)
                 if activity_watchers(ctx) != 0 {
                     publish_progress(ctx)
                 }

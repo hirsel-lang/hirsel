@@ -113,6 +113,8 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Unique` | plain | `shareable`, `send`, `key` | 8 | nothing |
 | `Task[R]`, `TaskSet[R]` | resource, mechanical | none | 8 | resource, and R's |
 | `Sender[T]`, `Receiver[T]` | resource, mechanical | `send` | 24 | communication resource (LANG-14), and T's |
+| `ItemPool[T]` ([CONC-18](tasks.md#conc-18-item-pools)) | resource, mechanical | `send` | 8 | communication resource and T's |
+| `PoolLease[T]` | resource, mechanical | none | 16 | exclusive holder and T's |
 | `Latest[T]` | resource, mechanical | `send` | 8 | communication resource (LANG-14), and T's |
 | `Client[T]`, `Inbox[T]` | resource, mechanical | `send` | 8 | resource |
 | `Flow` | resource, mechanical | none | 8 | resource |

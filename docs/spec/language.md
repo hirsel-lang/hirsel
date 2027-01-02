@@ -1464,7 +1464,8 @@ The functions, by module:
 - `shared`: `new`;
 - `simd`: `madd_saturating_u8_i8`, `sad_u8`;
 - `task`: `set`, `give_back`;
-- `telemetry`: `dim`.
+- `telemetry`: `dim`;
+- `wait`: `set`.
 
 **The value.** Every constant, manifest or computed, has a **static type**:
 - a number, `bool`, `char`, `()` or `Capacity`;

@@ -68,6 +68,7 @@ extern fn hirsel_core_output_take(ctx: u64, fd: u64, deadline: u64) -> u64 noall
 extern fn hirsel_core_output_send(ctx: u64, fd: u64, data: u64, n: u64, deadline: u64) -> Outcome noalloc
 extern fn hirsel_core_output_pass(ctx: u64, fd: u64) noalloc
 extern fn hirsel_core_telemetry_io(handle: u64, args: u64, mode: u8) -> Outcome noalloc
+extern fn hirsel_core_pool_io(ctx: u64, p: u64, data: u64, mode: u8, site: u64) -> Outcome noalloc
 extern fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_resource_io(ctx: u64, handle: u64, args: u64, mode: u8) -> Outcome noalloc
 extern fn hirsel_core_site_text(ctx: u64, path: u64, suffix: u64, site: u64) -> Outcome noalloc
