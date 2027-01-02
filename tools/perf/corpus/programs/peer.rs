@@ -4067,10 +4067,124 @@ fn tolerant_diff(a: &[usize], s: usize) -> usize {
     h
 }
 
+struct Reading {
+    at: usize,
+    unknown: usize,
+}
+
+fn next_symbol(text: &[u8], r: &mut Reading) -> u8 {
+    while r.at < text.len() && text[r.at] == b' ' {
+        r.at += 1;
+    }
+    if r.at < text.len() {
+        text[r.at]
+    } else {
+        0
+    }
+}
+
+fn read_factor(text: &[u8], r: &mut Reading) -> usize {
+    let c = next_symbol(text, r);
+    if c == b'x' {
+        r.at += 1;
+        return r.unknown;
+    }
+    if c == b'(' {
+        r.at += 1;
+        let v = read_sum(text, r);
+        if next_symbol(text, r) == b')' {
+            r.at += 1;
+        }
+        return v;
+    }
+    let mut v = 0usize;
+    while r.at < text.len() && text[r.at] >= b'0' && text[r.at] <= b'9' {
+        v = v
+            .wrapping_mul(10)
+            .wrapping_add((text[r.at] - b'0') as usize);
+        r.at += 1;
+    }
+    v
+}
+
+fn read_product(text: &[u8], r: &mut Reading) -> usize {
+    let mut v = read_factor(text, r);
+    while next_symbol(text, r) == b'*' {
+        r.at += 1;
+        v = v.wrapping_mul(read_factor(text, r));
+    }
+    v
+}
+
+fn read_sum(text: &[u8], r: &mut Reading) -> usize {
+    let mut v = read_product(text, r);
+    loop {
+        let c = next_symbol(text, r);
+        if c == b'+' {
+            r.at += 1;
+            v = v.wrapping_add(read_product(text, r));
+        } else if c == b'-' {
+            r.at += 1;
+            v = v.wrapping_sub(read_product(text, r));
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+fn read_formula(a: &[usize], s: usize) -> usize {
+    let mut text: Vec<u8> = Vec::with_capacity(8192);
+    let mut depth = 0usize;
+    for i in 0..512 {
+        let w = a[s + i];
+        if i > 0 {
+            text.push(b' ');
+            text.push(if w & 3 == 0 {
+                b'*'
+            } else if w & 3 == 1 {
+                b'-'
+            } else {
+                b'+'
+            });
+            text.push(b' ');
+        }
+        if (w >> 2) & 3 == 0 && depth < 8 {
+            text.push(b'(');
+            depth += 1;
+        }
+        if (w >> 4) & 15 == 0 {
+            text.push(b'x');
+        } else {
+            let mut left = (w >> 8) & 65535;
+            while left > 0 {
+                text.push(b'0' + (left % 10) as u8);
+                left /= 10;
+            }
+        }
+        if (w >> 24) & 3 == 0 && depth > 0 {
+            text.push(b')');
+            depth -= 1;
+        }
+    }
+    for _ in 0..depth {
+        text.push(b')');
+    }
+    let mut h = 0usize;
+    for i in 0..8 {
+        let mut r = Reading {
+            at: 0,
+            unknown: a[i],
+        };
+        h = mix(h, read_sum(&text, &mut r));
+    }
+    h
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args[0] == "list" {
-        print!("reconstruct_audio\t28\npredict_audio\t27\nreconstruct_video\t95\nencode_video\t11\nwindowed_spectrum\t16\nregister_histogram\t11\nstack_expressions\t13\nbeta_reduce\t43\nlexical_eval\t22\nitem_closure\t94\nparser_tables\t51\ntree_cover\t29\ndispatch_coverage\t21\npattern_scan\t20\ntext_extensions\t15\nterm_queries\t11\nrewrite_predicates\t35\ntolerant_diff\t8\nbinary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\n");
+        print!("reconstruct_audio\t28\npredict_audio\t27\nreconstruct_video\t95\nencode_video\t11\nwindowed_spectrum\t16\nregister_histogram\t11\nstack_expressions\t13\nbeta_reduce\t43\nlexical_eval\t22\nread_formula\t50\nitem_closure\t94\nparser_tables\t51\ntree_cover\t29\ndispatch_coverage\t21\npattern_scan\t20\ntext_extensions\t15\nterm_queries\t11\nrewrite_predicates\t35\ntolerant_diff\t8\nbinary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\n");
         return;
     }
     let reps: usize = args[0].parse().unwrap();
@@ -4086,6 +4200,7 @@ fn main() {
         "stack_expressions" => (512, stack_expressions),
         "beta_reduce" => (128, beta_reduce),
         "lexical_eval" => (512, lexical_eval),
+        "read_formula" => (4096, read_formula),
         "item_closure" => (16, item_closure),
         "parser_tables" => (8, parser_tables),
         "tree_cover" => (2047, tree_cover),
