@@ -2,6 +2,7 @@ use std::env;
 use std::future::Future;
 use std::pin::Pin;
 use std::process;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
@@ -395,17 +396,621 @@ async fn parked_tasks_10k_1c(rounds: u64) -> BenchOut {
     }
 }
 
+async fn fib_fork_join_4c(rounds: u64) -> BenchOut {
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let got = fib_node(16).await;
+        assert_eq!(got, 987);
+        digest = digest.wrapping_add(got);
+    }
+    BenchOut {
+        ops: rounds * 1596,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+fn nqueens_seq(n: u64, row: u64, cols: u64, d1: u64, d2: u64) -> u64 {
+    if row == n {
+        return 1;
+    }
+    let mask = (1u64 << n) - 1;
+    let mut avail = mask & !(cols | d1 | d2);
+    let mut count = 0u64;
+    while avail != 0 {
+        let bit = avail & avail.wrapping_neg();
+        avail ^= bit;
+        count += nqueens_seq(n, row + 1, cols | bit, (d1 | bit) << 1, (d2 | bit) >> 1);
+    }
+    count
+}
+
+fn nqueens_par(
+    n: u64,
+    row: u64,
+    cols: u64,
+    d1: u64,
+    d2: u64,
+) -> Pin<Box<dyn Future<Output = u64> + Send>> {
+    Box::pin(async move {
+        if row >= 2 {
+            return nqueens_seq(n, row, cols, d1, d2);
+        }
+        let mask = (1u64 << n) - 1;
+        let mut avail = mask & !(cols | d1 | d2);
+        let mut jobs = Vec::with_capacity(n as usize);
+        while avail != 0 {
+            let bit = avail & avail.wrapping_neg();
+            avail ^= bit;
+            jobs.push(tokio::spawn(nqueens_par(
+                n,
+                row + 1,
+                cols | bit,
+                (d1 | bit) << 1,
+                (d2 | bit) >> 1,
+            )));
+        }
+        let mut total = 0u64;
+        for h in jobs {
+            total += h.await.unwrap();
+        }
+        total
+    })
+}
+
+async fn nqueens_fork_join_4c(rounds: u64) -> BenchOut {
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let got = nqueens_par(11, 0, 0, 0, 0).await;
+        assert_eq!(got, 2680);
+        digest = digest.wrapping_add(got);
+    }
+    BenchOut {
+        ops: rounds * 2680,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+#[inline]
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(11400714819323198485);
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929);
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn uts_children(seed: u64, depth: u64, max_depth: u64) -> u64 {
+    if depth >= max_depth {
+        return 0;
+    }
+    if depth == 0 {
+        return 4;
+    }
+    let r = splitmix64(seed) & 15;
+    if r < 6 {
+        0
+    } else if r < 11 {
+        2
+    } else if r < 14 {
+        3
+    } else {
+        5
+    }
+}
+
+fn uts_seq(seed: u64, depth: u64, max_depth: u64) -> u64 {
+    let k = uts_children(seed, depth, max_depth);
+    let mut total = 1u64;
+    for i in 0..k {
+        let child_seed = splitmix64(seed ^ (i + 1).wrapping_mul(11400714819323198485));
+        total += uts_seq(child_seed, depth + 1, max_depth);
+    }
+    total
+}
+
+fn uts_par(
+    seed: u64,
+    depth: u64,
+    max_depth: u64,
+) -> Pin<Box<dyn Future<Output = u64> + Send>> {
+    Box::pin(async move {
+        if depth >= 5 {
+            return uts_seq(seed, depth, max_depth);
+        }
+        let k = uts_children(seed, depth, max_depth);
+        if k == 0 {
+            return 1;
+        }
+        let mut jobs = Vec::with_capacity(k as usize);
+        for i in 0..k {
+            let child_seed = splitmix64(seed ^ (i + 1).wrapping_mul(11400714819323198485));
+            jobs.push(tokio::spawn(uts_par(child_seed, depth + 1, max_depth)));
+        }
+        let mut total = 1u64;
+        for h in jobs {
+            total += h.await.unwrap();
+        }
+        total
+    })
+}
+
+async fn uts_uneven_tree_4c(rounds: u64) -> BenchOut {
+    let mut digest = 0u64;
+    let mut nodes = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let got = uts_par(42 + r * 7, 0, 14).await;
+        nodes += got;
+        digest = digest.wrapping_mul(1315423911).wrapping_add(got);
+    }
+    BenchOut {
+        ops: nodes,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn dag_wavefront_4c(rounds: u64) -> BenchOut {
+    let n = 16usize;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let mut txs: Vec<Option<mpsc::Sender<(bool, u64)>>> = vec![None; n * n];
+        let mut rxs: Vec<Option<mpsc::Receiver<(bool, u64)>>> = Vec::with_capacity(n * n);
+        for idx in 0..(n * n) {
+            let (tx, rx) = mpsc::channel::<(bool, u64)>(2);
+            txs[idx] = Some(tx);
+            rxs.push(Some(rx));
+        }
+        let mut jobs = Vec::with_capacity(n * n);
+        for i in (0..n).rev() {
+            for j in (0..n).rev() {
+                let down_tx = if i + 1 < n {
+                    txs[(i + 1) * n + j].clone()
+                } else {
+                    None
+                };
+                let right_tx = if j + 1 < n {
+                    txs[i * n + (j + 1)].clone()
+                } else {
+                    None
+                };
+                let mut in_rx = rxs[i * n + j].take().unwrap();
+                let ii = i as u64;
+                let jj = j as u64;
+                let seed = r + 1;
+                jobs.push(tokio::spawn(async move {
+                    let expected = (if ii > 0 { 1 } else { 0 }) + (if jj > 0 { 1 } else { 0 });
+                    let mut up_val = seed;
+                    let mut left_val = seed ^ 2654435761u64;
+                    for _ in 0..expected {
+                        let (from_up, val) = in_rx.recv().await.unwrap();
+                        if from_up {
+                            up_val = val;
+                        } else {
+                            left_val = val;
+                        }
+                    }
+                    let val = fnv_work((up_val ^ left_val.wrapping_mul(3)) ^ (ii * 31 + jj + 1), 128);
+                    if let Some(d) = down_tx {
+                        d.send((true, val)).await.unwrap();
+                    }
+                    if let Some(rt) = right_tx {
+                        rt.send((false, val)).await.unwrap();
+                    }
+                    val
+                }));
+            }
+        }
+        drop(txs);
+        let mut final_val = 0u64;
+        for (idx, h) in jobs.into_iter().enumerate() {
+            let v = h.await.unwrap();
+            if idx == 0 {
+                final_val = v;
+            }
+        }
+        digest = digest.wrapping_add(final_val);
+    }
+    BenchOut {
+        ops: rounds * (n * n) as u64,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+fn reduce_node(
+    start_i: u64,
+    end_i: u64,
+    seed: u64,
+) -> Pin<Box<dyn Future<Output = u64> + Send>> {
+    Box::pin(async move {
+        let len = end_i - start_i;
+        if len <= 8192 {
+            let mut acc = 0u64;
+            for i in start_i..end_i {
+                acc = acc.wrapping_add(mix64(seed + i));
+            }
+            return acc;
+        }
+        let mid = start_i + len / 2;
+        let left = tokio::spawn(reduce_node(start_i, mid, seed));
+        let right = reduce_node(mid, end_i, seed).await;
+        left.await.unwrap().wrapping_add(right)
+    })
+}
+
+async fn par_reduce_tree_4c(rounds: u64) -> BenchOut {
+    let n = 1_048_576u64;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let got = reduce_node(0, n, r * n).await;
+        digest = digest.wrapping_add(got);
+    }
+    BenchOut {
+        ops: rounds * n,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+fn merge_two(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+fn mergesort_seq(xs: Vec<u64>) -> Vec<u64> {
+    let n = xs.len();
+    if n <= 1 {
+        return xs;
+    }
+    let mid = n / 2;
+    let left = xs[..mid].to_vec();
+    let right = xs[mid..].to_vec();
+    let sl = mergesort_seq(left);
+    let sr = mergesort_seq(right);
+    merge_two(&sl, &sr)
+}
+
+fn mergesort_par(xs: Vec<u64>) -> Pin<Box<dyn Future<Output = Vec<u64>> + Send>> {
+    Box::pin(async move {
+        let n = xs.len();
+        if n <= 4096 {
+            return mergesort_seq(xs);
+        }
+        let mid = n / 2;
+        let left = xs[..mid].to_vec();
+        let right = xs[mid..].to_vec();
+        let lh = tokio::spawn(mergesort_par(left));
+        let sr = mergesort_par(right).await;
+        let sl = lh.await.unwrap();
+        merge_two(&sl, &sr)
+    })
+}
+
+async fn par_mergesort_4c(rounds: u64) -> BenchOut {
+    let n = 65_536usize;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let mut xs = Vec::with_capacity(n);
+        for i in 0..n {
+            xs.push(mix64(r * (n as u64) + i as u64));
+        }
+        let sorted = mergesort_par(xs).await;
+        let mut prev = 0u64;
+        let mut h = 0u64;
+        for (i, &v) in sorted.iter().enumerate() {
+            if i > 0 {
+                assert!(v >= prev);
+            }
+            prev = v;
+            h = h.wrapping_mul(1315423911).wrapping_add(v);
+        }
+        digest = digest.wrapping_add(h);
+    }
+    BenchOut {
+        ops: rounds * (n as u64),
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn par_scan_prefix_4c(rounds: u64) -> BenchOut {
+    let n = 262_144u64;
+    let chunks = 32u64;
+    let chunk_size = n / chunks;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let seed = r * n;
+        let mut p1 = Vec::with_capacity(chunks as usize);
+        for ch in 0..chunks {
+            let lo = ch * chunk_size;
+            let hi = lo + chunk_size;
+            p1.push(tokio::spawn(async move {
+                let mut s = 0u64;
+                for i in lo..hi {
+                    s = s.wrapping_add((mix64(seed + i) & 1023) + 1);
+                }
+                s
+            }));
+        }
+        let mut offsets = Vec::with_capacity(chunks as usize);
+        let mut running = 0u64;
+        for h in p1 {
+            offsets.push(running);
+            running = running.wrapping_add(h.await.unwrap());
+        }
+        let mut p2 = Vec::with_capacity(chunks as usize);
+        for ch in 0..chunks {
+            let lo = ch * chunk_size;
+            let hi = lo + chunk_size;
+            let prefix = offsets[ch as usize];
+            p2.push(tokio::spawn(async move {
+                let mut cur = prefix;
+                let mut h = 0u64;
+                for i in lo..hi {
+                    cur = cur.wrapping_add((mix64(seed + i) & 1023) + 1);
+                    h = h.wrapping_add(cur ^ i);
+                }
+                h
+            }));
+        }
+        for h in p2 {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+    }
+    BenchOut {
+        ops: rounds * n,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn spawn_payload_64b_4c(rounds: u64) -> BenchOut {
+    let count = 2048u64;
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let base = r * count;
+        for i in 0..count {
+            let v = base + i + 1;
+            let pkt = [v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7];
+            jobs.push(tokio::spawn(async move {
+                let mut p = pkt;
+                for j in 0..8usize {
+                    p[j] = mix64(p[j] ^ (j as u64));
+                }
+                p
+            }));
+        }
+        for h in jobs.drain(..) {
+            let p = h.await.unwrap();
+            digest = digest.wrapping_add(p[0] ^ p[7]);
+        }
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn spawn_payload_4k_owned_4c(rounds: u64) -> BenchOut {
+    let count = 1024u64;
+    let tmpl: Vec<u8> = (0..4096usize)
+        .map(|i| ((i * 37 + 11) & 255) as u8)
+        .collect();
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let base = r * count;
+        for i in 0..count {
+            let mut b = tmpl.clone();
+            let tag = base + i;
+            jobs.push(tokio::spawn(async move {
+                for k in 0..8usize {
+                    let idx = k * 512;
+                    b[idx] = ((b[idx] as u64 ^ (tag + k as u64)) & 255) as u8;
+                }
+                b
+            }));
+        }
+        for h in jobs.drain(..) {
+            let b = h.await.unwrap();
+            let mut acc = 0u64;
+            for k in 0..8usize {
+                acc = acc.wrapping_mul(131).wrapping_add(b[k * 512] as u64);
+            }
+            digest = digest.wrapping_add(acc);
+        }
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn spawn_payload_4k_shared_4c(rounds: u64) -> BenchOut {
+    let count = 2048u64;
+    let raw: Vec<u8> = (0..4096usize)
+        .map(|i| ((i * 37 + 11) & 255) as u8)
+        .collect();
+    let sh = Arc::new(raw);
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let base = r * count;
+        for i in 0..count {
+            let s = Arc::clone(&sh);
+            let tag = base + i;
+            jobs.push(tokio::spawn(async move {
+                let mut acc = tag;
+                for k in 0..64usize {
+                    acc = acc.wrapping_mul(131).wrapping_add(s[k * 64] as u64);
+                }
+                acc
+            }));
+        }
+        for h in jobs.drain(..) {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn spawn_remote_busy_4c(rounds: u64) -> BenchOut {
+    let count = 2048u64;
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let b1 = tokio::spawn(async move { fnv_work(r + 101, 200_000) });
+        let b2 = tokio::spawn(async move { fnv_work(r + 202, 200_000) });
+        let base = r * count;
+        for i in 0..count {
+            jobs.push(tokio::spawn(async move { mix64(base + i) }));
+        }
+        for h in jobs.drain(..) {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+        digest = digest.wrapping_add(b1.await.unwrap());
+        digest = digest.wrapping_add(b2.await.unwrap());
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn join_ready_batch_1c(rounds: u64) -> BenchOut {
+    let count = 4096u64;
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let (done_tx, mut done_rx) = mpsc::channel::<u64>(count as usize);
+        let base = r * count;
+        for i in 0..count {
+            let tx = done_tx.clone();
+            let x = base + i;
+            jobs.push(tokio::spawn(async move {
+                let v = mix64(x);
+                tx.send(1).await.unwrap();
+                v
+            }));
+        }
+        drop(done_tx);
+        for _ in 0..count {
+            done_rx.recv().await.unwrap();
+        }
+        for h in jobs.drain(..) {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn taskset_unordered_4c(rounds: u64) -> BenchOut {
+    let count = 2048u64;
+    let width = 32usize;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let base = r * count;
+        let mut set = JoinSet::new();
+        let mut next_i = 0u64;
+        let mut done = 0u64;
+        while done < count {
+            while next_i < count && set.len() < width {
+                let idx = next_i;
+                let iters = ((idx & 15) + 1) * 32;
+                set.spawn(async move { fnv_work(base + idx, iters) });
+                next_i += 1;
+            }
+            let val = set.join_next().await.unwrap().unwrap();
+            digest = digest.wrapping_add(val);
+            done += 1;
+        }
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
 const KERNELS: &[(&str, usize, u64)] = &[
-    ("skynet_100k_1c", 1, 2),
-    ("fib_fork_join_1c", 1, 3),
-    ("spawn_many_batch_4c", 4, 20),
-    ("actor_ping_pong_1c", 1, 15),
-    ("actor_ping_pong_2c", 2, 15),
-    ("actor_thread_ring_1c", 1, 10),
-    ("actor_counting_4c", 4, 25),
-    ("par_map_bounded_4c", 4, 20),
-    ("pipeline_linear_4c", 4, 25),
-    ("parked_tasks_10k_1c", 1, 2),
+    ("skynet_100k_1c", 1, 1),
+    ("fib_fork_join_1c", 1, 2),
+    ("fib_fork_join_4c", 4, 12),
+    ("nqueens_fork_join_4c", 4, 60),
+    ("uts_uneven_tree_4c", 4, 48),
+    ("dag_wavefront_4c", 4, 24),
+    ("par_reduce_tree_4c", 4, 64),
+    ("par_mergesort_4c", 4, 12),
+    ("par_scan_prefix_4c", 4, 80),
+    ("spawn_many_batch_2c", 2, 12),
+    ("spawn_many_batch_4c", 4, 12),
+    ("spawn_many_batch_8c", 8, 12),
+    ("spawn_payload_64b_4c", 4, 12),
+    ("spawn_payload_4k_owned_4c", 4, 10),
+    ("spawn_payload_4k_shared_4c", 4, 12),
+    ("spawn_remote_busy_4c", 4, 10),
+    ("join_ready_batch_1c", 1, 10),
+    ("taskset_unordered_4c", 4, 12),
+    ("actor_ping_pong_1c", 1, 10),
+    ("actor_ping_pong_2c", 2, 4),
+    ("actor_thread_ring_1c", 1, 8),
+    ("actor_counting_4c", 4, 12),
+    ("par_map_bounded_4c", 4, 10),
+    ("pipeline_linear_4c", 4, 10),
+    ("parked_tasks_10k_1c", 1, 1),
 ];
 
 fn main() {
@@ -442,7 +1047,22 @@ fn main() {
         match name {
             "skynet_100k_1c" => skynet_100k_1c(rounds).await,
             "fib_fork_join_1c" => fib_fork_join_1c(rounds).await,
-            "spawn_many_batch_4c" => spawn_many_batch_4c(rounds).await,
+            "fib_fork_join_4c" => fib_fork_join_4c(rounds).await,
+            "nqueens_fork_join_4c" => nqueens_fork_join_4c(rounds).await,
+            "uts_uneven_tree_4c" => uts_uneven_tree_4c(rounds).await,
+            "dag_wavefront_4c" => dag_wavefront_4c(rounds).await,
+            "par_reduce_tree_4c" => par_reduce_tree_4c(rounds).await,
+            "par_mergesort_4c" => par_mergesort_4c(rounds).await,
+            "par_scan_prefix_4c" => par_scan_prefix_4c(rounds).await,
+            "spawn_many_batch_2c" | "spawn_many_batch_4c" | "spawn_many_batch_8c" => {
+                spawn_many_batch_4c(rounds).await
+            }
+            "spawn_payload_64b_4c" => spawn_payload_64b_4c(rounds).await,
+            "spawn_payload_4k_owned_4c" => spawn_payload_4k_owned_4c(rounds).await,
+            "spawn_payload_4k_shared_4c" => spawn_payload_4k_shared_4c(rounds).await,
+            "spawn_remote_busy_4c" => spawn_remote_busy_4c(rounds).await,
+            "join_ready_batch_1c" => join_ready_batch_1c(rounds).await,
+            "taskset_unordered_4c" => taskset_unordered_4c(rounds).await,
             "actor_ping_pong_1c" => actor_ping_pong(rounds, 20_000).await,
             "actor_ping_pong_2c" => actor_ping_pong(rounds, 10_000).await,
             "actor_thread_ring_1c" => actor_thread_ring_1c(rounds).await,

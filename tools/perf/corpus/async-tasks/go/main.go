@@ -397,6 +397,605 @@ func parkedTasks10k1c(rounds uint64) benchOut {
 	}
 }
 
+func fibForkJoin4c(rounds uint64) benchOut {
+	var digest uint64
+	start := time.Now()
+	for range rounds {
+		got := fibNode(16)
+		if got != 987 {
+			panic("fib_fork_join_4c mismatch")
+		}
+		digest += got
+	}
+	return benchOut{
+		ops:       rounds * 1596,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func nqueensSeq(n, row, cols, d1, d2 uint64) uint64 {
+	if row == n {
+		return 1
+	}
+	mask := (uint64(1) << n) - 1
+	avail := mask &^ (cols | d1 | d2)
+	var count uint64
+	for avail != 0 {
+		bit := avail & (^avail + 1)
+		avail ^= bit
+		count += nqueensSeq(n, row+1, cols|bit, (d1|bit)<<1, (d2|bit)>>1)
+	}
+	return count
+}
+
+func nqueensPar(n, row, cols, d1, d2 uint64) uint64 {
+	if row >= 2 {
+		return nqueensSeq(n, row, cols, d1, d2)
+	}
+	mask := (uint64(1) << n) - 1
+	avail := mask &^ (cols | d1 | d2)
+	res := make([]uint64, 0, n)
+	var bits []uint64
+	for avail != 0 {
+		bit := avail & (^avail + 1)
+		avail ^= bit
+		bits = append(bits, bit)
+		res = append(res, 0)
+	}
+	var wg sync.WaitGroup
+	for idx, bit := range bits {
+		i := idx
+		b := bit
+		wg.Go(func() {
+			res[i] = nqueensPar(n, row+1, cols|b, (d1|b)<<1, (d2|b)>>1)
+		})
+	}
+	wg.Wait()
+	var total uint64
+	for _, v := range res {
+		total += v
+	}
+	return total
+}
+
+func nqueensForkJoin4c(rounds uint64) benchOut {
+	var digest uint64
+	start := time.Now()
+	for range rounds {
+		got := nqueensPar(11, 0, 0, 0, 0)
+		if got != 2680 {
+			panic("nqueens_fork_join_4c mismatch")
+		}
+		digest += got
+	}
+	return benchOut{
+		ops:       rounds * 2680,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func splitmix64(x uint64) uint64 {
+	z := x + 11400714819323198485
+	z = (z ^ (z >> 30)) * 13787848793156543929
+	z = (z ^ (z >> 27)) * 10723151780598845931
+	return z ^ (z >> 31)
+}
+
+func utsChildren(seed, depth, maxDepth uint64) uint64 {
+	if depth >= maxDepth {
+		return 0
+	}
+	if depth == 0 {
+		return 4
+	}
+	r := splitmix64(seed) & 15
+	if r < 6 {
+		return 0
+	} else if r < 11 {
+		return 2
+	} else if r < 14 {
+		return 3
+	}
+	return 5
+}
+
+func utsSeq(seed, depth, maxDepth uint64) uint64 {
+	k := utsChildren(seed, depth, maxDepth)
+	var total uint64 = 1
+	for i := range k {
+		childSeed := splitmix64(seed ^ ((i + 1) * 11400714819323198485))
+		total += utsSeq(childSeed, depth+1, maxDepth)
+	}
+	return total
+}
+
+func utsPar(seed, depth, maxDepth uint64) uint64 {
+	if depth >= 5 {
+		return utsSeq(seed, depth, maxDepth)
+	}
+	k := utsChildren(seed, depth, maxDepth)
+	if k == 0 {
+		return 1
+	}
+	res := make([]uint64, k)
+	var wg sync.WaitGroup
+	for i := range k {
+		idx := i
+		childSeed := splitmix64(seed ^ ((i + 1) * 11400714819323198485))
+		wg.Go(func() {
+			res[idx] = utsPar(childSeed, depth+1, maxDepth)
+		})
+	}
+	wg.Wait()
+	var total uint64 = 1
+	for _, v := range res {
+		total += v
+	}
+	return total
+}
+
+func utsUnevenTree4c(rounds uint64) benchOut {
+	var digest uint64
+	var nodes uint64
+	start := time.Now()
+	for r := range rounds {
+		got := utsPar(42+r*7, 0, 14)
+		nodes += got
+		digest = digest*1315423911 + got
+	}
+	return benchOut{
+		ops:       nodes,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+type waveMsg struct {
+	fromUp bool
+	val    uint64
+}
+
+func dagWavefront4c(rounds uint64) benchOut {
+	const n = 16
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		chans := make([]chan waveMsg, n*n)
+		for idx := range n * n {
+			chans[idx] = make(chan waveMsg, 2)
+		}
+		var finalVal uint64
+		var wg sync.WaitGroup
+		for i := n - 1; i >= 0; i-- {
+			for j := n - 1; j >= 0; j-- {
+				ii := uint64(i)
+				jj := uint64(j)
+				inCh := chans[i*n+j]
+				var downCh, rightCh chan waveMsg
+				if i+1 < n {
+					downCh = chans[(i+1)*n+j]
+				}
+				if j+1 < n {
+					rightCh = chans[i*n+(j+1)]
+				}
+				isFinal := i == n-1 && j == n-1
+				seed := r + 1
+				wg.Go(func() {
+					expected := 0
+					if ii > 0 {
+						expected++
+					}
+					if jj > 0 {
+						expected++
+					}
+					upVal := seed
+					leftVal := seed ^ 2654435761
+					for range expected {
+						m := <-inCh
+						if m.fromUp {
+							upVal = m.val
+						} else {
+							leftVal = m.val
+						}
+					}
+					val := fnvWork((upVal^(leftVal*3))^(ii*31+jj+1), 128)
+					if downCh != nil {
+						downCh <- waveMsg{fromUp: true, val: val}
+					}
+					if rightCh != nil {
+						rightCh <- waveMsg{fromUp: false, val: val}
+					}
+					if isFinal {
+						finalVal = val
+					}
+				})
+			}
+		}
+		wg.Wait()
+		digest += finalVal
+	}
+	return benchOut{
+		ops:       rounds * n * n,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func reduceNode(startI, endI, seed uint64) uint64 {
+	length := endI - startI
+	if length <= 8192 {
+		var acc uint64
+		for i := startI; i < endI; i++ {
+			acc += mix64(seed + i)
+		}
+		return acc
+	}
+	mid := startI + length/2
+	var left uint64
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		left = reduceNode(startI, mid, seed)
+	})
+	right := reduceNode(mid, endI, seed)
+	wg.Wait()
+	return left + right
+}
+
+func parReduceTree4c(rounds uint64) benchOut {
+	const n uint64 = 1048576
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		digest += reduceNode(0, n, r*n)
+	}
+	return benchOut{
+		ops:       rounds * n,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func mergeTwo(a, b []uint64) []uint64 {
+	out := make([]uint64, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i] <= b[j] {
+			out = append(out, a[i])
+			i++
+		} else {
+			out = append(out, b[j])
+			j++
+		}
+	}
+	out = append(out, a[i:]...)
+	out = append(out, b[j:]...)
+	return out
+}
+
+func mergesortSeq(xs []uint64) []uint64 {
+	n := len(xs)
+	if n <= 1 {
+		return xs
+	}
+	mid := n / 2
+	left := make([]uint64, mid)
+	copy(left, xs[:mid])
+	right := make([]uint64, n-mid)
+	copy(right, xs[mid:])
+	return mergeTwo(mergesortSeq(left), mergesortSeq(right))
+}
+
+func mergesortPar(xs []uint64) []uint64 {
+	n := len(xs)
+	if n <= 4096 {
+		return mergesortSeq(xs)
+	}
+	mid := n / 2
+	left := make([]uint64, mid)
+	copy(left, xs[:mid])
+	right := make([]uint64, n-mid)
+	copy(right, xs[mid:])
+	var sl []uint64
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		sl = mergesortPar(left)
+	})
+	sr := mergesortPar(right)
+	wg.Wait()
+	return mergeTwo(sl, sr)
+}
+
+func parMergesort4c(rounds uint64) benchOut {
+	const n = 65536
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		xs := make([]uint64, n)
+		for i := range n {
+			xs[i] = mix64(r*n + uint64(i))
+		}
+		sorted := mergesortPar(xs)
+		var prev, h uint64
+		for i, v := range sorted {
+			if i > 0 && v < prev {
+				panic("par_mergesort_4c unsorted")
+			}
+			prev = v
+			h = h*1315423911 + v
+		}
+		digest += h
+	}
+	return benchOut{
+		ops:       rounds * n,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func parScanPrefix4c(rounds uint64) benchOut {
+	const n uint64 = 262144
+	const chunks uint64 = 32
+	const chunkSize uint64 = n / chunks
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		seed := r * n
+		sums := make([]uint64, chunks)
+		var wg1 sync.WaitGroup
+		for ch := range chunks {
+			c := ch
+			lo := c * chunkSize
+			hi := lo + chunkSize
+			wg1.Go(func() {
+				var s uint64
+				for i := lo; i < hi; i++ {
+					s += (mix64(seed+i) & 1023) + 1
+				}
+				sums[c] = s
+			})
+		}
+		wg1.Wait()
+		offsets := make([]uint64, chunks)
+		var running uint64
+		for ch := range chunks {
+			offsets[ch] = running
+			running += sums[ch]
+		}
+		out := make([]uint64, chunks)
+		var wg2 sync.WaitGroup
+		for ch := range chunks {
+			c := ch
+			lo := c * chunkSize
+			hi := lo + chunkSize
+			prefix := offsets[c]
+			wg2.Go(func() {
+				cur := prefix
+				var h uint64
+				for i := lo; i < hi; i++ {
+					cur += (mix64(seed+i) & 1023) + 1
+					h += cur ^ i
+				}
+				out[c] = h
+			})
+		}
+		wg2.Wait()
+		for _, v := range out {
+			digest += v
+		}
+	}
+	return benchOut{
+		ops:       rounds * n,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func spawnPayload64b4c(rounds uint64) benchOut {
+	const count uint64 = 2048
+	res := make([][8]uint64, count)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		base := r * count
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			v := base + i + 1
+			pkt := [8]uint64{v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7}
+			wg.Go(func() {
+				for j := range uint64(8) {
+					pkt[j] = mix64(pkt[j] ^ j)
+				}
+				res[idx] = pkt
+			})
+		}
+		wg.Wait()
+		for _, p := range res {
+			digest += p[0] ^ p[7]
+		}
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func spawnPayload4kOwned4c(rounds uint64) benchOut {
+	const count uint64 = 1024
+	tmpl := make([]byte, 4096)
+	for i := range 4096 {
+		tmpl[i] = byte((i*37 + 11) & 255)
+	}
+	res := make([][]byte, count)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		base := r * count
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			tag := base + i
+			buf := make([]byte, 4096)
+			copy(buf, tmpl)
+			wg.Go(func() {
+				for k := range uint64(8) {
+					pos := k * 512
+					buf[pos] = byte((uint64(buf[pos]) ^ (tag + k)) & 255)
+				}
+				res[idx] = buf
+			})
+		}
+		wg.Wait()
+		for _, b := range res {
+			var acc uint64
+			for k := range 8 {
+				acc = acc*131 + uint64(b[k*512])
+			}
+			digest += acc
+		}
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func spawnPayload4kShared4c(rounds uint64) benchOut {
+	const count uint64 = 2048
+	sh := make([]byte, 4096)
+	for i := range 4096 {
+		sh[i] = byte((i*37 + 11) & 255)
+	}
+	res := make([]uint64, count)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		base := r * count
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			tag := base + i
+			wg.Go(func() {
+				acc := tag
+				for k := range 64 {
+					acc = acc*131 + uint64(sh[k*64])
+				}
+				res[idx] = acc
+			})
+		}
+		wg.Wait()
+		for _, v := range res {
+			digest += v
+		}
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func spawnRemoteBusy4c(rounds uint64) benchOut {
+	const count uint64 = 2048
+	res := make([]uint64, count)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		var b1, b2 uint64
+		var bg sync.WaitGroup
+		bg.Go(func() { b1 = fnvWork(r+101, 200000) })
+		bg.Go(func() { b2 = fnvWork(r+202, 200000) })
+		base := r * count
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			wg.Go(func() {
+				res[idx] = mix64(base + idx)
+			})
+		}
+		wg.Wait()
+		for _, v := range res {
+			digest += v
+		}
+		bg.Wait()
+		digest += b1
+		digest += b2
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func joinReadyBatch1c(rounds uint64) benchOut {
+	const count uint64 = 4096
+	res := make([]uint64, count)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		doneCh := make(chan uint64, count)
+		base := r * count
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			wg.Go(func() {
+				v := mix64(base + idx)
+				res[idx] = v
+				doneCh <- 1
+			})
+		}
+		for range count {
+			<-doneCh
+		}
+		wg.Wait()
+		for _, v := range res {
+			digest += v
+		}
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func tasksetUnordered4c(rounds uint64) benchOut {
+	const count uint64 = 2048
+	const width = 32
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		base := r * count
+		resCh := make(chan uint64, width)
+		var nextI, done uint64
+		inFlight := 0
+		for done < count {
+			for nextI < count && inFlight < width {
+				idx := nextI
+				iters := ((idx & 15) + 1) * 32
+				go func() {
+					resCh <- fnvWork(base+idx, iters)
+				}()
+				nextI++
+				inFlight++
+			}
+			digest += <-resCh
+			inFlight--
+			done++
+		}
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
 type kernelSpec struct {
 	name   string
 	cores  int
@@ -404,16 +1003,31 @@ type kernelSpec struct {
 }
 
 var kernels = []kernelSpec{
-	{"skynet_100k_1c", 1, 2},
-	{"fib_fork_join_1c", 1, 3},
-	{"spawn_many_batch_4c", 4, 20},
-	{"actor_ping_pong_1c", 1, 15},
-	{"actor_ping_pong_2c", 2, 15},
-	{"actor_thread_ring_1c", 1, 10},
-	{"actor_counting_4c", 4, 25},
-	{"par_map_bounded_4c", 4, 20},
-	{"pipeline_linear_4c", 4, 25},
-	{"parked_tasks_10k_1c", 1, 2},
+	{"skynet_100k_1c", 1, 1},
+	{"fib_fork_join_1c", 1, 2},
+	{"fib_fork_join_4c", 4, 12},
+	{"nqueens_fork_join_4c", 4, 60},
+	{"uts_uneven_tree_4c", 4, 48},
+	{"dag_wavefront_4c", 4, 24},
+	{"par_reduce_tree_4c", 4, 64},
+	{"par_mergesort_4c", 4, 12},
+	{"par_scan_prefix_4c", 4, 80},
+	{"spawn_many_batch_2c", 2, 12},
+	{"spawn_many_batch_4c", 4, 12},
+	{"spawn_many_batch_8c", 8, 12},
+	{"spawn_payload_64b_4c", 4, 12},
+	{"spawn_payload_4k_owned_4c", 4, 10},
+	{"spawn_payload_4k_shared_4c", 4, 12},
+	{"spawn_remote_busy_4c", 4, 10},
+	{"join_ready_batch_1c", 1, 10},
+	{"taskset_unordered_4c", 4, 12},
+	{"actor_ping_pong_1c", 1, 10},
+	{"actor_ping_pong_2c", 2, 4},
+	{"actor_thread_ring_1c", 1, 8},
+	{"actor_counting_4c", 4, 12},
+	{"par_map_bounded_4c", 4, 10},
+	{"pipeline_linear_4c", 4, 10},
+	{"parked_tasks_10k_1c", 1, 1},
 }
 
 func main() {
@@ -452,8 +1066,34 @@ func main() {
 		out = skynet100k1c(rounds)
 	case "fib_fork_join_1c":
 		out = fibForkJoin1c(rounds)
-	case "spawn_many_batch_4c":
+	case "fib_fork_join_4c":
+		out = fibForkJoin4c(rounds)
+	case "nqueens_fork_join_4c":
+		out = nqueensForkJoin4c(rounds)
+	case "uts_uneven_tree_4c":
+		out = utsUnevenTree4c(rounds)
+	case "dag_wavefront_4c":
+		out = dagWavefront4c(rounds)
+	case "par_reduce_tree_4c":
+		out = parReduceTree4c(rounds)
+	case "par_mergesort_4c":
+		out = parMergesort4c(rounds)
+	case "par_scan_prefix_4c":
+		out = parScanPrefix4c(rounds)
+	case "spawn_many_batch_2c", "spawn_many_batch_4c", "spawn_many_batch_8c":
 		out = spawnManyBatch4c(rounds)
+	case "spawn_payload_64b_4c":
+		out = spawnPayload64b4c(rounds)
+	case "spawn_payload_4k_owned_4c":
+		out = spawnPayload4kOwned4c(rounds)
+	case "spawn_payload_4k_shared_4c":
+		out = spawnPayload4kShared4c(rounds)
+	case "spawn_remote_busy_4c":
+		out = spawnRemoteBusy4c(rounds)
+	case "join_ready_batch_1c":
+		out = joinReadyBatch1c(rounds)
+	case "taskset_unordered_4c":
+		out = tasksetUnordered4c(rounds)
 	case "actor_ping_pong_1c":
 		out = actorPingPong(rounds, 20000)
 	case "actor_ping_pong_2c":
