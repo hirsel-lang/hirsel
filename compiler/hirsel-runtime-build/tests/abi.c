@@ -414,7 +414,40 @@ static word next(void) {
     return ++count;
 }
 
+#define CHECK_RECORD_WIDTH(id, n) do { \
+    typedef struct { uint8_t bytes[n]; } Record; \
+    extern Record hirsel_core_record##id(uint8_t, uint8_t); \
+    extern Record hirsel_core_get##id(const uint8_t *); \
+    extern void hirsel_core_set##id(uint8_t *, Record); \
+    uint8_t *p = end - n; \
+    p[-1] = 0x6d; \
+    pattern(p, n, 255 - a); \
+    Record read = hirsel_core_get##id(p); \
+    for (unsigned i = 0; i < n; ++i) assert(read.bytes[i] == (uint8_t)(i * 7 + 255 - a)); \
+    Record value = hirsel_core_record##id(a, 255 - a); \
+    hirsel_core_set##id(p, value); \
+    assert(p[-1] == 0x6d); \
+    for (unsigned i = 0; i < n; ++i) { \
+        assert(value.bytes[i] == (i % 2 ? 255 - a : a)); \
+        assert(p[i] == value.bytes[i]); \
+    } \
+} while (0)
+#define CHECK_RECORD(n) CHECK_RECORD_WIDTH(n, n)
+
+static void record_widths(void) {
+    uint8_t *end = ledge() + ROOM;
+    for (unsigned a = 0; a < 256; ++a) {
+        CHECK_RECORD(1);  CHECK_RECORD(2);  CHECK_RECORD(3);  CHECK_RECORD(4);
+        CHECK_RECORD(5);  CHECK_RECORD(6);  CHECK_RECORD(7);  CHECK_RECORD(8);
+        CHECK_RECORD(9);  CHECK_RECORD(10); CHECK_RECORD(11); CHECK_RECORD(12);
+        CHECK_RECORD(13); CHECK_RECORD(14); CHECK_RECORD(15); CHECK_RECORD(16);
+        CHECK_RECORD_WIDTH(_nested, 2);
+    }
+    assert(munmap(end - PAGE, 2 * PAGE) == 0);
+}
+
 static void records(void) {
+    record_widths();
     Mixed m = hirsel_core_ordered(next);
     assert(m.a == 1 && m.b == -2 && m.d && m.e == 4);
     Halves h = hirsel_core_flip_halves((Halves){NARROW16, 7});

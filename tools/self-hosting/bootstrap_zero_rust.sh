@@ -179,10 +179,10 @@ git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$
 git ls-files -z -- compiler/{hirsel-source,hirsel-unicode-text,hirsel-compiler,hirsel-guest-eval,hirsel-registry-check,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive} |
     grep -zE '(\.hirsel|\.hdata|/LICENSE|/NOTICES.md)$' >"$lists/compiler.list"
 mkdir "$stage/builder"
-cp -R compiler/{hirsel-runtime-build,hirsel-macho-input,hirsel-source,hirsel-unicode-text} "$stage/builder/"
+cp -R compiler/{hirsel-runtime-build,hirsel-macho-input,hirsel-source,hirsel-unicode-text,hirsel-compiler,hirsel-guest-eval,hirsel-code-admission,hirsel-body-edits,hirsel-native-archive} "$stage/builder/"
 (
     cd "$stage/builder"
-    echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source", "hirsel-unicode-text"])' >hirsel.hdata
+    echo 'pkg_v1.Workspace(members: ["hirsel-runtime-build", "hirsel-macho-input", "hirsel-source", "hirsel-unicode-text", "hirsel-compiler", "hirsel-guest-eval", "hirsel-code-admission", "hirsel-body-edits", "hirsel-native-archive"])' >hirsel.hdata
     "$stage/hirsel" lock .
     "$stage/hirsel" build hirsel-runtime-build --frozen -o rt-build
 )

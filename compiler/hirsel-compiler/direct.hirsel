@@ -1761,6 +1761,12 @@ pub fn import_buffer(stack: u64, k: u64, frame: u64) -> u64 {
 fn import_out(b: ir.Body) -> u64 {
     let mut out = 0u64
     for row in b.calls {
+        if let ir.Indirect(_) = row.callee && int.widen::[u32, u64](row.args.len) > machine.ARGS {
+            let need = align16(8 * (int.widen::[u32, u64](row.args.len) - machine.ARGS))
+            if need > out {
+                out = need
+            }
+        }
         if let ir.Import(indirect: indirect, ..) = row.callee {
             let (_, stack) = import_words(row)
             let buffer: u64 = if indirect {
@@ -2742,7 +2748,8 @@ fn inst_ops(
             if let ir.Import(row: slot, context: context, indirect: indirect) = row.callee {
                 return import_ops(b, h, bl, k, row, slot, context, indirect, mut ops)
             }
-            if int.widen(row.args.len) > machine.ARGS || row.results.len > 2 {
+            if (int.widen(row.args.len) > machine.ARGS && bl.step_out != KERNEL_CODE)
+                || row.results.len > 2 {
                 return Error(Unsupported(inst: k))
             }
             if let ir.Runtime(r) = row.callee && r.len > 4 && option.is_some(view notes) {
@@ -2779,6 +2786,18 @@ fn inst_ops(
                 let name = match b.args[i] {
                     ir.ByValue(v) => ir.value_name(v),
                     ir.ByAddress(a) => ir.address_name(b, a),
+                }
+                let pos = i - int.widen::[u32, u64](row.args.start)
+                if pos >= machine.ARGS {
+                    transfer_canon(
+                        mut ops,
+                        machine.Reg(machine.R10),
+                        h.locs[name],
+                        exit_canon(h, bl, name),
+                        false,
+                    )
+                    transfer(mut ops, import_word(pos, h.frame), machine.Reg(machine.R10))
+                    continue
                 }
                 let to = machine.arg_reg(list.len(want))
                 passed = passed | (1u64 << int.widen(to))
@@ -2846,7 +2865,17 @@ fn inst_ops(
             }
             if row.results.len == 2 {
                 let r = ir.value_name(b.pool[int.widen(row.results.start) + 1])
-                transfer(mut ops, h.locs[r], machine.Reg(machine.R11))
+                transfer(
+                    mut ops,
+                    h.locs[r],
+                    machine.Reg(
+                        if bl.step_out == KERNEL_CODE {
+                            machine.RDX
+                        } else {
+                            machine.R11
+                        },
+                    ),
+                )
                 list.push(mut ops, machine.Define(loc: h.locs[r], name: r))
             }
         }
@@ -3106,7 +3135,7 @@ fn checked(
     src: u8,
 ) -> Result[(), SelectError] {
     if f == None {
-        if ty != ir.I64 {
+        if ty != ir.I64 && ty != ir.U64 {
             return Error(Unsupported(inst: k))
         }
         ir.push(mut ops, machine.Arith(op: op, dst: dst, src: src))
@@ -3215,7 +3244,17 @@ fn term_ops(
             }
             if r.len == 2 {
                 let v = ir.value_name(b.pool[int.widen(r.start) + 1])
-                word_load_expect(mut ops, h, bl, machine.R11, v)
+                word_load_expect(
+                    mut ops,
+                    h,
+                    bl,
+                    if bl.step_out == KERNEL_CODE {
+                        machine.RDX
+                    } else {
+                        machine.R11
+                    },
+                    v,
+                )
             }
             if r.len >= 1 {
                 let v = ir.value_name(b.pool[int.widen(r.start)])
@@ -3224,7 +3263,9 @@ fn term_ops(
                 ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
             }
             saved_moves(mut ops, saved, h.frame - import_out(b), false)
-            ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+            if bl.step_out != KERNEL_CODE {
+                ir.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+            }
             ir.push(mut ops, machine.Ret)
         }
         ir.Raise(cause: cause, cleanup: cleanup) => {
@@ -3273,8 +3314,11 @@ pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
         take consts,
         take canon,
     ) = plan_allocation(b, pool(), true, Ordinary, [], mut none)?
-    plan_noted(b, h, Ordinary, 0, [], [], take consts, take canon, mut none)
+    plan_noted(b, h, Ordinary, 0, 0, [], [], take consts, take canon, mut none)
 }
+
+// The `step_out` of code that reports no status and returns as C does.
+pub const KERNEL_CODE: u32 = 4294967295
 
 // The machine plan of a body of runtime code, which may call imports and refills a
 // spent step window through import slot `step_out`.
@@ -3289,12 +3333,26 @@ pub fn runtime_selection(
     step_out: u32,
     arm: bool,
 ) -> Result[(machine.Plan, liveness.Live), SelectError] {
+    runtime_plan(b, step_out, arm, false, 0)
+}
+
+pub fn runtime_plan(
+    b: ir.Body,
+    step_out: u32,
+    arm: bool,
+    wipe: bool,
+    xmm: u64,
+) -> Result[(machine.Plan, liveness.Live), SelectError] {
     let convention = if arm {
         RuntimeArm
     } else {
         Runtime
     }
-    let regs = runtime_pool(arm, b.task_base != 0)
+    let regs: List[u8] = if wipe {
+        [machine.RSI, machine.RDI, machine.R8, machine.R9, machine.RCX, machine.R11]
+    } else {
+        runtime_pool(arm, b.task_base != 0)
+    }
     let mut none: Option[List[lower.DecisionNote]] = None
     let (
         take h0,
@@ -3315,7 +3373,23 @@ pub fn runtime_selection(
         h.frame = align16(h.frame + list.len(saved) * 8)
     }
     h.frame = h.frame + import_out(b)
-    let p = plan_noted(b, h, convention, step_out, saved, [], take consts, take canon, mut none)?
+    if step_out == KERNEL_CODE
+        && h.frame == 0
+        && int.widen::[u32, u64](b.blocks[0].params.len) > machine.ARGS {
+        h.frame = 16
+    }
+    let p = plan_noted(
+        b,
+        h,
+        convention,
+        step_out,
+        xmm,
+        saved,
+        [],
+        take consts,
+        take canon,
+        mut none,
+    )?
     Ok((take p, take live))
 }
 
@@ -3334,7 +3408,7 @@ fn selection_with_notes(
         take consts,
         take canon,
     ) = plan_allocation(b, pool(), true, Ordinary, [], mut notes)?
-    let p = plan_noted(b, homes, Ordinary, 0, [], [], take consts, take canon, mut notes)?
+    let p = plan_noted(b, homes, Ordinary, 0, 0, [], [], take consts, take canon, mut notes)?
     Ok((take p, take homes, take live))
 }
 
@@ -3396,6 +3470,7 @@ fn plan_noted(
     h: Homes,
     convention: Convention,
     step_out: u32,
+    xmm: u64,
     saved: List[u8],
     take guards: List[u64],
     take consts: Consts,
@@ -3428,6 +3503,12 @@ fn plan_noted(
     let mut failures: List[u64] = []
     let mut overflows: List[u64] = []
     for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: call) = b.insts[k] && step_out == KERNEL_CODE {
+            let row = view b.calls[int.widen(call.id)]
+            if let ir.Indirect(_) = row.callee && row.fail == None {
+                continue
+            }
+        }
         if has_stub(b, k) {
             if let Some((_, _, 0)) = scaled_product(b.insts[k], consts, convention) {
                 continue
@@ -3498,16 +3579,37 @@ fn plan_noted(
         ir.push(mut ops, machine.Status(code: 0))
     }
     let entry = params[0]
-    if int.widen(entry.len) > machine.ARGS {
+    if int.widen(entry.len) > machine.ARGS && step_out != KERNEL_CODE {
         return Error(UnsupportedTerm(block: 0))
     }
     let mut dst: List[machine.Loc] = ir.empty_list()
     let mut src: List[machine.Loc] = ir.empty_list()
-    for p in 0u64 .. int.widen(entry.len) {
+    let incoming: u64 = int.widen(entry.len)
+    let gp = if incoming < machine.ARGS {
+        incoming
+    } else {
+        machine.ARGS
+    }
+    for p in 0u64 .. gp {
         ir.push(mut dst, param_homes[int.widen(entry.start) + p])
         ir.push(mut src, machine.Reg(machine.arg_reg(p)))
     }
     parallel(mut ops, take dst, take src)
+    for p in gp .. incoming {
+        if p >= incoming - xmm {
+            ir.push(
+                mut ops,
+                machine.Move(
+                    dst: machine.Reg(machine.R10),
+                    src: machine.Reg(machine.XMM0 + int.narrow::[u64, u8](p - (incoming - xmm))),
+                ),
+            )
+        } else {
+            ir.push(mut ops, machine.Field(base: machine.RBP, offset: ir.narrow(16 + 8 * (p - gp))))
+            ir.push(mut ops, machine.Load(dst: machine.R10))
+        }
+        transfer(mut ops, param_homes[int.widen(entry.start) + p], machine.Reg(machine.R10))
+    }
     // A float register holding a constant for the whole body is set once, here.
     for k in 0u64 .. list.len(b.insts) {
         if !bl.kept {

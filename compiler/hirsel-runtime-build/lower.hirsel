@@ -3,7 +3,6 @@ type Local {
     slot: u64,
     mutable: bool,
     kind: Kind,
-    /// The constant an x86-64 binding stands for instead of its slot.
     fixed: Option[u64],
 }
 
@@ -13,13 +12,11 @@ type Frame {
     peak: u64,
     storage: u64,
     patches: List[(u64, u64)],
-    seating: Seating,
-    chain: Chain,
 }
 
 type Linkage: plain = Local | Public(weak: bool, hidden: bool)
 
-type DefBody = Function(entry: bool, sig: Signature, saved: List[(u8, u64)]) | GlobalData
+type DefBody = Function(entry: bool, sig: Signature, unwind: Bytes) | GlobalData
 
 type SymbolKind =
     Defined(linkage: Linkage, start: u64, size: u64, body: DefBody)
@@ -56,7 +53,6 @@ type Relocation: plain {
 type Leaf: plain {
     sym: u64,
     row: u64,
-    cost: u64,
 }
 
 type Image {
@@ -72,7 +68,7 @@ type Image {
     symbols: List[Symbol],
     symbol_ids: Map[String, u64],
     process_word: Option[u64],
-    /// The symbol, function row and cost of each leaf expanded at its calls.
+    /// The symbol and function row of each leaf expanded at its calls.
     leaves: Map[String, Leaf],
     calls: List[Relocation],
 }
@@ -342,7 +338,7 @@ fn lower(
                     tail: None,
                     ..,
                 ) = source.syntax.expr(m, f.body) && arm && stmts.len == 0 {
-                    map.insert(mut image.leaves, clone(name), Leaf(sym: index, row: i, cost: 0))
+                    map.insert(mut image.leaves, clone(name), Leaf(sym: index, row: i))
                 }
                 Local
             }
@@ -354,7 +350,7 @@ fn lower(
                         linkage: linkage,
                         start: 0,
                         size: 0,
-                        body: Function(entry: entry, sig: take sig, saved: []),
+                        body: Function(entry: entry, sig: take sig, unwind: []),
                     ),
                 ),
             )
@@ -391,12 +387,10 @@ fn lower(
         }
         image.symbols[i].kind = Defined(linkage: linkage, start: at, size: size, body: GlobalData)
     }
-    if !arm {
-        find_leaves(m, rows, mut image)
-    }
+    let inline_plan = kir_plan(m, arm)
     for (i, row) in rows {
         let start = list.len(image.code)
-        let saved = function(m, m.functions[row], i, mut image)
+        let unwind = function(m, m.functions[row], i, mut image, inline_plan)
             ?=> |why| "\(spelling(m, m.functions[row].name)): \(why)"
         let size = list.len(image.code) - start
         if arm && size >= 0x8000000 {
@@ -414,8 +408,11 @@ fn lower(
             linkage: linkage,
             start: start,
             size: size,
-            body: Function(entry: entry, sig: clone(sig), saved: take saved),
+            body: Function(entry: entry, sig: clone(sig), unwind: take unwind),
         )
+    }
+    if !arm {
+        keep_kernel_functions(mut image, rows)
     }
     Ok(take image)
 }
@@ -425,9 +422,6 @@ fn reserve(mut frame: Frame, count: u64) -> Result[u64, String] {
     frame.slots += count
     if frame.slots > 8192 {
         return Error("runtime frame exceeds 64 KiB")
-    }
-    for slot in base .. frame.slots {
-        seat_slot(mut frame.seating, slot)
     }
     if frame.slots > frame.peak {
         frame.peak = frame.slots
@@ -474,24 +468,20 @@ fn function(
     f: source.syntax.Function,
     def: u64,
     mut image: Image,
-) -> Result[List[(u8, u64)], String] {
+    inline_plan: KPlan,
+) -> Result[Bytes, String] {
     let Defined(body: Function(entry: entry, sig: sig, ..), ..) = image.symbols[def].kind else {
         return Error("expected runtime function")
     }
     let sig = clone(sig)
     if !image.arm {
         let plan = classify(image.types, sig)?
-        return x86_function(m, f, entry, mut image, sig, plan)
+        if entry {
+            list.append(mut image.code, b"\x6a\x00")
+        }
+        return kir_function(m, f, mut image, sig, plan, inline_plan, def)
     }
-    let mut frame = Frame(
-        locals: [],
-        slots: 0,
-        peak: 0,
-        storage: 0,
-        patches: [],
-        seating: seating([]),
-        chain: chain(),
-    )
+    let mut frame = Frame(locals: [], slots: 0, peak: 0, storage: 0, patches: [])
     let start = list.len(image.code)
     let plan = arm_classify(image.types, sig, 64, image.target == LinuxArm)?
     let patch = arm_entry(m, f, mut image, mut frame, sig, plan)?
@@ -542,9 +532,9 @@ fn statement(
                     if !owned(m, v, image) {
                         snapshot(mut frame, mut image, kind)?
                     }
-                    write_value(mut image, mut frame, kind, slot, 0)
+                    write_value(mut image, kind, slot, 0)
                 } else {
-                    emit_settle(image.arm, mut image.code, mut frame, slot)
+                    arm_spill(mut image.code, slot, 9, false)
                 }
             } else {
                 let slot = reserve(mut frame, 1)?
@@ -554,35 +544,18 @@ fn statement(
                         return Error("field assignment mismatch")
                     }
                     let size = size_of_kind(image.types, k)
-                    if image.arm {
-                        arm_store_operand(mut image.code, size, from, off)
-                    } else {
-                        let (to, by) = pointed(mut image.code, mut frame, off)
-                        let (base, at) = observe(mut image, mut frame, true, size, to, by)?
-                        store_operand(mut image.code, mut frame, size * 8, 0x88, from, base, at)
-                    }
+                    arm_store_operand(mut image.code, size, from, off)
                     frame.slots = slot
                     return Ok(())
                 }
-                let mut target = slot
-                if let Some(known) = record_slot(m, dest, v, frame) && !image.arm {
-                    let _ = withdraw(mut image.code, mut frame)
-                    target = known
-                } else {
-                    emit_settle(image.arm, mut image.code, mut frame, slot)
-                }
+                arm_spill(mut image.code, slot, 9, false)
                 if expression(m, v, mut frame, mut image)? != kind {
                     return Error("field assignment mismatch")
                 }
                 if !owned(m, v, image) {
                     snapshot(mut frame, mut image, kind)?
                 }
-                if image.sanitize {
-                    let base = held_in(mut image.code, mut frame, target, 1)
-                    let size = size_of_kind(image.types, kind)
-                    let _ = observe(mut image, mut frame, true, size, base, off)?
-                }
-                write_value(mut image, mut frame, kind, target, off)
+                write_value(mut image, kind, slot, off)
                 frame.slots = slot
             }
         },
@@ -593,37 +566,6 @@ fn statement(
         },
     }
     Ok(())
-}
-
-// The slot that addresses the record of a field, when `value` leaves it alone.
-fn record_slot(
-    m: source.syntax.Module,
-    field: source.syntax.ExprId,
-    value: source.syntax.ExprId,
-    frame: Frame,
-) -> Option[u64] {
-    let source.syntax.Field(base: b, ..) = source.syntax.expr(m, field) else {
-        return None
-    }
-    let source.syntax.Name(token: n) = source.syntax.expr(m, b) else {
-        return None
-    }
-    let name = spelling(m, n)
-    for item in frame.locals {
-        if item.name == name {
-            let addressed = if let Data(_) = item.kind {
-                true
-            } else {
-                !item.mutable || steady(m, value)
-            }
-            return if addressed {
-                Some(item.slot)
-            } else {
-                None
-            }
-        }
-    }
-    None
 }
 
 // Jumps to the returned holes when `cond` is false.
@@ -645,7 +587,7 @@ fn expression(
     mut image: Image,
 ) -> Result[Kind, String] {
     if let Some((from, k, _)) = operand(m, e, frame, mut image) {
-        emit_fetch(image.arm, mut image.code, mut frame, from, 0)
+        arm_fetch(mut image.code, from, 9)
         return Ok(k)
     }
     match source.syntax.expr(m, e) {
@@ -666,36 +608,30 @@ fn expression(
             Ok(kind)
         },
         Unit(..) => Ok(Void),
-        source.syntax.Literal(token: n) => literal(image.arm, m, n, false, mut image.code),
+        source.syntax.Literal(token: n) => literal(m, n, false, mut image.code),
         source.syntax.Unary(op: op, operand: value, ..) => {
             if op == source.syntax.NEG {
                 if let source.syntax.Literal(token: n) = source.syntax.expr(m, value) {
-                    return literal(image.arm, m, n, true, mut image.code)
+                    return literal(m, n, true, mut image.code)
                 }
             }
             let k = expression(m, value, mut frame, mut image)?
             if op == source.syntax.NOT && k == Truth {
-                emit_step(
-                    image.arm,
-                    mut image.code,
-                    mut frame,
-                    JoinedWord(digit: 6, op: 0x33, value: 1),
-                    0xd2400129,
-                )
+                arm_op(mut image.code, 0xd2400129)
             } else if op == source.syntax.NEG && signed(k) {
-                emit_step(image.arm, mut image.code, mut frame, Turned(3), 0xcb0903e9)
+                arm_op(mut image.code, 0xcb0903e9)
             } else if op == source.syntax.INVERT && integer(k) {
-                emit_step(image.arm, mut image.code, mut frame, Turned(2), 0xaa2903e9)
+                arm_op(mut image.code, 0xaa2903e9)
             } else {
                 return Error("unsupported unary operator")
             }
-            emit_normalize(image.arm, mut image.code, mut frame, k)
+            arm_normalize(mut image.code, 9, k)
             Ok(k)
         },
         source.syntax.Name(token: n) => {
             let name = spelling(m, n)
             if let Ok((slot, kind)) = lookup(frame, name, false) {
-                emit_restore(image.arm, mut image.code, mut frame, slot, 0)
+                arm_spill(mut image.code, slot, 9, true)
                 return Ok(kind)
             }
             if let Some((id, tag)) = named_value(image.types.cases, name) {
@@ -705,25 +641,16 @@ fn expression(
                     Some(tag),
                     source.syntax.Range(start: 0, len: 0),
                     false,
-                    None,
                     mut frame,
                     mut image,
                 )
             }
             if let Some(index) = named_value(image.symbol_ids, name) {
                 if let Some(sig) = symbol_signature(image.symbols[index]) {
-                    if image.arm {
-                        if arm_fixed(image, Some(index)) != 64 {
-                            return Error("Darwin variadic imports require direct calls")
-                        }
-                        arm_address(mut image, index)
-                    } else if !is_import(image.symbols[index]) {
-                        list.append(mut image.code, b"\x48\x8d\x05")
-                        relocation(mut image, Sym(index), X86Pc32)
-                    } else {
-                        list.append(mut image.code, b"\x48\x8b\x05")
-                        relocation(mut image, Sym(index), X86GotPcRel)
+                    if arm_fixed(image, Some(index)) != 64 {
+                        return Error("Darwin variadic imports require direct calls")
                     }
+                    arm_address(mut image, index)
                     return Ok(callback(mut image.types, sig))
                 }
             }
@@ -733,15 +660,15 @@ fn expression(
             subject: subject,
             arms: arms,
             ..,
-        ) => match_value(m, subject, arms, None, mut frame, mut image),
+        ) => match_value(m, subject, arms, mut frame, mut image),
         source.syntax.Field(..) | source.syntax.Index(..) => {
             let (k, off) = place(m, e, false, mut frame, mut image)?
-            read_value(mut image, mut frame, k, off)?
+            read_value(mut image, k, off)?
             Ok(k)
         },
         source.syntax.SizeOf(ty: ty, ..) => {
             let k = resolve(m, ty, mut image.types)?
-            emit_immediate(image.arm, mut image.code, size_of_kind(image.types, k))
+            arm_constant(mut image.code, 9, size_of_kind(image.types, k))
             Ok(Word)
         },
         source.syntax.Elements(
@@ -761,33 +688,14 @@ fn expression(
                 mut image,
             )
         },
-        source.syntax.Call(
-            callee: callee,
-            args: a,
-            ..,
-        ) => call(m, callee, a, None, mut frame, mut image),
+        source.syntax.Call(callee: callee, args: a, ..) => call(m, callee, a, mut frame, mut image),
         source.syntax.Binary(op: op, left: l, right: r, ..) => {
             if op != source.syntax.AND && op != source.syntax.OR {
                 if let Some((v, k)) = folded(m, op, l, r, frame, mut image) {
-                    emit_fetch(image.arm, mut image.code, mut frame, Fixed(v), 0)
+                    arm_fetch(mut image.code, Fixed(v), 9)
                     return Ok(k)
                 }
-                return if image.arm {
-                    arm_arithmetic(m, op, l, r, mut frame, mut image)
-                } else {
-                    arithmetic(m, op, l, r, mut frame, mut image)
-                }
-            }
-            if !image.arm {
-                let skips = unless(m, e, mut frame, mut image)?
-                set_register(mut image.code, 0, 1)
-                let end = jump(false, mut image.code)
-                for at in skips {
-                    emit_patch_forward(false, mut image.code, mut frame, at)
-                }
-                set_register(mut image.code, 0, 0)
-                emit_patch_forward(false, mut image.code, mut frame, end)
-                return Ok(Truth)
+                return arm_arithmetic(m, op, l, r, mut frame, mut image)
             }
             if expression(m, l, mut frame, mut image)? != Truth {
                 return Error("expected bool")
@@ -796,58 +704,42 @@ fn expression(
             if expression(m, r, mut frame, mut image)? != Truth {
                 return Error("expected bool")
             }
-            emit_patch_forward(true, mut image.code, mut frame, skip)
+            arm_patch_forward(mut image.code, skip)
             Ok(Truth)
         },
         source.syntax.If(condition: cond, yes: yes, no: no, ..) => {
             let skips = unless(m, cond, mut frame, mut image)?
-            let heat = if option.is_some(no) {
-                cooler(mut frame.seating)
-            } else {
-                frame.seating.heat
-            }
             let kind = expression(m, yes, mut frame, mut image)?
             let end = if option.is_some(no) {
-                Some(jump(image.arm, mut image.code))
+                Some(hole(mut image.code))
             } else {
                 None
             }
             for at in skips {
-                emit_patch_forward(image.arm, mut image.code, mut frame, at)
+                arm_patch_forward(mut image.code, at)
             }
             let other = if let Some(alt) = no {
                 expression(m, alt, mut frame, mut image)?
             } else {
                 Void
             }
-            frame.seating.heat = heat
             if kind != other {
                 return Error("runtime branches differ")
             }
             if let Some(at) = end {
-                emit_patch_forward(image.arm, mut image.code, mut frame, at)
+                arm_patch_forward(mut image.code, at)
             }
             Ok(kind)
         },
         source.syntax.While(condition: cond, body: body, limit: None, ..) => {
             let top = list.len(image.code)
-            list.clear(mut frame.chain.steps)
-            let heat = frame.seating.heat
-            let before = enter_loop(mut frame.seating)
             let skips = unless(m, cond, mut frame, mut image)?
             if expression(m, body, mut frame, mut image)? != Void {
                 return Error("expected unit loop body")
             }
-            if image.arm {
-                arm_back(mut image.code, top)
-            } else {
-                list.push(mut image.code, 0xe9)
-                let back: i32 = int.narrow(list.len(image.code) + 4 - top)
-                list.put_word_le(mut image.code, -back)
-            }
-            leave_loop(mut frame.seating, before, heat)
+            arm_back(mut image.code, top)
             for at in skips {
-                emit_patch_forward(image.arm, mut image.code, mut frame, at)
+                arm_patch_forward(mut image.code, at)
             }
             Ok(Void)
         },

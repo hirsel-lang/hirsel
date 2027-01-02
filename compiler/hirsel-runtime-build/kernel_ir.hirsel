@@ -1,0 +1,2933 @@
+// Runtime source as the compiler's own graph, so that its optimizer and backend make the code.
+const KIR_WORDS: u64 = 6
+
+const KIR_NONE: u32 = 4294967295
+
+const KIR_DISP: u64 = 2147483648
+
+type KLocal {
+    name: String,
+    kind: Kind,
+    mutable: bool,
+    at: u64,
+    words: u64,
+    mem: bool,
+}
+
+// `words` are the value's words, or the address of its bytes when `mem`. An `own` address is
+// storage nothing else names.
+type KVal {
+    kind: Kind,
+    words: List[u32],
+    mem: bool,
+    own: bool,
+}
+
+type KPlace = KMem(u32, u64) | KLocalAt(u64, u64) | KTemp(List[u32], u64)
+
+type KWay {
+    edge: u32,
+    vals: List[u32],
+    out: List[u32],
+}
+
+type KPlan {
+    rows: Map[String, u64],
+    size: Map[String, u64],
+    uses: Map[String, u64],
+    pinned: Map[String, bool],
+    limit: u64,
+    once: u64,
+}
+
+type Kir {
+    b: c.ir.Body,
+    intrinsics: List[(Bytes, bool)],
+    wipe: bool,
+    trace: bool,
+    hooks: List[(String, u64, Kind)],
+    locals: List[KLocal],
+    base: u64,
+    vals: List[u32],
+    labels: List[u32],
+    first: u64,
+    params: c.ir.Range,
+    bases: List[(u32, u64)],
+    consts: List[Option[u64]],
+    nest: List[String],
+    fixed: Map[String, bool],
+    result_slot: u32,
+    spent: u64,
+}
+
+fn kir_plan(m: source.syntax.Module, arm: bool) -> KPlan {
+    let mut plan = KPlan(
+        rows: map.new(),
+        size: map.new(),
+        uses: map.new(),
+        pinned: map.new(),
+        limit: 22,
+        once: 96,
+    )
+    if arm {
+        return take plan
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.private_kernel {
+            map.insert(mut plan.rows, spelling(m, f.name), i)
+        }
+    }
+    for f in m.functions {
+        if !f.private_kernel {
+            continue
+        }
+        let name = spelling(m, f.name)
+        let mut pinned = false
+        let n = kir_size(m, f.body, mut plan, mut pinned)
+        map.insert(mut plan.size, clone(name), n)
+        if pinned {
+            map.insert(mut plan.pinned, take name, true)
+        }
+    }
+    take plan
+}
+
+fn kir_sizes(
+    m: source.syntax.Module,
+    a: source.syntax.Range,
+    mut plan: KPlan,
+    mut pinned: bool,
+) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. int.widen::[u32, u64](a.len) {
+        n += kir_size(m, m.args[int.widen::[u32, u64](a.start) + i].value, mut plan, mut pinned)
+    }
+    n
+}
+
+// The operations of `e`, noting the functions it names and whether it must keep its own frame.
+fn kir_size(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut plan: KPlan,
+    mut pinned: bool,
+) -> u64 {
+    match source.syntax.expr(m, e) {
+        source.syntax.Name(token: t) => {
+            let name = spelling(m, t)
+            if option.is_some(map.get(plan.rows, name)) {
+                let n = option.unwrap_or(named_value(plan.uses, name), 0) + 1
+                map.insert(mut plan.uses, take name, n)
+            }
+            0
+        },
+        source.syntax.Unary(operand: v, ..) => 1 + kir_size(m, v, mut plan, mut pinned),
+        source.syntax.Field(base: b, ..) => kir_size(m, b, mut plan, mut pinned),
+        source.syntax.Index(
+            base: b,
+            index: i,
+            ..,
+        ) => 3 + kir_size(m, b, mut plan, mut pinned) + kir_size(m, i, mut plan, mut pinned),
+        source.syntax.Binary(
+            left: l,
+            right: r,
+            ..,
+        ) => 1 + kir_size(m, l, mut plan, mut pinned) + kir_size(m, r, mut plan, mut pinned),
+        source.syntax.If(condition: q, yes: yes, no: no, ..) => {
+            let mut n = 2
+                + kir_size(m, q, mut plan, mut pinned)
+                + kir_size(m, yes, mut plan, mut pinned)
+            if let Some(alt) = no {
+                n += kir_size(m, alt, mut plan, mut pinned)
+            }
+            n
+        },
+        source.syntax.While(
+            condition: q,
+            body: body,
+            ..,
+        ) => 4 + kir_size(m, q, mut plan, mut pinned) + kir_size(m, body, mut plan, mut pinned),
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            let mut n = 0u64
+            let start: u64 = int.widen(stmts.start)
+            for i in start .. start + int.widen(stmts.len) {
+                n += match m.stmts[i] {
+                    source.syntax.Let(value: v, ..) => kir_size(m, v, mut plan, mut pinned),
+                    source.syntax.Assign(
+                        target: t,
+                        value: v,
+                        ..,
+                    ) => 1
+                        + kir_size(m, t, mut plan, mut pinned)
+                        + kir_size(m, v, mut plan, mut pinned),
+                    source.syntax.Eval(v) => kir_size(m, v, mut plan, mut pinned),
+                }
+            }
+            if let Some(t) = tail {
+                n += kir_size(m, t, mut plan, mut pinned)
+            }
+            n
+        },
+        source.syntax.Match(subject: subject, arms: arms, ..) => {
+            let mut n = 2 + kir_size(m, subject, mut plan, mut pinned)
+            for i in 0u64 .. int.widen::[u32, u64](arms.len) {
+                n += 1
+                    + kir_size(
+                        m,
+                        m.arms[int.widen::[u32, u64](arms.start) + i].body,
+                        mut plan,
+                        mut pinned,
+                    )
+            }
+            n
+        },
+        source.syntax.Elements(items: items, ..) => kir_sizes(m, items, mut plan, mut pinned),
+        source.syntax.Repeat(value: v, ..) => 4 + kir_size(m, v, mut plan, mut pinned),
+        source.syntax.Call(callee: callee, args: a, ..) => {
+            let mut n = 3u64
+            if let source.syntax.Field(base: b, name: t) = source.syntax.expr(m, callee) {
+                if let source.syntax.Name(token: s) = source.syntax.expr(m, b) {
+                    if spelling(m, s) == "rt" {
+                        let name = spelling(m, t)
+                        n = 1
+                        let mut encoding: Bytes = []
+                        if let Ok(
+                            _,
+                        ) = intrinsic(
+                            mut encoding,
+                            name,
+                            int.widen(a.len),
+                            "",
+                        ) && list.len(encoding) > 64 {
+                            pinned = true
+                        }
+                        if name == "return_address"
+                            || name == "frame_pointer"
+                            || name == "switch_stack"
+                            || name == "fp_reset"
+                            || name == "guarded_copy"
+                            || name == "forget"
+                            || name == "xgetbv0"
+                            || name == "cpuid" {
+                            pinned = true
+                        }
+                        if name == "offset_of"
+                            || name == "size_of"
+                            || name == "align_of"
+                            || name == "global" {
+                            return 0
+                        }
+                        if name == "stack_alloc" {
+                            pinned = true
+                            return 1
+                        }
+                    }
+                } else {
+                    n += kir_size(m, callee, mut plan, mut pinned)
+                }
+            } else {
+                n += kir_size(m, callee, mut plan, mut pinned)
+            }
+            n + kir_sizes(m, a, mut plan, mut pinned)
+        },
+        source.syntax.Literal(..)
+            | Unit(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => 0,
+    }
+}
+
+// Whether evaluating `e` can assign a binding made outside it.
+fn kir_assigns(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            let start: u64 = int.widen(stmts.start)
+            for i in start .. start + int.widen(stmts.len) {
+                match m.stmts[i] {
+                    source.syntax.Assign(..) => return true,
+                    source.syntax.Let(value: v, ..)
+                        | source.syntax.Eval(v) => if kir_assigns(m, v) {
+                        return true
+                    },
+                }
+            }
+            if let Some(t) = tail {
+                kir_assigns(m, t)
+            } else {
+                false
+            }
+        },
+        source.syntax.Unary(operand: v, ..) => kir_assigns(m, v),
+        source.syntax.Field(base: b, ..) => kir_assigns(m, b),
+        source.syntax.Index(base: b, index: i, ..) => kir_assigns(m, b) || kir_assigns(m, i),
+        source.syntax.Binary(left: l, right: r, ..) => kir_assigns(m, l) || kir_assigns(m, r),
+        source.syntax.If(condition: q, yes: yes, no: no, ..) => {
+            if let Some(alt) = no && kir_assigns(m, alt) {
+                return true
+            }
+            kir_assigns(m, q) || kir_assigns(m, yes)
+        },
+        source.syntax.Call(args: a, ..) => {
+            for i in 0u64 .. int.widen::[u32, u64](a.len) {
+                if kir_assigns(m, m.args[int.widen::[u32, u64](a.start) + i].value) {
+                    return true
+                }
+            }
+            false
+        },
+        source.syntax.While(..) | source.syntax.Match(..) => true,
+        source.syntax.Literal(..)
+            | source.syntax.Name(..)
+            | Unit(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => false,
+    }
+}
+
+// The binding whose storage the path `e` is in, if its bytes are reached by address.
+fn kir_root(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[String] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Name(token: t) => Some(spelling(m, t)),
+        source.syntax.Field(base: b, ..) => kir_root(m, b),
+        source.syntax.Index(base: b, ..) => kir_root(m, b),
+        source.syntax.Literal(..)
+            | Unit(..)
+            | source.syntax.Unary(..)
+            | source.syntax.Binary(..)
+            | source.syntax.Call(..)
+            | source.syntax.If(..)
+            | source.syntax.Block(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => None,
+    }
+}
+
+fn kir_fix(m: source.syntax.Module, e: source.syntax.ExprId, mut fixed: Map[String, bool]) {
+    match source.syntax.expr(m, e) {
+        source.syntax.Unary(operand: v, ..) => kir_fix(m, v, mut fixed),
+        source.syntax.Field(base: b, ..) => kir_fix(m, b, mut fixed),
+        source.syntax.Index(base: b, index: i, ..) => {
+            if let Some(take root) = kir_root(m, b) {
+                map.insert(mut fixed, take root, true)
+            }
+            kir_fix(m, b, mut fixed)
+            kir_fix(m, i, mut fixed)
+        },
+        source.syntax.Binary(left: l, right: r, ..) => {
+            kir_fix(m, l, mut fixed)
+            kir_fix(m, r, mut fixed)
+        },
+        source.syntax.If(condition: q, yes: yes, no: no, ..) => {
+            kir_fix(m, q, mut fixed)
+            kir_fix(m, yes, mut fixed)
+            if let Some(alt) = no {
+                kir_fix(m, alt, mut fixed)
+            }
+        },
+        source.syntax.While(condition: q, body: body, ..) => {
+            kir_fix(m, q, mut fixed)
+            kir_fix(m, body, mut fixed)
+        },
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            let start: u64 = int.widen(stmts.start)
+            for i in start .. start + int.widen(stmts.len) {
+                match m.stmts[i] {
+                    source.syntax.Let(value: v, ..)
+                        | source.syntax.Eval(v) => kir_fix(m, v, mut fixed),
+                    source.syntax.Assign(target: t, value: v, ..) => {
+                        kir_fix(m, t, mut fixed)
+                        kir_fix(m, v, mut fixed)
+                    },
+                }
+            }
+            if let Some(t) = tail {
+                kir_fix(m, t, mut fixed)
+            }
+        },
+        source.syntax.Match(subject: subject, arms: arms, ..) => {
+            kir_fix(m, subject, mut fixed)
+            for i in 0u64 .. int.widen::[u32, u64](arms.len) {
+                kir_fix(m, m.arms[int.widen::[u32, u64](arms.start) + i].body, mut fixed)
+            }
+        },
+        source.syntax.Elements(items: a, ..) => {
+            for i in 0u64 .. int.widen::[u32, u64](a.len) {
+                kir_fix(m, m.args[int.widen::[u32, u64](a.start) + i].value, mut fixed)
+            }
+        },
+        source.syntax.Repeat(value: v, ..) => kir_fix(m, v, mut fixed),
+        source.syntax.Call(callee: callee, args: a, ..) => {
+            if let source.syntax.Field(base: b, name: t) = source.syntax.expr(m, callee) {
+                if let source.syntax.Name(token: s) = source.syntax.expr(m, b) {
+                    if spelling(m, s) == "rt" && spelling(m, t) == "ptr" && a.len == 1 {
+                        if let Some(
+                            take root,
+                        ) = kir_root(m, m.args[int.widen::[u32, u64](a.start)].value) {
+                            map.insert(mut fixed, take root, true)
+                        }
+                    }
+                }
+            }
+            for i in 0u64 .. int.widen::[u32, u64](a.len) {
+                kir_fix(m, m.args[int.widen::[u32, u64](a.start) + i].value, mut fixed)
+            }
+        },
+        source.syntax.Literal(..)
+            | source.syntax.Name(..)
+            | Unit(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => (),
+    }
+}
+
+fn k32(n: u64) -> u32 {
+    int.narrow::[u64, u32](n)
+}
+
+fn kv(n: u32) -> c.ir.ValueId {
+    c.ir.ValueId(id: n)
+}
+
+fn k_value(mut k: Kir) -> u32 {
+    let id = k.b.values
+    k.b.values += 1
+    list.push(mut k.bases, (id, 0u64))
+    list.push(mut k.consts, None)
+    id
+}
+
+fn k_inst(mut k: Kir, i: c.ir.Inst) {
+    list.push(mut k.b.insts, i)
+    list.push(mut k.b.origins, c.ir.origin(0, false, 0))
+}
+
+fn k_const(mut k: Kir, bits: u64) -> u32 {
+    let v = k_value(mut k)
+    k.consts[int.widen(v)] = Some(bits)
+    k_inst(mut k, c.ir.Const(result: kv(v), bits: bits))
+    v
+}
+
+fn k_known(k: Kir, v: u32) -> Option[u64] {
+    k.consts[int.widen(v)]
+}
+
+fn k_label(mut k: Kir) -> u32 {
+    let id = list.len(k.labels)
+    list.push(mut k.labels, KIR_NONE)
+    k32(id)
+}
+
+fn k_pool(mut k: Kir, ids: List[u32]) -> c.ir.Range {
+    let start = list.len(k.b.pool)
+    for v in ids {
+        list.push(mut k.b.pool, kv(v))
+    }
+    c.ir.Range(start: k32(start), len: k32(list.len(ids)))
+}
+
+fn k_open(mut k: Kir, label: u32, params: List[u32]) {
+    k.labels[int.widen(label)] = k32(list.len(k.b.blocks))
+    let taken = k_pool(mut k, params)
+    k.params = taken
+    k.first = list.len(k.b.insts)
+}
+
+fn k_close(mut k: Kir, term: c.ir.Terminator) {
+    let insts = c.ir.Range(start: k32(k.first), len: k32(list.len(k.b.insts) - k.first))
+    list.push(mut k.b.blocks, c.ir.Block(params: k.params, insts: insts, term: term))
+    list.push(mut k.b.raises, 0)
+    k.first = list.len(k.b.insts)
+}
+
+fn k_edge(mut k: Kir, label: u32, args: List[u32]) -> c.ir.EdgeId {
+    let args = k_pool(mut k, args)
+    let id = list.len(k.b.edges)
+    list.push(mut k.b.edges, c.ir.Edge(target: c.ir.BlockId(id: label), args: args))
+    c.ir.EdgeId(id: k32(id))
+}
+
+fn k_bin(mut k: Kir, op: c.ir.BinaryOp, ty: c.ir.Int, l: u32, r: u32) -> u32 {
+    let v = k_value(mut k)
+    k_inst(mut k, c.ir.Binary(op: op, ty: ty, result: kv(v), left: kv(l), right: kv(r), fail: None))
+    v
+}
+
+fn k_imm(mut k: Kir, op: c.ir.BinaryOp, ty: c.ir.Int, l: u32, bits: u64) -> u32 {
+    let r = k_const(mut k, bits)
+    k_bin(mut k, op, ty, l, r)
+}
+
+fn k_cmp(mut k: Kir, op: c.ir.CompareOp, ty: c.ir.Int, l: u32, r: u32) -> u32 {
+    let v = k_value(mut k)
+    k_inst(mut k, c.ir.Compare(op: op, ty: ty, result: kv(v), left: kv(l), right: kv(r)))
+    v
+}
+
+// `a + b`, remembering a constant distance from `a` for the accesses made through it.
+fn k_add(mut k: Kir, a: u32, b: u32) -> u32 {
+    if k_known(k, b) == Some(0) {
+        return a
+    }
+    if k_known(k, a) == Some(0) {
+        return b
+    }
+    if let (Some(x), Some(y)) = (k_known(k, a), k_known(k, b)) {
+        return k_const(mut k, int.wrapping_add(x, y))
+    }
+    let (on, by) = if k_known(k, b) != None {
+        (a, option.unwrap(k_known(k, b)))
+    } else if k_known(k, a) != None {
+        (b, option.unwrap(k_known(k, a)))
+    } else {
+        return k_bin(mut k, c.ir.Add, c.ir.U64, a, b)
+    }
+    let (base, at) = k.bases[int.widen(on)]
+    if by < KIR_DISP && at + by < KIR_DISP {
+        let v = k_imm(mut k, c.ir.Add, c.ir.U64, base, at + by)
+        k.bases[int.widen(v)] = (base, at + by)
+        return v
+    }
+    k_imm(mut k, c.ir.Add, c.ir.U64, on, by)
+}
+
+fn k_plus(mut k: Kir, a: u32, by: u64) -> u32 {
+    if by == 0 {
+        return a
+    }
+    let r = k_const(mut k, by)
+    k_add(mut k, a, r)
+}
+
+fn k_address(mut k: Kir, base: c.ir.AddressBase, step: Option[c.ir.Step]) -> c.ir.AddressId {
+    let start = list.len(k.b.steps)
+    let mut len = 0u32
+    if let Some(s) = step {
+        list.push(mut k.b.steps, s)
+        len = 1
+    }
+    let id = list.len(k.b.addresses)
+    list.push(
+        mut k.b.addresses,
+        c.ir.AddressRow(base: base, steps: c.ir.Range(start: k32(start), len: len)),
+    )
+    c.ir.AddressId(id: k32(id))
+}
+
+fn k_at(mut k: Kir, p: u32, off: u64, width: u64, sign: bool) -> c.ir.AddressId {
+    let (base, at) = k.bases[int.widen(p)]
+    let a = k_address(
+        mut k,
+        c.ir.ValueBase(kv(base)),
+        Some(c.ir.Lane(offset: k32(at + off), width: int.narrow(width), signed: sign)),
+    )
+    k_inst(mut k, c.ir.Place(address: a, fail: None))
+    a
+}
+
+fn k_load(mut k: Kir, p: u32, off: u64, width: u64, sign: bool) -> u32 {
+    if k.trace {
+        let q = k_plus(mut k, p, off)
+        let _ = k_hook(mut k, "__tsan_read\(width)", [q], Void)
+    }
+    let a = k_at(mut k, p, off, width, sign)
+    let v = k_value(mut k)
+    k_inst(mut k, c.ir.Read(result: kv(v), address: a))
+    v
+}
+
+fn k_store(mut k: Kir, p: u32, off: u64, width: u64, v: u32) {
+    if k.trace {
+        let q = k_plus(mut k, p, off)
+        let _ = k_hook(mut k, "__tsan_write\(width)", [q], Void)
+    }
+    let a = k_at(mut k, p, off, width, false)
+    k_inst(mut k, c.ir.Store(address: a, value: kv(v)))
+}
+
+fn k_locate(mut k: Kir, base: c.ir.AddressBase) -> u32 {
+    let a = k_address(mut k, base, None)
+    let v = k_value(mut k)
+    k_inst(mut k, c.ir.Place(address: a, fail: None))
+    k_inst(mut k, c.ir.Locate(result: kv(v), address: a))
+    v
+}
+
+fn k_slot(mut k: Kir, size: u64, align: u64) -> u32 {
+    k_storage(mut k, size, align, false)
+}
+
+fn k_storage(mut k: Kir, size: u64, align: u64, scratch: bool) -> u32 {
+    let mut words = (size + 7) / 8
+    if align > 8 {
+        words += align / 8 - 1
+    }
+    let slot = if scratch && k.result_slot != KIR_NONE {
+        let i: u64 = int.widen(k.result_slot)
+        if k.b.slot_words[i] < k32(words) {
+            k.b.slot_words[i] = k32(words)
+        }
+        k.result_slot
+    } else {
+        let id = k32(list.len(k.b.slot_words))
+        list.push(mut k.b.slot_words, k32(words))
+        if scratch {
+            k.result_slot = id
+        }
+        id
+    }
+    let p = k_locate(mut k, c.ir.SlotBase(c.ir.SlotId(id: slot)))
+    if align <= 8 {
+        return p
+    }
+    let up = k_imm(mut k, c.ir.Add, c.ir.U64, p, align - 1)
+    k_imm(mut k, c.ir.BitAnd, c.ir.U64, up, ~(align - 1))
+}
+
+fn k_mask(bits: u64) -> u64 {
+    if bits >= 64 {
+        int.U64_MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+// `v` as the word that stands for a value of `kind`.
+fn k_norm(mut k: Kir, v: u32, kind: Kind) -> u32 {
+    let Integer(n) = kind else {
+        if kind == Truth {
+            return k_imm(mut k, c.ir.BitAnd, c.ir.U64, v, 1)
+        }
+        return v
+    }
+    let bits: u64 = int.widen(source.number.bits(n))
+    if bits == 64 {
+        return v
+    }
+    if let Some(x) = k_known(k, v) && !signed(kind) {
+        return k_const(mut k, x & k_mask(bits))
+    }
+    if !signed(kind) {
+        return k_imm(mut k, c.ir.BitAnd, c.ir.U64, v, k_mask(bits))
+    }
+    let up = k_imm(mut k, c.ir.Shl, c.ir.U64, v, 64 - bits)
+    k_imm(mut k, c.ir.Shr, c.ir.I64, up, 64 - bits)
+}
+
+fn k_words(types: Types, kind: Kind) -> u64 {
+    (size_of_kind(types, kind) + 7) / 8
+}
+
+fn k_big(types: Types, kind: Kind) -> bool {
+    if let Data(_) = kind {
+        k_words(types, kind) > KIR_WORDS
+    } else {
+        false
+    }
+}
+
+fn k_float(types: Types, kind: Kind) -> bool {
+    kind_float_class(types, kind) != NoFloat
+}
+
+// The `n` bytes at byte `off` of `words`, as a zero-extended word.
+fn k_piece(mut k: Kir, words: List[u32], off: u64, n: u64) -> u32 {
+    let w = off / 8
+    let by = (off % 8) * 8
+    let mut v = words[w]
+    if by != 0 {
+        v = k_imm(mut k, c.ir.Shr, c.ir.U64, v, by)
+    }
+    if by + n * 8 > 64 {
+        let high = k_imm(mut k, c.ir.Shl, c.ir.U64, words[w + 1], 64 - by)
+        v = k_bin(mut k, c.ir.BitOr, c.ir.U64, v, high)
+    }
+    if n < 8 && by + n * 8 != 64 {
+        v = k_imm(mut k, c.ir.BitAnd, c.ir.U64, v, k_mask(n * 8))
+    }
+    v
+}
+
+// `word` with its `n` bytes from `at` replaced by the low bytes of `v`, whose others are zero.
+fn k_insert(mut k: Kir, word: u32, at: u64, n: u64, v: u32) -> u32 {
+    if n == 8 {
+        return v
+    }
+    let moved = if at == 0 {
+        v
+    } else {
+        k_imm(mut k, c.ir.Shl, c.ir.U64, v, at * 8)
+    }
+    if k_known(k, word) == Some(0) {
+        return moved
+    }
+    let kept = k_imm(mut k, c.ir.BitAnd, c.ir.U64, word, ~(k_mask(n * 8) << (at * 8)))
+    k_bin(mut k, c.ir.BitOr, c.ir.U64, kept, moved)
+}
+
+// Writes `size` bytes of `from` into the words `to` at byte `off`.
+fn k_put(mut k: Kir, mut to: List[u32], off: u64, size: u64, from: List[u32]) {
+    let mut done = 0u64
+    while done < size {
+        let at = (off + done) % 8
+        let mut n = 8 - at
+        if n > size - done {
+            n = size - done
+        }
+        let piece = k_piece(mut k, from, done, n)
+        let w = (off + done) / 8
+        to[w] = k_insert(mut k, to[w], at, n, piece)
+        done += n
+    }
+}
+
+fn k_load_words(mut k: Kir, p: u32, off: u64, size: u64) -> List[u32] {
+    let mut out: List[u32] = []
+    let mut at = 0u64
+    while at < size {
+        if size - at >= 8 {
+            list.push(mut out, k_load(mut k, p, off + at, 8, false))
+            at += 8
+            continue
+        }
+        let mut word = KIR_NONE
+        let mut done = 0u64
+        while done < size - at {
+            let left = size - at - done
+            let n = if left >= 4 {
+                4u64
+            } else if left >= 2 {
+                2u64
+            } else {
+                1u64
+            }
+            let part = k_load(mut k, p, off + at + done, n, false)
+            if word == KIR_NONE {
+                word = part
+            } else {
+                let high = k_imm(mut k, c.ir.Shl, c.ir.U64, part, done * 8)
+                word = k_bin(mut k, c.ir.BitOr, c.ir.U64, word, high)
+            }
+            done += n
+        }
+        list.push(mut out, word)
+        at = size
+    }
+    take out
+}
+
+fn k_store_words(mut k: Kir, p: u32, off: u64, size: u64, from: List[u32]) {
+    let mut at = 0u64
+    while at < size {
+        let left = size - at
+        let n = if left >= 8 {
+            8u64
+        } else if left >= 4 {
+            4u64
+        } else if left >= 2 {
+            2u64
+        } else {
+            1u64
+        }
+        let mut v = from[at / 8]
+        if at % 8 != 0 {
+            v = k_imm(mut k, c.ir.Shr, c.ir.U64, v, at % 8 * 8)
+        }
+        k_store(mut k, p, off + at, n, v)
+        at += n
+    }
+}
+
+fn k_scalar(kind: Kind, v: u32) -> KVal {
+    KVal(kind: kind, words: [v], mem: false, own: false)
+}
+
+fn k_void() -> KVal {
+    KVal(kind: Void, words: [], mem: false, own: false)
+}
+
+fn k_move(mut k: Kir, image: Image, to: u32, off: u64, from: u32, size: u64) -> Result[(), String] {
+    if size <= 128 {
+        let words = k_load_words(mut k, from, 0, size)
+        k_store_words(mut k, to, off, size, words)
+        return Ok(())
+    }
+    let dst = k_plus(mut k, to, off)
+    let n = k_const(mut k, size)
+    let _ = k_prim(mut k, "copy", [dst, from, n], "")?
+    Ok(())
+}
+
+// Writes `v` at `p + off`.
+fn k_keep(mut k: Kir, image: Image, p: u32, off: u64, v: KVal) -> Result[(), String] {
+    let size = size_of_kind(image.types, v.kind)
+    if v.mem {
+        return k_move(mut k, image, p, off, v.words[0], size)
+    }
+    if size != 0 {
+        k_store_words(mut k, p, off, size, v.words)
+    }
+    Ok(())
+}
+
+// `v` in storage of its own.
+fn k_own(mut k: Kir, image: Image, v: KVal) -> Result[KVal, String] {
+    if v.mem && v.own {
+        return Ok(clone(v))
+    }
+    let p = k_slot(mut k, size_of_kind(image.types, v.kind), alignment(image.types, v.kind))
+    k_keep(mut k, image, p, 0, v)?
+    Ok(KVal(kind: v.kind, words: [p], mem: true, own: true))
+}
+
+fn k_read(mut k: Kir, image: Image, kind: Kind, at: KPlace) -> Result[KVal, String] {
+    let size = size_of_kind(image.types, kind)
+    let data = if let Data(_) = kind {
+        true
+    } else {
+        false
+    }
+    if let KMem(p, off) = at {
+        if k_big(image.types, kind) {
+            let q = k_plus(mut k, p, off)
+            return Ok(KVal(kind: kind, words: [q], mem: true, own: false))
+        }
+        if data {
+            return Ok(KVal(
+                kind: kind,
+                words: k_load_words(mut k, p, off, size),
+                mem: false,
+                own: false,
+            ))
+        }
+        return Ok(k_scalar(kind, k_load(mut k, p, off, size, signed(kind))))
+    }
+    let (words, off) = match at {
+        KTemp(words, off) => (clone(words), off),
+        KLocalAt(i, off) => {
+            let l = view k.locals[i]
+            (clone(list.slice(k.vals, l.at, l.at + l.words)), off)
+        },
+        KMem(..) => return Error("place"),
+    }
+    if !data {
+        let v = k_piece(mut k, words, off, size)
+        return Ok(k_scalar(
+            kind,
+            if signed(kind) {
+                k_norm(mut k, v, kind)
+            } else {
+                v
+            },
+        ))
+    }
+    let mut out: List[u32] = []
+    let mut done = 0u64
+    while done < size {
+        let n = k_min(8, size - done)
+        list.push(mut out, k_piece(mut k, words, off + done, n))
+        done += n
+    }
+    Ok(KVal(kind: kind, words: take out, mem: false, own: false))
+}
+
+fn k_find(k: Kir, name: String) -> Option[u64] {
+    let mut i = list.len(k.locals)
+    while i > k.base {
+        i -= 1
+        if k.locals[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn k_bind(mut k: Kir, image: Image, name: String, mutable: bool, v: KVal) -> Result[(), String] {
+    if name == "rt"
+        || name == "c"
+        || name == "c_void"
+        || v.kind == Void
+        || k_find(k, name) != None {
+        return Error("invalid runtime binding \(name)")
+    }
+    let mut value = clone(v)
+    let mut mem = false
+    if let Data(id) = v.kind {
+        if v.mem || id >= 2 && option.is_some(map.get(k.fixed, name)) {
+            value = k_own(mut k, image, v)?
+            mem = true
+        }
+    }
+    let at = list.len(k.vals)
+    for w in value.words {
+        list.push(mut k.vals, w)
+    }
+    list.push(
+        mut k.locals,
+        KLocal(
+            name: clone(name),
+            kind: v.kind,
+            mutable: mutable,
+            at: at,
+            words: list.len(value.words),
+            mem: mem,
+        ),
+    )
+    Ok(())
+}
+
+fn k_forget(mut k: Kir, depth: u64) {
+    if depth < list.len(k.locals) {
+        let at = k.locals[depth].at
+        list.truncate(mut k.vals, at)
+        list.truncate(mut k.locals, depth)
+    }
+}
+
+// Ends the open block on its way to a join.
+fn k_leave(mut k: Kir, depth: u64, out: KVal) -> KWay {
+    let edge = k_edge(mut k, 0, [])
+    k_close(mut k, c.ir.Jump(edge))
+    let _ = depth
+    KWay(edge: edge.id, vals: clone(k.vals), out: clone(out.words))
+}
+
+fn k_join(mut k: Kir, ways: List[KWay]) -> List[u32] {
+    let label = k_label(mut k)
+    let mut params: List[u32] = []
+    let mut sends: List[List[u32]] = []
+    for _ in ways {
+        list.push(mut sends, [])
+    }
+    let mut vals = clone(ways[0].vals)
+    for i in 0u64 .. list.len(vals) {
+        let mut same = true
+        for w in ways {
+            same = same && w.vals[i] == vals[i]
+        }
+        if !same {
+            let p = k_value(mut k)
+            list.push(mut params, p)
+            vals[i] = p
+            for j in 0u64 .. list.len(ways) {
+                list.push(mut sends[j], ways[j].vals[i])
+            }
+        }
+    }
+    let mut out = clone(ways[0].out)
+    for i in 0u64 .. list.len(out) {
+        let mut same = true
+        for w in ways {
+            same = same && w.out[i] == out[i]
+        }
+        if !same {
+            let p = k_value(mut k)
+            list.push(mut params, p)
+            out[i] = p
+            for j in 0u64 .. list.len(ways) {
+                list.push(mut sends[j], ways[j].out[i])
+            }
+        }
+    }
+    for j in 0u64 .. list.len(ways) {
+        let args = k_pool(mut k, sends[j])
+        k.b.edges[int.widen(ways[j].edge)] = c.ir.Edge(target: c.ir.BlockId(id: label), args: args)
+    }
+    k_open(mut k, label, params)
+    k.vals = take vals
+    take out
+}
+
+// Goes to `yes` or `no` on the condition `e`.
+fn k_branch(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    yes: u32,
+    no: u32,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[(), String] {
+    let node = source.syntax.expr(m, e)
+    if let source.syntax.Unary(op: op, operand: v, ..) = node {
+        if op == source.syntax.NOT {
+            return k_branch(m, v, no, yes, mut k, mut image, plan)
+        }
+    }
+    if let source.syntax.Block(stmts: stmts, tail: Some(t), ..) = node {
+        if stmts.len == 0 {
+            return k_branch(m, t, yes, no, mut k, mut image, plan)
+        }
+    }
+    if let source.syntax.Binary(op: op, left: l, right: r, ..) = node {
+        if (op == source.syntax.AND || op == source.syntax.OR) && !kir_assigns(m, r) {
+            let mid = k_label(mut k)
+            if op == source.syntax.AND {
+                k_branch(m, l, mid, no, mut k, mut image, plan)?
+            } else {
+                k_branch(m, l, yes, mid, mut k, mut image, plan)?
+            }
+            k_open(mut k, mid, [])
+            return k_branch(m, r, yes, no, mut k, mut image, plan)
+        }
+    }
+    let v = k_expr(m, e, mut k, mut image, plan)?
+    if v.kind != Truth {
+        return Error("expected a condition")
+    }
+    let y = k_edge(mut k, yes, [])
+    let n = k_edge(mut k, no, [])
+    k_close(mut k, c.ir.Branch(condition: kv(v.words[0]), yes: y, no: n))
+    Ok(())
+}
+
+fn k_guard(mut k: Kir, ok: u32) {
+    let yes = k_label(mut k)
+    let bad = k_label(mut k)
+    let y = k_edge(mut k, yes, [])
+    let n = k_edge(mut k, bad, [])
+    k_close(mut k, c.ir.Branch(condition: kv(ok), yes: y, no: n))
+    k_open(mut k, bad, [])
+    k_close(mut k, c.ir.Unreachable)
+    k_open(mut k, yes, [])
+}
+
+fn k_place(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    write: bool,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[(Kind, KPlace), String] {
+    let node = source.syntax.expr(m, e)
+    if let source.syntax.Name(token: n) = node {
+        if let Some(i) = k_find(k, spelling(m, n)) {
+            let l = view k.locals[i]
+            if write && !l.mutable && l.kind != Data(1) {
+                let Pointer(_, true) = l.kind else {
+                    return Error("immutable runtime binding")
+                }
+            }
+            if l.mem {
+                return Ok((l.kind, KMem(k.vals[l.at], 0)))
+            }
+            return Ok((l.kind, KLocalAt(i, 0)))
+        }
+    }
+    if let source.syntax.Field(base: b, name: n) = node {
+        let (base, at) = k_place(m, b, write, mut k, mut image, plan)?
+        if let Pointer(id, writable) = base {
+            if write && !writable {
+                return Error("read-only pointer")
+            }
+            let found = member(image.types, id, spelling(m, n))?
+            let p = k_read(mut k, image, base, at)?
+            return Ok((found.kind, KMem(p.words[0], found.offset)))
+        }
+        let Data(id) = base else {
+            return Error("field requires a record")
+        }
+        let found = member(image.types, id, spelling(m, n))?
+        return Ok((found.kind, k_within(at, found.offset)))
+    }
+    if let source.syntax.Index(base: b, index: idx, ..) = node {
+        let (base, take at) = k_place(m, b, write, mut k, mut image, plan)?
+        let Data(id) = base else {
+            return Error("expected fixed array or span")
+        }
+        let i = k_expr(m, idx, mut k, mut image, plan)?
+        if i.kind != Word {
+            return Error("expected a word index")
+        }
+        if id < 2 {
+            if write && id == 0 {
+                return Error("read-only span")
+            }
+            let span = k_read(mut k, image, base, at)?
+            let ok = k_cmp(mut k, c.ir.Lt, c.ir.U64, i.words[0], span.words[1])
+            k_guard(mut k, ok)
+            let p = k_add(mut k, span.words[0], i.words[0])
+            return Ok((Integer(source.number.U8), KMem(p, 0)))
+        }
+        let FixedArray(element: element, count: count) = image.types.layouts[id].shape else {
+            return Error("not a fixed array")
+        }
+        let size = size_of_kind(image.types, element)
+        if let Some(x) = k_known(k, i.words[0]) && x < count {
+            return Ok((element, k_within(at, x * size)))
+        }
+        let (p, off) = match at {
+            KMem(p, off) => (p, off),
+            KLocalAt(..) | KTemp(..) => {
+                let whole = k_read(mut k, image, base, at)?
+                let kept = k_own(mut k, image, whole)?
+                (kept.words[0], 0u64)
+            },
+        }
+        let n = k_const(mut k, count)
+        let ok = k_cmp(mut k, c.ir.Lt, c.ir.U64, i.words[0], n)
+        k_guard(mut k, ok)
+        let by = if size == 1 {
+            i.words[0]
+        } else if size & (size - 1) == 0 {
+            let mut bits = 0u64
+            while 1u64 << bits < size {
+                bits += 1
+            }
+            k_imm(mut k, c.ir.Shl, c.ir.U64, i.words[0], bits)
+        } else {
+            k_imm(mut k, c.ir.Mul, c.ir.U64, i.words[0], size)
+        }
+        let q = k_add(mut k, p, by)
+        return Ok((element, KMem(q, off)))
+    }
+    let v = k_expr(m, e, mut k, mut image, plan)?
+    if v.mem {
+        return Ok((v.kind, KMem(v.words[0], 0)))
+    }
+    Ok((v.kind, KTemp(clone(v.words), 0)))
+}
+
+fn k_within(at: KPlace, by: u64) -> KPlace {
+    match at {
+        KMem(p, off) => KMem(p, off + by),
+        KLocalAt(i, off) => KLocalAt(i, off + by),
+        KTemp(words, off) => KTemp(clone(words), off + by),
+    }
+}
+
+fn k_build(
+    m: source.syntax.Module,
+    id: u64,
+    tag: Option[u64],
+    args: source.syntax.Range,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let (union, fields) = match (tag, view image.types.layouts[id].shape) {
+        (Some(t), Sum(variants: variants)) => (false, clone(variants[t].fields)),
+        (None, Record(fields: fields, union: union)) => (union, clone(fields)),
+        (Some(_), Pending | Record(..) | FixedArray(..))
+            | (
+                None,
+                Pending | Sum(..) | FixedArray(..),
+            ) => return Error("invalid constructor arity"),
+    }
+    if int.widen::[u32, u64](args.len)
+        != (
+            if union {
+                1u64
+            } else {
+                list.len(fields)
+            }
+        ) {
+        return Error("invalid constructor arity")
+    }
+    let kind = Data(id)
+    let big = k_big(image.types, kind)
+    let mut parts: List[(u64, KVal)] = []
+    let mut offset = 0u64
+    if let Some(t) = tag {
+        offset = image.types.layouts[id].align
+        let v = k_const(mut k, t)
+        list.push(mut parts, (0, k_scalar(Integer(source.number.U32), v)))
+    }
+    for i in 0u64 .. int.widen::[u32, u64](args.len) {
+        let a = m.args[int.widen::[u32, u64](args.start) + i]
+        let field = if union {
+            member(image.types, id, spelling(m, a.label))?
+        } else {
+            if i >= list.len(fields) {
+                return Error("invalid constructor arity")
+            }
+            clone(fields[i])
+        }
+        let label = if a.label == source.syntax.NO_TOKEN {
+            ""
+        } else {
+            spelling(m, a.label)
+        }
+        if a.mode != source.syntax.PLAIN
+            || id < 2 && label != ""
+            || id >= 2 && field.name != label {
+            return Error("expected declared field order and labels")
+        }
+        let v = k_expr(m, a.value, mut k, mut image, plan)?
+        if v.kind != field.kind {
+            return Error("constructor field type mismatch")
+        }
+        list.push(mut parts, (field.offset + offset, take v))
+    }
+    if big {
+        let p = k_slot(mut k, size_of_kind(image.types, kind), alignment(image.types, kind))
+        for (at, v) in parts {
+            k_keep(mut k, image, p, at, v)?
+        }
+        return Ok(KVal(kind: kind, words: [p], mem: true, own: true))
+    }
+    let mut words: List[u32] = []
+    let zero = k_const(mut k, 0)
+    list.fill(mut words, k_words(image.types, kind), zero)
+    for (at, v) in parts {
+        k_put(mut k, mut words, at, size_of_kind(image.types, v.kind), v.words)
+    }
+    Ok(KVal(kind: kind, words: take words, mem: false, own: false))
+}
+
+// A value that outlives what made it: no view of storage another step may write.
+fn k_settle(mut k: Kir, image: Image, v: KVal) -> Result[KVal, String] {
+    if v.mem && !v.own {
+        return k_own(mut k, image, v)
+    }
+    Ok(clone(v))
+}
+
+fn k_match(
+    m: source.syntax.Module,
+    subject: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let (from, take found) = k_place(m, subject, false, mut k, mut image, plan)?
+    let Data(id) = from else {
+        return Error("expected tagged sum")
+    }
+    let Sum(variants: raw) = image.types.layouts[id].shape else {
+        return Error("expected tagged sum")
+    }
+    let variants = clone(raw)
+    let align = image.types.layouts[id].align
+    let at = if let KLocalAt(..) = found {
+        let whole = k_read(mut k, image, from, found)?
+        KTemp(clone(whole.words), 0)
+    } else {
+        take found
+    }
+    let tag = k_read(mut k, image, Integer(source.number.U32), at)?
+    let mut rows: List[c.ir.Arm] = []
+    let mut labels: List[u32] = []
+    let count: u64 = int.widen(arms.len)
+    if count != list.len(variants) || count == 0 {
+        return Error("incomplete variant match")
+    }
+    let mut seen: List[u64] = []
+    for i in 0u64 .. count {
+        let arm = m.arms[int.widen::[u32, u64](arms.start) + i]
+        let name = match source.syntax.pattern_of(m, arm.pattern) {
+            source.syntax.Bind(name: n, ..) | source.syntax.Ctor(name: n, ..) => spelling(m, n),
+            source.syntax.Wild(..)
+                | source.syntax.Scalar(..)
+                | source.syntax.ScalarRange(..)
+                | source.syntax.Alt(..)
+                | source.syntax.TuplePattern(..) => return Error("expected variant"),
+        }
+        let Some((owner, t)) = named_value(image.types.cases, name) else {
+            return Error("unknown variant")
+        }
+        if owner != id || list.contains(seen, t) {
+            return Error("invalid variant match")
+        }
+        list.push(mut seen, t)
+        let label = k_label(mut k)
+        list.push(mut labels, label)
+        if i + 1 < count {
+            let edge = k_edge(mut k, label, [])
+            list.push(mut rows, c.ir.Arm(key: t, edge: edge))
+        }
+    }
+    let last = k_edge(mut k, labels[count - 1], [])
+    let start = list.len(k.b.arms)
+    for r in rows {
+        list.push(mut k.b.arms, r)
+    }
+    k_close(
+        mut k,
+        c.ir.Switch(
+            value: kv(tag.words[0]),
+            arms: c.ir.Range(start: k32(start), len: k32(list.len(rows))),
+            otherwise: last,
+        ),
+    )
+    let before = clone(k.vals)
+    let depth = list.len(k.locals)
+    let mut ways: List[KWay] = []
+    let mut shape = k_void()
+    for i in 0u64 .. count {
+        let arm = m.arms[int.widen::[u32, u64](arms.start) + i]
+        k.vals = clone(before)
+        k_open(mut k, labels[i], [])
+        let (name, fields) = match source.syntax.pattern_of(m, arm.pattern) {
+            source.syntax.Bind(
+                name: n,
+                ..,
+            ) => (spelling(m, n), source.syntax.Range(start: 0, len: 0)),
+            source.syntax.Ctor(name: n, fields: p, ..) => (spelling(m, n), p),
+            source.syntax.Wild(..)
+                | source.syntax.Scalar(..)
+                | source.syntax.ScalarRange(..)
+                | source.syntax.Alt(..)
+                | source.syntax.TuplePattern(..) => return Error("expected variant"),
+        }
+        let (_, t) = option.unwrap(named_value(image.types.cases, name))
+        if int.widen::[u32, u64](fields.len) != list.len(variants[t].fields) {
+            return Error("invalid variant arity")
+        }
+        for j in 0u64 .. int.widen::[u32, u64](fields.len) {
+            let p = m.pat_fields[int.widen::[u32, u64](fields.start) + j]
+            if let source.syntax.Bind(name: n, ..) = source.syntax.pattern_of(m, p.pattern) {
+                let kind = variants[t].fields[j].kind
+                let v = k_read(
+                    mut k,
+                    image,
+                    kind,
+                    k_within(at, align + variants[t].fields[j].offset),
+                )?
+                k_bind(mut k, image, spelling(m, n), false, v)?
+            }
+        }
+        let got = k_expr(m, arm.body, mut k, mut image, plan)?
+        let v = k_settle(mut k, image, got)?
+        k_forget(mut k, depth)
+        list.push(mut ways, k_leave(mut k, depth, v))
+        if i != 0 && v.kind != shape.kind {
+            return Error("arm type mismatch")
+        }
+        shape = take v
+    }
+    let words = k_join(mut k, ways)
+    Ok(KVal(kind: shape.kind, words: take words, mem: shape.mem, own: shape.own))
+}
+
+fn tsan_order(order: String) -> u64 {
+    match order {
+        "Relaxed" => 0,
+        "Acquire" => 2,
+        "Release" => 3,
+        "AcqRel" => 4,
+        _ => 5,
+    }
+}
+
+const KIR_HOOK: u32 = 1073741824
+
+fn k_hook(mut k: Kir, name: String, args: List[u32], result: Kind) -> KVal {
+    let row = KIR_HOOK + k32(list.len(k.hooks))
+    list.push(mut k.hooks, (clone(name), list.len(args), result))
+    let out = k_send(
+        mut k,
+        c.ir.Import(row: row, context: false, indirect: false),
+        args,
+        if result == Void {
+            0
+        } else {
+            1
+        },
+    )
+    KVal(kind: result, words: take out, mem: false, own: false)
+}
+
+fn k_trace_prim(
+    mut k: Kir,
+    name: String,
+    args: List[u32],
+    order: String,
+    result: Kind,
+) -> Option[KVal] {
+    if name == "syscall" {
+        if k_known(k, args[0]) == Some(9) {
+            return Some(k_hook(mut k, "hirsel_tsan_mmap", list.slice(args, 1, 7), Word))
+        }
+        if k_known(k, args[0]) == Some(11) {
+            return Some(k_hook(mut k, "hirsel_tsan_munmap", list.slice(args, 1, 3), Word))
+        }
+    }
+    if name == "switch_stack" {
+        let sp = k_opaque(mut k, b"\x48\x8d\x44\x24\xc8", false, [], 1)
+        let _ = k_hook(mut k, "hirsel_tsan_switch", [args[0], args[1], sp[0]], Void)
+    }
+    if name == "copy" {
+        let _ = k_hook(mut k, "__tsan_read_range", [args[1], args[2]], Void)
+    }
+    if name == "copy" || name == "guarded_copy" {
+        let _ = k_hook(mut k, "__tsan_write_range", [args[0], args[2]], Void)
+    }
+    if name == "zero" || name == "wipe" || name == "zero_volatile" {
+        let _ = k_hook(mut k, "__tsan_write_range", args, Void)
+    }
+    if ordered(name) {
+        let mo = tsan_order(order)
+        let mut passed = clone(args)
+        list.push(mut passed, k_const(mut k, mo))
+        if name == "fence" {
+            return Some(k_hook(mut k, "__tsan_atomic_thread_fence", passed, Void))
+        }
+        for stem in [
+            "load",
+            "store",
+            "exchange",
+            "cas",
+            "fetch_add",
+            "fetch_sub",
+            "fetch_and",
+            "fetch_or",
+            "fetch_xor",
+        ] {
+            let Some(width) = access_width(name, "atomic_\(stem)") else {
+                continue
+            }
+            let op = if stem == "cas" {
+                let failure = if mo == 3 {
+                    0u64
+                } else if mo == 4 {
+                    2u64
+                } else {
+                    mo
+                }
+                list.push(mut passed, k_const(mut k, failure))
+                "compare_exchange_val"
+            } else {
+                clone(stem)
+            }
+            let mut value = k_hook(mut k, "__tsan_atomic\(width)_\(op)", passed, result)
+            if result == Word && width < 64 {
+                value.words[0] = k_imm(mut k, c.ir.BitAnd, c.ir.U64, value.words[0], k_mask(width))
+            }
+            return Some(take value)
+        }
+    }
+    None
+}
+
+fn k_opaque(
+    mut k: Kir,
+    take raw_bytes: Bytes,
+    tls: bool,
+    args: List[u32],
+    results: u64,
+) -> List[u32] {
+    let row = c.x86_64.KERNEL_PRIM + k32(list.len(k.intrinsics))
+    list.push(mut k.intrinsics, (take raw_bytes, tls))
+    k_send(mut k, c.ir.Import(row: row, context: false, indirect: false), args, results)
+}
+
+fn k_prim(mut k: Kir, name: String, args: List[u32], order: String) -> Result[KVal, String] {
+    let mut code: Bytes = []
+    let tls = name == "tls_get" || name == "tls_set"
+    let kind = if tls {
+        if name == "tls_get" {
+            code = b"\x64\x48\x8b\x04\x25\x00\x00\x00\x00"
+            Word
+        } else {
+            code = b"\x64\x48\x89\x3c\x25\x00\x00\x00\x00"
+            Void
+        }
+    } else {
+        if name == "syscall" {
+            code =
+                b"\x48\x89\xf8\x48\x89\xf7\x48\x89\xd6\x48\x89\xca\x4d\x89\xc2\x4d\x89\xc8\x4c\x8b\x0c\x24"
+        }
+        intrinsic(mut code, name, list.len(args), order)?
+    }
+    if k.trace {
+        if let Some(take result) = k_trace_prim(mut k, name, args, order, kind) {
+            return Ok(take result)
+        }
+    }
+    if name == "forget" {
+        k.wipe = true
+    }
+    let out = k_opaque(
+        mut k,
+        take code,
+        tls,
+        args,
+        if kind == Void {
+            0
+        } else {
+            1
+        },
+    )
+    Ok(KVal(kind: kind, words: take out, mem: false, own: false))
+}
+
+fn k_send(mut k: Kir, callee: c.ir.Callee, args: List[u32], results: u64) -> List[u32] {
+    let start = list.len(k.b.args)
+    for a in args {
+        list.push(mut k.b.args, c.ir.ByValue(kv(a)))
+    }
+    let mut out: List[u32] = []
+    for _ in 0u64 .. results {
+        list.push(mut out, k_value(mut k))
+    }
+    let pool = k_pool(mut k, out)
+    let id = list.len(k.b.calls)
+    list.push(
+        mut k.b.calls,
+        c.ir.CallRow(
+            callee: callee,
+            args: c.ir.Range(start: k32(start), len: k32(list.len(args))),
+            results: pool,
+            fail: None,
+        ),
+    )
+    k_inst(mut k, c.ir.Call(call: c.ir.CallId(id: k32(id))))
+    take out
+}
+
+fn k_runtime(
+    m: source.syntax.Module,
+    name: String,
+    a: source.syntax.Range,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let start: u64 = int.widen(a.start)
+    let mut count: u64 = int.widen(a.len)
+    let exact = match name {
+        "process_word" | "linux_arm64" | "arm64" | "errno" | "tls_get" => Some(0u64),
+        "global" | "ptr" | "len" | "sys_errno" | "tls_set" => Some(1u64),
+        "stack_alloc"
+            | "span"
+            | "mut_span"
+            | "borrow"
+            | "borrow_mut"
+            | "ror32"
+            | "ror64"
+            | "zero" => Some(2u64),
+        "copy" => Some(3u64),
+        _ => None,
+    }
+    if let Some(n) = exact && count != n {
+        return Error("wrong primitive arity")
+    }
+    if name == "process_word" {
+        let Some(id) = image.process_word else {
+            return Error("unknown runtime object")
+        }
+        let v = k_locate(mut k, c.ir.DataBase(k32(id)))
+        return Ok(k_scalar(Word, v))
+    }
+    if name == "global" {
+        let Some(index) = named_value(image.symbol_ids, name_arg(m, start)?) else {
+            return Error("unknown global")
+        }
+        if !is_data(image.symbols[index]) {
+            return Error("expected global data")
+        }
+        return Ok(k_scalar(Word, k_locate(mut k, c.ir.DataBase(k32(index)))))
+    }
+    if name == "stack_alloc" {
+        let size = static_size(m, m.args[start].value, mut image.types)?
+        let align = static_size(m, m.args[start + 1].value, mut image.types)?
+        if size == 0 || size >= 65536 || align == 0 || align > 65536 || (align & (align - 1)) != 0 {
+            return Error("invalid stack allocation")
+        }
+        return Ok(k_scalar(Word, k_slot(mut k, size, align)))
+    }
+    if name == "span" || name == "mut_span" {
+        let id = if name == "span" {
+            0u64
+        } else {
+            1u64
+        }
+        return k_build(m, id, None, a, mut k, mut image, plan)
+    }
+    if let Some(value) = layout_constant(m, name, start, count, image.types)? {
+        return Ok(k_scalar(Word, k_const(mut k, value)))
+    }
+    if name == "borrow" || name == "borrow_mut" {
+        let Some(id) = named_value(image.types.named, name_arg(m, start)?) else {
+            return Error("unknown layout")
+        }
+        let v = k_expr(m, m.args[start + 1].value, mut k, mut image, plan)?
+        if v.kind != Word {
+            return Error("expected address")
+        }
+        return Ok(k_scalar(Pointer(id, name == "borrow_mut"), v.words[0]))
+    }
+    if name == "ptr" || name == "len" {
+        let (kind, take at) = k_place(m, m.args[start].value, false, mut k, mut image, plan)?
+        let Data(id) = kind else {
+            let Pointer(..) | Callback(_) = kind else {
+                return Error("expected span or aggregate")
+            }
+            if name != "ptr" {
+                return Error("expected span or array")
+            }
+            let v = k_read(mut k, image, kind, at)?
+            return Ok(k_scalar(Word, v.words[0]))
+        }
+        if id < 2 {
+            let v = k_read(mut k, image, kind, at)?
+            return Ok(k_scalar(
+                Word,
+                v.words[
+                    if name == "len" {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                ],
+            ))
+        }
+        if name == "ptr" {
+            if let KTemp(..) = at {
+                let v = k_read(mut k, image, kind, at)?
+                let kept = k_own(mut k, image, v)?
+                return Ok(k_scalar(Word, kept.words[0]))
+            }
+            let KMem(p, off) = at else {
+                return Error("address of a value in registers")
+            }
+            return Ok(k_scalar(Word, k_plus(mut k, p, off)))
+        }
+        let FixedArray(count: n, ..) = image.types.layouts[id].shape else {
+            return Error("expected span or array")
+        }
+        return Ok(k_scalar(Word, k_const(mut k, n)))
+    }
+    if let Some(dest) = scalar(name) {
+        if count != 1 {
+            return Error("wrong cast arity")
+        }
+        let v = k_expr(m, m.args[start].value, mut k, mut image, plan)?
+        if floating(dest) || !integer(v.kind) && v.kind != Truth {
+            return Error("invalid integer cast")
+        }
+        if dest == v.kind {
+            return Ok(take v)
+        }
+        if dest == Truth {
+            let zero = k_const(mut k, 0)
+            return Ok(k_scalar(Truth, k_cmp(mut k, c.ir.Ne, c.ir.U64, v.words[0], zero)))
+        }
+        let from = size_of_kind(image.types, v.kind)
+        let to = size_of_kind(image.types, dest)
+        if !signed(v.kind) && (from < to || from == to && !signed(dest)) {
+            return Ok(k_scalar(dest, v.words[0]))
+        }
+        return Ok(k_scalar(dest, k_norm(mut k, v.words[0], dest)))
+    }
+    if name == "linux_arm64" || name == "arm64" {
+        return Ok(k_scalar(Word, k_const(mut k, 0)))
+    }
+    if ordered(name) {
+        if count == 0 {
+            return Error("atomic order required")
+        }
+        count -= 1
+    }
+    if count > 7 || name != "syscall" && count > 6 || name == "syscall" && count == 0 {
+        return Error("invalid intrinsic arity")
+    }
+    let mut args: List[u32] = []
+    for i in 0u64 .. count {
+        let v = k_expr(m, m.args[start + i].value, mut k, mut image, plan)?
+        if !integer(v.kind) && v.kind != Truth {
+            return Error("expected an integer")
+        }
+        list.push(mut args, v.words[0])
+    }
+    if name == "ror32" || name == "ror64" {
+        let shift = static_size(m, m.args[start + 1].value, mut image.types)?
+        let width = if name == "ror32" {
+            32u64
+        } else {
+            64u64
+        }
+        if shift >= width {
+            return Error("invalid rotate count")
+        }
+        let mut code = if width == 32 {
+            b"\x89\xf8\xc1\xc8"
+        } else {
+            b"\x48\x89\xf8\x48\xc1\xc8"
+        }
+        list.push(mut code, int.narrow(shift))
+        let out = k_opaque(mut k, take code, false, [args[0]], 1)
+        return Ok(k_scalar(Word, out[0]))
+    }
+    if name == "sys_errno" {
+        let low = k_const(mut k, 18446744073709547521)
+        let bad = k_cmp(mut k, c.ir.Ge, c.ir.U64, args[0], low)
+        let yes = k_label(mut k)
+        let no = k_label(mut k)
+        let y = k_edge(mut k, yes, [])
+        let n = k_edge(mut k, no, [])
+        k_close(mut k, c.ir.Branch(condition: kv(bad), yes: y, no: n))
+        k_open(mut k, yes, [])
+        let z = k_const(mut k, 0)
+        let minus = k_bin(mut k, c.ir.Sub, c.ir.U64, z, args[0])
+        let one = k_leave(mut k, 0, k_scalar(Word, minus))
+        k_open(mut k, no, [])
+        let zero = k_const(mut k, 0)
+        let two = k_leave(mut k, 0, k_scalar(Word, zero))
+        let out = k_join(mut k, [take one, take two])
+        return Ok(k_scalar(Word, out[0]))
+    }
+    if name == "syscall" {
+        while list.len(args) < 7 {
+            list.push(mut args, k_const(mut k, 0))
+        }
+        return k_prim(mut k, name, args, "")
+    }
+    if name == "errno" {
+        let i = import_word(mut image, "__errno_location", 0, Word)?
+        let p = k_send(mut k, c.ir.Import(row: k32(i), context: false, indirect: false), [], 1)
+        return Ok(k_scalar(Word, k_load(mut k, p[0], 0, 4, false)))
+    }
+    if name == "copy" {
+        if let Some(n) = k_known(k, args[2]) && !k.trace && n <= 128 {
+            k_move(mut k, image, args[0], 0, args[1], n)?
+            return Ok(k_void())
+        }
+        return k_prim(mut k, name, args, "")
+    }
+    if name == "zero" {
+        if let Some(n) = k_known(k, args[1]) && !k.trace && n <= 128 {
+            let z = k_const(mut k, 0)
+            let mut words: List[u32] = []
+            list.fill(mut words, (n + 7) / 8, z)
+            k_store_words(mut k, args[0], 0, n, words)
+            return Ok(k_void())
+        }
+        return k_prim(mut k, name, args, "")
+    }
+    for (width, wide) in [("64", 8u64), ("32", 4u64), ("16", 2u64), ("8", 1u64)] {
+        let Some(op) = string.strip_suffix(name, width) else {
+            continue
+        }
+        if op == "load" && count == 1 {
+            return Ok(k_scalar(Word, k_load(mut k, args[0], 0, wide, false)))
+        }
+        if op == "store" && count == 2 {
+            k_store(mut k, args[0], 0, wide, args[1])
+            return Ok(k_void())
+        }
+    }
+    let order = if ordered(name) {
+        name_arg(m, start + count)?
+    } else {
+        ""
+    }
+    k_prim(mut k, name, args, order)
+}
+
+fn k_inline(
+    m: source.syntax.Module,
+    name: String,
+    row: u64,
+    args: List[KVal],
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let f = view m.functions[row]
+    let mut fixed: Map[String, bool] = map.new()
+    kir_fix(m, f.body, mut fixed)
+    let was = replace(mut k.fixed, take fixed)
+    let base = k.base
+    let depth = list.len(k.locals)
+    list.push(mut k.nest, clone(name))
+    k.base = depth
+    for i in 0u64 .. list.len(args) {
+        let p = m.params[int.widen::[u32, u64](f.params.start) + i]
+        k_bind(mut k, image, spelling(m, p.name), false, args[i])?
+    }
+    let got = k_expr(m, f.body, mut k, mut image, plan)?
+    let v = k_settle(mut k, image, got)?
+    k_forget(mut k, depth)
+    k.base = base
+    k.fixed = take was
+    let _ = list.pop(mut k.nest)
+    Ok(take v)
+}
+
+fn k_call(
+    m: source.syntax.Module,
+    callee: source.syntax.ExprId,
+    a: source.syntax.Range,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let start: u64 = int.widen(a.start)
+    let count: u64 = int.widen(a.len)
+    let mut space = "indirect"
+    let mut name = ""
+    let node = source.syntax.expr(m, callee)
+    if let source.syntax.Name(token: n) = node {
+        space = ""
+        name = spelling(m, n)
+    } else if let source.syntax.Field(base: b, name: n) = node {
+        if let source.syntax.Name(token: t) = source.syntax.expr(m, b) {
+            space = spelling(m, t)
+            name = spelling(m, n)
+        }
+    }
+    if space == "" {
+        if let Some(id) = named_value(image.types.named, name) {
+            return k_build(m, id, None, a, mut k, mut image, plan)
+        }
+        if let Some((id, tag)) = named_value(image.types.cases, name) {
+            return k_build(m, id, Some(tag), a, mut k, mut image, plan)
+        }
+    }
+    for i in start .. start + count {
+        if m.args[i].label != source.syntax.NO_TOKEN || m.args[i].mode != source.syntax.PLAIN {
+            return Error("expected plain positional arguments")
+        }
+    }
+    if space == "rt" {
+        return k_runtime(m, name, a, mut k, mut image, plan)
+    }
+    let mut sig = Signature(params: [], result: Void)
+    let mut target: Option[u64] = None
+    let mut through = 0u32
+    let foreign = space == "c" || space == "c_void"
+    if foreign || (space == "" && option.is_none(k_find(k, name))) {
+        let index = if let Some(i) = named_value(image.symbol_ids, name) {
+            i
+        } else if foreign {
+            import_word(
+                mut image,
+                name,
+                count,
+                if space == "c_void" {
+                    Void
+                } else {
+                    Word
+                },
+            )?
+        } else {
+            return Error("unknown function \(name)")
+        }
+        let Some(found) = symbol_signature(image.symbols[index]) else {
+            return Error("expected function")
+        }
+        sig = clone(found)
+        if foreign && (sig.result == Void) != (space == "c_void") {
+            return Error("inconsistent void call")
+        }
+        target = Some(index)
+    } else {
+        let v = k_expr(m, callee, mut k, mut image, plan)?
+        let Callback(id) = v.kind else {
+            return Error("expected a function pointer")
+        }
+        sig = clone(image.types.callbacks[id])
+        through = v.words[0]
+    }
+    if count != list.len(sig.params) {
+        return Error("wrong argument count for \(name)")
+    }
+    let mut args: List[KVal] = []
+    for i in 0u64 .. count {
+        let got = k_expr(m, m.args[start + i].value, mut k, mut image, plan)?
+        if got.kind != sig.params[i] {
+            return Error("argument \(i) type mismatch for \(name)")
+        }
+        list.push(mut args, k_settle(mut k, image, got)?)
+    }
+    if let Some(index) = target {
+        let row = named_value(plan.rows, name)
+        let size = option.unwrap_or(named_value(plan.size, name), 1000000)
+        let uses = option.unwrap_or(named_value(plan.uses, name), 0)
+        let local = if let Defined(linkage: Local, ..) = image.symbols[index].kind {
+            true
+        } else {
+            false
+        }
+        let small = size <= plan.limit || uses == 1 && size <= plan.once
+        if local
+            && small
+            && row != None
+            && option.is_none(map.get(plan.pinned, name))
+            && !list.contains(k.nest, name)
+            && list.len(k.nest) < 8
+            && (size <= 4 || k.spent + size <= 192)
+            && list.len(k.b.insts) < 2400 {
+            k.spent += size
+            return k_inline(m, name, option.unwrap(row), args, mut k, mut image, plan)
+        }
+    }
+    let abi = classify(image.types, sig)?
+    let mut xmm: List[u32] = []
+    let floating_result = !abi.hidden && k_float(image.types, sig.result)
+    let mut regs: List[u32] = []
+    let mut stack: List[u32] = []
+    let mut hidden = 0u32
+    if abi.hidden {
+        hidden = k_storage(
+            mut k,
+            size_of_kind(image.types, sig.result),
+            alignment(image.types, sig.result),
+            !k_big(image.types, sig.result),
+        )
+        list.push(mut regs, hidden)
+    }
+    for i in 0u64 .. count {
+        let words = if args[i].mem {
+            k_load_words(mut k, args[i].words[0], 0, size_of_kind(image.types, args[i].kind))
+        } else {
+            clone(args[i].words)
+        }
+        for w in words {
+            if abi.args[i].stack {
+                list.push(mut stack, w)
+            } else if abi.args[i].xmm {
+                list.push(mut xmm, w)
+            } else {
+                list.push(mut regs, w)
+            }
+        }
+    }
+    if !list.is_empty(stack) || !list.is_empty(xmm) || floating_result {
+        while list.len(regs) < 6 {
+            list.push(mut regs, k_const(mut k, 0))
+        }
+        for w in stack {
+            list.push(mut regs, w)
+        }
+    }
+    let results = if abi.hidden {
+        0u64
+    } else {
+        k_words(image.types, sig.result)
+    }
+    let out = if !list.is_empty(xmm) || floating_result {
+        let mut code: Bytes = []
+        for i in 0u64 .. list.len(xmm) {
+            list.append(mut code, b"\x48\x8b\x84\x24")
+            list.put_word_le(mut code, k32(8 * (list.len(regs) - 6)))
+            xmm_move(mut code, i, true)
+            list.push(mut regs, xmm[i])
+        }
+        let fnptr = if let Some(index) = target {
+            k_locate(mut k, c.ir.FunctionBase(k32(index)))
+        } else {
+            through
+        }
+        list.append(mut code, b"\xff\x94\x24")
+        list.put_word_le(mut code, k32(8 * (list.len(regs) - 6)))
+        list.push(mut regs, fnptr)
+        if floating_result {
+            xmm_move(mut code, 0, false)
+            if results == 2 {
+                list.append(mut code, b"\x66\x48\x0f\x7e\xca")
+            }
+        }
+        k_opaque(mut k, take code, false, regs, results)
+    } else {
+        k_send(
+            mut k,
+            if let Some(index) = target {
+                c.ir.Import(row: k32(index), context: false, indirect: false)
+            } else {
+                c.ir.Indirect(kv(through))
+            },
+            regs,
+            results,
+        )
+    }
+    if abi.hidden {
+        let whole = KVal(kind: sig.result, words: [hidden], mem: true, own: true)
+        if k_big(image.types, sig.result) {
+            return Ok(take whole)
+        }
+        return k_read(mut k, image, sig.result, KMem(hidden, 0))
+    }
+    if results == 0 {
+        return Ok(k_void())
+    }
+    if let Data(_) = sig.result {
+        return Ok(KVal(kind: sig.result, words: take out, mem: false, own: false))
+    }
+    Ok(k_scalar(sig.result, k_norm(mut k, out[0], sig.result)))
+}
+
+fn k_array(
+    mut k: Kir,
+    image: Image,
+    kind: Kind,
+    size: u64,
+    items: List[KVal],
+    count: u64,
+) -> Result[KVal, String] {
+    if k_big(image.types, kind) {
+        let p = k_slot(mut k, size_of_kind(image.types, kind), alignment(image.types, kind))
+        for i in 0u64 .. count {
+            k_keep(mut k, image, p, i * size, items[k_min(i, list.len(items) - 1)])?
+        }
+        return Ok(KVal(kind: kind, words: [p], mem: true, own: true))
+    }
+    let mut words: List[u32] = []
+    let zero = k_const(mut k, 0)
+    list.fill(mut words, k_words(image.types, kind), zero)
+    for i in 0u64 .. count {
+        k_put(mut k, mut words, i * size, size, items[k_min(i, list.len(items) - 1)].words)
+    }
+    Ok(KVal(kind: kind, words: take words, mem: false, own: false))
+}
+
+fn k_expr(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let node = source.syntax.expr(m, e)
+    if let source.syntax.Block(stmts: stmts, tail: tail, ..) = node {
+        let depth = list.len(k.locals)
+        let start: u64 = int.widen(stmts.start)
+        for i in start .. start + int.widen(stmts.len) {
+            k_statement(m, m.stmts[i], mut k, mut image, plan)?
+        }
+        let mut v = k_void()
+        if let Some(t) = tail {
+            v = k_expr(m, t, mut k, mut image, plan)?
+        }
+        k_forget(mut k, depth)
+        return Ok(take v)
+    }
+    if let Unit(..) = node {
+        return Ok(k_void())
+    }
+    if let source.syntax.Literal(token: n) = node {
+        if source.lex.kind_of(source.syntax.token(m, n)) == source.lex.FLOAT {
+            let text = spelling(m, n)
+            let single = string.ends_with(text, "f32")
+            let end = if single || string.ends_with(text, "f64") {
+                string.byte_len(text) - 3
+            } else {
+                string.byte_len(text)
+            }
+            let raw = string.slice(text, 0, end)
+            if single {
+                let x = std.float.parse32(raw) ?=> |_| "invalid f32"
+                return Ok(k_scalar(Single, k_const(mut k, int.widen(float.to_bits32(x)))))
+            }
+            let x = std.float.parse64(raw) ?=> |_| "invalid f64"
+            return Ok(k_scalar(Double, k_const(mut k, float.to_bits64(x))))
+        }
+        let Some((v, kind)) = literal_word(m, n, false) else {
+            return Error("float")
+        }
+        return Ok(k_scalar(kind, k_const(mut k, v)))
+    }
+    if let source.syntax.Unary(op: op, operand: value, ..) = node {
+        if op == source.syntax.NEG {
+            if let source.syntax.Literal(token: n) = source.syntax.expr(m, value) {
+                let Some((v, kind)) = literal_word(m, n, true) else {
+                    return Error("float")
+                }
+                let w = k_const(mut k, v)
+                return Ok(k_scalar(kind, k_norm(mut k, w, kind)))
+            }
+        }
+        let v = k_expr(m, value, mut k, mut image, plan)?
+        if floating(v.kind) {
+            return Error("float")
+        }
+        let w = v.words[0]
+        if op == source.syntax.NOT {
+            return Ok(k_scalar(v.kind, k_imm(mut k, c.ir.BitXor, c.ir.U64, w, 1)))
+        }
+        let r = if op == source.syntax.NEG {
+            let zero = k_const(mut k, 0)
+            k_bin(mut k, c.ir.Sub, c.ir.U64, zero, w)
+        } else {
+            k_imm(mut k, c.ir.BitXor, c.ir.U64, w, int.U64_MAX)
+        }
+        return Ok(k_scalar(v.kind, k_norm(mut k, r, v.kind)))
+    }
+    if let source.syntax.Name(token: n) = node {
+        let name = spelling(m, n)
+        if let Some(i) = k_find(k, name) {
+            let (kind, take at) = k_place(m, e, false, mut k, mut image, plan)?
+            let _ = i
+            if let KLocalAt(j, 0) = at {
+                let l = view k.locals[j]
+                return Ok(KVal(
+                    kind: kind,
+                    words: clone(list.slice(k.vals, l.at, l.at + l.words)),
+                    mem: false,
+                    own: false,
+                ))
+            }
+            return k_read(mut k, image, kind, at)
+        }
+        if let Some((id, tag)) = named_value(image.types.cases, name) {
+            return k_build(
+                m,
+                id,
+                Some(tag),
+                source.syntax.Range(start: 0, len: 0),
+                mut k,
+                mut image,
+                plan,
+            )
+        }
+        if let Some(index) = named_value(image.symbol_ids, name) {
+            if let Some(sig) = symbol_signature(image.symbols[index]) {
+                let kind = callback(mut image.types, sig)
+                return Ok(k_scalar(kind, k_locate(mut k, c.ir.FunctionBase(k32(index)))))
+            }
+        }
+        return Error("unknown binding \(name)")
+    }
+    if let source.syntax.Match(subject: subject, arms: arms, ..) = node {
+        return k_match(m, subject, arms, mut k, mut image, plan)
+    }
+    if let source.syntax.Field(..) | source.syntax.Index(..) = node {
+        let (kind, take at) = k_place(m, e, false, mut k, mut image, plan)?
+        return k_read(mut k, image, kind, at)
+    }
+    if let source.syntax.SizeOf(ty: ty, ..) = node {
+        let kind = resolve(m, ty, mut image.types)?
+        let size = size_of_kind(image.types, kind)
+        return Ok(k_scalar(Word, k_const(mut k, size)))
+    }
+    if let source.syntax.Elements(items: items, ..) = node {
+        let start: u64 = int.widen(items.start)
+        let count: u64 = int.widen(items.len)
+        let mut vals: List[KVal] = []
+        for i in 0u64 .. count {
+            list.push(mut vals, k_expr(m, m.args[start + i].value, mut k, mut image, plan)?)
+        }
+        if count == 0 {
+            return Error("empty array")
+        }
+        let elem = vals[0].kind
+        for item in vals {
+            if item.kind != elem {
+                return Error("array element type mismatch")
+            }
+        }
+        let kind = array(mut image.types, elem, count)?
+        return k_array(mut k, image, kind, size_of_kind(image.types, elem), vals, count)
+    }
+    if let source.syntax.Repeat(value: v, count: t, ..) = node {
+        let count = number(m, t)?
+        let item = k_expr(m, v, mut k, mut image, plan)?
+        let size = size_of_kind(image.types, item.kind)
+        let kind = array(mut image.types, item.kind, count)?
+        if k_big(image.types, kind) && count * size > 128 {
+            let p = k_slot(mut k, size_of_kind(image.types, kind), alignment(image.types, kind))
+            if !item.mem && list.len(item.words) == 1 && k_known(k, item.words[0]) == Some(0) {
+                let n = k_const(mut k, count * size)
+                let _ = k_prim(mut k, "zero", [p, n], "")?
+            } else {
+                let head = k_label(mut k)
+                let end = k_label(mut k)
+                let limit = k_plus(mut k, p, count * size)
+                let enter = k_edge(mut k, head, [p])
+                k_close(mut k, c.ir.Jump(enter))
+                let at = k_value(mut k)
+                k_open(mut k, head, [at])
+                k_keep(mut k, image, at, 0, item)?
+                let next = k_plus(mut k, at, size)
+                let test = k_cmp(mut k, c.ir.Ne, c.ir.U64, next, limit)
+                let again = k_edge(mut k, head, [next])
+                let exit = k_edge(mut k, end, [])
+                k_close(mut k, c.ir.Branch(condition: kv(test), yes: again, no: exit))
+                k_open(mut k, end, [])
+            }
+            return Ok(KVal(kind: kind, words: [p], mem: true, own: true))
+        }
+        return k_array(mut k, image, kind, size, [take item], count)
+    }
+    if let source.syntax.Call(callee: callee, args: a, ..) = node {
+        return k_call(m, callee, a, mut k, mut image, plan)
+    }
+    if let source.syntax.Binary(op: op, left: l, right: r, ..) = node {
+        if op == source.syntax.AND || op == source.syntax.OR {
+            return k_either(m, op == source.syntax.AND, l, r, mut k, mut image, plan)
+        }
+        let x = k_expr(m, l, mut k, mut image, plan)?
+        let y = k_expr(m, r, mut k, mut image, plan)?
+        if x.kind != y.kind {
+            return Error("operand mismatch")
+        }
+        if floating(x.kind) {
+            let mut code = b"\x48\x89\xf8\x48\x89\xf1"
+            let kind = fp_binary(mut code, op, x.kind)?
+            let got = k_opaque(mut k, take code, false, [x.words[0], y.words[0]], 1)
+            return Ok(k_scalar(kind, got[0]))
+        }
+        if x.mem || list.len(x.words) != 1 {
+            return Error("expected a scalar operand")
+        }
+        return Ok(k_binary(mut k, op, x.kind, x.words[0], y.words[0])?)
+    }
+    if let source.syntax.If(condition: cond, yes: yes, no: no, ..) = node {
+        let t = k_label(mut k)
+        let f = k_label(mut k)
+        k_branch(m, cond, t, f, mut k, mut image, plan)?
+        let before = clone(k.vals)
+        let depth = list.len(k.locals)
+        k_open(mut k, t, [])
+        let got = k_expr(m, yes, mut k, mut image, plan)?
+        let mut x = k_settle(mut k, image, got)?
+        if no == None {
+            x = k_void()
+        }
+        let one = k_leave(mut k, depth, x)
+        k.vals = take before
+        k_open(mut k, f, [])
+        let mut y = k_void()
+        if let Some(alt) = no {
+            let got = k_expr(m, alt, mut k, mut image, plan)?
+            y = k_settle(mut k, image, got)?
+            if y.kind != x.kind {
+                return Error("branch type mismatch")
+            }
+        }
+        let two = k_leave(mut k, depth, y)
+        let words = k_join(mut k, [take one, take two])
+        return Ok(KVal(kind: x.kind, words: take words, mem: x.mem, own: x.own))
+    }
+    if let source.syntax.While(condition: cond, body: body, limit: None, ..) = node {
+        let mut at: List[u64] = []
+        for i in k.base .. list.len(k.locals) {
+            let l = view k.locals[i]
+            if l.mutable && !l.mem {
+                for j in 0u64 .. l.words {
+                    list.push(mut at, l.at + j)
+                }
+            }
+        }
+        let head = k_label(mut k)
+        let inside = k_label(mut k)
+        let out = k_label(mut k)
+        let mut sent: List[u32] = []
+        let mut params: List[u32] = []
+        for i in at {
+            list.push(mut sent, k.vals[i])
+        }
+        let enter = k_edge(mut k, head, sent)
+        k_close(mut k, c.ir.Jump(enter))
+        for i in at {
+            let p = k_value(mut k)
+            list.push(mut params, p)
+            k.vals[i] = p
+        }
+        k_open(mut k, head, params)
+        k_branch(m, cond, inside, out, mut k, mut image, plan)?
+        let after = clone(k.vals)
+        k_open(mut k, inside, [])
+        let _ = k_expr(m, body, mut k, mut image, plan)?
+        let mut again: List[u32] = []
+        for i in at {
+            list.push(mut again, k.vals[i])
+        }
+        let back = k_edge(mut k, head, again)
+        k_close(mut k, c.ir.Jump(back))
+        k.vals = take after
+        k_open(mut k, out, [])
+        return Ok(k_void())
+    }
+    Error("unsupported runtime expression")
+}
+
+fn k_either(
+    m: source.syntax.Module,
+    both: bool,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[KVal, String] {
+    let yes = k_label(mut k)
+    let no = k_label(mut k)
+    k_branch(m, l, yes, no, mut k, mut image, plan)?
+    let before = clone(k.vals)
+    let (next, done) = if both {
+        (yes, no)
+    } else {
+        (no, yes)
+    }
+    k_open(mut k, next, [])
+    let v = k_expr(m, r, mut k, mut image, plan)?
+    let one = k_leave(mut k, 0, v)
+    k.vals = take before
+    k_open(mut k, done, [])
+    let fixed = k_const(
+        mut k,
+        if both {
+            0u64
+        } else {
+            1u64
+        },
+    )
+    let two = k_leave(mut k, 0, k_scalar(Truth, fixed))
+    let out = k_join(mut k, [take one, take two])
+    Ok(k_scalar(Truth, out[0]))
+}
+
+fn k_binary(mut k: Kir, op: u8, kind: Kind, x: u32, y: u32) -> Result[KVal, String] {
+    let ty = if signed(kind) {
+        c.ir.I64
+    } else {
+        c.ir.U64
+    }
+    let test = if op == source.syntax.EQ {
+        Some(c.ir.Eq)
+    } else if op == source.syntax.NE {
+        Some(c.ir.Ne)
+    } else if op == source.syntax.LT {
+        Some(c.ir.Lt)
+    } else if op == source.syntax.LE {
+        Some(c.ir.Le)
+    } else if op == source.syntax.GT {
+        Some(c.ir.Gt)
+    } else if op == source.syntax.GE {
+        Some(c.ir.Ge)
+    } else {
+        None
+    }
+    if let Some(t) = test {
+        return Ok(k_scalar(Truth, k_cmp(mut k, t, ty, x, y)))
+    }
+    if op == source.syntax.SHL || op == source.syntax.SHR {
+        let by = if let Some(n) = k_known(k, y) {
+            if n < 64 {
+                y
+            } else {
+                k_const(mut k, n & 63)
+            }
+        } else {
+            k_imm(mut k, c.ir.BitAnd, c.ir.U64, y, 63)
+        }
+        let v = k_bin(
+            mut k,
+            if op == source.syntax.SHL {
+                c.ir.Shl
+            } else {
+                c.ir.Shr
+            },
+            if op == source.syntax.SHL {
+                c.ir.U64
+            } else {
+                ty
+            },
+            x,
+            by,
+        )
+        if op == source.syntax.SHR {
+            return Ok(k_scalar(kind, v))
+        }
+        return Ok(k_scalar(kind, k_norm(mut k, v, kind)))
+    }
+    if op == source.syntax.ADD {
+        let v = k_add(mut k, x, y)
+        return Ok(k_scalar(kind, k_norm(mut k, v, kind)))
+    }
+    if op == source.syntax.DIV {
+        let Some(d) = k_known(k, y) else {
+            return Error("expected a constant divisor")
+        }
+        if d == 0 || signed(kind) {
+            return Error("invalid runtime division")
+        }
+        return Ok(k_scalar(kind, k_bin(mut k, c.ir.Div, ty, x, y)))
+    }
+    let (math, closed) = if op == source.syntax.SUB {
+        (c.ir.Sub, false)
+    } else if op == source.syntax.MUL {
+        (c.ir.Mul, false)
+    } else if op == source.syntax.BIT_AND {
+        (c.ir.BitAnd, true)
+    } else if op == source.syntax.BIT_OR {
+        (c.ir.BitOr, true)
+    } else if op == source.syntax.BIT_XOR {
+        (c.ir.BitXor, true)
+    } else {
+        return Error("operator")
+    }
+    let v = k_bin(mut k, math, c.ir.U64, x, y)
+    Ok(k_scalar(
+        kind,
+        if closed {
+            v
+        } else {
+            k_norm(mut k, v, kind)
+        },
+    ))
+}
+
+fn k_statement(
+    m: source.syntax.Module,
+    stmt: source.syntax.Stmt,
+    mut k: Kir,
+    mut image: Image,
+    plan: KPlan,
+) -> Result[(), String] {
+    match stmt {
+        source.syntax.Let(name: n, mutable: change, ty: ty, value: v, ..) => {
+            let got = k_expr(m, v, mut k, mut image, plan)?
+            if let Some(t) = ty {
+                if resolve(m, t, mut image.types)? != got.kind {
+                    return Error("runtime local type mismatch")
+                }
+            }
+            k_bind(mut k, image, spelling(m, n), change, got)
+        },
+        source.syntax.Assign(op: op, target: dest, value: v, ..) => {
+            if op != source.syntax.SET {
+                return Error("expected plain assignment")
+            }
+            if let source.syntax.Name(token: n) = source.syntax.expr(m, dest) {
+                let Some(i) = k_find(k, spelling(m, n)) else {
+                    return Error("unknown binding")
+                }
+                if !k.locals[i].mutable {
+                    return Error("immutable runtime binding")
+                }
+            }
+            let (kind, at) = k_place(m, dest, true, mut k, mut image, plan)?
+            let got = k_expr(m, v, mut k, mut image, plan)?
+            if got.kind != kind {
+                return Error("assignment mismatch")
+            }
+            match at {
+                KMem(p, off) => {
+                    let kept = if got.mem {
+                        k_settle(mut k, image, got)?
+                    } else {
+                        take got
+                    }
+                    k_keep(mut k, image, p, off, kept)
+                },
+                KLocalAt(i, off) => {
+                    let (start, count) = (k.locals[i].at, k.locals[i].words)
+                    let mut words = clone(list.slice(k.vals, start, start + count))
+                    if k.locals[i].kind == kind {
+                        words = clone(got.words)
+                    } else {
+                        k_put(mut k, mut words, off, size_of_kind(image.types, kind), got.words)
+                    }
+                    for j in 0u64 .. count {
+                        k.vals[start + j] = words[j]
+                    }
+                    Ok(())
+                },
+                KTemp(..) => Error("assignment to a value"),
+            }
+        },
+        source.syntax.Eval(e) => {
+            let got = k_expr(m, e, mut k, mut image, plan)?
+            if got.kind != Void {
+                return Error("unused runtime value")
+            }
+            Ok(())
+        },
+    }
+}
+
+fn kir_body(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    mut image: Image,
+    sig: Signature,
+    abi: Convention,
+    plan: KPlan,
+) -> Result[(c.ir.Body, List[(Bytes, bool)], bool), String] {
+    let mut fixed: Map[String, bool] = map.new()
+    kir_fix(m, f.body, mut fixed)
+    let mut k = Kir(
+        b: c.ir.empty(),
+        intrinsics: [],
+        wipe: false,
+        trace: image.sanitize,
+        hooks: [],
+        locals: [],
+        base: 0,
+        vals: [],
+        labels: [],
+        first: 0,
+        params: c.ir.Range(start: 0, len: 0),
+        bases: [],
+        consts: [],
+        nest: [spelling(m, f.name)],
+        fixed: take fixed,
+        result_slot: KIR_NONE,
+        spent: 0,
+    )
+    let mut params: List[u32] = []
+    if abi.hidden {
+        list.push(mut params, k_value(mut k))
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        if abi.args[i].stack || abi.args[i].xmm {
+            continue
+        }
+        for _ in 0u64 .. abi.args[i].words {
+            list.push(mut params, k_value(mut k))
+        }
+    }
+    if abi.stack > 0 || abi.xmm > 0 {
+        while list.len(params) < 6 + abi.stack + abi.xmm {
+            list.push(mut params, k_value(mut k))
+        }
+    }
+    let start = k_label(mut k)
+    k_open(mut k, start, params)
+    if k.trace {
+        let caller = k_prim(mut k, "return_address", [], "")?
+        let _ = k_hook(mut k, "__tsan_func_entry", caller.words, Void)
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        let kind = sig.params[i]
+        let at = abi.args[i]
+        let first = if at.stack {
+            6 + at.start
+        } else if at.xmm {
+            6 + abi.stack + at.start
+        } else {
+            at.start
+        }
+        let mut words = clone(list.slice(params, first, first + at.words))
+        if let Integer(_) | Truth = kind {
+            words[0] = k_norm(mut k, words[0], kind)
+        }
+        let p = m.params[int.widen::[u32, u64](f.params.start) + i]
+        k_bind(
+            mut k,
+            image,
+            spelling(m, p.name),
+            false,
+            KVal(kind: kind, words: take words, mem: false, own: false),
+        )?
+    }
+    let v = k_expr(m, f.body, mut k, mut image, plan)?
+    if v.kind != sig.result {
+        return Error("runtime result type mismatch")
+    }
+    let mut out: List[u32] = []
+    if abi.hidden {
+        k_keep(mut k, image, params[0], 0, v)?
+        list.push(mut out, params[0])
+    } else if v.mem {
+        out = k_load_words(mut k, v.words[0], 0, size_of_kind(image.types, v.kind))
+    } else {
+        out = clone(v.words)
+    }
+    if k.trace {
+        let _ = k_hook(mut k, "__tsan_func_exit", [], Void)
+        for i in 0u64 .. list.len(k.b.calls) {
+            let c.ir.Import(row: row, ..) = k.b.calls[i].callee else {
+                continue
+            }
+            if row >= KIR_HOOK && row < c.x86_64.KERNEL_PRIM {
+                let (name, count, kind) = k.hooks[int.widen(row - KIR_HOOK)]
+                let id = import_word(mut image, name, count, kind)?
+                k.b.calls[i].callee = c.ir.Import(row: k32(id), context: false, indirect: false)
+            }
+        }
+    }
+    let r = k_pool(mut k, out)
+    k_close(mut k, c.ir.Return(r))
+    for i in 0u64 .. list.len(k.b.edges) {
+        let label: u64 = int.widen(k.b.edges[i].target.id)
+        k.b.edges[i].target = c.ir.BlockId(id: k.labels[label])
+    }
+    let Kir(b: take b, intrinsics: take code, wipe: wipe, ..) = take k
+    Ok((take b, take code, wipe))
+}
+
+fn keep_kernel_functions(mut image: Image, rows: List[(u64, u64)]) {
+    let n = list.len(image.symbols)
+    let mut live: List[bool] = []
+    let mut ranges: List[(u64, u64)] = []
+    let mut work: List[u64] = []
+    list.fill(mut live, n, true)
+    list.fill(mut ranges, n, (0, 0))
+    let mut next = 0u64
+    for (i, _) in rows {
+        let Defined(linkage: linkage, start: start, size: size, ..) = image.symbols[i].kind else {
+            continue
+        }
+        let first = next
+        while next < list.len(image.calls) && image.calls[next].at < start + size {
+            next += 1
+        }
+        ranges[i] = (first, next)
+        if let Local = linkage {
+            live[i] = false
+        } else {
+            list.push(mut work, i)
+        }
+    }
+    for (_, i) in image.pointers {
+        live[i] = true
+        list.push(mut work, i)
+    }
+    while let Some(i) = list.pop(mut work) {
+        let (first, end) = ranges[i]
+        for j in first .. end {
+            if let Sym(id) = image.calls[j].target && !live[id] {
+                live[id] = true
+                list.push(mut work, id)
+            }
+        }
+    }
+    let mut index: List[u64] = []
+    let mut kept = 0u64
+    for used in live {
+        list.push(mut index, kept)
+        if used {
+            kept += 1
+        }
+    }
+    if kept == n {
+        return
+    }
+    let mut code: Bytes = []
+    let mut calls: List[Relocation] = []
+    image.tls = false
+    for (i, _) in rows {
+        if !live[i] {
+            continue
+        }
+        let Defined(
+            linkage: linkage,
+            start: start,
+            size: size,
+            body: body,
+        ) = image.symbols[i].kind else {
+            continue
+        }
+        let at = list.len(code)
+        list.append(mut code, list.slice(image.code, start, start + size))
+        image.symbols[i].kind = Defined(linkage: linkage, start: at, size: size, body: clone(body))
+        let (first, end) = ranges[i]
+        for j in first .. end {
+            let r = image.calls[j]
+            let target = match r.target {
+                Sym(id) => Sym(index[id]),
+                TlsContext => {
+                    image.tls = true
+                    TlsContext
+                },
+            }
+            list.push(mut calls, Relocation(at: at + (r.at - start), target: target, kind: r.kind))
+        }
+    }
+    for j in 0u64 .. list.len(image.pointers) {
+        let (at, id) = image.pointers[j]
+        image.pointers[j] = (at, index[id])
+    }
+    let mut symbols: List[Symbol] = []
+    for i in 0u64 .. n {
+        let s = view image.symbols[i]
+        if live[i] {
+            map.insert(mut image.symbol_ids, clone(s.name), index[i])
+            list.push(mut symbols, clone(s))
+        } else {
+            let _ = map.remove(mut image.symbol_ids, s.name)
+        }
+    }
+    image.symbols = take symbols
+    image.calls = take calls
+    image.code = take code
+}
+
+fn kir_quiet() -> u64 nowait {
+    0
+}
+
+fn kir_selected(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    mut image: Image,
+    sig: Signature,
+    abi: Convention,
+    plan: KPlan,
+) -> Result[(c.machine.Plan, List[(Bytes, bool)]), String] {
+    let (take raw, take prims, wipe) = kir_body(m, f, mut image, sig, abi, plan)?
+    if let Error(why) = c.ir.validate(raw, c.ir.Before) {
+        return Error("invalid graph \(why.table) \(why.row) \(why.reason)")
+    }
+    let mut work = c.lower.no_passes()
+    let done = match c.lower.compiled_body(raw, mut work, kir_quiet) {
+        Ok(Some(take b)) => take b,
+        Ok(None) => take raw,
+        Error(why) => return Error("passes \(why.table) \(why.row) \(why.reason)"),
+    }
+    let (
+        take selected,
+        take live,
+    ) = match c.direct.runtime_plan(done, c.direct.KERNEL_CODE, false, wipe, abi.xmm) {
+        Ok(take p) => take p,
+        Error(
+            why,
+        ) => return Error("selection \(c.direct_error.select_error_text(why, c.ir.names(done)))"),
+    }
+    let mut p = take selected
+    c.x86_64.clean_kernel(done, live, mut p, abi.stack != 0)
+    if p.frame > 65536 {
+        return Error("runtime frame exceeds 64 KiB")
+    }
+    if !abi.hidden && k_float(image.types, sig.result) {
+        for i in 0u64 .. list.len(p.blocks) {
+            let end = list.len(p.blocks[i].ops)
+            if end > 0 {
+                let c.machine.Ret = p.blocks[i].ops[end - 1] else {
+                    continue
+                }
+                p.blocks[i].ops[
+                    end - 1
+                ] = c.machine.Move(
+                    dst: c.machine.Reg(c.machine.XMM0),
+                    src: c.machine.Reg(c.machine.RAX),
+                )
+                if k_words(image.types, sig.result) == 2 {
+                    list.push(
+                        mut p.blocks[i].ops,
+                        c.machine.Move(
+                            dst: c.machine.Reg(c.machine.XMM1),
+                            src: c.machine.Reg(c.machine.RDX),
+                        ),
+                    )
+                }
+                list.push(mut p.blocks[i].ops, c.machine.Ret)
+            }
+        }
+    }
+    Ok((take p, take prims))
+}
+
+fn kir_function(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    mut image: Image,
+    sig: Signature,
+    abi: Convention,
+    plan: KPlan,
+    id: u64,
+) -> Result[Bytes, String] {
+    let (take p, take prims) = kir_selected(m, f, mut image, sig, abi, plan)?
+    let code = match c.x86_64.encode_kernel(p, k32(id), take prims) {
+        Ok(take code) => take code,
+        Error(why) => return Error("encoding \(c.direct_error.x86_encode_text(why))"),
+    }
+    if list.len(code.sections) != 1 || code.sections[0].start != 0 {
+        return Error("extra sections")
+    }
+    let mut made = clone(list.slice(code.bytes, 0, code.sections[0].len))
+    let base = list.len(image.code)
+    let mut calls: List[Relocation] = []
+    for r in code.refs {
+        let at = r.field
+        if let (c.member.SlotRel32, c.member.Slot(i)) = (r.kind, r.target) {
+            if i >= c.x86_64.KERNEL_PRIM {
+                image.tls = true
+                list.push(
+                    mut calls,
+                    Relocation(at: base + at, target: TlsContext, kind: X86Tpoff32),
+                )
+                continue
+            }
+            made[at - 2] = 0x67
+            made[at - 1] = 0xe8
+            list.push(
+                mut calls,
+                Relocation(at: base + at, target: Sym(int.widen(i)), kind: X86Plt32),
+            )
+            continue
+        }
+        if let (
+            c.member.AddressRel32,
+            c.member.Function(i) | c.member.Pool(i),
+        ) = (r.kind, r.target) {
+            let far = is_import(image.symbols[int.widen(i)])
+            if far {
+                made[at - 2] = 0x8b
+            }
+            list.push(
+                mut calls,
+                Relocation(
+                    at: base + at,
+                    target: Sym(int.widen(i)),
+                    kind: if far {
+                        X86GotPcRel
+                    } else {
+                        X86Pc32
+                    },
+                ),
+            )
+            continue
+        }
+        return Error("unexpected reference")
+    }
+    list.append(mut image.code, made)
+    for r in calls {
+        list.push(mut image.calls, r)
+    }
+    k_unwind(p, code)
+}
+
+fn k_min(a: u64, b: u64) -> u64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn k_advance(mut out: Bytes, n: u64) {
+    if n < 64 {
+        list.push(mut out, 0x40 + int.narrow::[u64, u8](n))
+    } else {
+        list.push(mut out, 4)
+        list.put_word_le(mut out, k32(n))
+    }
+}
+
+fn k_unwind(p: c.machine.Plan, code: c.member.Member) -> Result[Bytes, String] {
+    if p.frame == 0 && !(list.len(code.bytes) >= 4 && list.slice(code.bytes, 0, 4) == b"\x55\x48\x89\xe5") {
+        return Ok(b"\x00")
+    }
+    let mut record = b"\x00\x41\x0e\x10\x86\x02\x43\x0d\x06"
+    let mut at = 4u64
+    let mut restored: Bytes = []
+    for op in view p.blocks[0].ops {
+        let c.machine.Move(dst: c.machine.Slot(off), src: c.machine.Reg(r)) = op else {
+            continue
+        }
+        if r != c.machine.RBX && r < c.machine.R12 {
+            continue
+        }
+        let mut store: Bytes = []
+        slot_memory(mut store, b"\x89", r, off / 8)
+        let mut found = false
+        for pc in code.exec.insns {
+            if pc < at {
+                continue
+            }
+            let end = pc + list.len(store)
+            if end > code.sections[0].len {
+                break
+            }
+            if list.slice(code.bytes, pc, end) == store {
+                k_advance(mut record, end - at)
+                at = end
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error("missing saved register")
+        }
+        list.push(mut record, 0x80 + r)
+        list.push(mut restored, 0xc0 + r)
+        let mut factor = off / 8 + 3
+        while factor > 127 {
+            list.push(mut record, 0x80 + int.truncate::[u64, u8](factor % 128))
+            factor /= 128
+        }
+        list.push(mut record, int.narrow::[u64, u8](factor))
+    }
+    for pc in code.exec.returns {
+        if pc <= at || (code.bytes[pc - 1] != 0xc9 && code.bytes[pc - 1] != 0x5d) {
+            return Error("unexpected return")
+        }
+        k_advance(mut record, pc - at)
+        list.append(mut record, b"\x0a\x0c\x07\x08\xc6")
+        list.append(mut record, restored)
+        list.append(mut record, b"\x41\x0b")
+        at = pc + 1
+    }
+    Ok(take record)
+}

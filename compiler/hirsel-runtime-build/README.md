@@ -11,10 +11,10 @@ The compiler and machine-code emitter are Hirsel. Only the ABI tests use a C
 compiler. There is no implicit allocator, entry point, task shell or unwinder.
 
 ```sh
-H=$HOME/.cache/hirsel/self-host/hirsel
+H=$HOME/.cache/hirsel/live/hirsel
 export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
 "$H" build compiler/hirsel-runtime-build -o rt-build
-"$H" test compiler/hirsel-runtime-build -j 2 --test-timeout 300 --rerun
+"$H" test compiler/hirsel-runtime-build -j 2 --test-timeout 300
 make -sf runtime/tests/Makefile HIRSEL="$H"
 target/runtime-tools/host target/runtime-tools/driver runtime-build-consumer ./rt-build "$H"
 ./rt-build --runtime-build --emit=obj < compiler/hirsel-runtime-build/tests/fixture.hirsel > rt.o
@@ -111,10 +111,11 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   memory and use a hidden result pointer. Homogeneous floating records up
   to 16 bytes use one XMM register per eightbyte. Pass small records that
   mix floating and other field types by pointer.
-* On x86-64 the most used words of a frame live in registers. RDX, RSI, RDI
-  and R8 to R11 hold a word only while no call or intrinsic writes them. RBX
-  and R12 to R15 outlast both, so an intrinsic must preserve them. RAX and RCX
-  hold nothing between expressions.
+* Linux x86-64 lowers runtime functions to Hirsel IR and uses the compiler's
+  optimizer, instruction selector and register allocator. Hardware primitives
+  supply their own instruction sequences. After inlining, the builder keeps
+  local functions reachable from exports or referenced by data, including
+  callbacks. Arm64 targets still use the runtime builder's arm64 emitter.
 * Use `u8`, `u16`, `u32`, `u64`, their signed `i` counterparts, and `bool`.
   Unsuffixed positive integers default to u64, negative integers to i64,
   and floats to f64. Use literal suffixes for other widths. Integer casts

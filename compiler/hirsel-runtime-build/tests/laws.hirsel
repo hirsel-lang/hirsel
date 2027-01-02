@@ -221,7 +221,11 @@ fn x86_ordering_preserves_the_store_load_barrier() -> Result[(), String] {
 @test
 fn archive_indexes_only_exports_and_resolves_forward_units() -> Result[(), String] {
     let mut units = sources()
-    add_unit(mut units, "a.hirsel", string.as_bytes(wrapper("apply(increment,x)")))?
+    add_unit(
+        mut units,
+        "a.hirsel",
+        string.as_bytes(wrapper("let invoke = apply\ninvoke(increment,x)")),
+    )?
     add_unit(
         mut units,
         "b.hirsel",
@@ -292,101 +296,63 @@ fn layout_distinguishes_packed_arrays_unions_and_natural_padding() -> Result[(),
     Ok(())
 }
 
-fn small_record_source(size: u64) -> String {
-    let mut fields = string.new()
-    let mut values = string.new()
-    for i in 0u64 .. size {
-        if i != 0 {
-            string.push(mut fields, ",\n")
-            string.push(mut values, ", ")
-        }
-        string.push(mut fields, "    f\(i): u8")
-        let value = if i % 2 == 0 {
-            "a"
-        } else {
-            "b"
-        }
-        string.push(mut values, "f\(i): \(value)")
+fn record_stores(text: String) -> Result[List[u8], String] {
+    let mut units = sources()
+    add_unit(mut units, "records", string.as_bytes(text))?
+    let Sources(raw, attrs, ..) = take units
+    let Ok(m) = source.syntax.read(take raw, SOURCE_LIMIT) else {
+        return Error("invalid record")
     }
-    "type R\(size) {\n\(fields),\n}\n@private_kernel\npub fn hirsel_core_r\(size)(a: u8, b: u8) -> R\(size) noalloc {\n    R\(size)(\(values))\n}\n"
-}
-
-@test
-fn small_integer_records_pack_stores_and_use_exact_return_widths() -> Result[(), String] {
-    for size in [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 12u64, 15u64, 16u64] {
-        let code = definition(
-            build(small_record_source(size), "--emit=obj")?,
-            string.as_bytes("hirsel_core_r\(size)"),
-        )?
-        // The old finish path loaded from rax with a full eightbyte, even for
-        // a one-byte tail and for the second word of a 9..15 byte record.
-        assert(!has_instruction(code, b"\x48\x8b\x00"))
-        assert(!has_instruction(code, b"\x48\x8b\x50\x08"))
-        assert(has_instruction(code, b"\x48\x89\xc6"))
-        if size == 1 {
-            assert(has_instruction(code, b"\x0f\xb6\x06"))
-        } else if size == 2 {
-            assert(has_instruction(code, b"\x0f\xb7\x06"))
-        } else if size == 4 {
-            assert(has_instruction(code, b"\x8b\x06"))
-        } else if size == 8 || size > 8 {
-            assert(has_instruction(code, b"\x48\x8b\x06"))
-        }
-        if size == 3 {
-            assert(has_instruction(code, b"\x0f\xb7\x06"))
-        }
-        if size == 5 || size == 6 || size == 7 {
-            assert(has_instruction(code, b"\x8b\x06"))
-        }
-        if size > 8 {
-            assert(has_instruction(
-                code,
-                if size % 8 == 1 {
-                    b"\x0f\xb6\x56\x08"
-                } else if size % 8 == 2 {
-                    b"\x0f\xb7\x56\x08"
-                } else {
-                    b"\x8b\x56\x08"
-                },
-            ))
+    let mut image = lower(m, attrs, LinuxX86, "", "")?
+    let sig = option.unwrap(symbol_signature(image.symbols[0]))
+    let abi = classify(image.types, sig)?
+    let (take p, _) = kir_selected(m, m.functions[0], mut image, sig, abi, kir_plan(m, false))?
+    let mut widths: List[u8] = []
+    for block in view p.blocks {
+        for op in view block.ops {
+            if let c.machine.StoreAt(width: n, ..) | c.machine.StoreNarrow(width: n, ..) = op {
+                list.push(mut widths, n)
+            } else if let c.machine.Store(..) | c.machine.Move(dst: c.machine.Slot(_), ..) = op {
+                list.push(mut widths, 8)
+            } else if let c.machine.StorePack(..)
+                | c.machine.MovePack(dst: c.machine.Slot(_), ..) = op {
+                list.push(mut widths, 16)
+            }
         }
     }
-    // A nested aggregate stays on the generic copy path, while finish still
-    // refuses the former wide over-read shape.
-    let nested = build(
-        "type Pair { a: u8, b: u8 }\ntype Outer { pair: Pair }\n@private_kernel\npub fn hirsel_core_nested(a: u8, b: u8) -> Outer noalloc { Outer(pair: Pair(a: a, b: b)) }\n",
-        "--emit=obj",
-    )?
-    let nested_code = definition(nested, b"hirsel_core_nested")?
-    assert(!has_instruction(nested_code, b"\x48\x8b\x00"))
-    Ok(())
+    Ok(take widths)
 }
 
 // A reader of the whole record stalls when several narrower stores wrote it.
 @test
 fn small_records_are_written_by_one_store() -> Result[(), String] {
-    let outcome = "type Outcome { kind: u8, status: u8 }\n@private_kernel\npub fn hirsel_core_test"
-    let bound = build(
-        "\(outcome)(k: u8, s: u8) -> Outcome noalloc {\n    let out = Outcome(kind: k, status: s)\n    out\n}\n",
-        "--emit=obj",
-    )?
-    let code = definition(bound, b"hirsel_core_test")?
-    // mov %ax, frame and mov %al, frame
-    assert(has_instruction(code, b"\x66\x89\x85") && !has_instruction(code, b"\x88\x85"))
-    let fixed = build(
-        "\(outcome)() -> Outcome noalloc { Outcome(kind: 2u8, status: 1u8) }\n",
-        "--emit=obj",
-    )?
-    let code = definition(fixed, b"hirsel_core_test")?
-    // movw $imm, frame
-    assert(has_instruction(code, b"\x66\xc7\x85") && !has_instruction(code, b"\x66\x89\x85"))
-    // A misaligned field returns the record through the caller's pointer, held in rcx.
-    let loose = build(
+    let outcome =
+        "type Outcome { kind: u8, status: u8 }\ntype Box { value: Outcome }\n@private_kernel\npub fn hirsel_core_test"
+    for (
+        args,
+        value,
+    ) in [
+        (", k: u8, s: u8", "Outcome(kind: k, status: s)"),
+        ("", "Outcome(kind: 2u8, status: 1u8)"),
+    ] {
+        let written = record_stores(
+            "\(outcome)(p: MutPtr[Box]\(args)) noalloc { p.value = \(value) }\n",
+        )?
+        assert(written == [2u8])
+        let params = if args == "" {
+            ""
+        } else {
+            "k: u8, s: u8"
+        }
+        let returned = record_stores(
+            "\(outcome)(\(params)) -> Outcome noalloc {\n    let out = \(value)\n    out\n}\n",
+        )?
+        assert(list.is_empty(returned) || returned == [2u8])
+    }
+    let loose = record_stores(
         "@packed type Loose { a: u8, b: u16, d: u8 }\n@private_kernel\npub fn hirsel_core_test(a: u8, b: u16, d: u8) -> Loose noalloc { Loose(a: a, b: b, d: d) }\n",
-        "--emit=obj",
     )?
-    let code = definition(loose, b"hirsel_core_test")?
-    assert(has_instruction(code, b"\x89\x01") && !has_instruction(code, b"\x88\x01"))
+    assert(loose == [4u8])
     // Source order is field order, so no constructor computes a later word first.
     let Error(
         _,
@@ -520,6 +486,19 @@ fn compile_runtime(mode: String, format: String, take input: Bytes) -> Result[By
 }
 
 @test
+fn unreachable_local_functions_do_not_change_callback_addresses_or_code() -> Result[(), String] {
+    let table = "pub const hirsel_embed_ops: Inline[u64, 2] = [read_byte, 7]\n"
+    let read = "@private_kernel\nfn read_byte(p: u64) -> u64 noalloc { rt.load8(p) }\n"
+    let entry = wrapper("rt.global(hirsel_embed_ops) + read_byte(p)")
+    let live = build("\(table)\(read)\(entry)", "--emit=obj")?
+    let cycle =
+        "@private_kernel\nfn one(p: u64) -> u64 noalloc { two(p) }\n@private_kernel\nfn two(p: u64) -> u64 noalloc { one(p) }\n"
+    let mixed = build("\(table)\(cycle)\(read)\(entry)", "--emit=obj")?
+    assert(live == mixed)
+    Ok(())
+}
+
+@test
 fn data_binding_and_callback_relocations() -> Result[(), String] {
     let source_text = "@weak pub const hirsel_core_level: u8 = 2\npub const hirsel_embed_ops: Inline[u64,2] = [read_byte,7]\n@private_kernel\nfn read_byte() -> u64 noalloc { rt.load8(rt.global(hirsel_core_level)) }\n\(wrapper("rt.global(hirsel_embed_ops)"))"
     let obj = build(source_text, "--emit=obj")?
@@ -569,7 +548,11 @@ fn has_instruction(obj: Bytes, op: Bytes) -> bool {
 // Whether some register plus `off` becomes the first argument in one x86-64 instruction.
 fn addresses_argument(code: Bytes, off: u8) -> bool {
     for i in 0u64 .. list.len(code) - 2 {
-        if code[i] == 0x8d && code[i + 1] & 0xf8 == 0x78 && code[i + 2] == off {
+        if code[i + 2] == off
+            && (
+                (code[i] == 0x8d && code[i + 1] & 0xf8 == 0x78)
+                    || (code[i] == 0x83 && code[i + 1] == 0xc7)
+            ) {
             return true
         }
     }
@@ -1212,7 +1195,13 @@ fn runtime_layout_constants_fold_into_memory_and_address_operands() -> Result[()
         linux_object("\(defs)\(wrapper("rt.load64(p + rt.offset_of(Huge, tail))"))", LinuxX86, "")?,
         b"hirsel_core_test",
     )?
-    assert(has_instruction(huge_code, b"\xb9\x00\x00\x00\x80"))
+    let mut unsigned_offset = false
+    for i in 0u64 .. list.len(huge_code) - 4 {
+        if huge_code[i] & 0xf8 == 0xb8 && list.word_le::[u32](huge_code, i + 1) == 2147483648 {
+            unsigned_offset = true
+        }
+    }
+    assert(unsigned_offset)
     for (
         bad,
         needle,
