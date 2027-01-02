@@ -111,6 +111,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [exec-inspect](exec.hirsel) | Pass a desktop target, helper image and the absolute `rt-build` path to check its executable format, imports, symbols and linkage. |
 | [exec](../hirsel-exec-helper/README.md) | Run the Linux helper protocol and injected wait failure. Optionally pass a helper image and an emulator path. |
 | [exec-loader](exec.hirsel) | Build and run the Linux exec-loader binding guard-page and failed-setup probe. |
+| [confine-headers](confined.hirsel) | Build and run the [ELF and syscall filter checks](../hirsel-confine/tests/header_laws.hirsel) for this checkout. The native test evaluates both x86-64 and ARM64 filter tables. It needs the runtime builder and `ld`. |
 | [confine](confined.hirsel) | Build the [isolating launcher](../hirsel-confine/README.md), or take the image passed after the CLI. Try each forbidden action alone and through `run`, then drive the helper through `std.exec`. Drop, cancel and kill the caller, also during setup. Needs Linux 6.2, GCC, a static C library and a user other than root. |
 | [confine-verify](confined.hirsel) | Run the same checks for `verify` inside `/usr/bin/bwrap`. |
 | [confine-folders](confined.hirsel) | Check `run --system` as root in a disposable Docker container whose system folders the check changes. Uses the local image `debian:13-slim`, or the one passed after the launcher image, and never pulls. Exits 69 and prints `refused` without Docker or the image. Needs what `confine` needs. |

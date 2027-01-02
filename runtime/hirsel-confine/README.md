@@ -195,11 +195,22 @@ The [release build](../../tools/toolchain-dist/README.md) installs it in the Lin
 
 ## Test
 
-The [native test driver](../hirsel-native-tests/README.md) has three modes. `confine` covers
-`run` and needs Linux 6.2. `confine-verify` covers `verify` and needs `/usr/bin/bwrap`.
-`confine-folders` covers `--system` and needs Linux 6.2, Docker and `/dev/fuse`. All need GCC, a static C
-library and a user other than root. Each builds the launcher from this checkout, or tests the
-image passed after the CLI, where an empty argument means none.
+These are bare runtime sources. From the repository root, run the
+[native driver setup](../hirsel-native-tests/README.md#build) once. To check a change to the
+ELF reader or syscall tables, run the [header tests](tests/header_laws.hirsel) in that shell.
+
+```sh
+"$d/launch" "$d/driver" "$d" confine-headers "$H"
+```
+
+This links a small native program with `ld`. It evaluates both the x86-64 and ARM64 filter
+tables on the host. It does not launch a helper or need a container.
+
+The three integration modes need GCC, a static C library and a user other than root.
+`confine` covers `run` and needs Linux 6.2. `confine-verify` covers `verify` and needs
+`/usr/bin/bwrap`. Both also run the header tests. `confine-folders` covers `--system` and
+needs Linux 6.2, Docker and `/dev/fuse`. Each builds the launcher from this checkout or
+tests the image passed after the CLI, where an empty argument means none.
 
 ```sh
 "$d/launch" "$d/driver" "$d" confine "$H"
