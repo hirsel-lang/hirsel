@@ -95,6 +95,12 @@ the workspace or the given directory as cwd, stdin of at most 512 MiB, and captu
 stderr. The input is a sealed file in memory, so a program that takes a path can read it as
 `/dev/stdin`, and nothing stays on disk when either process stops.
 
+A resident passes a test program to the command that asked for it without a copy. Operation 9 of
+a `HIRSEL_RESIDENT1` request (slot 26), with the identity words at 32, sends the last image from
+slot 0 as an `SCM_RIGHTS` descriptor with one byte. The command calls slot 0 with a 32-byte
+`HIRSEL_RESIDENT1` request instead of a program to receive it, and waits at most the milliseconds
+at 24. It accepts only one sealed image, and the peer has the same user.
+
 ## The CLI started again
 
 Slot 16 (`issue_piped`) mode 13 starts the running CLI again with the given

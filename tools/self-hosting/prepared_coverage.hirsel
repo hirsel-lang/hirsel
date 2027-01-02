@@ -1868,6 +1868,48 @@ fn byte_argument(text: Bytes) -> Result[Bytes, ExecError] {
 // which tests run alone and what each may use.
 type TestImage = (u64, bool, List[String], u64, Bytes, Bytes)
 
+/// A `TestImage` that is sealed in memory: the key of its inputs, its streams, its purity, which
+/// tests run alone, what each may use, its digest, and the device and inode of the sealed file.
+pub type SealedFacts = (Bytes, u64, bool, List[String], u64, Bytes, u64, u64)
+
+/// The last test program that a resident linked. The resident passes the open file to the command
+/// that runs it, so the program is written once and never saved.
+pub type SealedTest {
+    facts: SealedFacts,
+    image: HostFile,
+}
+
+// A program as its launch takes it: one this process linked, or one that is already sealed, with
+// its device and inode.
+type LaunchImage = Linked(Bytes) | Sealed(HostFile, u64, u64)
+
+fn no_image(image: LaunchImage) -> bool {
+    match view image {
+        Linked(data) => list.is_empty(data),
+        Sealed(..) => false,
+    }
+}
+
+fn sealed_image(take image: LaunchImage) -> Result[(HostFile, u64, u64), ExecError] {
+    match take image {
+        Linked(take data) => seal_run(data),
+        Sealed(take file, device, inode) => Ok((take file, device, inode)),
+    }
+}
+
+/// Takes the program of `facts` from the connected resident.
+pub fn take_sealed(take facts: SealedFacts) -> Option[SealedTest] {
+    let (
+        take image,
+        device,
+        inode,
+    ) = result.ok(seal_run(generation_platform.resident_image_request()))?
+    if device != facts.6 || inode != facts.7 {
+        return None
+    }
+    Some(SealedTest(facts: take facts, image: take image))
+}
+
 // The parts of `image_inputs` in order, as a lookup record names the first that changed.
 const IMAGE_PARTS: Inline[String, 5] = ["compiler", "target", "grants", "options", "sources"]
 
@@ -2068,9 +2110,8 @@ fn last_inputs_scope() -> Bytes {
 }
 
 // The member and its selected tests, bound to `parts`, or to the member's location for the
-// inputs of its last build. `only` names the tests of an image built for part of a selection.
-// It starts differently from an image of just those tests, so its key differs too.
-fn image_key(request: Request, parts: Option[List[Bytes]], only: Option[List[String]]) -> Bytes {
+// inputs of its last build.
+fn image_key(request: Request, parts: Option[List[Bytes]]) -> Bytes {
     let mut buf: Bytes = []
     if let Tests(names, _, opts) = view request.invocation {
         match view parts {
@@ -2080,13 +2121,7 @@ fn image_key(request: Request, parts: Option[List[Bytes]], only: Option[List[Str
             None => list.append(mut buf, standalone.sha256_bytes(string.as_bytes(opts.location))),
         }
         list.append(mut buf, standalone.sha256_bytes(string.as_bytes(request.member)))
-        match view only {
-            Some(rows) => {
-                list.append(mut buf, b"part\x00")
-                list.append(mut buf, sorted_text(rows))
-            },
-            None => list.append(mut buf, sorted_text(names)),
-        }
+        list.append(mut buf, sorted_text(names))
     }
     standalone.sha256_bytes(buf)
 }
@@ -2095,10 +2130,9 @@ fn reused_image(
     launcher: Launcher,
     request: Request,
     inputs: Option[List[Bytes]],
-    missed: Option[List[String]],
     settled: bool,
     mut progress: Progress,
-) -> Option[TestImage] {
+) -> Option[(u64, bool, List[String], u64, LaunchImage, Bytes)] {
     if let Member(..) = view request.invocation {
         return None
     }
@@ -2106,22 +2140,40 @@ fn reused_image(
         note_lookup(mut progress, "test_binary", false, Some("uncacheable"))
         return None
     }
+    let key = image_key(request, Some(clone(parts)))
+    if let Some(take held) = replace(mut progress.sealed, None) && settled && held.facts.0 == key {
+        let SealedTest(
+            facts: (_, streams, pure, take alone, memory, take digest, device, inode),
+            image: take file,
+        ) = take held
+        note_lookup(mut progress, "test_binary", true, None)
+        let image = Sealed(take file, device, inode)
+        return Some((streams, pure, take alone, memory, take image, take digest))
+    }
+    // The sealed program of a resident stays there for the command that asks for it.
+    if let Some(resident) = view progress.resident {
+        if let Some((
+            held,
+            streams,
+            pure,
+            take alone,
+            memory,
+            take digest,
+            _,
+            _,
+        )) = sealed_facts(resident.code) && settled && held == key {
+            note_lookup(mut progress, "test_binary", true, None)
+            return Some((streams, pure, take alone, memory, Linked([]), take digest))
+        }
+    }
     let Ok(
         cache,
     ) = self_host.cache_open_default(launcher.workspace, launcher, None, None, true) else {
         note_lookup(mut progress, "test_binary", false, Some("unavailable"))
         return None
     }
-    let codec: std.codec.Codec[TestImage] = std.codec.of()
-    let mut keys: List[Bytes] = if settled {
-        [image_key(request, Some(clone(parts)), None)]
-    } else {
-        []
-    }
-    if settled && option.is_some(view missed) {
-        list.insert(mut keys, 0, image_key(request, Some(clone(parts)), clone(missed)))
-    }
-    for key in keys {
+    if settled && option.is_none(view progress.resident) {
+        let codec: std.codec.Codec[TestImage] = std.codec.of()
         if let Ok(Some((body, _))) = self_host.cache_lookup(cache, image_scope(), key) {
             if let Ok(
                 take held,
@@ -2133,7 +2185,15 @@ fn reused_image(
                 held.4,
             ) {
                 note_lookup(mut progress, "test_binary", true, None)
-                return Some(take held)
+                let (streams, pure, take alone, memory, take image, take digest) = take held
+                return Some((
+                    streams,
+                    pure,
+                    take alone,
+                    memory,
+                    Linked(take image),
+                    take digest,
+                ))
             }
         }
     }
@@ -2152,7 +2212,7 @@ fn miss_reason(cache: self_host.BuildCache, request: Request, parts: List[Bytes]
     let found = self_host.cache_lookup_quiet(
         cache,
         last_inputs_scope(),
-        image_key(request, None, None),
+        image_key(request, None),
     )
     let Ok(Some((last, _))) = found else {
         return "first_run"
@@ -2193,18 +2253,41 @@ fn keep_image(
     streams: check.GrantSet,
     pure: bool,
     turns: Turns,
-    image: Bytes,
+    mut image: Bytes,
     digest: Bytes,
-    only: Option[List[String]],
     reusable: bool,
+    mut progress: Progress,
 ) {
+    let key = image_key(request, Some(clone(parts)))
+    let mut stored = false
+    if let Some(mut resident) = progress.resident {
+        let mut sealed: Option[SealedTest] = None
+        if reusable {
+            if let Ok((take file, device, inode)) = seal_run(image) {
+                sealed = Some(SealedTest(
+                    facts: (
+                        clone(key),
+                        streams.bits,
+                        pure,
+                        clone(turns.alone),
+                        turns.memory,
+                        clone(digest),
+                        device,
+                        inode,
+                    ),
+                    image: take file,
+                ))
+                stored = true
+            }
+        }
+        hold_sealed(mut resident.code, take sealed)
+    }
     let Ok(
         cache,
     ) = self_host.cache_open_default(launcher.workspace, launcher, None, None, true) else {
         return
     }
-    let mut stored = false
-    if reusable {
+    if reusable && option.is_none(view progress.resident) {
         let codec: std.codec.Codec[TestImage] = std.codec.of()
         let mut body: Bytes = []
         let row: TestImage = (
@@ -2212,13 +2295,14 @@ fn keep_image(
             pure,
             clone(turns.alone),
             turns.memory,
-            clone(image),
+            replace(mut image, []),
             clone(digest),
         )
         if result.is_ok(std.codec.encode(codec, mut body, row)) {
-            let key = image_key(request, Some(clone(parts)), only)
             stored = result.is_ok(self_host.cache_store(cache, image_scope(), key, body))
         }
+        let (_, _, _, _, take built, _) = take row
+        image = take built
     }
     let mut last: Bytes = []
     for part in parts {
@@ -2232,7 +2316,7 @@ fn keep_image(
             0u8
         },
     )
-    let _ = self_host.cache_store(cache, last_inputs_scope(), image_key(request, None, None), last)
+    let _ = self_host.cache_store(cache, last_inputs_scope(), image_key(request, None), last)
 }
 
 // The case plan of a reused image. Only its run suites need the member's syntax.
