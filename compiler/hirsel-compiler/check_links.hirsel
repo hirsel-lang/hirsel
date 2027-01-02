@@ -289,34 +289,58 @@ fn next_descriptor(kinds: Bytes, kind: u8, mut start: u64) -> Option[u64] {
     Some(i)
 }
 
-// Each function described as one of the `needed` types, with that type, in the order written.
+// Each function described as one of the `needed` types, with that type, in the order of the
+// functions. Which bodies were left unread does not show in it.
 fn described_targets(
     m: source.syntax.Module,
+    unread: Unread,
     kinds: Bytes,
     tys: List[u32],
     targets: List[u32],
     needed: List[bool],
 ) -> List[(u32, u32)] {
-    let mut out: List[(u32, u32)] = ir.empty_list()
-    // Merge the two ordered searches so wrappers stay between the values they surround.
-    let end = list.len(kinds)
-    let mut value = option.unwrap_or(list.find_byte(kinds, 0, end, FUNCTION_VALUE), end)
-    let mut call = option.unwrap_or(list.find_byte(kinds, 0, end, LIBRARY_CALL), end)
-    while value < end || call < end {
-        let i = order.min(value, call)
-        if i == value {
-            value = option.unwrap_or(list.find_byte(kinds, i + 1, end, FUNCTION_VALUE), end)
-        } else {
-            call = option.unwrap_or(list.find_byte(kinds, i + 1, end, LIBRARY_CALL), end)
-        }
-        if !needed[int.widen(tys[i])] {
-            continue
-        }
-        if let Some(target) = named_target(m, kinds, targets, i) {
-            ir.push(mut out, (tys[i], target))
+    let mut found: List[u64] = ir.empty_list()
+    for kind in [FUNCTION_VALUE, LIBRARY_CALL] {
+        let mut start = 0u64
+        while let Some(i) = next_descriptor(kinds, kind, mut start) {
+            if needed[int.widen(tys[i])] {
+                if let Some(target) = named_target(m, kinds, targets, i) {
+                    ir.push(mut found, descriptor_row(tys[i], target))
+                }
+            }
         }
     }
+    for (_, sites) in view unread.callables {
+        ir.extend(mut found, sites.described)
+    }
+    list.sort_ordered(mut found)
+    let mut out: List[(u32, u32)] = ir.empty_list()
+    let mut last: Option[u64] = None
+    for row in found {
+        let ty: u32 = int.truncate(row)
+        if last != Some(row) && needed[int.widen(ty)] {
+            ir.push(mut out, (ty, int.truncate(row >> 32)))
+        }
+        last = Some(row)
+    }
     take out
+}
+
+fn revised_targets(m: source.syntax.Module, c: Ctx, needed: List[bool]) -> List[(u32, u32)] {
+    described_targets(m, c.unread, c.item.kind, c.item.types, c.item.target, needed)
+}
+
+fn descriptor_row(ty: u32, target: u32) -> u64 {
+    int.widen::[u32, u64](target) << 32 | int.widen::[u32, u64](ty)
+}
+
+fn note_described(tys: List[types.TypeRow], mut into: List[u64], ty: u32, target: u32) {
+    if ty == types.NO_TYPE {
+        return
+    }
+    if let types.StaticFnOf(_) | types.CodeOf(_) = tys[int.widen(ty)] {
+        ir.push(mut into, descriptor_row(ty, target))
+    }
 }
 
 // The function that the value at site `i`, a function or a call that wraps one, names.
@@ -350,27 +374,7 @@ fn descriptor_type(m: source.syntax.Module, tys: List[u32], e: u32) -> u32 {
     tys[int.widen(arg(m, args, 0).value.index)]
 }
 
-// Numbering restores every function value. Entry sites also restore every library
-// call, so only a named value without those sites can have an unread wrapper.
-fn unread_descriptor(m: source.syntax.Module, u: Unread, body: u32, flags: u32) -> bool {
-    if flags & CALLABLE_SITES == 0 {
-        return false
-    }
-    let Some(sites) = view map.get(u.callables, body) else {
-        return true
-    }
-    if flags & LOCAL_COLUMNS != 0 {
-        return false
-    }
-    for id in sites.values {
-        if int.widen(id) < list.len(m.functions) {
-            return true
-        }
-    }
-    false
-}
-
-// Expose any missing wrappers before following the bodies each revision is made of.
+// Read the bodies that each revision is made of.
 fn read_described(
     mut m: source.syntax.Module,
     mut c: Ctx,
@@ -379,18 +383,7 @@ fn read_described(
     local_base: List[u32],
     mut stats: compile_stats.CheckStats,
 ) -> Result[bool, Refusal] {
-    let revisions = list.contains(c.item.kind, CODE_REVISION)
-    if map.len(c.unread.rows) == 0 || !revisions && !list.contains(c.item.kind, CODE_IDENTITY) {
-        return Ok(true)
-    }
-    for i in 0u64 .. list.len(m.functions) {
-        let body = m.functions[i].body
-        if unread_descriptor(m, c.unread, body.index, unread_flags(c.unread, body))
-            && read_body(mut m, mut c, mut idx, r, local_base, body, mut stats)? == None {
-            return Ok(false)
-        }
-    }
-    if !revisions {
+    if map.len(c.unread.rows) == 0 || !list.contains(c.item.kind, CODE_REVISION) {
         return Ok(true)
     }
     let decoder = data_decoder_fns(m)
@@ -398,10 +391,7 @@ fn read_described(
     let mut made = no_reach(m, c)
     // A value that is only dropped names its finalizer nowhere.
     push_cleanups(m, true, mut made.work)
-    for (
-        _,
-        target,
-    ) in described_targets(m, c.item.kind, c.item.types, c.item.target, revision_types(m, c)) {
+    for (_, target) in revised_targets(m, c, revision_types(m, c)) {
         let _ = follow_from(m, c, decoder, ends, mut made, target, true)
     }
     for i in 0u64 .. list.len(made.functions) {
@@ -414,15 +404,6 @@ fn read_described(
         }
     }
     Ok(true)
-}
-
-fn need_described_read(m: source.syntax.Module, c: Checked) {
-    for (body, row) in c.unread.rows {
-        let flags = c.unread.saved[int.widen::[u32, u64](row) + 4]
-        if unread_descriptor(m, c.unread, body, flags) {
-            fail("described the functions of an unread body")
-        }
-    }
 }
 
 // The types of the functions whose revisions the program asks for.
@@ -471,7 +452,7 @@ fn doubt_revisions(
         clean.unsure = follow_bodies(m, c, decoder, ends, mut cleanups, true)
     }
     let mut doubted: List[(u32, u32)] = ir.empty_list()
-    for (ty, target) in described_targets(m, c.item.kind, c.item.types, c.item.target, needed) {
+    for (ty, target) in revised_targets(m, c, needed) {
         if follow_from(m, c, decoder, ends, mut clean, target, false) {
             ir.push(mut doubted, (ty, target))
             let unsure = clean.unsure
