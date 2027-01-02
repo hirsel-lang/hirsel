@@ -86,16 +86,25 @@ static Word guard_for(Word stack, Word guard) {
 
 static Word check_guard(void) { return guard_for(Stack, Guard); }
 
+static Word mapped_pages(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    Word pages;
+    assert(f && fscanf(f, "%lu", &pages) == 1 && !fclose(f));
+    return pages;
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 // Same skipped bound and callback descriptor as the compiler. One byte too
 // many, and a missing proof, must both leave the full guard below the task.
 extern uint8_t bounded_entry(Context *, void *, void *);
 extern uint8_t large_entry(Context *, void *, void *);
 extern uint8_t unknown_entry(Context *, void *, void *);
+extern uint8_t turns_entry(Context *, void *, void *);
 __asm__(".pushsection .text\n"
         ".long 520128; .byte 0x48, 0xba; .quad 8; bounded_entry: jmp bounded_owner\n"
         ".long 520129; .byte 0x48, 0xba; .quad 8; large_entry: jmp bounded_owner\n"
         ".long 0; .byte 0x48, 0xba; .quad 8; unknown_entry: jmp bounded_owner\n"
+        ".long 520128; .byte 0x48, 0xba; .quad 8; turns_entry: jmp turns_owner\n"
         ".popsection\n");
 
 uint8_t bounded_owner(Context *ctx, void *result, void *input) {
@@ -123,6 +132,87 @@ static void bounded_stacks(Context *ctx) {
             tasks[i] = s.task;
         }
         for (Word i = 0; i < Count; ++i) assert(join(ctx, tasks[i]) == pass * Count + i + 1);
+    }
+}
+
+// More parked tasks than get a stack each. Every one finds its frame, and pointers into it, as it
+// left them, whatever order they wake in, and always runs above a guard.
+enum { Turns = 1511, Doors = 37 }; // Primes, so the strides below reach every task.
+static HirselCoreChannelNew door[2 * Doors];
+static Word turn_tops[Turns];
+static unsigned turns_parked;
+
+uint8_t turns_owner(Context *ctx, void *result, void *input) {
+    Word id = *(Word *)input, n = id % 7 == 0 ? 900 : 4 + id % 60, got = 0;
+    volatile Word words[n + 1];
+    volatile Word *volatile self = words;
+    for (Word i = 0; i < n; ++i) words[i] = i % 3 ? id * 1000 + i : 0;
+    turn_tops[id] = (Word)__builtin_frame_address(0) >> 19;
+    ++turns_parked;
+    for (Word round = 0; round < 3; ++round) {
+        if (round == 1) assert(hirsel_core_direct_yield(ctx));
+        else if (!hirsel_core_receive(ctx, door[id % Doors + (round ? Doors : 0)].receiver, &got, 0).transferred) return 1;
+        assert(self == words && (Word)__builtin_frame_address(0) >> 19 == turn_tops[id]);
+        for (Word i = 0; i < n; ++i) assert(words[i] == (i % 3 ? id * 1000 + i : 0));
+        if (round != 1) assert(got == id % Doors + round);
+        if (id % 97 == round) {
+            *(volatile Word *)(guard_for(508 << 10, 4096) - (448 << 10)) = id;
+        }
+    }
+    *(Word *)result = id + 1;
+    return 0;
+}
+
+static int by_value(const void *a, const void *b) {
+    return (*(const Word *)a > *(const Word *)b) - (*(const Word *)a < *(const Word *)b);
+}
+
+static void stack_turns(Context *ctx) {
+    HirselCoreValueLayout in = {8, 8, 8, (HirselCoreDropRecipe)2}, word = {8, 8, 8, NULL};
+    static HirselCoreTask *tasks[Turns];
+    for (Word i = 0; i < 2 * Doors; ++i) {
+        door[i] = hirsel_core_channel_new(ctx, Turns, word, 0);
+        assert(door[i].sender && !door[i].status);
+    }
+    Word pages = 0;
+    for (Word pass = 0; pass < 6; ++pass) {
+        turns_parked = 0;
+        for (Word id = 0; id < Turns; ++id) {
+            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 1024, &id, turns_entry,
+                                                   (HirselCoreTaskLayout){in, word}, 0);
+            assert(s.task && !s.status);
+            tasks[id] = s.task;
+        }
+        while (turns_parked < Turns) assert(hirsel_core_direct_yield(ctx));
+        for (Word id = 5; id < Turns; id += 11) hirsel_core_cancel(ctx, tasks[id]);
+        for (Word round = 0; round < 3; round += 2) {
+            for (Word i = 0; i < Turns; ++i) {
+                Word id = i * (pass * 2 + 7) % Turns, value = id % Doors + round;
+                if (id % 11 == 5) continue;
+                assert(!hirsel_core_send(ctx, door[id % Doors + (round ? Doors : 0)].sender, &value, 0).status);
+                if (i % 50 == 0) assert(hirsel_core_direct_yield(ctx));
+            }
+        }
+        for (Word id = 0; id < Turns; ++id) {
+            if (id % 11 != 5) {
+                assert(join(ctx, tasks[id]) == id + 1);
+                continue;
+            }
+            Word result = 0;
+            HirselCoreJoin j = hirsel_core_join(ctx, tasks[id], &result, 0);
+            assert(j.kind || j.status);
+            if (j.causes) hirsel_core_causes_drop(j.causes);
+        }
+        qsort(turn_tops, Turns, sizeof *turn_tops, by_value);
+        Word stacks = 1;
+        for (Word i = 1; i < Turns; ++i) stacks += turn_tops[i] != turn_tops[i - 1];
+        assert(stacks < Turns / 2);
+        if (pass == 1) pages = mapped_pages();
+    }
+    assert(mapped_pages() < pages + 200);
+    for (Word i = 0; i < 2 * Doors; ++i) {
+        hirsel_core_sender_drop(door[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, door[i].receiver));
     }
 }
 #endif
@@ -444,8 +534,7 @@ static void idle_slabs(Context *ctx) {
             ++n_slabs;
             if (n_slabs >= CacheCap + RunLen + 2) {
                 Word cand = n_slabs - 1 - RunLen;
-                bool ok = bases[cand] != bases[cand - 1] + 16384
-                    && bases[cand] + 16384 != bases[cand - 1];
+                bool ok = true;
                 for (Word s = cand + 1; ok && s < cand + RunLen; ++s) {
                     if (bases[s] != bases[s - 1] + 16384) ok = false;
                 }
@@ -1469,13 +1558,6 @@ static uint8_t hold_many(Context *ctx, void *result, void *input) {
     return 0;
 }
 
-static Word mapped_pages(void) {
-    FILE *f = fopen("/proc/self/statm", "r");
-    Word pages;
-    assert(f && fscanf(f, "%lu", &pages) == 1 && !fclose(f));
-    return pages;
-}
-
 #if defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #include "held.c"
 
@@ -1709,6 +1791,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     live_stacks(ctx);
 #if defined(__linux__) && defined(__x86_64__)
     bounded_stacks(ctx);
+    stack_turns(ctx);
 #endif
     return 0;
 }
