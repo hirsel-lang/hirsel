@@ -78,15 +78,31 @@ fn within_limits(kind: u64, n: u64) -> bool noalloc {
     }
 }
 
+@private_kernel
+fn close_received(msg: u64) noalloc {
+    let got = rt.load64(msg + 152)
+    let mut i = 0
+    while i < got && i < 16 {
+        close_fd(rt.load32(msg + 160 + 4 * i))
+        i = i + 1
+    }
+    rt.store64(msg + 152, 0)
+}
+
 // One packet per transition on already connected private SOCK_SEQPACKET
 // channels. Extra bytes, ancillary data, EOF or cancellation all refuse.
 @private_kernel
 fn transition(fd: u64, tag: u64, count: u64, msg: u64) -> bool noalloc {
     let byte = rt.stack_alloc(8, 8)
-    hirsel_core_host_receive(fd, byte, 1, msg) == 1
+    rt.store64(msg + 152, 0)
+    let ok = hirsel_core_host_receive(fd, byte, 1, msg) == 1
         && rt.load8(byte) == tag
         && (rt.load32(msg + 48) & 40) == 0
         && rt.load64(msg + 152) == count
+    if !ok {
+        close_received(msg)
+    }
+    ok
 }
 
 @private_kernel
@@ -124,16 +140,15 @@ fn ready_before(cfg: u64, fd: u64, watch_control: bool) -> bool noalloc {
 @private_kernel
 fn redeem(cfg: u64, msg: u64) -> u64 noalloc {
     let mut input = 0 - 1
-    if uncordoned(cfg)
-        && confirm(3, 1)
-        && ready_before(cfg, 3, false)
-        && transition(3, 2, 1, msg)
-        && uncordoned(cfg) {
+    if uncordoned(cfg) && confirm(3, 1) && ready_before(cfg, 3, false) && transition(3, 2, 1, msg) {
         let fd = rt.load32(msg + 160)
-        if linux_sealed(fd)
+        if uncordoned(cfg)
+            && linux_sealed(fd)
             && within_limits(rt.load64(cfg + 16), file_size(fd))
             && rt.syscall(8, fd, 0, 0) == 0 {
             input = fd
+        } else {
+            close_fd(fd)
         }
     }
     input
@@ -204,40 +219,125 @@ const killed_key: Inline[u64, 2] = [0x6c6c696b5f6d6f6f, 0x20]
 // "max "
 const max_key: Inline[u64, 1] = [0x2078616d]
 
+// Parse a canonical non-negative decimal integer in [0, limit], returning -1 on error.
 @private_kernel
-fn control_metric(group: u64, file: u64, key: u64, width: u64) -> u64 noalloc {
-    let buf = rt.stack_alloc(512, 8)
-    let fd = opened(group, file, 0)
-    let mut value = 0
-    if !bad(fd) {
-        let n = rt.syscall(0, fd, buf, 512)
-        close_fd(fd)
-        if n < 512 {
-            let mut start = 0
-            let mut at = 0
-            while at < n {
-                if rt.load8(buf + at) == 10 {
-                    if at > start + width && (width == 0 || equal(buf + start, key, width)) {
-                        value = number(buf + start + width, buf + at, 0xffffffffffff)
-                    }
-                    start = at + 1
+fn metric_number(s: u64, end: u64, limit: u64) -> u64 noalloc {
+    if s >= end {
+        0 - 1
+    } else if s + 1 == end && rt.load8(s) == 48 {
+        0
+    } else if rt.load8(s) < 49 || rt.load8(s) > 57 {
+        0 - 1
+    } else {
+        let mut i = s
+        let mut n = 0
+        let mut ok = true
+        let tens = limit / 10
+        let ones = limit - tens * 10
+        while ok && i < end {
+            let b = rt.load8(i)
+            if b < 48 || b > 57 {
+                ok = false
+            } else {
+                let d = b - 48
+                if n > tens || (n == tens && d > ones) {
+                    ok = false
+                } else {
+                    n = n * 10 + d
+                    i = i + 1
                 }
-                at = at + 1
             }
         }
+        if ok {
+            n
+        } else {
+            0 - 1
+        }
     }
-    value
+}
+
+// Stream-read a cgroup metric file line by line and fail closed (-1) on open/read error,
+// missing key, unterminated line, line overflow, or malformed value.
+@private_kernel
+fn control_metric(group: u64, file: u64, key: u64, width: u64) -> u64 noalloc {
+    let chunk = rt.stack_alloc(512, 8)
+    let line = rt.stack_alloc(256, 8)
+    let fd = opened(group, file, 0)
+    if bad(fd) {
+        0 - 1
+    } else {
+        let mut value = 0
+        let mut found = false
+        let mut ok = true
+        let mut more = true
+        let mut line_len = 0
+        let mut total = 0
+        while ok && more {
+            let n = rt.syscall(0, fd, chunk, 512)
+            if n == 0 - 4 {} else if bad(n) || n > 512 {
+                ok = false
+            } else if n == 0 {
+                more = false
+            } else if n > 65536 - total {
+                ok = false
+            } else {
+                total = total + n
+                let mut i = 0
+                while ok && i < n {
+                    let b = rt.load8(chunk + i)
+                    if b == 10 {
+                        if width == 0 || (line_len > width && equal(line, key, width)) {
+                            let v = metric_number(line + width, line + line_len, 0xffffffffffff)
+                            if bad(v) {
+                                ok = false
+                            } else {
+                                value = v
+                                found = true
+                            }
+                        }
+                        line_len = 0
+                    } else if line_len >= 256 {
+                        ok = false
+                    } else {
+                        rt.store8(line + line_len, b)
+                        line_len = line_len + 1
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        close_fd(fd)
+        if ok && found && line_len == 0 {
+            value
+        } else {
+            0 - 1
+        }
+    }
 }
 
 @private_kernel
 fn resource_failure(group: u64) -> u64 noalloc {
-    let mut event = 0
-    if control_metric(group, rt.global(mem_events), rt.global(killed_key), 9) > 0 {
-        event = 1 | (control_metric(group, rt.global(mem_peak), 0, 0) << 8)
-    } else if control_metric(group, rt.global(pid_events), rt.global(max_key), 4) > 0 {
-        event = 2 | (control_metric(group, rt.global(pid_peak), 0, 0) << 8)
+    let oom = control_metric(group, rt.global(mem_events), rt.global(killed_key), 9)
+    let pids = control_metric(group, rt.global(pid_events), rt.global(max_key), 4)
+    if bad(oom) || bad(pids) {
+        3
+    } else if oom > 0 {
+        let peak = control_metric(group, rt.global(mem_peak), 0, 0)
+        if bad(peak) {
+            1
+        } else {
+            1 | (peak << 8)
+        }
+    } else if pids > 0 {
+        let peak = control_metric(group, rt.global(pid_peak), 0, 0)
+        if bad(peak) {
+            2
+        } else {
+            2 | (peak << 8)
+        }
+    } else {
+        0
     }
-    event
 }
 
 // Keep the pidfd until the entire leaf has drained. WNOWAIT obtains the

@@ -604,8 +604,11 @@ static void file_input(void) { dup2(open("open/font", O_RDONLY), 0); }
 static void verifies(char **tools) {
     static char *none[] = {NULL};
     static const struct { char *what, *without, *cause; char *more[6]; } rows[] = {
-        {"network", "socket", "sockets", {NULL}}, {"children", "fork", "child", {NULL}},
-        {"shared objects", "shared", "shared", {NULL}}, {"core limit", "core", "core", {NULL}},
+        {"network", "socket", "sockets", {NULL}}, {"socketpair", "socketpair", "sockets", {NULL}},
+        {"children", "fork", "child", {NULL}},
+        {"shared objects", "shared", "shared", {NULL}}, {"mq_unlink", "mq_unlink", "shared", {NULL}},
+        {"setns", "setns", "shared", {NULL}},
+        {"core limit", "core", "core", {NULL}},
         {"no core limit", "limit", "core", {NULL}},
         {"second ABI", "arch", "ABI", {NULL}},
         {"capabilities", "", "capabilities", {"--cap-add", "CAP_NET_ADMIN"}},
@@ -626,6 +629,10 @@ static void verifies(char **tools) {
     decodes(good, "/helper");
     for (unsigned i = 0; i < COUNT(rows); ++i)
         refused(rows[i].what, contained(tools, rows[i].without, rows[i].more, true), NULL, 121, rows[i].cause);
+    if (syscall(SYS_io_uring_enter, -1, 0, 0, 0) == -1 && errno != ENOSYS)
+        refused("io_uring_enter", contained(tools, "io_uring_enter", none, true), NULL, 121, "shared");
+    if (syscall(SYS_io_uring_register, -1, 0, 0, 0) == -1 && errno != ENOSYS)
+        refused("io_uring_register", contained(tools, "io_uring_register", none, true), NULL, 121, "shared");
     refused("writable root", contained(tools, "", none, false), NULL, 121, "writable");
     Words w = contained(tools, "", none, true);
     drop_word(&w, "--as-pid-1", "--unshare-pid");

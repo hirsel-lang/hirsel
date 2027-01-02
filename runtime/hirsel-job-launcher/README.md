@@ -114,7 +114,7 @@ Fence old
 launchers and reconcile incomplete records, leaves and publisher evidence
 before reopening admission after restart. Never reuse consumed IDs.
 
-The job starts in its own cgroup leaf and PID, IPC, network and mount
+The job starts in its own cgroup leaf and PID, IPC, UTS, cgroup, network and mount
 namespaces. It receives stdin, stdout, a null stderr and an empty environment.
 Before exec the launcher writes and reads back memory, zero swap, CPU quota
 and task bounds, sets descriptor, file and core limits and mounts a private

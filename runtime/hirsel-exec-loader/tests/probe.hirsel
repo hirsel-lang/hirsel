@@ -367,6 +367,140 @@ fn reviewed_policy() noalloc {
     demand(reviewed_code(binding, fields) == loader_denied(), 55)
 }
 
+// Approval reads ELF headers, PT_INTERP, and shebang lines via pread so a file truncated
+// after fstat returns false cleanly instead of faulting with SIGBUS.
+@private_kernel
+fn pread_approval() noalloc {
+    let name = rt.stack_alloc(16, 8)
+    rt.store64(name, 0x676d69)
+    let fd = rt.syscall(319, name, 1)
+    demand(rt.sys_errno(fd) == 0, 56)
+
+    let elf = rt.stack_alloc(176, 8)
+    rt.zero(elf, 176)
+    rt.store32(elf, 0x464c457f)
+    rt.store16(elf + 4, 0x102)
+    rt.store8(elf + 6, 1)
+    rt.store16(elf + 16, 2)
+    rt.store16(
+        elf + 18,
+        if rt.linux_arm64() == 1 {
+            183
+        } else {
+            62
+        },
+    )
+    rt.store64(elf + 24, 0x401000)
+    rt.store64(elf + 32, 64)
+    rt.store16(elf + 52, 64)
+    rt.store16(elf + 54, 56)
+    rt.store16(elf + 56, 2)
+    // PT_LOAD covering entry 0x401000
+    rt.store32(elf + 64, 1)
+    rt.store32(elf + 68, 5)
+    rt.store64(elf + 72, 0)
+    rt.store64(elf + 80, 0x400000)
+    rt.store64(elf + 96, 0x2000)
+    // PT_INTERP at offset 4096 (past actual 176-byte file length)
+    rt.store32(elf + 120, 3)
+    rt.store64(elf + 128, 4096)
+    rt.store64(elf + 152, 11)
+    demand(rt.syscall(18, fd, elf, 176, 0) == 176, 57)
+
+    let interp_buf = rt.stack_alloc(4096, 8)
+    let out = rt.stack_alloc(16, 8)
+    // Stale larger size from fstat before concurrent truncation must return false without SIGBUS.
+    demand(!loader_interpreter(fd, 8192, interp_buf, out), 58)
+
+    // Populate PT_INTERP at offset 4096 ("/lib/ld.so\0") so the image becomes valid.
+    let interp = rt.stack_alloc(16, 8)
+    rt.store64(interp, 0x646c2f62696c2f)
+    rt.store8(interp + 7, 46)
+    rt.store32(interp + 8, 0x006f73)
+    demand(rt.syscall(18, fd, interp, 11, 4096) == 11, 59)
+    demand(
+        loader_interpreter(fd, 8192, interp_buf, out)
+            && rt.load64(out + 8) == 10
+            && loader_equal(rt.load64(out), interp, 10),
+        60,
+    )
+
+    // Static ELF with only PT_LOAD reports "none".
+    rt.store16(elf + 56, 1)
+    demand(rt.syscall(18, fd, elf, 64, 0) == 64, 61)
+    demand(
+        loader_interpreter(fd, 8192, interp_buf, out)
+            && rt.load64(out + 8) == 4
+            && loader_equal(rt.load64(out), rt.global(loader_static), 4),
+        62,
+    )
+
+    // Truncated header fails cleanly without SIGBUS.
+    demand(rt.syscall(77, fd, 16) == 0, 63)
+    demand(!loader_interpreter(fd, 8192, interp_buf, out), 64)
+
+    // Shebang head read via pread handles valid and truncated scripts cleanly.
+    let shebang = rt.stack_alloc(16, 8)
+    rt.store64(shebang, 0x732f6e69622f2123)
+    rt.store16(shebang + 8, 0x0a68)
+    demand(rt.syscall(77, fd, 0) == 0 && rt.syscall(18, fd, shebang, 10, 0) == 10, 65)
+    let got = loader_pread_head(fd, interp_buf, 256, 0)
+    demand(got == 10 && loader_shebang(interp_buf, got, shebang + 2, 7), 66)
+    demand(rt.syscall(77, fd, 0) == 0 && loader_pread_head(fd, interp_buf, 256, 0) == 0, 67)
+    let closed = rt.syscall(3, fd)
+}
+
+// Pinned script encoding requires an interpreter pin in the pin table and embeds it on the wire.
+@private_kernel
+fn pinned_interpreter_encode() noalloc {
+    let body = rt.stack_alloc(256, 8)
+    let profile = rt.stack_alloc(bytes[LoaderProfile], 8)
+    rt.zero(profile, bytes[LoaderProfile])
+    let img = rt.stack_alloc(16, 8)
+    rt.store32(img, 2)
+    rt.store16(img + 4, 0x612f)
+    let interp = rt.stack_alloc(16, 8)
+    rt.store32(interp, 7)
+    rt.store64(interp + 4, 0x68732f6e69622f)
+    let empty = rt.stack_alloc(24, 8)
+    rt.zero(empty, 24)
+    let fields = rt.stack_alloc(40, 8)
+    let mut i = 0
+    while i < 5 {
+        rt.store64(fields + 8 * i, empty)
+        i = i + 1
+    }
+    let pins = rt.stack_alloc(128, 8)
+    rt.zero(pins, 128)
+    // Helper name length 0, count 1: only "/a" is pinned.
+    rt.store32(pins, 0)
+    rt.store32(pins + 4, 1)
+    rt.store32(pins + 8, 2)
+    rt.store16(pins + 12, 0x612f)
+    rt.store8(pins + 14, 0xaa)
+    let p = rt.borrow_mut(LoaderProfile, profile)
+    p.image = img
+    p.argv0 = img
+    p.fixed = empty
+    p.caller = empty
+    p.image_len = 2
+    p.image_path = img + 4
+    p.checks = 64
+    p.interpreter = interp
+    p.pinned = true
+    p.pins = pins
+    demand(loader_encode(body, profile, fields) == 0, 68)
+    // Add "/bin/sh" pin as entry 2; encoding now succeeds and includes the 32-byte interpreter pin.
+    rt.store32(pins + 4, 2)
+    let second = pins + 46
+    rt.store32(second, 7)
+    rt.store64(second + 4, 0x68732f6e69622f)
+    rt.store8(second + 11, 0x55)
+    let size = loader_encode(body, profile, fields)
+    // 32 image pin + (4+2 image) + (4+7 interp) + 32 interp pin = 81 before argv.
+    demand(size > 81 && rt.load8(body) == 0xaa && rt.load8(body + 49) == 0x55, 69)
+}
+
 @private_kernel
 pub fn hirsel_core_loader_probe() noalloc {
     field_bounds()
@@ -374,6 +508,8 @@ pub fn hirsel_core_loader_probe() noalloc {
     failed_setup()
     header_parsing()
     reviewed_policy()
+    pread_approval()
+    pinned_interpreter_encode()
     supplied_environment()
     let done = rt.syscall(231, 0)
 }

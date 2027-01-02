@@ -75,6 +75,49 @@ fn loader_append(line: u64, at: u64, data: u64, n: u64) -> u64 noalloc {
     at + n
 }
 
+// Read bounded bytes from an unsealed file without mmap, so concurrent truncation yields a
+// clean error instead of SIGBUS.
+@private_kernel
+fn loader_pread_exact(fd: u64, out: u64, n: u64, offset: u64) -> bool noalloc {
+    let mut at = 0
+    let mut ok = true
+    while ok && at < n {
+        let got = loader_pread(fd, out + at, n - at, offset + at)
+        if got == 0 - 4 {} else if rt.sys_errno(got) != 0 || got == 0 || got > n - at {
+            ok = false
+        } else {
+            at = at + got
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn loader_pread_head(fd: u64, out: u64, cap: u64, offset: u64) -> u64 noalloc {
+    let mut at = 0
+    let mut rc = 0
+    let mut more = true
+    while more && at < cap {
+        let got = loader_pread(fd, out + at, cap - at, offset + at)
+        if got == 0 - 4 {} else if rt.sys_errno(got) != 0 {
+            rc = got
+            more = false
+        } else if got == 0 {
+            more = false
+        } else if got > cap - at {
+            rc = 0 - 5
+            more = false
+        } else {
+            at = at + got
+        }
+    }
+    if rc != 0 {
+        rc
+    } else {
+        at
+    }
+}
+
 // Check one image and write its line. `scratch` holds the program's directory, whose length is
 // `dir`, then a path and the line.
 @private_kernel
@@ -98,6 +141,7 @@ fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noal
     let stat = rt.stack_alloc(16, 8)
     rt.zero(stat, 16)
     let name = rt.stack_alloc(16, 8)
+    let interp_buf = rt.stack_alloc(4096, 8)
     let mut fd = 0 - 1
     if (loader_absolute(image) || root != 0)
         && loader_copy(path, 0, scratch, root)
@@ -109,21 +153,26 @@ fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noal
     }
     let mut fault = loader_fault(rt.load64(stat), flags)
     let size = rt.load64(stat + 8)
-    let mut file = 0 - 1
     if fault == 0 {
         fault = 5
         if size != 0 {
-            file = c.hirsel_core_host_mmap(0, size, 1, 2, fd, 0)
-        }
-        if rt.sys_errno(file) == 0 {
             if interpreter == 0 {
-                if loader_interpreter(file, size, name) {
+                if loader_interpreter(fd, size, interp_buf, name) {
                     fault = 0
                 }
-            } else if loader_shebang(file, size, interpreter + 4, rt.load32(interpreter)) {
-                rt.store64(name, interpreter + 4)
-                rt.store64(name + 8, rt.load32(interpreter))
-                fault = 0
+            } else {
+                let want = if size < 256 {
+                    size
+                } else {
+                    256
+                }
+                let got = loader_pread_head(fd, interp_buf, want, 0)
+                if rt.sys_errno(got) == 0
+                    && loader_shebang(interp_buf, got, interpreter + 4, rt.load32(interpreter)) {
+                    rt.store64(name, interpreter + 4)
+                    rt.store64(name + 8, rt.load32(interpreter))
+                    fault = 0
+                }
             }
         }
     }
@@ -143,9 +192,6 @@ fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noal
     if fault == 0 {
         at = loader_append(line, at, rt.load64(name), rt.load64(name + 8))
         at = loader_append(line, at, tail + 4, rt.load32(tail))
-    }
-    if rt.sys_errno(file) == 0 {
-        let released = c.hirsel_core_host_munmap(file, size)
     }
     let written = loader_write(2, line, at) == 0
     written && fault == 0

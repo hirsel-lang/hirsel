@@ -67,13 +67,14 @@ symbolic links, scripts, and any file but a root-owned one with mode 0755.
 Relative images open beneath the transferred cwd and may not leave it.
 Linux executes the opened descriptor as /proc/self/fd/3, or with execveat where /proc is not mounted, and with CLOEXEC. Darwin checks the opened file, then spawns it in place by path.
 
-A frame with an image SHA-256 starts only that file. Linux takes a read lease on the
-opened file, hashes it, checks that the lease still holds and executes the same
-descriptor. The lease ends when the child has started, and its break signal is SIGURG,
-which is ignored by default. A file open for writing gives errno 26, and other bytes
-give 74. A file of another owner, or on a file system without leases, is hashed
-without one. Darwin refuses such a frame with errno 22. A frame with a zero SHA-256
-starts any image.
+A frame with an image SHA-256 starts only that file. Linux accepts a fully sealed
+memfd or takes a read lease on the opened file, hashes it, checks that the lease still
+holds and executes the same descriptor. The lease ends when the child has started, and
+its break signal is SIGURG, which is ignored by default. A file open for writing gives
+errno 26, other bytes give 74, and files that cannot be leased or sealed fail closed.
+Pinned script launches also include and verify a 32-byte interpreter SHA-256 after the
+interpreter path. Darwin refuses pinned frames with errno 22. A frame with a zero
+SHA-256 starts any image.
 
 Frames use a little-endian u32 body size followed by a byte tag and fields.
 Integers below are little-endian. A string has a u32 byte count. Each vector

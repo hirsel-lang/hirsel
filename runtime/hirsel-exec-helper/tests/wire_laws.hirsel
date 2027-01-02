@@ -315,11 +315,213 @@ fn direct_launch_without_parent() noalloc {
 }
 
 @private_kernel
+fn wire_sha256(data: u64, n: u64, out: u64) noalloc {
+    let h = rt.stack_alloc(32, 8)
+    let block = rt.stack_alloc(128, 8)
+    rt.copy(h, rt.global(loader_iv), 32)
+    if n >= 64 {
+        c_void.hirsel_core_sha256_blocks(h, data, n >> 6)
+    }
+    let rest = n & 63
+    let size = if rest < 56 {
+        64
+    } else {
+        128
+    }
+    rt.zero(block, size)
+    if rest != 0 {
+        rt.copy(block, data + (n & 0xffffffffffffffc0), rest)
+    }
+    rt.store8(block + rest, 128)
+    let mut i = 0
+    while i < 8 {
+        rt.store8(block + size - 1 - i, (n << 3) >> (8 * i))
+        i = i + 1
+    }
+    c_void.hirsel_core_sha256_blocks(h, block, size >> 6)
+    i = 0
+    while i < 32 {
+        rt.store8(out + i, rt.load8(h + (i ^ 3)))
+        i = i + 1
+    }
+}
+
+// Sealed memfds verify against their pin; unsealed memfds (EINVAL) and cross-owner files
+// (EACCES) fail closed rather than falling back to unleased hashing.
+@private_kernel
+fn sealed_laws() noalloc {
+    let name = rt.stack_alloc(16, 8)
+    let pin = rt.stack_alloc(32, 8)
+    rt.store64(name, 0x676d69)
+    wire_sha256(name, 0, pin)
+    let sealed = rt.syscall(319, name, 3)
+    wire_check(rt.sys_errno(sealed) == 0 && rt.syscall(72, sealed, 1033, 15) == 0, 82)
+    wire_check(exec_sealed(sealed, pin) == 0, 83)
+    rt.store8(pin, rt.load8(pin) ^ 1)
+    wire_check(exec_sealed(sealed, pin) == 74, 84)
+    rt.store8(pin, rt.load8(pin) ^ 1)
+    let c0 = rt.syscall(3, sealed)
+
+    let unsealed = rt.syscall(319, name, 3)
+    wire_check(rt.sys_errno(unsealed) == 0, 85)
+    wire_check(exec_sealed(unsealed, pin) == 22, 86)
+    let c1 = rt.syscall(3, unsealed)
+
+    if rt.syscall(107) != 0 {
+        rt.store64(name, 0x7572742f6e69622f)
+        rt.store64(name + 8, 0x65)
+        let root_fd = rt.syscall(257, 0 - 100, name, 0x80000, 0)
+        wire_check(rt.sys_errno(root_fd) == 0, 87)
+        wire_check(exec_sealed(root_fd, pin) == 13, 88)
+        let c2 = rt.syscall(3, root_fd)
+    }
+}
+
+// Pinned script launches require an interpreter SHA-256 on the wire and verify it on exec.
+@private_kernel
+fn pinned_shebang_laws() noalloc {
+    let s = rt.stack_alloc(bytes[SpawnPlan], 8)
+    let data = rt.stack_alloc(256, 8)
+    let vec = rt.stack_alloc(64, 8)
+    // Build a pinned shebang frame with image "a", interpreter "/bin/true", 1 arg "a", 0 env.
+    // 49 header + 5 image ("a") + 13 interp ("/bin/true") + [32 hash] + 13 argv + 8 env.
+    let mut mode = 0
+    while mode < 4 {
+        rt.zero(s, bytes[SpawnPlan])
+        rt.zero(data, 256)
+        // mode 0: unpinned without hash (valid)
+        // mode 1: pinned without hash (rejected)
+        // mode 2: pinned with zero hash (rejected)
+        // mode 3: pinned with non-zero hash (valid)
+        if mode != 0 {
+            rt.store8(data + 17, 1)
+        }
+        rt.store32(data + 49, 1)
+        rt.store8(data + 52, 64)
+        rt.store8(data + 53, 97)
+        rt.store32(data + 54, 9)
+        rt.store64(data + 58, 0x7572742f6e69622f)
+        rt.store8(data + 66, 0x65)
+        let mut at = 67
+        if mode >= 2 {
+            if mode == 3 {
+                rt.store8(data + at, 7)
+            }
+            at = at + 32
+        }
+        rt.store64(data + at, 1)
+        rt.store32(data + at + 8, 1)
+        rt.store8(data + at + 12, 97)
+        rt.store64(data + at + 13, 0)
+        let rc = hirsel_core_exec_parse(s, data, data + at + 21, vec, 8)
+        let plan = rt.borrow(SpawnPlan, s)
+        if mode == 0 {
+            wire_check(rc == 0 && plan.interpreter_hash == 0, 89)
+        } else if mode == 3 {
+            wire_check(rc == 0 && plan.interpreter_hash == data + 67, 90)
+        } else {
+            wire_check(rc == 1, 91)
+        }
+        mode = mode + 1
+    }
+
+    // Verify exec_select_image enforces interpreter hash and read lease on pinned shebang launches.
+    let dir = rt.stack_alloc(4096, 8)
+    let dir_len = rt.syscall(79, dir, 4000)
+    wire_check(dir_len > 1 && dir_len <= 4000, 92)
+    let interp_path = rt.stack_alloc(4096, 8)
+    let script_path = rt.stack_alloc(4096, 8)
+    rt.copy(interp_path, dir, dir_len - 1)
+    // "/interp-pin" (11 bytes + NUL)
+    rt.store64(interp_path + dir_len - 1, 0x707265746e692f)
+    rt.store8(interp_path + dir_len + 6, 45)
+    rt.store32(interp_path + dir_len + 7, 0x006e6970)
+    let interp_len = dir_len + 10
+    rt.copy(script_path, dir, dir_len - 1)
+    // "/script-pin" (11 bytes + NUL)
+    rt.store64(script_path + dir_len - 1, 0x7470697263732f)
+    rt.store8(script_path + dir_len + 6, 45)
+    rt.store32(script_path + dir_len + 7, 0x006e6970)
+
+    let elf = rt.stack_alloc(64, 8)
+    rt.zero(elf, 64)
+    rt.store32(elf, 0x464c457f)
+    rt.store16(elf + 4, 0x102)
+    rt.store16(elf + 16, 2)
+    rt.store16(
+        elf + 18,
+        if rt.linux_arm64() == 1 {
+            183
+        } else {
+            62
+        },
+    )
+    let interp_pin = rt.stack_alloc(32, 8)
+    wire_sha256(elf, 64, interp_pin)
+
+    let ifd = rt.syscall(257, 0 - 100, interp_path, 0x80242, 493)
+    wire_check(
+        rt.sys_errno(ifd) == 0
+            && rt.syscall(1, ifd, elf, 64) == 64
+            && rt.syscall(91, ifd, 493) == 0,
+        93,
+    )
+    let ci = rt.syscall(3, ifd)
+
+    let shebang = rt.stack_alloc(4096, 8)
+    rt.store16(shebang, 0x2123)
+    rt.copy(shebang + 2, interp_path, interp_len)
+    rt.store8(shebang + 2 + interp_len, 10)
+    let sfd = rt.syscall(257, 0 - 100, script_path, 0x80242, 493)
+    wire_check(
+        rt.sys_errno(sfd) == 0
+            && rt.syscall(1, sfd, shebang, interp_len + 3) == interp_len + 3
+            && rt.syscall(91, sfd, 493) == 0,
+        94,
+    )
+    let cs = rt.syscall(3, sfd)
+
+    let script_fd = rt.syscall(257, 0 - 100, script_path, 0x80000, 0)
+    wire_check(rt.sys_errno(script_fd) == 0, 95)
+    let script_pin = rt.stack_alloc(32, 8)
+    rt.zero(script_pin, 32)
+    rt.store8(script_pin, 1)
+    let buf = rt.stack_alloc(512, 8)
+
+    rt.zero(s, bytes[SpawnPlan])
+    let plan = rt.borrow_mut(SpawnPlan, s)
+    plan.hashes = script_pin
+    plan.interpreter = interp_path
+    plan.interpreter_len = interp_len
+    plan.argv = vec + 8
+    // Missing interpreter hash fails closed with EINVAL (22).
+    wire_check(exec_select_image(s, script_fd, buf) == 22, 96)
+    // Wrong interpreter hash fails with EBADMSG (74).
+    rt.store8(interp_pin, rt.load8(interp_pin) ^ 1)
+    plan.interpreter_hash = interp_pin
+    wire_check(exec_select_image(s, script_fd, buf) == 74, 97)
+    rt.store8(interp_pin, rt.load8(interp_pin) ^ 1)
+    // Open writer on interpreter blocks read lease with ETXTBSY (26).
+    let writer = rt.syscall(257, 0 - 100, interp_path, 0x80001, 0)
+    wire_check(rt.sys_errno(writer) == 0, 98)
+    wire_check(exec_select_image(s, script_fd, buf) == 26, 99)
+    let cw = rt.syscall(3, writer)
+    // Matching interpreter hash with no open writers succeeds.
+    wire_check(exec_select_image(s, script_fd, buf) == 0 && plan.script == script_fd, 100)
+    let cimg = rt.syscall(3, rt.u64(plan.image))
+    let cscr = rt.syscall(3, script_fd)
+    let u0 = rt.syscall(263, 0 - 100, interp_path, 0)
+    let u1 = rt.syscall(263, 0 - 100, script_path, 0)
+}
+
+@private_kernel
 pub fn hirsel_core_wire_laws() noalloc {
     changed_link()
     direct_launch_without_parent()
     script_interpreter()
     image_checks()
+    sealed_laws()
+    pinned_shebang_laws()
     arena_layout()
     wire_session()
     let page = rt.syscall(9, 0, 8192, 3, 34, 0 - 1, 0)

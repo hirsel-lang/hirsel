@@ -120,7 +120,15 @@ fn request_laws(cfg: u64, peer: u64) -> u64 noalloc {
     let msg = rt.stack_alloc(224, 8)
     let fd = sample_input(rt.global(sample_body), 4)
     send_input(peer, fd)
-    demand(bad(redeem(cfg, msg)) && transition(peer, 1, 0, msg), 20)
+    demand(bad(redeem(cfg, msg)), 20)
+    let rejected = rt.load32(msg + 160)
+    // A rejected SCM_RIGHTS descriptor must already be closed.
+    demand(rt.syscall(72, rejected, 1) == 0 - 9, 181)
+    demand(transition(peer, 1, 0, msg), 182)
+    // An unexpected SCM_RIGHTS descriptor sent to transition(..., count=0) is also closed.
+    send_input(peer, fd)
+    demand(!transition(3, 2, 0, msg), 183)
+    demand(rt.syscall(72, rt.load32(msg + 160), 1) == 0 - 9, 184)
     demand(linux_seal(fd) == 0, 21)
     send_input(peer, fd)
     close_fd(fd)
@@ -679,6 +687,168 @@ fn worker_library_laws() noalloc {
 }
 
 @private_kernel
+fn write_file_at(dir: u64, name: u64, data: u64, n: u64) noalloc {
+    let removed = rt.syscall(263, dir, name, 0)
+    let fd = create_file(dir, name)
+    demand(!bad(fd) && rt.syscall(1, fd, data, n) == n, 185)
+    close_fd(fd)
+}
+
+@private_kernel
+fn descriptor_custody_laws(dir: u64) noalloc {
+    let sub = rt.stack_alloc(16, 8)
+    // "fd-spoof"
+    rt.store64(sub, 0x666f6f70732d6466)
+    rt.store8(sub + 8, 0)
+    let removed_old = rt.syscall(263, dir, sub, 0x200)
+    demand(rt.syscall(258, dir, sub, 448) == 0, 186)
+    // Non-procfs directory is rejected by fstatfs magic (-ENODEV).
+    demand(linux_close_at_exec_dir(sub, 3) == 0 - 19, 187)
+    let dir_flags = 0x80000
+        | (
+            if rt.linux_arm64() == 1 {
+                0x4000
+            } else {
+                0x10000
+            }
+        )
+    let sub_fd = rt.syscall(257, dir, sub, dir_flags, 0)
+    demand(!bad(sub_fd), 188)
+    // Empty directory never saw its own dir fd and fails closed (-EINVAL).
+    demand(linux_mark_listed(sub_fd, 3) == 0 - 22, 189)
+    close_fd(sub_fd)
+
+    // Non-numeric, overflowing, and leading-zero entries fail closed (-EINVAL).
+    let entry_name = rt.stack_alloc(16, 8)
+    // "bogus"
+    rt.store64(entry_name, 0x7375676f62)
+    let sub_rw = rt.syscall(257, dir, sub, dir_flags, 0)
+    demand(!bad(sub_rw), 190)
+    let f1 = create_file(sub_rw, entry_name)
+    demand(!bad(f1), 191)
+    close_fd(f1)
+    demand(linux_mark_listed(sub_rw, 3) == 0 - 22, 192)
+    demand(rt.syscall(263, sub_rw, entry_name, 0) == 0, 193)
+    close_fd(sub_rw)
+
+    // "2147483648" (i32 overflow)
+    rt.store64(entry_name, 0x3633383437343132)
+    rt.store32(entry_name + 8, 0x00003834)
+    let sub_ov = rt.syscall(257, dir, sub, dir_flags, 0)
+    demand(!bad(sub_ov), 194)
+    let f2 = create_file(sub_ov, entry_name)
+    demand(!bad(f2), 195)
+    close_fd(f2)
+    demand(linux_mark_listed(sub_ov, 3) == 0 - 22, 196)
+    demand(rt.syscall(263, sub_ov, entry_name, 0) == 0, 197)
+    close_fd(sub_ov)
+
+    // "03" (non-canonical leading zero)
+    rt.store64(entry_name, 0x3330)
+    let sub_lz = rt.syscall(257, dir, sub, dir_flags, 0)
+    demand(!bad(sub_lz), 198)
+    let f3 = create_file(sub_lz, entry_name)
+    demand(!bad(f3), 199)
+    close_fd(f3)
+    demand(linux_mark_listed(sub_lz, 3) == 0 - 22, 200)
+    demand(rt.syscall(263, sub_lz, entry_name, 0) == 0, 201)
+    close_fd(sub_lz)
+    demand(rt.syscall(263, dir, sub, 0x200) == 0, 202)
+
+    // Genuine /proc/self/fd succeeds and marks descriptors >= first close-on-exec,
+    // even when first is higher than the opened procfs dir descriptor.
+    let probe_fd = rt.syscall(257, 0 - 100, rt.global(null_path), 0, 0)
+    demand(!bad(probe_fd) && (rt.syscall(72, probe_fd, 1) & 1) == 0, 203)
+    let high_fd = rt.syscall(72, probe_fd, 0, probe_fd + 5)
+    close_fd(probe_fd)
+    demand(!bad(high_fd) && (rt.syscall(72, high_fd, 1) & 1) == 0, 204)
+    demand(linux_close_at_exec_dir(rt.global(linux_descriptors), high_fd) == 0, 205)
+    demand((rt.syscall(72, high_fd, 1) & 1) == 1, 206)
+    close_fd(high_fd)
+}
+
+@private_kernel
+fn cgroup_metric_and_isolation_laws(dir: u64) noalloc {
+    // Worker clone flags include NET, PID, IPC, UTS, CGROUP, and NS namespaces.
+    let flags = worker_clone_flags()
+    demand(flags == 0x6e020000 && (flags & 0x04000000) != 0 && (flags & 0x02000000) != 0, 207)
+
+    let cg_name = rt.stack_alloc(16, 8)
+    // "cg-test"
+    rt.store64(cg_name, 0x747365742d6763)
+    let removed_old = rt.syscall(263, dir, cg_name, 0x200)
+    demand(rt.syscall(258, dir, cg_name, 448) == 0, 208)
+    let cg = directory(dir, cg_name)
+    demand(!bad(cg), 209)
+
+    // Missing metric files fail closed rather than reporting zero.
+    demand(bad(control_metric(cg, rt.global(mem_events), rt.global(killed_key), 9)), 210)
+    demand(resource_failure(cg) == 3, 211)
+
+    // Build a > 600-byte memory.events file with oom_kill after the 512-byte boundary.
+    let big = rt.stack_alloc(1024, 8)
+    let mut pos = 0
+    let mut rep = 0
+    while rep < 100 {
+        // "low 0\n" (6 bytes) -> 600 bytes of padding before oom_kill.
+        rt.store32(big + pos, 0x20776f6c)
+        rt.store16(big + pos + 4, 0x0a30)
+        pos = pos + 6
+        rep = rep + 1
+    }
+    // Append "oom_kill 1\n" (11 bytes) at offset 600.
+    rt.copy(big + pos, rt.global(killed_key), 9)
+    rt.store16(big + pos + 9, 0x0a31)
+    write_file_at(cg, rt.global(mem_events), big, pos + 11)
+
+    let line = rt.stack_alloc(32, 8)
+    // pids.events = "max 0\n"
+    rt.copy(line, rt.global(max_key), 4)
+    rt.store16(line + 4, 0x0a30)
+    write_file_at(cg, rt.global(pid_events), line, 6)
+    // memory.peak = "4096\n"
+    rt.store32(line, 0x36393034)
+    rt.store8(line + 4, 10)
+    write_file_at(cg, rt.global(mem_peak), line, 5)
+    demand(control_metric(cg, rt.global(mem_events), rt.global(killed_key), 9) == 1, 212)
+    demand(resource_failure(cg) == (1 | (4096 << 8)), 213)
+
+    // Same > 600-byte file with oom_kill 0 reports clean zero.
+    rt.store8(big + pos + 9, 48)
+    write_file_at(cg, rt.global(mem_events), big, pos + 11)
+    demand(control_metric(cg, rt.global(mem_events), rt.global(killed_key), 9) == 0, 214)
+    demand(resource_failure(cg) == 0, 215)
+
+    // pids.events "max 2\n" + pids.peak "17\n" reports pids limit failure.
+    rt.copy(line, rt.global(max_key), 4)
+    rt.store16(line + 4, 0x0a32)
+    write_file_at(cg, rt.global(pid_events), line, 6)
+    rt.store16(line, 0x3731)
+    rt.store8(line + 2, 10)
+    write_file_at(cg, rt.global(pid_peak), line, 3)
+    demand(resource_failure(cg) == (2 | (17 << 8)), 216)
+
+    // Unterminated trailing line fails closed.
+    write_file_at(cg, rt.global(mem_events), big, pos + 10)
+    demand(bad(control_metric(cg, rt.global(mem_events), rt.global(killed_key), 9)), 217)
+    demand(resource_failure(cg) == 3, 218)
+
+    // Malformed metric value fails closed.
+    rt.copy(line, rt.global(killed_key), 9)
+    rt.store64(line + 9, 0x0a7375676f62)
+    write_file_at(cg, rt.global(mem_events), line, 15)
+    demand(bad(control_metric(cg, rt.global(mem_events), rt.global(killed_key), 9)), 219)
+    demand(resource_failure(cg) == 3, 220)
+
+    let u0 = rt.syscall(263, cg, rt.global(mem_events), 0)
+    let u1 = rt.syscall(263, cg, rt.global(pid_events), 0)
+    let u2 = rt.syscall(263, cg, rt.global(mem_peak), 0)
+    let u3 = rt.syscall(263, cg, rt.global(pid_peak), 0)
+    close_fd(cg)
+    demand(rt.syscall(263, dir, cg_name, 0x200) == 0, 221)
+}
+
+@private_kernel
 pub fn hirsel_core_job_tests(argc: i32, argv: u64, env: u64) -> i32 noalloc {
     let cfg = rt.stack_alloc(112, 8)
     let sockets = rt.stack_alloc(16, 8)
@@ -724,6 +894,8 @@ pub fn hirsel_core_job_tests(argc: i32, argv: u64, env: u64) -> i32 noalloc {
     rt.store64(cfg + 64, signals())
     rt.store64(cfg + 104, 4)
     demand(!bad(dir) && !bad(lock) && !bad(rt.load64(cfg + 64)), 5)
+    descriptor_custody_laws(dir)
+    cgroup_metric_and_isolation_laws(dir)
     shield_laws(cfg, dir, lock)
     let input = request_laws(cfg, peer)
     publisher_laws(cfg, rt.load32(sockets + 12), input, lock)

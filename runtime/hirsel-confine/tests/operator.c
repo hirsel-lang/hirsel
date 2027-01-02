@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
         add((struct sock_filter)ANSWER(EPERM));
     }
     WITH("socket") refuse(SYS_socket);
+    WITH("socketpair") refuse(SYS_socketpair);
     WITH("fork") {
 #ifdef SYS_fork
         refuse(SYS_fork);
@@ -62,10 +63,13 @@ int main(int argc, char **argv) {
         static const int calls[] = {
             SYS_shmget, SYS_shmat, SYS_shmctl, SYS_semget, SYS_semop, SYS_semtimedop, SYS_semctl,
             SYS_msgget, SYS_msgsnd, SYS_msgrcv, SYS_msgctl, SYS_mq_open, SYS_add_key, SYS_request_key,
-            SYS_keyctl, SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register,
-            SYS_memfd_create, SYS_unshare, SYS_setns,
+            SYS_keyctl, SYS_io_uring_setup, SYS_memfd_create, SYS_unshare,
         };
         for (size_t i = 0; i < sizeof calls / sizeof *calls; ++i) refuse(calls[i]);
+        WITH("mq_unlink") refuse(SYS_mq_unlink);
+        WITH("setns") refuse(SYS_setns);
+        WITH("io_uring_enter") refuse(SYS_io_uring_enter);
+        WITH("io_uring_register") refuse(SYS_io_uring_register);
     }
     WITH("core") {
 #ifdef SYS_setrlimit
