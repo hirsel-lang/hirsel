@@ -559,6 +559,429 @@ func runConnOneshotReqreplyC4(rounds uint64) benchResult {
 	return benchResult{elapsedNs: elapsed, ops: total, digest: acc, p50Ns: p50, p99Ns: p99, p999Ns: p999}
 }
 
+func runLatestReadUncontendedC1(rounds uint64) benchResult {
+	var p atomic.Pointer[uint64]
+	v0 := uint64(42)
+	p.Store(&v0)
+	var acc uint64
+	t0 := time.Now()
+	for r := uint64(0); r < rounds; r++ {
+		for i := uint64(0); i < 64; i++ {
+			v := *p.Load()
+			acc += v + i
+		}
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: rounds * 64, digest: acc}
+}
+
+func runLatestPublishReadC1(rounds uint64) benchResult {
+	var p atomic.Pointer[uint64]
+	v0 := uint64(0)
+	p.Store(&v0)
+	var acc uint64
+	t0 := time.Now()
+	for i := uint64(0); i < rounds; i++ {
+		nv := i + 1
+		p.Store(&nv)
+		acc += *p.Load()
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: rounds, digest: acc}
+}
+
+func runPostedReadContendedN(rounds uint64, readers uint64) benchResult {
+	readsPer := rounds * 2
+	var p atomic.Pointer[uint64]
+	v0 := uint64(0)
+	p.Store(&v0)
+	var wg sync.WaitGroup
+	var pLast uint64
+	rSums := make([]uint64, readers)
+	t0 := time.Now()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := uint64(0); i < rounds; i++ {
+			nv := i + 1
+			p.Store(&nv)
+		}
+		pLast = rounds
+	}()
+	for ri := uint64(0); ri < readers; ri++ {
+		idx := ri
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var prev, ok uint64
+			for i := uint64(0); i < readsPer; i++ {
+				v := *p.Load()
+				if v < prev || v > rounds {
+					panic("non-monotonic posted read")
+				}
+				prev = v
+				ok++
+			}
+			rSums[idx] = ok
+		}()
+	}
+	wg.Wait()
+	var rSum uint64
+	for _, s := range rSums {
+		rSum += s
+	}
+	fv := *p.Load()
+	if fv != rounds {
+		panic("unexpected final posted value")
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	digest := pLast*1000003 + rSum + fv
+	return benchResult{elapsedNs: elapsed, ops: rounds + readers*readsPer, digest: digest}
+}
+
+func runRaceFirstWinnerC1(rounds uint64) benchResult {
+	const branches = uint64(8)
+	var acc uint64
+	t0 := time.Now()
+	for r := uint64(0); r < rounds; r++ {
+		winner := r % branches
+		ctx, cancel := context.WithCancel(context.Background())
+		resCh := make(chan uint64, 1)
+		var wg sync.WaitGroup
+		for i := uint64(0); i < branches; i++ {
+			wg.Add(1)
+			if i == winner {
+				val := (winner + 1) * (r + 1)
+				go func() {
+					defer wg.Done()
+					resCh <- val
+				}()
+			} else {
+				go func() {
+					defer wg.Done()
+					tm := time.NewTimer(60 * time.Second)
+					select {
+					case <-ctx.Done():
+						tm.Stop()
+					case <-tm.C:
+						panic("race loser fired unexpectedly")
+					}
+				}()
+			}
+		}
+		val := <-resCh
+		acc += val
+		cancel()
+		wg.Wait()
+		acc += (branches - 1) * 1000003
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: rounds * branches, digest: acc}
+}
+
+func runWaitgroupFanoutJoinC1(rounds uint64) benchResult {
+	const width = uint64(32)
+	var acc uint64
+	res := make([]uint64, width)
+	t0 := time.Now()
+	for r := uint64(0); r < rounds; r++ {
+		var wg sync.WaitGroup
+		base := r * width
+		for i := uint64(0); i < width; i++ {
+			idx := i
+			v := base + i + 1
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res[idx] = v * 7
+			}()
+		}
+		wg.Wait()
+		for i := uint64(0); i < width; i++ {
+			acc += res[i]
+		}
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: rounds * width, digest: acc}
+}
+
+func runWaitgroupFanoutJoinC4(rounds uint64) benchResult {
+	const width = uint64(8)
+	var acc uint64
+	res := make([]uint64, width)
+	t0 := time.Now()
+	for r := uint64(0); r < rounds; r++ {
+		var wg sync.WaitGroup
+		base := r * width
+		for i := uint64(0); i < width; i++ {
+			idx := i
+			seed := base + i + 1
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var sum uint64
+				for k := uint64(0); k < 64; k++ {
+					sum += seed + k
+				}
+				res[idx] = sum
+			}()
+		}
+		wg.Wait()
+		for i := uint64(0); i < width; i++ {
+			acc += res[i]
+		}
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: rounds * width, digest: acc}
+}
+
+type inboxMsg struct {
+	src uint64
+	val uint64
+}
+
+func runInboxMultiplex4SrcC1(rounds uint64) benchResult {
+	const srcs = uint64(4)
+	total := rounds * srcs
+	ch := make(chan inboxMsg, 32)
+	var wg sync.WaitGroup
+	t0 := time.Now()
+	for s := uint64(0); s < srcs; s++ {
+		src := s + 1
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := uint64(0); i < rounds; i++ {
+				ch <- inboxMsg{src: src, val: i + 1}
+			}
+		}()
+	}
+	var acc uint64
+	for i := uint64(0); i < total; i++ {
+		m := <-ch
+		acc += m.src*1000003 + m.val
+	}
+	wg.Wait()
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: total, digest: acc}
+}
+
+func runChanRecvTimeoutWaitC1(rounds uint64) benchResult {
+	a2b := make(chan uint64, 1)
+	b2a := make(chan uint64, 1)
+	lat := make([]uint64, 0, rounds)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := uint64(0); i < rounds; i++ {
+			v := <-a2b
+			b2a <- v + 1
+		}
+	}()
+	var acc uint64
+	t0 := time.Now()
+	for i := uint64(0); i < rounds; i++ {
+		s0 := time.Now()
+		a2b <- i + 1
+		tm := time.NewTimer(60 * time.Second)
+		var v uint64
+		select {
+		case v = <-b2a:
+			tm.Stop()
+		case <-tm.C:
+			panic("unexpected timeout")
+		}
+		lat = append(lat, uint64(time.Since(s0).Nanoseconds()))
+		acc += v
+	}
+	wg.Wait()
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	p50, p99, p999 := quantiles(lat)
+	return benchResult{elapsedNs: elapsed, ops: rounds, digest: acc, p50Ns: p50, p99Ns: p99, p999Ns: p999}
+}
+
+func runTimerSleepShortC1(rounds uint64) benchResult {
+	const width = uint64(32)
+	lat := make([]uint64, 0, rounds*width)
+	var acc uint64
+	vals := make([]uint64, width)
+	lates := make([]uint64, width)
+	t0 := time.Now()
+	for r := uint64(0); r < rounds; r++ {
+		deadline := time.Now().Add(200 * time.Microsecond)
+		var wg sync.WaitGroup
+		base := r * width
+		for i := uint64(0); i < width; i++ {
+			idx := i
+			val := base + i + 1
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d := time.Until(deadline)
+				if d > 0 {
+					time.Sleep(d)
+				}
+				late := time.Since(deadline)
+				if late < 0 {
+					late = 0
+				}
+				vals[idx] = val
+				lates[idx] = uint64(late.Nanoseconds())
+			}()
+		}
+		wg.Wait()
+		for i := uint64(0); i < width; i++ {
+			acc += vals[i]
+			lat = append(lat, lates[i])
+		}
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	p50, p99, p999 := quantiles(lat)
+	return benchResult{elapsedNs: elapsed, ops: rounds * width, digest: acc, p50Ns: p50, p99Ns: p99, p999Ns: p999}
+}
+
+func runTimerIntervalTickC1(rounds uint64) benchResult {
+	const period = 100 * time.Microsecond
+	lat := make([]uint64, 0, rounds)
+	var acc uint64
+	start := time.Now()
+	tk := time.NewTicker(period)
+	defer tk.Stop()
+	for i := uint64(0); i < rounds; i++ {
+		target := start.Add(time.Duration(i+1) * period)
+		<-tk.C
+		late := time.Since(target)
+		if late < 0 {
+			late = 0
+		}
+		lat = append(lat, uint64(late.Nanoseconds()))
+		acc += i + 1
+	}
+	elapsed := uint64(time.Since(start).Nanoseconds())
+	p50, p99, p999 := quantiles(lat)
+	return benchResult{elapsedNs: elapsed, ops: rounds, digest: acc, p50Ns: p50, p99Ns: p99, p999Ns: p999}
+}
+
+func runTimerRecvTimeoutExpireC1(rounds uint64) benchResult {
+	const width = uint64(16)
+	lat := make([]uint64, 0, rounds*width)
+	var acc uint64
+	vals := make([]uint64, width)
+	lates := make([]uint64, width)
+	t0 := time.Now()
+	for r := uint64(0); r < rounds; r++ {
+		deadline := time.Now().Add(100 * time.Microsecond)
+		var wg sync.WaitGroup
+		base := r * width
+		for i := uint64(0); i < width; i++ {
+			idx := i
+			val := base + i + 1
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ch := make(chan uint64, 1)
+				d := time.Until(deadline)
+				if d < 0 {
+					d = 0
+				}
+				tm := time.NewTimer(d)
+				select {
+				case <-ch:
+					panic("expected receive timeout")
+				case <-tm.C:
+				}
+				late := time.Since(deadline)
+				if late < 0 {
+					late = 0
+				}
+				vals[idx] = val
+				lates[idx] = uint64(late.Nanoseconds())
+			}()
+		}
+		wg.Wait()
+		for i := uint64(0); i < width; i++ {
+			acc += vals[i]
+			lat = append(lat, lates[i])
+		}
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	p50, p99, p999 := quantiles(lat)
+	return benchResult{elapsedNs: elapsed, ops: rounds * width, digest: acc, p50Ns: p50, p99Ns: p99, p999Ns: p999}
+}
+
+func runTimerManyArmedC4(rounds uint64) benchResult {
+	const units = uint64(4)
+	const k = uint64(64)
+	sums := make([]uint64, units)
+	var wg sync.WaitGroup
+	t0 := time.Now()
+	for u := uint64(0); u < units; u++ {
+		idx := u
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var acc uint64
+			for r := uint64(0); r < rounds; r++ {
+				ready := make(chan uint64, k)
+				ctx, cancel := context.WithCancel(context.Background())
+				var innerWg sync.WaitGroup
+				var cancelled atomic.Uint64
+				for i := uint64(0); i < k; i++ {
+					id := i + 1
+					innerWg.Add(1)
+					go func() {
+						defer innerWg.Done()
+						tm := time.NewTimer(60 * time.Second)
+						ready <- id
+						select {
+						case <-tm.C:
+							panic("cancelled timer fired unexpectedly")
+						case <-ctx.Done():
+							tm.Stop()
+							cancelled.Add(1)
+						}
+					}()
+				}
+				for i := uint64(0); i < k; i++ {
+					acc += <-ready
+				}
+				cancel()
+				innerWg.Wait()
+				if cancelled.Load() != k {
+					panic("expected all timers cancelled")
+				}
+				acc += k * 1000003
+			}
+			sums[idx] = acc
+		}()
+	}
+	wg.Wait()
+	var acc uint64
+	for _, s := range sums {
+		acc += s
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: rounds * units * k, digest: acc}
+}
+
+func runTimerClockNowC1(rounds uint64) benchResult {
+	total := rounds * 64
+	prev := time.Now()
+	t0 := prev
+	var acc uint64
+	for i := uint64(0); i < total; i++ {
+		now := time.Now()
+		if now.Before(prev) {
+			panic("monotonic clock regressed")
+		}
+		prev = now
+		acc++
+	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
+	return benchResult{elapsedNs: elapsed, ops: total, digest: acc}
+}
+
 var cases = []benchCase{
 	{"chan_spsc_ready_word_c1", 2000, 1, 0, runChanSpscReadyWordC1},
 	{"chan_spsc_pingpong_word_c1", 20000, 1, 1, runChanSpscPingpongWord},
@@ -585,6 +1008,21 @@ var cases = []benchCase{
 	{"conn_mpsc_word_c2", 2000, 2, 0, func(r uint64) benchResult { return runConnMpscWordN(r, 4) }},
 	{"conn_mpsc_word_c8", 2000, 8, 0, func(r uint64) benchResult { return runConnMpscWordN(r, 8) }},
 	{"conn_oneshot_reqreply_c4", 8000, 4, 1, runConnOneshotReqreplyC4},
+	{"latest_read_uncontended_c1", 5000, 1, 0, runLatestReadUncontendedC1},
+	{"latest_publish_read_c1", 100000, 1, 0, runLatestPublishReadC1},
+	{"posted_read_contended_c4", 20000, 4, 0, func(r uint64) benchResult { return runPostedReadContendedN(r, 3) }},
+	{"posted_read_contended_c8", 10000, 8, 0, func(r uint64) benchResult { return runPostedReadContendedN(r, 7) }},
+	{"race_first_winner_c1", 1500, 1, 0, runRaceFirstWinnerC1},
+	{"waitgroup_fanout_join_c1", 500, 1, 0, runWaitgroupFanoutJoinC1},
+	{"waitgroup_fanout_join_c4", 400, 4, 0, runWaitgroupFanoutJoinC4},
+	{"inbox_multiplex_4src_c1", 20000, 1, 0, runInboxMultiplex4SrcC1},
+	{"chan_recv_timeout_wait_c1", 15000, 1, 1, runChanRecvTimeoutWaitC1},
+	{"timer_sleep_short_c1", 40, 1, 1, runTimerSleepShortC1},
+	{"timer_interval_tick_c1", 150, 1, 1, runTimerIntervalTickC1},
+	{"timer_recv_timeout_expire_c1", 80, 1, 1, runTimerRecvTimeoutExpireC1},
+	{"timer_many_armed_c4", 50, 4, 0, runTimerManyArmedC4},
+	{"timer_clock_now_c1", 10000, 1, 0, runTimerClockNowC1},
+	{"cancel_tree_cascade_c4", 100, 4, 0, runCancelTreeCascadeC1},
 }
 
 func main() {

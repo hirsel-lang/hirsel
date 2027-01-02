@@ -50,6 +50,21 @@ const CASES: &[Case] = &[
     Case { name: "conn_mpsc_word_c2", rounds: 2000, cores: 2, has_latency: 0 },
     Case { name: "conn_mpsc_word_c8", rounds: 2000, cores: 8, has_latency: 0 },
     Case { name: "conn_oneshot_reqreply_c4", rounds: 8000, cores: 4, has_latency: 1 },
+    Case { name: "latest_read_uncontended_c1", rounds: 5000, cores: 1, has_latency: 0 },
+    Case { name: "latest_publish_read_c1", rounds: 100000, cores: 1, has_latency: 0 },
+    Case { name: "posted_read_contended_c4", rounds: 20000, cores: 4, has_latency: 0 },
+    Case { name: "posted_read_contended_c8", rounds: 10000, cores: 8, has_latency: 0 },
+    Case { name: "race_first_winner_c1", rounds: 1500, cores: 1, has_latency: 0 },
+    Case { name: "waitgroup_fanout_join_c1", rounds: 500, cores: 1, has_latency: 0 },
+    Case { name: "waitgroup_fanout_join_c4", rounds: 400, cores: 4, has_latency: 0 },
+    Case { name: "inbox_multiplex_4src_c1", rounds: 20000, cores: 1, has_latency: 0 },
+    Case { name: "chan_recv_timeout_wait_c1", rounds: 15000, cores: 1, has_latency: 1 },
+    Case { name: "timer_sleep_short_c1", rounds: 40, cores: 1, has_latency: 1 },
+    Case { name: "timer_interval_tick_c1", rounds: 150, cores: 1, has_latency: 1 },
+    Case { name: "timer_recv_timeout_expire_c1", rounds: 80, cores: 1, has_latency: 1 },
+    Case { name: "timer_many_armed_c4", rounds: 50, cores: 4, has_latency: 0 },
+    Case { name: "timer_clock_now_c1", rounds: 10000, cores: 1, has_latency: 0 },
+    Case { name: "cancel_tree_cascade_c4", rounds: 100, cores: 4, has_latency: 0 },
 ];
 
 fn quantiles(samples: &mut [u64]) -> (u64, u64, u64) {
@@ -544,6 +559,356 @@ async fn run_conn_oneshot_reqreply_c4(rounds: u64) -> BenchResult {
     BenchResult { elapsed_ns: elapsed, ops: total, digest: acc, p50_ns: p50, p99_ns: p99, p999_ns: p999 }
 }
 
+async fn run_latest_read_uncontended_c1(rounds: u64) -> BenchResult {
+    let (_tx, rx) = watch::channel(42u64);
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for _ in 0..rounds {
+        for i in 0..64u64 {
+            let v = *rx.borrow();
+            acc = acc.wrapping_add(v + i);
+        }
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds * 64, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_latest_publish_read_c1(rounds: u64) -> BenchResult {
+    let (tx, rx) = watch::channel(0u64);
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for i in 0..rounds {
+        tx.send_replace(i + 1);
+        let v = *rx.borrow();
+        acc = acc.wrapping_add(v);
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_posted_read_contended_n(rounds: u64, readers: u64) -> BenchResult {
+    let reads_per = rounds * 2;
+    let (tx, rx0) = watch::channel(0u64);
+    let t0 = Instant::now();
+    let pub_job = tokio::spawn(async move {
+        for i in 0..rounds {
+            tx.send_replace(i + 1);
+        }
+        rounds
+    });
+    let mut jobs = Vec::with_capacity(readers as usize);
+    for _ in 0..readers {
+        let rx = rx0.clone();
+        jobs.push(tokio::spawn(async move {
+            let mut prev = 0u64;
+            let mut ok = 0u64;
+            for _ in 0..reads_per {
+                let v = *rx.borrow();
+                if v < prev || v > rounds {
+                    panic!("non-monotonic posted read");
+                }
+                prev = v;
+                ok += 1;
+            }
+            ok
+        }));
+    }
+    let p_last = pub_job.await.unwrap();
+    let mut r_sum = 0u64;
+    for job in jobs {
+        r_sum = r_sum.wrapping_add(job.await.unwrap());
+    }
+    let fv = *rx0.borrow();
+    assert_eq!(fv, rounds);
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    let digest = p_last.wrapping_mul(1_000_003).wrapping_add(r_sum.wrapping_add(fv));
+    BenchResult {
+        elapsed_ns: elapsed,
+        ops: rounds + readers * reads_per,
+        digest,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    }
+}
+
+async fn run_race_first_winner_c1(rounds: u64) -> BenchResult {
+    let branches = 8u64;
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for r in 0..rounds {
+        let winner = r % branches;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+        let mut set = JoinSet::new();
+        for i in 0..branches {
+            if i == winner {
+                let val = (winner + 1) * (r + 1);
+                set.spawn(async move { val });
+            } else {
+                set.spawn(async move {
+                    tokio::time::sleep_until(deadline).await;
+                    panic!("race loser fired unexpectedly");
+                });
+            }
+        }
+        let val = set.join_next().await.unwrap().unwrap();
+        acc = acc.wrapping_add(val);
+        set.abort_all();
+        for _ in 1..branches {
+            match set.join_next().await {
+                Some(Err(e)) if e.is_cancelled() => acc = acc.wrapping_add(1_000_003),
+                _ => panic!("expected cancelled race loser"),
+            }
+        }
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds * branches, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_waitgroup_fanout_join_c1(rounds: u64) -> BenchResult {
+    let width = 32u64;
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for r in 0..rounds {
+        let mut set = JoinSet::new();
+        let base = r * width;
+        for i in 0..width {
+            let v = base + i + 1;
+            set.spawn(async move { v * 7 });
+        }
+        while let Some(res) = set.join_next().await {
+            acc = acc.wrapping_add(res.unwrap());
+        }
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds * width, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_waitgroup_fanout_join_c4(rounds: u64) -> BenchResult {
+    let width = 8u64;
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for r in 0..rounds {
+        let mut set = JoinSet::new();
+        let base = r * width;
+        for i in 0..width {
+            let seed = base + i + 1;
+            set.spawn(async move {
+                let mut sum = 0u64;
+                for k in 0..64u64 {
+                    sum = sum.wrapping_add(seed + k);
+                }
+                sum
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            acc = acc.wrapping_add(res.unwrap());
+        }
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds * width, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_inbox_multiplex_4src_c1(rounds: u64) -> BenchResult {
+    let srcs = 4u64;
+    let total = rounds * srcs;
+    let (tx, mut rx) = mpsc::channel::<(u64, u64)>(32);
+    let mut jobs = Vec::with_capacity(srcs as usize);
+    let t0 = Instant::now();
+    for s in 0..srcs {
+        let ptx = tx.clone();
+        let src = s + 1;
+        jobs.push(tokio::spawn(async move {
+            for i in 0..rounds {
+                ptx.send((src, i + 1)).await.unwrap();
+            }
+        }));
+    }
+    drop(tx);
+    let mut acc = 0u64;
+    for _ in 0..total {
+        let (src, val) = rx.recv().await.unwrap();
+        acc = acc.wrapping_add(src.wrapping_mul(1_000_003).wrapping_add(val));
+    }
+    for job in jobs {
+        job.await.unwrap();
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: total, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_chan_recv_timeout_wait_c1(rounds: u64) -> BenchResult {
+    let (a2b_tx, mut a2b_rx) = mpsc::channel::<u64>(1);
+    let (b2a_tx, mut b2a_rx) = mpsc::channel::<u64>(1);
+    let mut lat = Vec::with_capacity(rounds as usize);
+    let peer = tokio::spawn(async move {
+        for _ in 0..rounds {
+            let v = a2b_rx.recv().await.unwrap();
+            b2a_tx.send(v + 1).await.unwrap();
+        }
+    });
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for i in 0..rounds {
+        let s0 = Instant::now();
+        a2b_tx.send(i + 1).await.unwrap();
+        let v = tokio::time::timeout(Duration::from_secs(TIMEOUT_SECS), b2a_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        lat.push(s0.elapsed().as_nanos() as u64);
+        acc = acc.wrapping_add(v);
+    }
+    peer.await.unwrap();
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    let (p50, p99, p999) = quantiles(&mut lat);
+    BenchResult { elapsed_ns: elapsed, ops: rounds, digest: acc, p50_ns: p50, p99_ns: p99, p999_ns: p999 }
+}
+
+async fn run_timer_sleep_short_c1(rounds: u64) -> BenchResult {
+    let width = 32u64;
+    let mut lat = Vec::with_capacity((rounds * width) as usize);
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for r in 0..rounds {
+        let deadline = tokio::time::Instant::now() + Duration::from_micros(200);
+        let mut set = JoinSet::new();
+        let base = r * width;
+        for i in 0..width {
+            let val = base + i + 1;
+            set.spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let now = tokio::time::Instant::now();
+                let late = now.saturating_duration_since(deadline).as_nanos() as u64;
+                (val, late)
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            let (val, late) = res.unwrap();
+            acc = acc.wrapping_add(val);
+            lat.push(late);
+        }
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    let (p50, p99, p999) = quantiles(&mut lat);
+    BenchResult { elapsed_ns: elapsed, ops: rounds * width, digest: acc, p50_ns: p50, p99_ns: p99, p999_ns: p999 }
+}
+
+async fn run_timer_interval_tick_c1(rounds: u64) -> BenchResult {
+    let period = Duration::from_micros(100);
+    let mut lat = Vec::with_capacity(rounds as usize);
+    let mut acc = 0u64;
+    let start = tokio::time::Instant::now();
+    let mut iv = tokio::time::interval_at(start + period, period);
+    for i in 0..rounds {
+        let target = start + Duration::from_micros((i + 1) * 100);
+        iv.tick().await;
+        let now = tokio::time::Instant::now();
+        lat.push(now.saturating_duration_since(target).as_nanos() as u64);
+        acc = acc.wrapping_add(i + 1);
+    }
+    let elapsed = start.elapsed().as_nanos() as u64;
+    let (p50, p99, p999) = quantiles(&mut lat);
+    BenchResult { elapsed_ns: elapsed, ops: rounds, digest: acc, p50_ns: p50, p99_ns: p99, p999_ns: p999 }
+}
+
+async fn run_timer_recv_timeout_expire_c1(rounds: u64) -> BenchResult {
+    let width = 16u64;
+    let mut lat = Vec::with_capacity((rounds * width) as usize);
+    let mut acc = 0u64;
+    let t0 = Instant::now();
+    for r in 0..rounds {
+        let deadline = tokio::time::Instant::now() + Duration::from_micros(100);
+        let mut set = JoinSet::new();
+        let base = r * width;
+        for i in 0..width {
+            let val = base + i + 1;
+            set.spawn(async move {
+                let (_keep, mut rx) = mpsc::channel::<u64>(1);
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Err(_) => {
+                        let now = tokio::time::Instant::now();
+                        let late = now.saturating_duration_since(deadline).as_nanos() as u64;
+                        (val, late)
+                    }
+                    Ok(_) => panic!("expected receive timeout"),
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            let (val, late) = res.unwrap();
+            acc = acc.wrapping_add(val);
+            lat.push(late);
+        }
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    let (p50, p99, p999) = quantiles(&mut lat);
+    BenchResult { elapsed_ns: elapsed, ops: rounds * width, digest: acc, p50_ns: p50, p99_ns: p99, p999_ns: p999 }
+}
+
+async fn run_timer_many_armed_c4(rounds: u64) -> BenchResult {
+    let units = 4u64;
+    let k = 64u64;
+    let mut jobs = Vec::with_capacity(units as usize);
+    let t0 = Instant::now();
+    for _ in 0..units {
+        jobs.push(tokio::spawn(async move {
+            let mut acc = 0u64;
+            for _ in 0..rounds {
+                let (rtx, mut rrx) = mpsc::channel::<u64>(k as usize);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+                let mut inner = Vec::with_capacity(k as usize);
+                for i in 0..k {
+                    let tx = rtx.clone();
+                    let id = i + 1;
+                    inner.push(tokio::spawn(async move {
+                        tx.send(id).await.unwrap();
+                        tokio::time::sleep_until(deadline).await;
+                        panic!("cancelled timer fired unexpectedly");
+                    }));
+                }
+                drop(rtx);
+                for _ in 0..k {
+                    acc = acc.wrapping_add(rrx.recv().await.unwrap());
+                }
+                for h in &inner {
+                    h.abort();
+                }
+                for h in inner {
+                    match h.await {
+                        Err(e) if e.is_cancelled() => acc = acc.wrapping_add(1_000_003),
+                        _ => panic!("expected cancelled timer"),
+                    }
+                }
+            }
+            acc
+        }));
+    }
+    let mut acc = 0u64;
+    for job in jobs {
+        acc = acc.wrapping_add(job.await.unwrap());
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds * units * k, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_timer_clock_now_c1(rounds: u64) -> BenchResult {
+    let total = rounds * 64;
+    let mut prev = Instant::now();
+    let t0 = prev;
+    let mut acc = 0u64;
+    for _ in 0..total {
+        let now = Instant::now();
+        if now < prev {
+            panic!("monotonic clock regressed");
+        }
+        prev = now;
+        acc = acc.wrapping_add(1);
+    }
+    let elapsed = t0.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: total, digest: acc, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -593,6 +958,21 @@ fn main() {
             "conn_mpsc_word_c2" => run_conn_mpsc_word_n(rounds, 4).await,
             "conn_mpsc_word_c8" => run_conn_mpsc_word_n(rounds, 8).await,
             "conn_oneshot_reqreply_c4" => run_conn_oneshot_reqreply_c4(rounds).await,
+            "latest_read_uncontended_c1" => run_latest_read_uncontended_c1(rounds).await,
+            "latest_publish_read_c1" => run_latest_publish_read_c1(rounds).await,
+            "posted_read_contended_c4" => run_posted_read_contended_n(rounds, 3).await,
+            "posted_read_contended_c8" => run_posted_read_contended_n(rounds, 7).await,
+            "race_first_winner_c1" => run_race_first_winner_c1(rounds).await,
+            "waitgroup_fanout_join_c1" => run_waitgroup_fanout_join_c1(rounds).await,
+            "waitgroup_fanout_join_c4" => run_waitgroup_fanout_join_c4(rounds).await,
+            "inbox_multiplex_4src_c1" => run_inbox_multiplex_4src_c1(rounds).await,
+            "chan_recv_timeout_wait_c1" => run_chan_recv_timeout_wait_c1(rounds).await,
+            "timer_sleep_short_c1" => run_timer_sleep_short_c1(rounds).await,
+            "timer_interval_tick_c1" => run_timer_interval_tick_c1(rounds).await,
+            "timer_recv_timeout_expire_c1" => run_timer_recv_timeout_expire_c1(rounds).await,
+            "timer_many_armed_c4" => run_timer_many_armed_c4(rounds).await,
+            "timer_clock_now_c1" => run_timer_clock_now_c1(rounds).await,
+            "cancel_tree_cascade_c4" => run_cancel_tree_cascade_c1(rounds).await,
             _ => process::exit(2),
         }
     });

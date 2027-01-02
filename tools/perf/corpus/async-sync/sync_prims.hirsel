@@ -1,0 +1,619 @@
+const TASK_BUDGET: u64 = 65536
+const UNIT_BUDGET: u64 = 524288
+const PUB_BUDGET: u64 = 8388608
+const FAR_NS: u64 = 60000000000
+
+fn read_u64(v: u64) -> u64 {
+    v
+}
+
+// 1. latest_read_uncontended_c1
+pub fn run_latest_read_uncontended_c1(_t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let h = latest.new(arc.new(42u64))
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        for i in 0u64 .. 64 {
+            let v = read_u64(latest.read(h))
+            acc = int.wrapping_add(acc, v + i)
+        }
+    }
+    let elapsed = host.mono_ns(c) - t0
+    drop(take h)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * 64,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 2. latest_publish_read_c1
+pub fn run_latest_publish_read_c1(_t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let h = latest.new(arc.new(0u64))
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for i in 0u64 .. rounds {
+        latest.publish(h, arc.new(i + 1))
+        let v = read_u64(latest.read(h))
+        acc = int.wrapping_add(acc, v)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    drop(take h)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 3 & 4. posted_read_contended_c4 / c8
+fn posted_publisher(take p: Publisher[u64], rounds: u64) -> u64 {
+    for i in 0u64 .. rounds {
+        let _ = posted.publish(p, shared.new(i + 1))
+    }
+    rounds
+}
+
+fn posted_reader(take r: Reader[u64], reads: u64, limit: u64) -> u64 {
+    let mut prev = 0u64
+    let mut ok = 0u64
+    for _ in 0u64 .. reads {
+        let snap = posted.read(r)
+        let v = read_u64(snap.value)
+        if v < prev || v > limit {
+            fail("non-monotonic posted read")
+        }
+        prev = v
+        ok += 1
+    }
+    ok
+}
+
+fn run_posted_read_contended_n(
+    t: Tasks,
+    c: Clock,
+    rounds: u64,
+    readers: u64,
+) -> channels.BenchResult {
+    let reads_per = rounds * 2
+    let (pub_h, r0) = posted.new(shared.new(0u64))
+    let t0 = host.mono_ns(c)
+    let pub_job = task.spawn_unit(t, bytes PUB_BUDGET, take pub_h, rounds, posted_publisher)
+    let mut jobs: List[Task[u64]] = list.with_capacity(readers)
+    for _ in 0u64 .. readers {
+        list.push(
+            mut jobs,
+            task.spawn_unit(t, bytes UNIT_BUDGET, posted.reader(r0), reads_per, rounds, posted_reader),
+        )
+    }
+    let p_last = std.task.value(take pub_job)
+    let mut r_sum = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        r_sum = int.wrapping_add(r_sum, std.task.value(take job))
+    }
+    let fin = posted.read(r0)
+    let fv = read_u64(fin.value)
+    assert(fv == rounds)
+    let elapsed = host.mono_ns(c) - t0
+    drop(take r0)
+    let digest = int.wrapping_add(p_last * 1000003u64, r_sum + fv)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds + readers * reads_per,
+        digest: digest,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+pub fn run_posted_read_contended_c4(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    run_posted_read_contended_n(t, c, rounds, 3)
+}
+
+pub fn run_posted_read_contended_c8(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    run_posted_read_contended_n(t, c, rounds, 7)
+}
+
+// 5. race_first_winner_c1
+fn race_winner(val: u64) -> u64 {
+    val
+}
+
+fn race_loser(c: Clock, deadline: u64) -> u64 {
+    match host.wait_until(c, deadline) {
+        Ok(()) => fail("race loser fired unexpectedly"),
+        Error(Aborted) => {
+            task.check_cancel()
+            fail("race loser aborted without cancel")
+        },
+    }
+}
+
+pub fn run_race_first_winner_c1(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let branches = 8u64
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let winner = r % branches
+        let deadline = host.mono_ns(c) + FAR_NS
+        let mut set: TaskSet[u64] = result.unwrap(task.set(branches))
+        for i in 0u64 .. branches {
+            if i == winner {
+                let _ = task.add(
+                    mut set,
+                    task.spawn(t, bytes TASK_BUDGET, (winner + 1) * (r + 1), race_winner),
+                )
+            } else {
+                let _ = task.add(
+                    mut set,
+                    task.spawn(t, bytes TASK_BUDGET, c, deadline, race_loser),
+                )
+            }
+        }
+        let Done(_, Ok(val)) = task.next(mut set, Never) else {
+            fail("expected race winner")
+        }
+        acc = int.wrapping_add(acc, val)
+        task.cancel_all(mut set)
+        for _ in 1u64 .. branches {
+            match task.next(mut set, Never) {
+                Done(_, Error(Cancelled(_))) => { acc = int.wrapping_add(acc, 1000003u64) },
+                Done(_, Ok(_) | Error(Failed(_))) | Empty | TimedOut => fail("expected cancelled race loser"),
+            }
+        }
+        drop(take set)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * branches,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 6. waitgroup_fanout_join_c1
+fn wg_local_worker(val: u64) -> u64 {
+    val * 7
+}
+
+pub fn run_waitgroup_fanout_join_c1(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let width = 32u64
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let mut set: TaskSet[u64] = result.unwrap(task.set(width))
+        let base = r * width
+        for i in 0u64 .. width {
+            let _ = task.add(mut set, task.spawn(t, bytes TASK_BUDGET, base + i + 1, wg_local_worker))
+        }
+        for _ in 0u64 .. width {
+            let Done(_, Ok(val)) = task.next(mut set, Never) else {
+                fail("expected wg local worker")
+            }
+            acc = int.wrapping_add(acc, val)
+        }
+        drop(take set)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * width,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 7. waitgroup_fanout_join_c4
+fn wg_unit_worker(seed: u64) -> u64 {
+    let mut sum = 0u64
+    for k in 0u64 .. 64 {
+        sum = int.wrapping_add(sum, seed + k)
+    }
+    sum
+}
+
+pub fn run_waitgroup_fanout_join_c4(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let width = 8u64
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let mut set: TaskSet[u64] = result.unwrap(task.set(width))
+        let base = r * width
+        for i in 0u64 .. width {
+            let _ = task.add(
+                mut set,
+                task.spawn_unit(t, bytes UNIT_BUDGET, base + i + 1, wg_unit_worker),
+            )
+        }
+        for _ in 0u64 .. width {
+            let Done(_, Ok(val)) = task.next(mut set, Never) else {
+                fail("expected wg unit worker")
+            }
+            acc = int.wrapping_add(acc, val)
+        }
+        drop(take set)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * width,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 8. inbox_multiplex_4src_c1
+type InboxMsg {
+    src: u64,
+    val: u64
+}
+
+fn inbox_producer(take tx: Sender[InboxMsg], src: u64, count: u64) {
+    for i in 0u64 .. count {
+        result.unwrap(channel.send(tx, InboxMsg(src: src, val: i + 1)))
+    }
+}
+
+pub fn run_inbox_multiplex_4src_c1(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let srcs = 4u64
+    let total = rounds * srcs
+    let (tx, rx) = channel.new::[InboxMsg](32)
+    let mut jobs: List[Task[()]] = list.with_capacity(srcs)
+    let t0 = host.mono_ns(c)
+    for s in 0u64 .. srcs {
+        list.push(
+            mut jobs,
+            task.spawn(t, bytes TASK_BUDGET, channel.sender(tx), s + 1, rounds, inbox_producer),
+        )
+    }
+    drop(take tx)
+    let mut acc = 0u64
+    for _ in 0u64 .. total {
+        let m = result.unwrap(channel.receive(rx))
+        acc = int.wrapping_add(acc, m.src * 1000003u64 + m.val)
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        std.task.value(take job)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    drop(take rx)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: total,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 9. chan_recv_timeout_wait_c1
+fn pong_worker(take rx: Receiver[u64], take tx: Sender[u64], rounds: u64) {
+    for _ in 0u64 .. rounds {
+        let v = result.unwrap(channel.receive(rx))
+        result.unwrap(channel.send(tx, v + 1))
+    }
+}
+
+pub fn run_chan_recv_timeout_wait_c1(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let (a2b_tx, a2b_rx) = channel.new::[u64](1)
+    let (b2a_tx, b2a_rx) = channel.new::[u64](1)
+    let mut lat: List[u64] = list.with_capacity(rounds)
+    let peer = task.spawn(t, bytes TASK_BUDGET, take a2b_rx, take b2a_tx, rounds, pong_worker)
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for i in 0u64 .. rounds {
+        let s0 = host.mono_ns(c)
+        result.unwrap(channel.send(a2b_tx, i + 1))
+        let v = result.unwrap(channel.receive_until(b2a_rx, At(c, s0 + FAR_NS)))
+        list.push(mut lat, host.mono_ns(c) - s0)
+        acc = int.wrapping_add(acc, v)
+    }
+    std.task.value(take peer)
+    let elapsed = host.mono_ns(c) - t0
+    drop(take a2b_tx)
+    drop(take b2a_rx)
+    let (p50, p99, p999) = channels.quantiles(mut lat)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds,
+        digest: acc,
+        p50_ns: p50,
+        p99_ns: p99,
+        p999_ns: p999,
+    )
+}
+
+// 10. timer_sleep_short_c1
+fn short_sleeper(c: Clock, deadline: u64, val: u64) -> (u64, u64) {
+    host.sleep_until(c, deadline)
+    let now = host.mono_ns(c)
+    let late = if now > deadline { now - deadline } else { 0u64 }
+    (val, late)
+}
+
+pub fn run_timer_sleep_short_c1(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let width = 32u64
+    let mut lat: List[u64] = list.with_capacity(rounds * width)
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let deadline = host.mono_ns(c) + 200000u64
+        let mut set: TaskSet[(u64, u64)] = result.unwrap(task.set(width))
+        let base = r * width
+        for i in 0u64 .. width {
+            let _ = task.add(
+                mut set,
+                task.spawn(t, bytes TASK_BUDGET, c, deadline, base + i + 1, short_sleeper),
+            )
+        }
+        for _ in 0u64 .. width {
+            let Done(_, Ok((val, late))) = task.next(mut set, Never) else {
+                fail("expected short sleeper")
+            }
+            acc = int.wrapping_add(acc, val)
+            list.push(mut lat, late)
+        }
+        drop(take set)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    let (p50, p99, p999) = channels.quantiles(mut lat)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * width,
+        digest: acc,
+        p50_ns: p50,
+        p99_ns: p99,
+        p999_ns: p999,
+    )
+}
+
+// 11. timer_interval_tick_c1
+pub fn run_timer_interval_tick_c1(_t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let period = 100000u64
+    let mut lat: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for i in 0u64 .. rounds {
+        let target = t0 + (i + 1) * period
+        host.sleep_until(c, target)
+        let now = host.mono_ns(c)
+        let late = if now > target { now - target } else { 0u64 }
+        list.push(mut lat, late)
+        acc = int.wrapping_add(acc, i + 1)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    let (p50, p99, p999) = channels.quantiles(mut lat)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds,
+        digest: acc,
+        p50_ns: p50,
+        p99_ns: p99,
+        p999_ns: p999,
+    )
+}
+
+// 12. timer_recv_timeout_expire_c1
+fn expire_waiter(c: Clock, deadline: u64, val: u64) -> (u64, u64) {
+    let (keep, rx) = channel.new::[u64](1)
+    let Error(Empty) = channel.receive_until(rx, At(c, deadline)) else {
+        fail("expected receive_until timeout")
+    }
+    let now = host.mono_ns(c)
+    drop(take keep)
+    drop(take rx)
+    let late = if now > deadline { now - deadline } else { 0u64 }
+    (val, late)
+}
+
+pub fn run_timer_recv_timeout_expire_c1(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let width = 16u64
+    let mut lat: List[u64] = list.with_capacity(rounds * width)
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let deadline = host.mono_ns(c) + 100000u64
+        let mut set: TaskSet[(u64, u64)] = result.unwrap(task.set(width))
+        let base = r * width
+        for i in 0u64 .. width {
+            let _ = task.add(
+                mut set,
+                task.spawn(t, bytes TASK_BUDGET, c, deadline, base + i + 1, expire_waiter),
+            )
+        }
+        for _ in 0u64 .. width {
+            let Done(_, Ok((val, late))) = task.next(mut set, Never) else {
+                fail("expected expire waiter")
+            }
+            acc = int.wrapping_add(acc, val)
+            list.push(mut lat, late)
+        }
+        drop(take set)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    let (p50, p99, p999) = channels.quantiles(mut lat)
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * width,
+        digest: acc,
+        p50_ns: p50,
+        p99_ns: p99,
+        p999_ns: p999,
+    )
+}
+
+// 13. timer_many_armed_c4
+fn many_timer_sleeper(c: Clock, take ready: Sender[u64], id: u64, deadline: u64) -> u64 {
+    result.unwrap(channel.send(ready, id))
+    match host.wait_until(c, deadline) {
+        Ok(()) => fail("cancelled timer fired unexpectedly"),
+        Error(Aborted) => {
+            task.check_cancel()
+            fail("timer aborted without cancellation")
+        },
+    }
+}
+
+fn many_timer_unit(t: Tasks, c: Clock, rounds: u64) -> u64 {
+    let k = 64u64
+    let mut acc = 0u64
+    for _ in 0u64 .. rounds {
+        let (rtx, rrx) = channel.new::[u64](k)
+        let deadline = host.mono_ns(c) + FAR_NS
+        let mut jobs: List[Task[u64]] = list.with_capacity(k)
+        for i in 0u64 .. k {
+            list.push(
+                mut jobs,
+                task.spawn(t, bytes TASK_BUDGET, c, channel.sender(rtx), i + 1, deadline, many_timer_sleeper),
+            )
+        }
+        drop(take rtx)
+        for _ in 0u64 .. k {
+            acc = int.wrapping_add(acc, result.unwrap(channel.receive(rrx)))
+        }
+        for i in 0u64 .. k {
+            task.cancel(mut jobs[i])
+        }
+        while let Some(take job) = list.pop(mut jobs) {
+            match task.join(take job) {
+                Error(Cancelled(_)) => { acc = int.wrapping_add(acc, 1000003u64) },
+                Ok(_) | Error(Failed(_)) => fail("expected cancelled timer"),
+            }
+        }
+        drop(take rrx)
+    }
+    acc
+}
+
+pub fn run_timer_many_armed_c4(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let units = 4u64
+    let mut jobs: List[Task[u64]] = list.with_capacity(units)
+    let t0 = host.mono_ns(c)
+    for _ in 0u64 .. units {
+        list.push(mut jobs, task.spawn_unit(t, bytes 8388608, t, c, rounds, many_timer_unit))
+    }
+    let mut acc = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        acc = int.wrapping_add(acc, std.task.value(take job))
+    }
+    let elapsed = host.mono_ns(c) - t0
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * units * 64,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 14. timer_clock_now_c1
+pub fn run_timer_clock_now_c1(_t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let total = rounds * 64
+    let mut prev = host.mono_ns(c)
+    let mut acc = 0u64
+    let t0 = prev
+    for _ in 0u64 .. total {
+        let now = host.mono_ns(c)
+        if now < prev {
+            fail("monotonic clock regressed")
+        }
+        prev = now
+        acc = int.wrapping_add(acc, 1u64)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: total,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+// 15. cancel_tree_cascade_c4
+fn c4_leaf(take ready: Sender[u64], id: u64) -> u64 {
+    let (keep, empty_rx) = channel.new::[u64](1)
+    result.unwrap(channel.send(ready, id))
+    let _ = channel.receive(empty_rx)
+    drop(take keep)
+    fail("c4 leaf woke without cancellation")
+}
+
+fn c4_mid_unit(t: Tasks, take up: Client[u64], base: u64) -> u64 {
+    let (ltx, lrx) = channel.new::[u64](4)
+    let mut leaves: List[Task[u64]] = list.with_capacity(4)
+    for l in 0u64 .. 4 {
+        list.push(
+            mut leaves,
+            task.spawn(t, bytes TASK_BUDGET, channel.sender(ltx), base + l + 1, c4_leaf),
+        )
+    }
+    drop(take ltx)
+    for _ in 0u64 .. 4 {
+        let id = result.unwrap(channel.receive(lrx))
+        result.unwrap(conn.send(up, id))
+    }
+    drop(take lrx)
+    drop(take up)
+    let mut sum = 0u64
+    while let Some(take h) = list.pop(mut leaves) {
+        sum += std.task.value(take h)
+    }
+    sum
+}
+
+pub fn run_cancel_tree_cascade_c4(t: Tasks, c: Clock, rounds: u64) -> channels.BenchResult {
+    let mut acc = 0u64
+    let t0 = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let (rtx, rrx) = result.unwrap(conn.new::[u64](16, bytes 0))
+        let mut mids: List[Task[u64]] = list.with_capacity(4)
+        for m in 0u64 .. 4 {
+            list.push(
+                mut mids,
+                task.spawn_unit(t, bytes 524288, t, conn.client(rtx), m * 4, c4_mid_unit),
+            )
+        }
+        drop(take rtx)
+        for _ in 0u64 .. 16 {
+            acc = int.wrapping_add(acc, result.unwrap(conn.receive(rrx)))
+        }
+        for i in 0u64 .. 4 {
+            task.cancel(mut mids[i])
+        }
+        while let Some(take h) = list.pop(mut mids) {
+            match task.join(take h) {
+                Error(Cancelled(_)) => {},
+                Ok(_) | Error(Failed(_)) => fail("expected cancelled mid unit"),
+            }
+        }
+        acc = int.wrapping_add(acc, 21u64 * 1000003u64)
+        drop(take rrx)
+    }
+    let elapsed = host.mono_ns(c) - t0
+    channels.BenchResult(
+        elapsed_ns: elapsed,
+        ops: rounds * 21,
+        digest: acc,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
