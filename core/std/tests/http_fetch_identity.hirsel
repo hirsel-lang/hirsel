@@ -125,7 +125,7 @@ fn presenting_pool(n: Net, c: Clock, tasks: Tasks, take roots: Bytes) -> std.htt
     ))
 }
 
-// A server leaf for 127.0.0.1 and 127.0.0.2, its key, and the PEM of the CA that signed
+// A server leaf for 127.0.0.1 and origin.test, its key, and the PEM of the CA that signed
 // it, which websocket_over_tls draws first from the same seed.
 fn loopback_server() -> (List[Bytes], Secret[Bytes], Bytes) {
     let v = provide.random(6455)
@@ -152,7 +152,7 @@ fn loopback_server() -> (List[Bytes], Secret[Bytes], Bytes) {
     let key = result.unwrap(secret.sign_key(P256, v, "tls_serve sign(p256)", mut public))
     let mut sans: List[std.x509_build.San] = list.new()
     list.push(mut sans, Address(V4(127, 0, 0, 1)))
-    list.push(mut sans, Address(V4(127, 0, 0, 2)))
+    list.push(mut sans, Dns(string.from("origin.test")))
     let mut leaf: Bytes = list.new()
     result
         .unwrap(std.x509_build.leaf_p256(
@@ -177,6 +177,7 @@ type TlsPeer: send {
     clock: Clock,
     deadline: u64,
     verify: bool,
+    connect_tunnel: bool,
     chain: List[Bytes],
     key: Secret[Bytes],
     redirects: List[(String, String)]
@@ -213,6 +214,7 @@ fn tls_peer(take job: TlsPeer) -> Seen {
         clock,
         deadline,
         verify,
+        connect_tunnel,
         chain: take chain,
         key: take key,
         redirects: take redirects,
@@ -228,14 +230,45 @@ fn tls_peer(take job: TlsPeer) -> Seen {
         } else {
             host.mono_ns(clock) + 200000000
         }
-        let Ok((take sock, _)) = host.accept(mut accepting, At(clock, wait)) else {
+        let Ok((take raw_sock, _)) = host.accept(mut accepting, At(clock, wait)) else {
             return take seen
         }
         seen.conns += 1
+        let mut conn_verify = verify
+        let sock = if connect_tunnel {
+            let (take crx, take ctx) = net.split(take raw_sock)
+            let mut cin = take crx
+            let mut cout = take ctx
+            let mut cwire: Bytes = list.with_capacity(512)
+            let Some(ch) = request_head(mut cin, mut cwire, until) else {
+                continue
+            }
+            assert(list.slice(cwire, ch.method.start, ch.method.end) == b"CONNECT")
+            // Port 8443 exercises verifying TLS over the same 127.0.0.1 CONNECT listener.
+            if list.slice(cwire, ch.target.start, ch.target.end) == b"origin.test:8443" {
+                conn_verify = true
+            }
+            let Ok(
+                (),
+            ) = std.net.send_all(
+                mut cout,
+                b"HTTP/1.1 200 Connection established\r\n\r\n",
+                b"",
+                until,
+            ) else {
+                continue
+            }
+            let Ok(take tunnel) = net.join(take cin, take cout) else {
+                continue
+            }
+            take tunnel
+        } else {
+            take raw_sock
+        }
         let Ok(take hello) = tls.hello(take sock, until) else {
             continue
         }
-        let opened = if verify {
+        let opened = if conn_verify {
             match tls.accept_verified(n, take hello, chain, key, roots, SingleSan, alpn, until) {
                 Ok((take r, take w, _)) => Ok((take r, take w)),
                 Error(e) => Error(e),
@@ -262,10 +295,15 @@ fn tls_peer(take job: TlsPeer) -> Seen {
             let Some(h) = head else {
                 break
             }
-            let mut answer = if verify {
-                reply(200, "", string.as_bytes(tls.verified_name(output)))
+            let extra = if connect_tunnel {
+                "Connection: close\r\n"
             } else {
-                reply(200, "", b"plain")
+                ""
+            }
+            let mut answer = if conn_verify {
+                reply(200, extra, string.as_bytes(tls.verified_name(output)))
+            } else {
+                reply(200, extra, b"plain")
             }
             let target = list.slice(wire, h.target.start, h.target.end)
             if target == b"/sealed" || target == b"/replayed" {
@@ -284,21 +322,25 @@ fn tls_peer(take job: TlsPeer) -> Seen {
             if let Error(_) = std.net.send_all(mut output, answer, b"", At(clock, deadline)) {
                 break
             }
+            if connect_tunnel {
+                break
+            }
         }
     }
 }
 
-fn tls_listener(n: Net, a: u8) -> (Listener, Addr) {
-    result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, a), port: 0), 4))
+fn tls_listener(n: Net, _a: u8) -> (Listener, Addr) {
+    result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
 }
 
-fn spawn_peer(
+fn spawn_peer_mode(
     tasks: Tasks,
     n: Net,
     take site: Listener,
     c: Clock,
     end: u64,
     verify: bool,
+    connect_tunnel: bool,
     take redirects: List[(String, String)],
 ) -> Task[Seen] {
     let (chain, key, _) = loopback_server()
@@ -311,12 +353,46 @@ fn spawn_peer(
             clock: c,
             deadline: end,
             verify,
+            connect_tunnel,
             chain: take chain,
             key: take key,
             redirects: take redirects,
         ),
         tls_peer,
     )
+}
+
+fn spawn_peer(
+    tasks: Tasks,
+    n: Net,
+    take site: Listener,
+    c: Clock,
+    end: u64,
+    verify: bool,
+    take redirects: List[(String, String)],
+) -> Task[Seen] {
+    spawn_peer_mode(tasks, n, take site, c, end, verify, false, take redirects)
+}
+
+fn presenting_pool_with_off_pattern_proxy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take roots: Bytes,
+    proxy_port: u16,
+) -> std.http_client.Pool {
+    let route = result.unwrap(std.http_client.proxy("http://127.0.0.1:\(proxy_port)", "127.0.0.1"))
+    result
+        .unwrap(std.http_client.pool_with_proxy(
+        n,
+        c,
+        tasks,
+        Roots(take roots),
+        PublicWeb1,
+        [alpha_identity()],
+        Route(take route),
+        std.http_client.limits(1024),
+    ))
 }
 
 fn get_url(url: String) -> std.http_client.Fetch {
@@ -397,21 +473,22 @@ fn fetch_identity_proxy_bypass(n: Net, c: Clock, tasks: Tasks) {
 
 // FE18. A pool presents nothing off-pattern and never hands an identified connection to
 // a plain origin. The plain server asks for no certificate, so connect_presenting to it
-// is Tls(Unrequested) (TLS-1's client_credential_never_dropped): on 127.0.0.2, which no
-// pattern covers, it answers; on 127.0.0.1, which the entry covers, the fetch gives
+// is Tls(Unrequested) (TLS-1's client_credential_never_dropped): on origin.test (tunneled
+// over a 127.0.0.1 CONNECT listener so Darwin never binds 127.0.0.2), which no pattern
+// covers, it answers; on 127.0.0.1, which the entry covers, the fetch gives
 // Http(Connect(Tls(Unrequested))) and the server read no request byte. Oracle: TLS-1's
 // result table.
 @test
 fn fetch_identity_off_pattern(n: Net, c: Clock, tasks: Tasks) {
-    let (uncovered_site, uncovered) = tls_listener(n, 2)
+    let (uncovered_site, uncovered) = tls_listener(n, 1)
     let (covered_site, covered) = tls_listener(n, 1)
     let end = host.mono_ns(c) + 5000000000
-    let plain = spawn_peer(tasks, n, take uncovered_site, c, end, false, list.new())
+    let plain = spawn_peer_mode(tasks, n, take uncovered_site, c, end, false, true, list.new())
     let refusing = spawn_peer(tasks, n, take covered_site, c, end, false, list.new())
     let (_, _, roots) = loopback_server()
-    let p = presenting_pool(n, c, tasks, take roots)
+    let p = presenting_pool_with_off_pattern_proxy(n, c, tasks, take roots, uncovered.port)
     let cl = std.http_client.handle(p)
-    let answered = fetched_body(cl, https_url("127.0.0.2", uncovered.port, "/"), end) == b"plain"
+    let answered = fetched_body(cl, https_url("origin.test", 443, "/"), end) == b"plain"
     let unrequested = if let Error(
         Http(Connect(Tls(Unrequested))),
     ) = std.http_client.fetch(cl, get_url(https_url("127.0.0.1", covered.port, "/")), end) {
@@ -432,25 +509,24 @@ fn fetch_identity_off_pattern(n: Net, c: Clock, tasks: Tasks) {
 }
 
 // FE19. An identity does not follow a redirect. The verifying server answers 307 to the
-// plain server on 127.0.0.2, which no pattern covers, and Follow returns the plain body.
-// The same 307 to a second verifying server on 127.0.0.2 gives
+// plain server on origin.test:443, which no pattern covers, and Follow returns the plain body.
+// The same 307 to a verifying server on origin.test:8443 gives
 // Uncertain(Receive(Tls(Protocol(116)))), and that server's accept_verified gave
-// Certificate(Absent). Oracle: the second server's verifier and RFC 8446 section 6.2's
-// certificate_required code.
+// Certificate(Absent). Both off-pattern targets tunnel over a single 127.0.0.1 CONNECT
+// listener so no 127.0.0.2 bind is needed on Darwin. Oracle: the second server's verifier
+// and RFC 8446 section 6.2's certificate_required code.
 @test
 fn fetch_identity_not_redirected(n: Net, c: Clock, tasks: Tasks) {
     let (first_site, first) = tls_listener(n, 1)
-    let (plain_site, plain_addr) = tls_listener(n, 2)
-    let (second_site, second) = tls_listener(n, 2)
+    let (off_site, off_addr) = tls_listener(n, 1)
     let end = host.mono_ns(c) + 5000000000
     let mut routes: List[(String, String)] = list.new()
-    list.push(mut routes, (string.from("/plain"), https_url("127.0.0.2", plain_addr.port, "/p")))
-    list.push(mut routes, (string.from("/verifier"), https_url("127.0.0.2", second.port, "/v")))
+    list.push(mut routes, (string.from("/plain"), https_url("origin.test", 443, "/p")))
+    list.push(mut routes, (string.from("/verifier"), https_url("origin.test", 8443, "/v")))
     let redirecting = spawn_peer(tasks, n, take first_site, c, end, true, take routes)
-    let plain = spawn_peer(tasks, n, take plain_site, c, end, false, list.new())
-    let verifying = spawn_peer(tasks, n, take second_site, c, end, true, list.new())
+    let off_peer = spawn_peer_mode(tasks, n, take off_site, c, end, false, true, list.new())
     let (_, _, roots) = loopback_server()
-    let p = presenting_pool(n, c, tasks, take roots)
+    let p = presenting_pool_with_off_pattern_proxy(n, c, tasks, take roots, off_addr.port)
     let cl = std.http_client.handle(p)
     let followed = fetched_body(cl, https_url("127.0.0.1", first.port, "/plain"), end) == b"plain"
     let uncertain = if let Error(
@@ -464,16 +540,15 @@ fn fetch_identity_not_redirected(n: Net, c: Clock, tasks: Tasks) {
         let closing = take p
     }
     let _ = result.unwrap(task.join(take redirecting))
-    let plain_seen = result.unwrap(task.join(take plain))
-    let verifying_seen = result.unwrap(task.join(take verifying))
-    let absent = if let Some(Tls(Certificate(Absent))) = verifying_seen.refused {
+    let off_seen = result.unwrap(task.join(take off_peer))
+    let absent = if let Some(Tls(Certificate(Absent))) = off_seen.refused {
         true
     } else {
         false
     }
     assert(followed)
     assert(uncertain)
-    assert(!handshake_refused(plain_seen))
+    assert(off_seen.conns == 2)
     assert(absent)
 }
 
