@@ -639,3 +639,275 @@ fn session_workers_keep_the_full_multipart_item_limit(
     let _ = fixture.end(take f, 5000u64)
     Ok(())
 }
+
+type CellLogHandles: shareable + inert + send {
+    balance: store.Cell[u64],
+    entries: store.Log[u64],
+    notes: store.Table[u64, u64],
+}
+
+fn cell_log_schema(mut d: store.Declare) -> Result[CellLogHandles, store.Error] {
+    let balance = store.declare_cell(mut d, "balance", std.codec.of_u64())?
+    let entries = store.declare_log(mut d, "entries", std.codec.of_u64(), Forever)?
+    let notes_table = store.declare_table_with(
+        mut d,
+        "notes",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let notes = store.finish(mut d, take notes_table)?
+    Ok(CellLogHandles(balance: take balance, entries: take entries, notes: take notes))
+}
+
+fn cell_log_entries(h: CellLogHandles) -> store.Log[u64] {
+    clone(h.entries)
+}
+
+fn cell_log_notes(h: CellLogHandles) -> store.Table[u64, u64] {
+    clone(h.notes)
+}
+
+fn cell_log_post(
+    mut tx: store.Tx,
+    h: CellLogHandles,
+    _author: runner.Caller,
+    take amount: u64,
+) -> Result[u64, u32] {
+    let current = match store.cell_fetch(tx, h.balance) {
+        Ok(Some(v)) => v,
+        Ok(None) => 0u64,
+        Error(_) => return Error(1u32),
+    }
+    let next = current + amount
+    if let Error(_) = store.cell_set(mut tx, h.balance, next) {
+        return Error(2u32)
+    }
+    if let Error(_) = store.append(mut tx, h.entries, amount) {
+        return Error(3u32)
+    }
+    Ok(next)
+}
+
+fn cell_log_put_note(
+    mut tx: store.Tx,
+    h: CellLogHandles,
+    _author: runner.Caller,
+    take v: u64,
+) -> Result[u64, u32] {
+    if let Error(_) = store.put(mut tx, h.notes, v, v * 10u64) {
+        return Error(1u32)
+    }
+    Ok(v * 10u64)
+}
+
+fn cell_log_statement(
+    tx: store.Tx,
+    h: CellLogHandles,
+    take _unused: (),
+) -> Result[runner.Answer[u64], Capacity] {
+    let balance = match store.cell_fetch(tx, h.balance) {
+        Ok(Some(v)) => v,
+        Ok(None) => 0u64,
+        Error(_) => 0u64,
+    }
+    let mut selected = runner.covers()
+    result.unwrap(runner.cover_tail(mut selected, "entries", h.entries, 16u64))
+    Ok(runner.Answer(value: balance, covers: take selected))
+}
+
+fn cell_log_notes_view(
+    tx: store.Tx,
+    h: CellLogHandles,
+    take _unused: (),
+) -> Result[runner.Answer[u64], Capacity] {
+    let mut selected = runner.covers()
+    result.unwrap(runner.cover(mut selected, "notes", h.notes, Included(0u64), Excluded(100u64)))
+    Ok(runner.Answer(value: 0u64, covers: take selected))
+}
+
+fn cell_log_slots() -> Result[runner.Slots[CellLogHandles], runner.RegisterError] {
+    let mut log_slots: runner.Slots[CellLogHandles] = runner.slots()
+    runner.slot_log(mut log_slots, "entries", cell_log_entries)?
+    Ok(take log_slots)
+}
+
+fn cell_log_notes_slots() -> Result[runner.Slots[CellLogHandles], runner.RegisterError] {
+    let mut note_slots: runner.Slots[CellLogHandles] = runner.slots()
+    runner.slot(mut note_slots, "notes", cell_log_notes)?
+    Ok(take note_slots)
+}
+
+fn cell_log_place(mut r: runner.Registry[(), CellLogHandles]) -> Result[(), runner.RegisterError] {
+    runner.query(mut r, cell_log_statement, cell_log_slots()?, 65536u64, runner.DEFAULT_STEPS)?
+    runner.query(
+        mut r,
+        cell_log_notes_view,
+        cell_log_notes_slots()?,
+        65536u64,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.transact_recovered(mut r, cell_log_post, 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, cell_log_put_note, 65536u64, runner.DEFAULT_STEPS)
+}
+
+@test
+fn disk_cell_rerun_linearizes_read_your_writes(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut wire = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    wire.n_pool = 4194304u64
+    let setup: runner.PlaceSetup[
+        (),
+        CellLogHandles,
+        (),
+    ] = runner.PlaceSetup(
+        backing: runner.disk_backing(dir),
+        sizes: {
+            let mut supplied_store = store.default_settings()
+            supplied_store.resident_limit = Some(1048576u64)
+            supplied_store.checkpoint_bytes = Some(4194304u64)
+            supplied_store.pack_bytes = Some(512u64)
+            supplied_store.group_bytes = Some(1048576u64)
+            supplied_store.group_commits = Some(2u32)
+            take supplied_store
+        },
+        selection: Reopen,
+        place: code.describe(cell_log_place),
+        n_place: N_PLACE,
+        schema: code.describe(cell_log_schema),
+        session: wire,
+        max_sessions: 2u64,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: net,
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        trigger_entries: runner.triggers.empty_entries(),
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let settings = ingress_fixture.serving(take setup)
+    let f = result.unwrap(fixture.start(take settings, 5000u64))
+    let Some(address) = fixture.status(f).addr else {
+        return Error("cell-log place missing listen address")
+    }
+    let wanted = result.unwrap(client.entry_keys(cell_log_place))
+    let cred1 = ingress_fixture.credential(random)
+    let mut c1 = result
+        .unwrap(client.open(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        2u32,
+        clock,
+        random,
+        clone(wanted),
+        std.wsock.defaults(std.http_origin.native_origin()),
+        runner.credential.fixed(fixture.token(cred1)),
+        None,
+        5000u64,
+    ))
+    let cred2 = ingress_fixture.credential(random)
+    let mut c2 = result
+        .unwrap(client.open(
+        tasks,
+        client.worker_cost(SocketWithProvider),
+        Tcp(net, address, b"127.0.0.1", "/hirsel"),
+        2u32,
+        clock,
+        random,
+        wanted,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        runner.credential.fixed(fixture.token(cred2)),
+        None,
+        5000u64,
+    ))
+    let statement_view = client.query_entry(cell_log_statement, result.unwrap(cell_log_slots()))
+    let notes_view = client.query_entry(cell_log_notes_view, result.unwrap(cell_log_notes_slots()))
+    let post_entry = client.transact_entry(cell_log_post)
+    let note_entry = client.transact_entry(cell_log_put_note)
+
+    let sub1 = client.subscribe(mut c1, statement_view, (), 5000u64)
+        ?=> |_| "c1 subscribe statement failed"
+    let sub2 = client.subscribe(mut c2, notes_view, (), 5000u64) ?=> |_| "c2 subscribe notes failed"
+    let init = client.changed(mut c1, sub1, 0u64, 5000u64) ?=> |_| "c1 initial statement failed"
+    if init.value != 0u64 || !list.is_empty(init.rows) {
+        return Error("expected empty initial statement, got balance=\(init.value)")
+    }
+    let _ = client.changed(mut c2, sub2, 0u64, 5000u64) ?=> |_| "c2 initial notes failed"
+
+    let mut expected_balance = 0u64
+    for step in 1u64 .. 6u64 {
+        let amount = step * 10u64
+        expected_balance += amount
+        let Ok(
+            client.Replied(answer: Returned(Ok(got_balance)), version: reply_v),
+        ) = client.call(mut c1, post_entry, amount, 5000u32) else {
+            return Error("post_entry call failed at step \(step)")
+        }
+        if got_balance != expected_balance {
+            return Error("post_entry returned \(got_balance), expected \(expected_balance)")
+        }
+        let seen = match client.current(c1, sub1, reply_v) ?=> |_| "current failed" {
+            Some(take s) => take s,
+            None => client.changed(mut c1, sub1, reply_v - 1u64, 5000u64)
+                ?=> |_| "changed after post_entry failed",
+        }
+        if seen.version < reply_v {
+            return Error("seen version \(seen.version) < reply version \(reply_v)")
+        }
+        if seen.value != expected_balance {
+            return Error(
+                "stale cell value at v\(seen.version) (reply v\(reply_v)): got \(seen.value), expected \(expected_balance)",
+            )
+        }
+        if list.len(seen.rows) != step {
+            return Error(
+                "stale log rows at v\(seen.version) (reply v\(reply_v)): got \(list.len(seen.rows)) rows, expected \(step)",
+            )
+        }
+        let last_row = view seen.rows[step - 1u64]
+        let Some(raw) = view last_row.value else {
+            return Error("missing value on log row at step \(step)")
+        }
+        let row_amount = result.unwrap(std.codec.decode(std.codec.of_u64(), raw))
+        if row_amount != amount {
+            return Error("wrong log row amount \(row_amount), expected \(amount)")
+        }
+        // Non-deferred sibling client also updates and observes its table view cleanly.
+        let Ok(
+            client.Replied(answer: Returned(Ok(got_note)), version: note_v),
+        ) = client.call(mut c2, note_entry, step, 5000u32) else {
+            return Error("note_entry call failed at step \(step)")
+        }
+        if got_note != step * 10u64 {
+            return Error("note_entry returned \(got_note)")
+        }
+        let seen_notes = match client.current(c2, sub2, note_v) ?=> |_| "c2 current failed" {
+            Some(take s) => take s,
+            None => client.changed(mut c2, sub2, note_v - 1u64, 5000u64)
+                ?=> |_| "c2 changed failed",
+        }
+        if list.len(seen_notes.rows) != step {
+            return Error("c2 expected \(step) note rows, got \(list.len(seen_notes.rows))")
+        }
+    }
+
+    client.close(take c1)
+    client.close(take c2)
+    let _ = fixture.end(take f, 5000u64)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}

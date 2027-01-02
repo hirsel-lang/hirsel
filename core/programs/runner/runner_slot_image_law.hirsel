@@ -2934,3 +2934,342 @@ fn test_disk_frame_pool_overflow_complete(
     result.unwrap(store.close(take closed_db))
     Ok(())
 }
+
+fn frame_law_join_with_owner(
+    pub_in: PublisherPost,
+    owner_num: u64,
+    caller_id: u64,
+) -> (FrameLawClient, WirePort) {
+    let (to, inbox): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(64u64)
+    let (progressed, progress): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (told, hear): (Sender[Admit], Receiver[Admit]) = channel.new(1u64)
+    let port = wire_port(take to)
+    let port_copy = copy_port(port)
+    let identity = latest.new(arc.new(OwnerNumber(number: owner_num)))
+    result
+        .unwrap(send_input(
+        pub_in,
+        Joined(Join(
+            to: take port,
+            told: Some(take told),
+            mark: None,
+            closed: None,
+            identity: Some(take identity),
+            fence: None,
+            progress: Some(DrainInbox(take progress)),
+            taken: None,
+            first: None,
+            http_credit: None,
+        )),
+    ))
+    let who = result.unwrap(channel.receive(hear)).who
+    let (out, from): (Sender[Down], Receiver[Down]) = channel.new(64u64)
+    let client = FrameLawClient(
+        owner: FixtureOwner(
+            inbox: take inbox,
+            out: take out,
+            from: take from,
+            post: share_post(pub_in),
+            who: who,
+            progress: take progressed,
+            caller: law_caller(caller_id),
+        ),
+        subs: map.new(),
+        last_batch_version: 0u64,
+    )
+    (take client, take port_copy)
+}
+
+fn frame_law_wait_round(round: Latest[RoundAt], target: u64, clock: Clock) -> Result[(), String] {
+    for _ in 0u64 .. 4000u64 {
+        if latest.read(round).at >= target {
+            return Ok(())
+        }
+        std.clock.sleep_ns(clock, 1000000u64)
+    }
+    Error("timed out waiting for round \(target) (at=\(latest.read(round).at))")
+}
+
+fn frame_law_wait_update(inbox: Receiver[WireEvent], clock: Clock) -> Result[Update, String] {
+    for _ in 0u64 .. 4000u64 {
+        if let Ok(take ev) = channel.try_receive(inbox) {
+            let Notice(e: Updated(take upd)) = publisher_notice(take ev) else {
+                return Error("expected Updated notice")
+            }
+            return Ok(take upd)
+        }
+        std.clock.sleep_ns(clock, 1000000u64)
+    }
+    Error("timed out waiting for Update notice")
+}
+
+@test
+fn test_disk_frame_deferred_session_holds_reply_until_snapshot(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), String] {
+    let mut name = string.with_capacity(64u64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut name))
+    let opts = store.writer_opening(Directory, 134217728u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, opts))
+    let mut schema = result.unwrap(store.declare(db, Migrate))
+    let h = result.unwrap(frame_law_schema(mut schema))
+    let schema_ticket = result.unwrap(store.seal(mut db, take schema))
+    result.unwrap(store.durable(mut db, schema_ticket))
+    let ids = FrameLawIds(
+        rows_id: store.table_identity(h.rows).1,
+        bigs_id: store.table_identity(h.bigs).1,
+        first_id: store.log_identity(h.first).1,
+        setting_id: store.cell_identity(h.setting).1,
+    )
+    let head_reg = result.unwrap(placed(frame_law_place_normal, 1048576u64))
+    let pub_reg = result.unwrap(placed(frame_law_place_normal, 1048576u64))
+    let key = view_key(pub_reg, 0u64)
+    let mail = result.unwrap(mailbox(64u64, RowsOnly))
+    let round = latest.handle(mail.rounds.round)
+    let (head_tx, head_rx): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(64u64)
+    let (
+        mut hd,
+        take pub_task,
+    ) = result
+        .unwrap(start_head(
+        take db,
+        take head_reg,
+        clone(h),
+        take pub_reg,
+        frame_law_settings(false),
+        8388608u64,
+        take mail,
+        tasks,
+        8388608u64,
+        None,
+        None,
+        Some(take head_tx),
+        head_telemetry(trace_sink, random, 1000000u64),
+    ))
+    let mut oracle = frame_oracle_new()
+    let mut history: Map[u64, FrameOracle] = map.new()
+    let _ = frame_law_commit(mut hd, mut oracle, mut history, LawSetCell(100u64))?
+    let _ = frame_law_commit(mut hd, mut oracle, mut history, LawPutRow(6u64, 200u64))?
+    let _ = frame_law_commit(mut hd, mut oracle, mut history, LawAppendFirst([300u64]))?
+    result.unwrap(close_group(mut hd))
+    result.unwrap(release_held(mut hd, true))
+
+    let (mut c1, port1) = frame_law_join_with_owner(hd.out, 11u64, 1u64)
+    let (mut c2, port2) = frame_law_join_with_owner(hd.out, 22u64, 2u64)
+    let (mut c3, port3) = frame_law_join_with_owner(hd.out, 33u64, 3u64)
+    let (c4, port4) = frame_law_join_with_owner(hd.out, 44u64, 4u64)
+    let live_flag = latest.new(arc.new(HeadLife(active: true)))
+    map.insert(
+        mut hd.ports.known,
+        11u64,
+        Port(to: copy_port(port1), live: latest.handle(live_flag)),
+    )
+    map.insert(
+        mut hd.ports.known,
+        22u64,
+        Port(to: copy_port(port2), live: latest.handle(live_flag)),
+    )
+    map.insert(
+        mut hd.ports.known,
+        33u64,
+        Port(to: copy_port(port3), live: latest.handle(live_flag)),
+    )
+    map.insert(
+        mut hd.ports.known,
+        44u64,
+        Port(to: copy_port(port4), live: latest.handle(live_flag)),
+    )
+
+    frame_law_subscribe(mut c1, key, 1u32, LimitedRows)
+    frame_law_subscribe(mut c1, key, 2u32, PlainCell)
+    frame_law_subscribe(mut c2, key, 1u32, PlainTail)
+    frame_law_subscribe(mut c3, key, 1u32, LimitedRows)
+    let seed_v = store.main_commit_version(hd.db)
+    frame_law_settle(mut hd, head_rx, round, mut c1, mut c2, mut c3, history, ids, seed_v, clock)?
+
+    // Commit changes touching Rows (deferred LimitedRows rerun for c1 & c3), Cell (deferred
+    // PlainCell delta for c1), and Log (immediate PlainTail delta for non-deferred c2), with
+    // waiting tx replies for c1, c2, c3.
+    let _ = frame_law_commit(mut hd, mut oracle, mut history, LawSetCell(999u64))?
+    let _ = frame_law_commit(mut hd, mut oracle, mut history, LawPutRow(7u64, 888u64))?
+    let v = frame_law_commit(mut hd, mut oracle, mut history, LawAppendFirst([777u64]))?
+    list.push(
+        mut hd.group,
+        LocalReply(CallAnswer(
+            owner: 11u64,
+            request: prof.word(0u64),
+            row: stage_local_row(LocalDelivery(
+                1u64,
+                Immediate(Returned(list.new())),
+                (None, prof.word(0u64)),
+            )),
+        )),
+    )
+    list.push(
+        mut hd.group,
+        LocalReply(CallAnswer(
+            owner: 22u64,
+            request: prof.word(0u64),
+            row: stage_local_row(LocalDelivery(
+                2u64,
+                Immediate(Returned(list.new())),
+                (None, prof.word(0u64)),
+            )),
+        )),
+    )
+    list.push(
+        mut hd.group,
+        LocalReply(CallAnswer(
+            owner: 33u64,
+            request: prof.word(0u64),
+            row: stage_local_row(LocalDelivery(
+                3u64,
+                Immediate(Returned(list.new())),
+                (None, prof.word(0u64)),
+            )),
+        )),
+    )
+    result.unwrap(close_group(mut hd))
+    result.unwrap(release_held(mut hd, true))
+
+    // Do NOT pump head_rx yet: snapshot has NOT arrived!
+    frame_law_wait_round(round, v, clock)?
+    // Non-deferred c2 MUST settle immediately with both its PlainTail delta and its tx reply!
+    let c2_upd = frame_law_wait_update(c2.owner.inbox, clock)?
+    if c2_upd.version != v || option.is_none(c2_upd.content) || list.len(c2_upd.outcomes) != 1u64 {
+        return Error(
+            "non-deferred c2 expected content+outcome at v\(v), got v\(c2_upd.version) outcomes=\(list.len(c2_upd.outcomes))",
+        )
+    }
+    if !frame_law_apply_event(
+        mut c2,
+        WireEvent(e: FromRunner(Notice(e: Updated(take c2_upd)))),
+        history,
+        ids,
+    )? {
+        return Error("c2 update did not apply")
+    }
+    // Deferred c1 and c3 MUST NOT receive any Update (nor empty outcome-only Update) before snapshot!
+    std.clock.sleep_ns(clock, 15000000u64)
+    if let Ok(_) = channel.try_receive(c1.owner.inbox) {
+        return Error("deferred c1 received premature Update before snapshot arrived")
+    }
+    if let Ok(_) = channel.try_receive(c3.owner.inbox) {
+        return Error("deferred c3 received premature Update before snapshot arrived")
+    }
+
+    // c3 leaves while still deferred; cleanup must succeed cleanly.
+    frame_law_client_close(take c3)
+
+    // Now pump head_rx so the requested frame snapshot arrives.
+    for _ in 0u64 .. 200u64 {
+        frame_law_pump_head(mut hd, head_rx)?
+        if !head_needs_frame_snapshot(hd.ports) {
+            break
+        }
+        std.clock.sleep_ns(clock, 1000000u64)
+    }
+    let c1_upd = frame_law_wait_update(c1.owner.inbox, clock)?
+    if c1_upd.version != v || option.is_none(c1_upd.content) || list.len(c1_upd.outcomes) != 1u64 {
+        return Error(
+            "deferred c1 after snapshot expected content+outcome at v\(v), got v\(c1_upd.version) outcomes=\(list.len(c1_upd.outcomes))",
+        )
+    }
+    if !frame_law_apply_event(
+        mut c1,
+        WireEvent(e: FromRunner(Notice(e: Updated(take c1_upd)))),
+        history,
+        ids,
+    )? {
+        return Error("c1 post-snapshot update did not apply")
+    }
+
+    // Now verify pending_gap: non-subscribed joined session c4 settles immediately while live
+    // subscriber c1 holds its reply until the gap snapshot arrives.
+    let gap_v = frame_law_commit(mut hd, mut oracle, mut history, LawPutRow(8u64, 555u64))?
+    result.unwrap(close_group(mut hd))
+    let _ = deque.pop_back(mut hd.held)
+    let mut gap_owed = Owed(
+        spans: list.new(),
+        outcomes: list.new(),
+        relay: list.new(),
+        queued: list.new(),
+        progress: list.new(),
+    )
+    owe_to(
+        mut gap_owed,
+        11u64,
+        copy_port(port1),
+        stage_local_row(LocalDelivery(
+            4u64,
+            Immediate(Returned(list.new())),
+            (None, prof.word(0u64)),
+        )),
+    )
+    owe_to(
+        mut gap_owed,
+        44u64,
+        copy_port(port4),
+        stage_local_row(LocalDelivery(
+            5u64,
+            Immediate(Returned(list.new())),
+            (None, prof.word(0u64)),
+        )),
+    )
+    result
+        .unwrap(send_input(
+        hd.out,
+        ReleasedFrames(
+            Release(version: Some(gap_v), snapshot: None, owed: take gap_owed),
+            FramePacket(chunks: list.new(), gap: true, dropped_chunks: 0u64),
+        ),
+    ))
+    frame_law_wait_round(round, gap_v, clock)?
+    // Non-subscribed c4 MUST settle immediately even while pending_gap is true!
+    let c4_upd = frame_law_wait_update(c4.owner.inbox, clock)?
+    if c4_upd.version != gap_v || list.len(c4_upd.outcomes) != 1u64 {
+        return Error("non-subscribed c4 failed to settle during pending_gap")
+    }
+    // Live subscriber c1 MUST hold its reply until the gap snapshot arrives!
+    std.clock.sleep_ns(clock, 15000000u64)
+    if let Ok(_) = channel.try_receive(c1.owner.inbox) {
+        return Error("live subscriber c1 received premature Update during pending_gap")
+    }
+    // Pump head_rx to deliver the gap snapshot.
+    for _ in 0u64 .. 200u64 {
+        frame_law_pump_head(mut hd, head_rx)?
+        if !head_needs_frame_snapshot(hd.ports) {
+            break
+        }
+        std.clock.sleep_ns(clock, 1000000u64)
+    }
+    let c1_gap_upd = frame_law_wait_update(c1.owner.inbox, clock)?
+    if c1_gap_upd.version != gap_v
+        || option.is_none(c1_gap_upd.content)
+        || list.len(c1_gap_upd.outcomes) != 1u64 {
+        return Error(
+            "c1 after gap snapshot expected content+outcome at v\(gap_v), got v\(c1_gap_upd.version) outcomes=\(list.len(c1_gap_upd.outcomes))",
+        )
+    }
+    if !frame_law_apply_event(
+        mut c1,
+        WireEvent(e: FromRunner(Notice(e: Updated(take c1_gap_upd)))),
+        history,
+        ids,
+    )? {
+        return Error("c1 post-gap update did not apply")
+    }
+
+    frame_law_client_close(take c1)
+    frame_law_client_close(take c2)
+    frame_law_client_close(take c4)
+    result.unwrap(send_input(hd.out, Halt))
+    result.unwrap(task.join(take pub_task))
+    let Head(db: take closed_db, ..) = take hd
+    result.unwrap(store.close(take closed_db))
+    Ok(())
+}
