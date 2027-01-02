@@ -4,7 +4,7 @@ Matched loopback socket, stream, file, HTTP/1.1 and service-pattern benchmarks a
 
 ## Layout
 
-- `hirsel.hdata`, `main.hirsel`, `sockets.hirsel`, `streams.hirsel`, `http.hirsel`: Hirsel package (`local/corpus_async_io`).
+- `hirsel.hdata`, `main.hirsel`, `sockets.hirsel`, `sockets_ext.hirsel`, `streams.hirsel`, `streams_ext.hirsel`, `http.hirsel`, `http_ext.hirsel`, `services.hirsel`: Hirsel package (`local/corpus_async_io`).
 - `tokio/`: Rust peer pinned to `tokio = "=1.55.1"`, `hyper = "=1.13.1"`, `hyper-util = "=0.1.22"`, `http = "=1.6.0"`, `http-body-util = "=0.1.5"`, `bytes = "=1.12.2"`.
 - `go/`: Go peer (`net`, `net/http`, `bufio`, `os`).
 - `run/`: Hirsel runner that builds all three binaries, runs interleaved pinned samples with `perf stat`, `/usr/bin/time`, and `strace -c -e futex`, checks digests, and writes `raw.tsv`, `metrics.tsv`, and `gaps.tsv`.
