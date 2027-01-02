@@ -3,7 +3,8 @@
 
 `hirsel-runtime-build` compiles trusted runtime sources into an x86-64 ELF
 object or SysV archive by default (`--target=linux-x86_64`). Select
-`--target=linux-arm64` for AArch64 ELF. For arm64 Mach-O objects and BSD
+`--target=linux-arm64` for AArch64 ELF. Android shared libraries use
+`--target=android-x86_64` or `--target=android-arm64`. For arm64 Mach-O objects and BSD
 archives, select `--target=darwin-arm64` for macOS, `--target=ios-arm64` for
 iOS devices or `--target=ios-sim-arm64` for iOS Simulator. All three target
 version 26.0. Each archive contains one deterministic `runtime.o`.
@@ -58,6 +59,32 @@ The ordinary checker rejects private kernel bodies. No program grant selects
 this lowering. Runtime authors are responsible for raw address validity,
 exclusivity, pinning and release, stack capacity, callback and import
 prototypes, orderings and syscall choices. Never link untrusted runtime code.
+
+## Android embedded runtime
+
+After building the tools above, run these commands from the repository root.
+
+```bash
+for target in android-x86_64 android-arm64; do
+    target/runtime-tools/host target/runtime-tools/driver inputs runtime "$target" embed >"$target.list"
+    (cd runtime && ../rt-build --runtime-build --target="$target" --emit=archive $(<"../$target.list")) >"$target.a"
+done
+```
+
+Link the matching archive after the guest objects with NDK Clang using
+`-shared -Wl,-z,defs,-z,max-page-size=16384,--exclude-libs,ALL`. The app
+supplies its own JNI entry. Android ELF TLS requires API 29 or later. The
+tested configuration uses API 35. Each runtime object owns a zero-initialized
+context word per thread. The loader resolves it with TLSDESC on arm64 and
+general-dynamic TLS on x86-64. Arm64 uses Armv8.0 exclusive loops for atomic
+updates. Acquire applies to the load and release to the successful store.
+
+The embedded host uses Bionic signal actions and errno. Unavailable system
+calls return `-ENOSYS` before entering the app's syscall filter. The confined
+open accepts a single copied leaf under a pinned directory and forces
+`O_NOFOLLOW`. It refuses absolute paths, parent traversal, multi-component
+paths and link following. Timed socket requests are refused. This target
+does not supply a launcher, scheduling shell or process entry.
 
 ## Objects and linkage
 
@@ -177,7 +204,7 @@ using runtime sources from that checkout.
 
 The ELF emitter writes CALL26, page/low-12, GOT, local-exec TLS and ABS64
 data relocations directly. FDEs use `DW_EH_PE_pcrel | DW_EH_PE_sdata8`
-with `R_AARCH64_PREL64` for the initial PC. The shared arm64 encoder uses LSE
+with `R_AARCH64_PREL64` for the initial PC. The Linux arm64 encoder uses LSE
 for atomic updates. Linux uses AAPCS64 eight-byte stack slots and fixed
 signatures. The Darwin stack packing and variadic exceptions do not apply.
 
@@ -273,7 +300,7 @@ a program cannot need one.
   function had, and every vector and general register that a call may lose. `ymm` is 1 when the
   CPU and the kernel keep YMM state. It clears the function's own frame too, so it must come
   last in a function without a result.
-* `rt.tls_set(word)` and `rt.tls_get()` use one initially zero, local-exec
+* On Linux, `rt.tls_set(word)` and `rt.tls_get()` use one initially zero, local-exec
   ELF TLS slot per runtime object and thread. Link into an executable with
   initialized TLS. A freestanding launcher must establish its thread pointer.
 * `rt.switch_stack(save_sp_ptr, next_sp)` saves the current stack pointer to
