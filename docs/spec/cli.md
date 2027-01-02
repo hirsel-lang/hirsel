@@ -3646,8 +3646,10 @@ For a local test suite that fits in one launch, the checker can discover the
 tests and compile their image. It keeps the test sources and checked bodies
 separate from the program's, so alternating `build`, `check` and `test` can
 reuse both. The command still runs the tests and reports their results.
-Test requests with `--report-phases` or `--metrics` compile in the command
-that measures them.
+With `--report-phases`, each line about the checker's compile starts with
+`resident` and goes to standard error, and the other lines are about the command.
+Test requests with `--metrics`, or with both `--json` and `--report-phases`, compile
+in the command that measures them.
 
 A request that no checker answers is compiled by the command itself, with the
 same result. `HIRSEL_RESIDENT_TRACE=1` says on standard error which happened:
