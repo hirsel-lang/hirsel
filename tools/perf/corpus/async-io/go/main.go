@@ -58,6 +58,16 @@ func percentileNs(sorted []uint64, num, den uint64) uint64 {
 	return sorted[idx]
 }
 
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func setNoDelay(c net.Conn) {
+	mustNoDelay(c)
+}
+
 func mustNoDelay(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -623,17 +633,532 @@ func benchHttp1GetConc(rounds uint64) benchResult {
 	return benchResult{ops: conns * rounds, digest: totalDigest, latencies: allLats, hasLatency: true}
 }
 
+func benchTcpPingPong4k(rounds uint64) benchResult {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		buf := make([]byte, 4096)
+		for range rounds {
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				return
+			}
+			_, err := conn.Write(buf)
+			must(err)
+		}
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	sendBuf := make([]byte, 4096)
+	recvBuf := make([]byte, 4096)
+	lats := make([]uint64, 0, rounds)
+	var acc uint64
+	for i := range rounds {
+		fillPattern(sendBuf, i)
+		t0 := time.Now()
+		_, err := conn.Write(sendBuf)
+		must(err)
+		_, err = io.ReadFull(conn, recvBuf)
+		must(err)
+		lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+		acc = foldDigest(acc, uint64(recvBuf[0])+uint64(recvBuf[4095])+4096)
+	}
+	conn.Close()
+	<-done
+	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
+}
+
+func benchTcpBulk64k(rounds uint64) benchResult {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		buf := make([]byte, 65536)
+		var totalBytes, byteSum uint64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				totalBytes += uint64(n)
+				for _, b := range buf[:n] {
+					byteSum += uint64(b)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			must(err)
+		}
+		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	chunk := make([]byte, 65536)
+	fillPattern(chunk, 17)
+	for range rounds {
+		_, err := conn.Write(chunk)
+		must(err)
+	}
+	conn.Close()
+	digest := <-ch
+	return benchResult{ops: rounds * 65536, digest: digest}
+}
+
+func benchTcpSmallWrites(rounds uint64) benchResult {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		buf := make([]byte, 4096)
+		var totalBytes, byteSum uint64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				totalBytes += uint64(n)
+				for _, b := range buf[:n] {
+					byteSum += uint64(b)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			must(err)
+		}
+		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	chunk := make([]byte, 16)
+	for i := range rounds {
+		fillPattern(chunk, i)
+		_, err := conn.Write(chunk)
+		must(err)
+	}
+	conn.Close()
+	digest := <-ch
+	return benchResult{ops: rounds, digest: digest}
+}
+
+func benchTcpSlowReader(rounds uint64) benchResult {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetReadBuffer(16384)
+			_ = tc.SetWriteBuffer(16384)
+		}
+		buf := make([]byte, 512)
+		var totalBytes, byteSum uint64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				totalBytes += uint64(n)
+				for _, b := range buf[:n] {
+					byteSum += uint64(b)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			must(err)
+		}
+		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(16384)
+		_ = tc.SetWriteBuffer(16384)
+	}
+	chunk := make([]byte, 4096)
+	fillPattern(chunk, 23)
+	for range rounds {
+		_, err := conn.Write(chunk)
+		must(err)
+	}
+	conn.Close()
+	digest := <-ch
+	return benchResult{ops: rounds * 4096, digest: digest}
+}
+
+func benchTcpAcceptConc(rounds uint64) benchResult {
+	const workers uint64 = 4
+	total := workers * rounds
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	var srvWg sync.WaitGroup
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for range total {
+			conn, err := ln.Accept()
+			must(err)
+			srvWg.Add(1)
+			go func(c net.Conn) {
+				defer srvWg.Done()
+				defer c.Close()
+				setNoDelay(c)
+				buf := make([]byte, 64)
+				if _, err := io.ReadFull(c, buf); err == nil {
+					reply := [2]byte{buf[0], buf[63]}
+					_, err := c.Write(reply[:])
+					must(err)
+				}
+			}(conn)
+		}
+		srvWg.Wait()
+	}()
+	type connOut struct {
+		digest uint64
+		lats   []uint64
+	}
+	outs := make([]connOut, workers)
+	var wg sync.WaitGroup
+	addr := ln.Addr().String()
+	for wid := range workers {
+		wg.Add(1)
+		go func(id uint64) {
+			defer wg.Done()
+			sendBuf := make([]byte, 64)
+			recvBuf := make([]byte, 2)
+			lats := make([]uint64, 0, rounds)
+			var acc uint64
+			for i := range rounds {
+				fillConnPattern(sendBuf, id, i)
+				t0 := time.Now()
+				conn, err := net.Dial("tcp", addr)
+				must(err)
+				setNoDelay(conn)
+				_, err = conn.Write(sendBuf)
+				must(err)
+				_, err = io.ReadFull(conn, recvBuf)
+				must(err)
+				conn.Close()
+				lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+				acc = foldDigest(acc, uint64(recvBuf[0])+uint64(recvBuf[1])+2)
+			}
+			outs[id] = connOut{digest: acc, lats: lats}
+		}(wid)
+	}
+	wg.Wait()
+	<-srvDone
+	var totalDigest uint64
+	allLats := make([]uint64, 0, total)
+	for _, o := range outs {
+		totalDigest = (totalDigest + o.digest) & digestMask
+		allLats = append(allLats, o.lats...)
+	}
+	return benchResult{ops: total, digest: totalDigest, latencies: allLats, hasLatency: true}
+}
+
+func benchTcpHalfClose(rounds uint64) benchResult {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range rounds {
+			conn, err := ln.Accept()
+			must(err)
+			setNoDelay(conn)
+			data, err := io.ReadAll(conn)
+			must(err)
+			_, err = conn.Write(data)
+			must(err)
+			conn.Close()
+		}
+	}()
+	addr := ln.Addr().String()
+	sendBuf := make([]byte, 64)
+	lats := make([]uint64, 0, rounds)
+	var acc uint64
+	for i := range rounds {
+		fillPattern(sendBuf, i)
+		t0 := time.Now()
+		conn, err := net.Dial("tcp", addr)
+		must(err)
+		setNoDelay(conn)
+		_, err = conn.Write(sendBuf)
+		must(err)
+		must(conn.(*net.TCPConn).CloseWrite())
+		recvBuf, err := io.ReadAll(conn)
+		must(err)
+		conn.Close()
+		lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+		if len(recvBuf) != 64 {
+			panic("short half-close reply")
+		}
+		acc = foldDigest(acc, uint64(recvBuf[0])+uint64(recvBuf[63])+64)
+	}
+	<-done
+	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
+}
+
+func benchTcpIdleConns(rounds uint64) benchResult {
+	const idleN = 128
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var pwg sync.WaitGroup
+		for range idleN {
+			conn, err := ln.Accept()
+			must(err)
+			pwg.Add(1)
+			go func(c net.Conn) {
+				defer pwg.Done()
+				defer c.Close()
+				buf := make([]byte, 64)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+		active, err := ln.Accept()
+		must(err)
+		setNoDelay(active)
+		buf := make([]byte, 64)
+		for range rounds {
+			if _, err := io.ReadFull(active, buf); err != nil {
+				break
+			}
+			_, err := active.Write(buf)
+			must(err)
+		}
+		active.Close()
+		pwg.Wait()
+	}()
+	addr := ln.Addr().String()
+	idles := make([]net.Conn, 0, idleN)
+	for range idleN {
+		c, err := net.Dial("tcp", addr)
+		must(err)
+		setNoDelay(c)
+		idles = append(idles, c)
+	}
+	active, err := net.Dial("tcp", addr)
+	must(err)
+	setNoDelay(active)
+	sendBuf := make([]byte, 64)
+	recvBuf := make([]byte, 64)
+	lats := make([]uint64, 0, rounds)
+	var acc uint64
+	for i := range rounds {
+		fillPattern(sendBuf, i)
+		t0 := time.Now()
+		_, err := active.Write(sendBuf)
+		must(err)
+		_, err = io.ReadFull(active, recvBuf)
+		must(err)
+		lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+		acc = foldDigest(acc, uint64(recvBuf[0])+uint64(recvBuf[63])+64)
+	}
+	active.Close()
+	for _, c := range idles {
+		c.Close()
+	}
+	<-done
+	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
+}
+
+func benchUdpBurst4k(rounds uint64) benchResult {
+	srv, err := net.ListenPacket("udp", "127.0.0.1:0")
+	must(err)
+	defer srv.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 4096)
+		var ack [4]byte
+		for range rounds {
+			var sum uint64
+			var peer net.Addr
+			for range 4 {
+				n, p, err := srv.ReadFrom(buf)
+				must(err)
+				peer = p
+				sum += uint64(n) + uint64(buf[0]) + uint64(buf[n-1])
+			}
+			ack[0] = byte((sum >> 24) & 255)
+			ack[1] = byte((sum >> 16) & 255)
+			ack[2] = byte((sum >> 8) & 255)
+			ack[3] = byte(sum & 255)
+			_, err := srv.WriteTo(ack[:], peer)
+			must(err)
+		}
+	}()
+	cli, err := net.ListenPacket("udp", "127.0.0.1:0")
+	must(err)
+	defer cli.Close()
+	srvAddr := srv.LocalAddr()
+	sendBuf := make([]byte, 4096)
+	ackBuf := make([]byte, 8)
+	var acc uint64
+	for i := range rounds {
+		for p := range uint64(4) {
+			fillPattern(sendBuf, i*4+p)
+			_, err := cli.WriteTo(sendBuf, srvAddr)
+			must(err)
+		}
+		n, _, err := cli.ReadFrom(ackBuf)
+		must(err)
+		if n != 4 {
+			panic("bad ack")
+		}
+		v := (uint64(ackBuf[0]) << 24) | (uint64(ackBuf[1]) << 16) | (uint64(ackBuf[2]) << 8) | uint64(ackBuf[3])
+		acc = foldDigest(acc, v)
+	}
+	<-done
+	return benchResult{ops: rounds * 4, digest: acc}
+}
+
+func benchUnixBulk4k(rounds uint64) benchResult {
+	const path = "bench.sock"
+	_ = os.Remove(path)
+	ln, err := net.Listen("unix", path)
+	must(err)
+	defer func() {
+		ln.Close()
+		_ = os.Remove(path)
+	}()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		buf := make([]byte, 4096)
+		var totalBytes, byteSum uint64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				totalBytes += uint64(n)
+				for _, b := range buf[:n] {
+					byteSum += uint64(b)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			must(err)
+		}
+		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	}()
+	conn, err := net.Dial("unix", path)
+	must(err)
+	chunk := make([]byte, 4096)
+	fillPattern(chunk, 11)
+	for range rounds {
+		_, err := conn.Write(chunk)
+		must(err)
+	}
+	conn.Close()
+	digest := <-ch
+	return benchResult{ops: rounds * 4096, digest: digest}
+}
+
+func benchUnixDgram64b(rounds uint64) benchResult {
+	_ = os.Remove("srv.dgram")
+	_ = os.Remove("cli.dgram")
+	srvAddr := &net.UnixAddr{Name: "srv.dgram", Net: "unixgram"}
+	cliAddr := &net.UnixAddr{Name: "cli.dgram", Net: "unixgram"}
+	srv, err := net.ListenUnixgram("unixgram", srvAddr)
+	must(err)
+	cli, err := net.ListenUnixgram("unixgram", cliAddr)
+	must(err)
+	defer func() {
+		srv.Close()
+		cli.Close()
+		_ = os.Remove("srv.dgram")
+		_ = os.Remove("cli.dgram")
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 128)
+		for range rounds {
+			n, err := srv.Read(buf)
+			must(err)
+			if n != 64 {
+				panic("short unixgram")
+			}
+			_, err = srv.WriteToUnix(buf[:n], cliAddr)
+			must(err)
+		}
+	}()
+	sendBuf := make([]byte, 64)
+	recvBuf := make([]byte, 128)
+	lats := make([]uint64, 0, rounds)
+	var acc uint64
+	for i := range rounds {
+		fillPattern(sendBuf, i)
+		t0 := time.Now()
+		_, err := cli.WriteToUnix(sendBuf, srvAddr)
+		must(err)
+		n, err := cli.Read(recvBuf)
+		must(err)
+		lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+		if n != 64 {
+			panic("short unixgram")
+		}
+		acc = foldDigest(acc, uint64(recvBuf[0])+uint64(recvBuf[63])+64)
+	}
+	<-done
+	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
+}
+
 func printList() {
 	fmt.Print(
 		"bufio_line_frame_c1\t1\t20000\t0\n" +
 			"file_seq_rw_4k_c1\t1\t1024\t0\n" +
 			"http1_get_conc_c4\t4\t250\t1\n" +
 			"http1_get_keepalive_c1\t1\t2000\t1\n" +
+			"tcp_accept_conc_c4\t4\t250\t1\n" +
 			"tcp_accept_connect_c1\t1\t500\t1\n" +
 			"tcp_bulk_4k_c1\t1\t4096\t0\n" +
+			"tcp_bulk_64k_c1\t1\t1024\t0\n" +
+			"tcp_echo_conc_c1\t1\t256\t1\n" +
 			"tcp_echo_conc_c4\t4\t512\t1\n" +
+			"tcp_half_close_c1\t1\t500\t1\n" +
+			"tcp_idle_conns_c1\t1\t1000\t1\n" +
+			"tcp_pingpong_4k_c1\t1\t2000\t1\n" +
 			"tcp_pingpong_64b_c1\t1\t2000\t1\n" +
+			"tcp_slow_reader_c1\t1\t1024\t0\n" +
+			"tcp_small_writes_c1\t1\t8192\t0\n" +
+			"udp_burst_4k_c1\t1\t1000\t0\n" +
 			"udp_echo_64b_c1\t1\t4000\t1\n" +
+			"unix_bulk_4k_c1\t1\t4096\t0\n" +
+			"unix_dgram_64b_c1\t1\t4000\t1\n" +
 			"unix_pingpong_64b_c1\t1\t4000\t1\n",
 	)
 }
@@ -655,7 +1180,7 @@ func main() {
 	}
 	kernel := os.Args[3]
 	var cores uint64 = 1
-	if kernel == "tcp_echo_conc_c4" || kernel == "http1_get_conc_c4" {
+	if kernel == "tcp_echo_conc_c4" || kernel == "tcp_accept_conc_c4" || kernel == "http1_get_conc_c4" {
 		cores = 4
 	}
 	start := time.Now()
@@ -663,16 +1188,38 @@ func main() {
 	switch kernel {
 	case "tcp_pingpong_64b_c1":
 		res = benchTcpPingPong64b(rounds)
+	case "tcp_pingpong_4k_c1":
+		res = benchTcpPingPong4k(rounds)
+	case "tcp_echo_conc_c1":
+		res = benchTcpEchoConc(rounds)
 	case "tcp_echo_conc_c4":
 		res = benchTcpEchoConc(rounds)
 	case "tcp_bulk_4k_c1":
 		res = benchTcpBulk4k(rounds)
+	case "tcp_bulk_64k_c1":
+		res = benchTcpBulk64k(rounds)
+	case "tcp_small_writes_c1":
+		res = benchTcpSmallWrites(rounds)
+	case "tcp_slow_reader_c1":
+		res = benchTcpSlowReader(rounds)
 	case "tcp_accept_connect_c1":
 		res = benchTcpAcceptConnect(rounds)
+	case "tcp_accept_conc_c4":
+		res = benchTcpAcceptConc(rounds)
+	case "tcp_half_close_c1":
+		res = benchTcpHalfClose(rounds)
+	case "tcp_idle_conns_c1":
+		res = benchTcpIdleConns(rounds)
 	case "udp_echo_64b_c1":
 		res = benchUdpEcho64b(rounds)
+	case "udp_burst_4k_c1":
+		res = benchUdpBurst4k(rounds)
 	case "unix_pingpong_64b_c1":
 		res = benchUnixPingPong64b(rounds)
+	case "unix_bulk_4k_c1":
+		res = benchUnixBulk4k(rounds)
+	case "unix_dgram_64b_c1":
+		res = benchUnixDgram64b(rounds)
 	case "bufio_line_frame_c1":
 		res = benchBufioLineFrame(rounds)
 	case "file_seq_rw_4k_c1":
