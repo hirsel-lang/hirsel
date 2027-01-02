@@ -39,6 +39,18 @@ type Head {
 type Log {
     head: Head,
     entries: List[Bytes],
+    tile_roots: List[Digest],
+}
+
+type PriorLog {
+    head: Head,
+    entries: List[Bytes],
+    tile_roots: List[Digest],
+}
+
+type FileStamp: key {
+    size: u64,
+    digest: Digest,
 }
 
 fn decimal(s: String) -> Result[u64, String] {
@@ -131,7 +143,9 @@ fn authenticate(trust: Trust, status: bool, raw: Bytes, now: u64) -> Result[Head
             return Error("invalid checkpoint")
         }
     }
-    let text = string.from_utf8(clone(raw)) ?=> |_| "invalid checkpoint"
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("invalid checkpoint")
+    }
     // The piece after the final newline is not a line.
     let lines = string.split(text, "\n")
     let (
@@ -240,16 +254,18 @@ fn authenticate(trust: Trust, status: bool, raw: Bytes, now: u64) -> Result[Head
 }
 
 fn branch(left: Digest, right: Digest) -> Digest {
-    let mut raw: Bytes = [1u8]
-    pkg_archive_core.write_digest(mut raw, left)
-    pkg_archive_core.write_digest(mut raw, right)
-    std.sha256.hash(raw)
+    let mut h = std.sha256.start()
+    std.sha256.add_byte(mut h, 1u8)
+    std.sha256.add_inline(mut h, left)
+    std.sha256.add_inline(mut h, right)
+    std.sha256.finish(h)
 }
 
 fn leaf(raw: Bytes) -> Digest {
-    let mut data: Bytes = [0u8]
-    list.append(mut data, raw)
-    std.sha256.hash(data)
+    let mut h = std.sha256.start()
+    std.sha256.add_byte(mut h, 0u8)
+    std.sha256.add(mut h, raw, 0, list.len(raw))
+    std.sha256.finish(h)
 }
 
 fn merkle(entries: List[Bytes], from: u64, size: u64) -> Digest {
@@ -264,6 +280,106 @@ fn merkle(entries: List[Bytes], from: u64, size: u64) -> Digest {
         split *= 2
     }
     branch(merkle(entries, from, split), merkle(entries, from + split, size - split))
+}
+
+fn merkle_cached(
+    entries: List[Bytes],
+    from: u64,
+    size: u64,
+    cached_count: u64,
+    mut tiles: List[Digest],
+) -> Digest {
+    if size == 0 {
+        return std.sha256.hash(b"")
+    }
+    if size == 1 {
+        return leaf(entries[from])
+    }
+    if size == 256 && from % 256 == 0 {
+        let idx = from / 256
+        if idx < cached_count {
+            return tiles[idx]
+        }
+        let h = merkle(entries, from, 256)
+        if idx < list.len(tiles) {
+            tiles[idx] = h
+        }
+        return h
+    }
+    let mut split = 1u64
+    while split <= (size - 1) / 2 {
+        split *= 2
+    }
+    branch(
+        merkle_cached(entries, from, split, cached_count, mut tiles),
+        merkle_cached(entries, from + split, size - split, cached_count, mut tiles),
+    )
+}
+
+fn merkle_dual(
+    entries: List[Bytes],
+    from: u64,
+    size: u64,
+    target: u64,
+    cached_count: u64,
+    mut tiles: List[Digest],
+) -> (Digest, Digest) {
+    if target == 0 {
+        return (merkle_cached(entries, from, size, cached_count, mut tiles), std.sha256.hash(b""))
+    }
+    if target == size {
+        let h = merkle_cached(entries, from, size, cached_count, mut tiles)
+        return (h, h)
+    }
+    let mut split = 1u64
+    while split <= (size - 1) / 2 {
+        split *= 2
+    }
+    let (full, prev) = if target <= split {
+        let (
+            left_full,
+            target_root,
+        ) = merkle_dual(entries, from, split, target, cached_count, mut tiles)
+        let right_full = merkle_cached(entries, from + split, size - split, cached_count, mut tiles)
+        (branch(left_full, right_full), target_root)
+    } else {
+        let left_full = merkle_cached(entries, from, split, cached_count, mut tiles)
+        let (
+            right_full,
+            right_target,
+        ) = merkle_dual(
+            entries,
+            from + split,
+            size - split,
+            target - split,
+            cached_count,
+            mut tiles,
+        )
+        (branch(left_full, right_full), branch(left_full, right_target))
+    }
+    if size == 256 && from % 256 == 0 {
+        let idx = from / 256
+        if idx < list.len(tiles) {
+            tiles[idx] = full
+        }
+    }
+    (full, prev)
+}
+
+fn encode_entry_bundle(entries: List[Bytes], from: u64, width: u64) -> Bytes {
+    let mut total = 0u64
+    for i in from .. from + width {
+        total += 2 + list.len(entries[i])
+    }
+    let mut out: Bytes = list.with_capacity(total)
+    for i in from .. from + width {
+        let e = view entries[i]
+        let n = list.len(e)
+        list.push(mut out, int.truncate((n >> 8) & 255))
+        list.push(mut out, int.truncate(n & 255))
+        list.append(mut out, e)
+    }
+    take out
 }
 
 fn group(n: u64) -> String {
@@ -316,10 +432,21 @@ pub fn entry_bundle(mut entries: List[Bytes], bundle: Bytes, width: u64) -> Resu
     Ok(())
 }
 
+fn record_bytes(mut recording: Recording, url: String, data: Bytes) -> Result[(), String] {
+    if recording.enabled {
+        pkg_archive_core.write_text(mut recording.data, url)
+        pkg_archive_core.write_frame(mut recording.data, data)
+        if list.len(recording.data) > pkg_archive_core.ARCHIVE_LIMIT {
+            return Error("registry cache exceeds size limit")
+        }
+    }
+    Ok(())
+}
+
 fn read_log(
     trust: Trust,
     status: bool,
-    previous: Option[Head],
+    previous: Option[PriorLog],
     mut recording: Recording,
     now: u64,
     read: scoped fn(String, u64) -> Result[Bytes, String],
@@ -331,12 +458,63 @@ fn read_log(
     }
     let note = recorded(mut recording, read, "\(trust.origin)/\(prefix)/checkpoint", 131072)?
     let head = authenticate(trust, status, note, now)?
-    if let Some(prior) = previous {
-        if head.size < prior.size || head.size == prior.size && head.root != prior.root {
+    if let Some(prior) = view previous {
+        if head.size < prior.head.size
+            || head.size == prior.head.size && head.root != prior.head.root {
             return Error("registry log conflict")
         }
+        if head.size == prior.head.size && list.len(prior.entries) == prior.head.size {
+            if recording.enabled {
+                let mut at = 0u64
+                while at < head.size {
+                    let index = at / 256
+                    let remaining = head.size - at
+                    let width = if remaining < 256 {
+                        remaining
+                    } else {
+                        256u64
+                    }
+                    let bundle = encode_entry_bundle(prior.entries, at, width)
+                    record_bytes(
+                        mut recording, "\(trust.origin)/\(prefix)/tile/entries/\(tile(index,width))",
+                        bundle,
+                    )?
+                    at += width
+                }
+            }
+            return Ok(Log(
+                head: take head,
+                entries: clone(prior.entries),
+                tile_roots: clone(prior.tile_roots),
+            ))
+        }
     }
-    let mut entries: List[Bytes] = []
+    let mut entries: List[Bytes] = list.with_capacity(head.size)
+    let mut tile_roots: List[Digest] = list.with_capacity(head.size / 256)
+    let mut cached_count = 0u64
+    if let Some(prior) = view previous {
+        if list.len(prior.entries) == prior.head.size && prior.head.size >= 256 {
+            let full_tiles = prior.head.size / 256
+            let reused = full_tiles * 256
+            for i in 0u64 .. reused {
+                list.push(mut entries, clone(prior.entries[i]))
+            }
+            if recording.enabled {
+                for t in 0u64 .. full_tiles {
+                    let bundle = encode_entry_bundle(entries, t * 256, 256)
+                    record_bytes(
+                        mut recording, "\(trust.origin)/\(prefix)/tile/entries/\(tile(t,256))",
+                        bundle,
+                    )?
+                }
+            }
+            let reusable_roots = order.min(full_tiles, list.len(prior.tile_roots))
+            for t in 0u64 .. reusable_roots {
+                list.push(mut tile_roots, prior.tile_roots[t])
+            }
+            cached_count = reusable_roots
+        }
+    }
     while list.len(entries) < head.size {
         let index = list.len(entries) / 256
         let remaining = head.size - list.len(entries)
@@ -352,15 +530,27 @@ fn read_log(
         )?
         entry_bundle(mut entries, bundle, width)?
     }
-    if merkle(entries, 0, head.size) != head.root {
-        return Error("registry Merkle root mismatch")
+    let total_tiles = head.size / 256
+    while list.len(tile_roots) < total_tiles {
+        list.push(mut tile_roots, [0u8; 32])
     }
-    if let Some(prior) = previous {
-        if merkle(entries, 0, prior.size) != prior.root {
+    if let Some(prior) = view previous {
+        let (
+            new_root,
+            prior_root,
+        ) = merkle_dual(entries, 0, head.size, prior.head.size, cached_count, mut tile_roots)
+        if new_root != head.root {
+            return Error("registry Merkle root mismatch")
+        }
+        if prior_root != prior.head.root {
             return Error("registry log conflict")
         }
+    } else {
+        if merkle_cached(entries, 0, head.size, cached_count, mut tile_roots) != head.root {
+            return Error("registry Merkle root mismatch")
+        }
     }
-    Ok(Log(head: take head, entries: take entries))
+    Ok(Log(head: take head, entries: take entries, tile_roots: take tile_roots))
 }
 
 // Save only the signed inputs. Rebuild derived release, status and advisory
@@ -380,14 +570,15 @@ fn recorded(
     if list.len(data) > limit {
         return Error("registry response exceeds \(limit) bytes")
     }
-    if recording.enabled {
-        pkg_archive_core.write_text(mut recording.data, url)
-        pkg_archive_core.write_frame(mut recording.data, data)
-        if list.len(recording.data) > pkg_archive_core.ARCHIVE_LIMIT {
-            return Error("registry cache exceeds size limit")
-        }
-    }
+    record_bytes(mut recording, url, data)?
     Ok(take data)
+}
+
+fn prior_head_only(head: Option[Head]) -> Option[PriorLog] {
+    match head {
+        Some(h) => Some(PriorLog(head: clone(h), entries: [], tile_roots: [])),
+        None => None,
+    }
 }
 
 fn restore(
@@ -419,8 +610,8 @@ fn restore(
     let mut recording = Recording(enabled: false, data: [])
     let mut restored = replay_heads(
         policy,
-        log,
-        status,
+        prior_head_only(log),
+        prior_head_only(status),
         now,
         mut recording,
         scoped fn(url: String, _limit: u64) -> Result[Bytes, String] {
@@ -439,9 +630,76 @@ fn history_path(trust: Trust) -> String {
     "registry-\(key)-\(pkg_archive_core.hex_of(trust_digest(trust))).history"
 }
 
+fn stamp_bytes(data: Bytes) -> FileStamp {
+    FileStamp(size: list.len(data), digest: std.sha256.hash(data))
+}
+
+fn stream_file_matches(
+    store: Dir,
+    path: String,
+    limit: u64,
+    expected: Option[FileStamp],
+) -> Result[bool, String] {
+    let mut f = match host.open(store, clone(path), Read) {
+        Ok(take opened) => take opened,
+        Error(e) => match e {
+            NotFound => return Ok(option.is_none(expected)),
+            Denied | Exists | Closed | Other(..) | NoSpace => {
+                return Error("\(path): \(pkg_archive_core.io_message(e))")
+            },
+        },
+    }
+    let meta = match host.stat_file(mut f) {
+        Ok(m) => m,
+        Error(e) => {
+            let _ = host.close(take f)
+            return Error("\(path): \(pkg_archive_core.io_message(e))")
+        },
+    }
+    if let File = meta.kind {} else {
+        let _ = host.close(take f)
+        return Error("\(path): expected a regular file")
+    }
+    if meta.size > limit {
+        let _ = host.close(take f)
+        return Error("\(path): exceeds size limit")
+    }
+    let Some(want) = expected else {
+        let _ = host.close(take f)
+        return Ok(false)
+    }
+    if meta.size != want.size {
+        let _ = host.close(take f)
+        return Ok(false)
+    }
+    let mut h = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut total = 0u64
+    loop {
+        list.clear(mut buf)
+        match host.read(mut f, mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n > limit - total {
+                    let _ = host.close(take f)
+                    return Error("\(path): exceeds size limit")
+                }
+                total += n
+                std.sha256.add(mut h, buf, 0, n)
+            },
+            Error(e) => {
+                let _ = host.close(take f)
+                return Error("\(path): \(pkg_archive_core.io_message(e))")
+            },
+        }
+    }
+    let _ = host.close(take f)
+    Ok(total == want.size && std.sha256.finish(h) == want.digest)
+}
+
 pub opaque type PendingHistory {
     path: String,
-    prior: Option[Bytes],
+    prior: Option[FileStamp],
     data: Bytes,
 }
 
@@ -460,11 +718,13 @@ pub fn prepare_history(
         None => None,
     }
     let mut prior: Option[History] = None
+    let mut prior_stamp: Option[FileStamp] = None
     if let Some(snapshot) = raw {
         let history = restore(trust, snapshot, now, offline, None, None)?
         if offline {
             return Ok((take history, None))
         }
+        prior_stamp = Some(stamp_bytes(snapshot))
         prior = Some(take history)
     } else if offline {
         return Error("no authenticated offline registry history")
@@ -472,7 +732,10 @@ pub fn prepare_history(
     let mut recording = Recording(enabled: true, data: [])
     let history = replay(trust, prior, now, mut recording, read)?
     let Recording(data: take data, ..) = take recording
-    Ok((take history, Some(PendingHistory(path: take path, prior: take raw, data: take data))))
+    Ok((
+        take history,
+        Some(PendingHistory(path: take path, prior: take prior_stamp, data: take data)),
+    ))
 }
 
 pub fn save_history(store: Dir, pending: PendingHistory) -> Result[(), String] {
@@ -489,13 +752,7 @@ pub fn save_history(store: Dir, pending: PendingHistory) -> Result[(), String] {
 }
 
 fn commit_history(store: Dir, pending: PendingHistory) -> Result[(), String] {
-    if pending.prior
-        != pkg_resolve.dep_read_optional(
-            store,
-            map.new(),
-            pending.path,
-            pkg_archive_core.ARCHIVE_LIMIT,
-        )? {
+    if !stream_file_matches(store, pending.path, pkg_archive_core.ARCHIVE_LIMIT, pending.prior)? {
         return Error("registry history changed during refresh")
     }
     pkg_resolve.dep_atomic_write(store, pending.path, pending.data)
@@ -630,7 +887,7 @@ fn competing_history_refresh_cannot_overwrite_the_winner(parent: Dir) {
     let mut update = PendingHistory(path: clone(path), prior: None, data: b"first")
     let mut stale = clone(update)
     result.unwrap(save_history(store, update))
-    update.prior = Some(b"first")
+    update.prior = Some(stamp_bytes(b"first"))
     update.data = b"second"
     let mut lock = result.unwrap(host.open(store, "registry/\(path).lock", ReadWrite))
     assert(result.unwrap(host.try_lock(mut lock)))
@@ -638,11 +895,228 @@ fn competing_history_refresh_cannot_overwrite_the_winner(parent: Dir) {
     assert(pkg_resolve.dep_read_optional(store, map.new(), path, 32) == Ok(Some(b"first")))
     result.unwrap(host.close(take lock))
     result.unwrap(save_history(store, update))
-    let stale_reads: List[Option[Bytes]] = [None, Some(b"first")]
+    let stale_reads: List[Option[FileStamp]] = [None, Some(stamp_bytes(b"first"))]
     for prior in stale_reads {
         stale.prior = clone(prior)
         assert(save_history(store, stale) == Error("registry history changed during refresh"))
     }
     assert(pkg_resolve.dep_read_optional(store, map.new(), path, 32) == Ok(Some(b"second")))
     result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn incremental_merkle_dual_and_tile_fetch_parity() -> Result[(), String] {
+    let mut entries: List[Bytes] = list.with_capacity(600)
+    for i in 0u64 .. 600 {
+        list.push(mut entries, string.into_bytes("[\"noop\",\"\(i)\"]"))
+    }
+    // Streaming leaf() and branch() must match reference byte-concatenated SHA-256.
+    let mut ref_leaf: Bytes = [0u8]
+    list.append(mut ref_leaf, entries[0])
+    assert(leaf(entries[0]) == std.sha256.hash(ref_leaf))
+    let l0 = leaf(entries[0])
+    let l1 = leaf(entries[1])
+    let mut ref_branch: Bytes = [1u8]
+    pkg_archive_core.write_digest(mut ref_branch, l0)
+    pkg_archive_core.write_digest(mut ref_branch, l1)
+    assert(branch(l0, l1) == std.sha256.hash(ref_branch))
+
+    // Single-pass merkle_dual + tile_roots cache must match reference merkle() across boundaries.
+    let tile0_ref = merkle(entries, 0, 256)
+    let tile1_ref = merkle(entries, 256, 256)
+    let pairs: List[
+        (u64, u64),
+    ] = [
+        (0, 1),
+        (1, 5),
+        (100, 256),
+        (256, 260),
+        (256, 512),
+        (300, 310),
+        (300, 600),
+        (512, 600),
+        (600, 600),
+    ]
+    for (prior_n, head_n) in pairs {
+        let mut tiles: List[Digest] = []
+        let cached = prior_n / 256
+        if cached >= 1 {
+            list.push(mut tiles, tile0_ref)
+        }
+        if cached >= 2 {
+            list.push(mut tiles, tile1_ref)
+        }
+        while list.len(tiles) < head_n / 256 {
+            list.push(mut tiles, [0u8; 32])
+        }
+        let (full, prev) = merkle_dual(entries, 0, head_n, prior_n, cached, mut tiles)
+        assert(full == merkle(entries, 0, head_n))
+        assert(prev == merkle(entries, 0, prior_n))
+        if head_n >= 256 {
+            assert(tiles[0] == tile0_ref)
+        }
+        if head_n >= 512 {
+            assert(tiles[1] == tile1_ref)
+        }
+    }
+
+    // End-to-end incremental read_log: growing from 300 to 310 fetches only tile 001.p/54,
+    // unchanged 300 fetches zero tiles, and tampering with entry 299 fails consistency.
+    let seed: Bytes = [
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+        7u8,
+    ]
+    let public = ed25519_core.ed25519_public_key(seed)
+    let mut key_raw: Bytes = [1u8]
+    list.append(mut key_raw, public)
+    let mut id_in = clone(string.as_bytes("registry.example"))
+    list.push(mut id_in, b'\n')
+    list.append(mut id_in, key_raw)
+    let key_id = string.slice(pkg_archive_core.hex_of(std.sha256.hash(id_in)), 0, 8)
+    let note_key_text = "registry.example+\(key_id)+\(std.base64.encode_string(key_raw))"
+    let sign_note = scoped fn(prefix: String, size: u64, root: Digest) -> Bytes {
+        let mut root_b: Bytes = []
+        pkg_archive_core.write_digest(mut root_b, root)
+        let body = "registry.example/\(prefix)\n\(size)\n\(std.base64.encode_string(root_b))\n"
+        let sig = ed25519_core.ed25519_sign(seed, public, string.as_bytes(body))
+        let id_hash = std.sha256.hash(id_in)
+        let mut sig_b: Bytes = [id_hash[0], id_hash[1], id_hash[2], id_hash[3]]
+        list.append(mut sig_b, sig)
+        string.into_bytes("\(body)\n— registry.example \(std.base64.encode_string(sig_b))\n")
+    }
+    let trust = Trust(
+        origin: "https://registry.example",
+        release_key: clone(note_key_text),
+        status_key: clone(note_key_text),
+        legal_key: [0u8; 32],
+        witnesses: None,
+        freshness: WITNESS_FRESH_S,
+        min_age: 0,
+        silence: SILENCE_S,
+    )
+    let root_300 = merkle(entries, 0, 300)
+    let root_310 = merkle(entries, 0, 310)
+    let empty_note = sign_note("status", 0, std.sha256.hash(b""))
+    let initial = refresh(
+        trust,
+        None,
+        100,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] {
+            if url == "https://registry.example/log/checkpoint" {
+                return Ok(sign_note("log", 300, root_300))
+            }
+            if url == "https://registry.example/log/tile/entries/000" {
+                return Ok(encode_entry_bundle(entries, 0, 256))
+            }
+            if url == "https://registry.example/log/tile/entries/001.p/44" {
+                return Ok(encode_entry_bundle(entries, 256, 44))
+            }
+            if url == "https://registry.example/status/checkpoint" {
+                return Ok(clone(empty_note))
+            }
+            Error("unexpected initial url \(url)")
+        },
+    )?
+    // Same size + same root: must fetch zero tile URLs.
+    let mut fetched_same: List[String] = []
+    let _ = refresh(
+        trust,
+        Some(clone(initial)),
+        100,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] {
+            list.push(mut fetched_same, clone(url))
+            if url == "https://registry.example/log/checkpoint" {
+                return Ok(sign_note("log", 300, root_300))
+            }
+            if url == "https://registry.example/status/checkpoint" {
+                return Ok(clone(empty_note))
+            }
+            Error("unexpected tile fetch on unchanged head: \(url)")
+        },
+    )?
+    assert(list.len(fetched_same) == 2)
+    // Growth from 300 -> 310: must NOT fetch tile 000, ONLY 001.p/54.
+    let mut fetched_grow: List[String] = []
+    let mut recording = Recording(enabled: true, data: [])
+    let grown = replay(
+        trust,
+        Some(clone(initial)),
+        100,
+        mut recording,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] {
+            list.push(mut fetched_grow, clone(url))
+            if url == "https://registry.example/log/checkpoint" {
+                return Ok(sign_note("log", 310, root_310))
+            }
+            if url == "https://registry.example/log/tile/entries/001.p/54" {
+                return Ok(encode_entry_bundle(entries, 256, 54))
+            }
+            if url == "https://registry.example/status/checkpoint" {
+                return Ok(clone(empty_note))
+            }
+            Error("unexpected tile fetch on incremental refresh: \(url)")
+        },
+    )?
+    assert(grown.log.size == 310 && grown.log.root == root_310)
+    assert(list.len(fetched_grow) == 3)
+    // Recorded incremental snapshot must still restore cleanly offline (includes reused tile 000).
+    let restored = restore(trust, recording.data, 100, true, None, None)?
+    assert(restored.log.size == 310 && restored.log.root == root_310)
+    // Tampering with entry 299 inside tile 001.p/54 must be caught by single-pass merkle_dual.
+    let mut tampered = clone(entries)
+    tampered[299] = string.into_bytes("[\"noop\",\"tampered\"]")
+    let tampered_root = merkle(tampered, 0, 310)
+    let Error(
+        conflict,
+    ) = refresh(
+        trust,
+        Some(clone(initial)),
+        100,
+        scoped fn(url: String, _limit: u64) -> Result[Bytes, String] {
+            if url == "https://registry.example/log/checkpoint" {
+                return Ok(sign_note("log", 310, tampered_root))
+            }
+            if url == "https://registry.example/log/tile/entries/001.p/54" {
+                return Ok(encode_entry_bundle(tampered, 256, 54))
+            }
+            if url == "https://registry.example/status/checkpoint" {
+                return Ok(clone(empty_note))
+            }
+            Error("unexpected url \(url)")
+        },
+    ) else {
+        fail("accepted equivocating partial tile")
+    }
+    assert(conflict == "registry log conflict")
+    Ok(())
 }

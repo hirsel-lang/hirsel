@@ -1,3 +1,75 @@
+const FETCH_CHUNK_BYTES: u64 = 65536
+
+const MAX_RESERVE_BYTES: u64 = 16777216
+
+fn reserve_hint(advertised: Option[u64], limit: u64) -> u64 {
+    match advertised {
+        Some(n) => order.min(n, order.min(limit, MAX_RESERVE_BYTES)),
+        None => 0u64,
+    }
+}
+
+fn read_body_chunks(
+    url: String,
+    status: u16,
+    refused: bool,
+    advertised: Option[u64],
+    limit: u64,
+    next_chunk: scoped fn(mut Bytes) -> Result[u64, String],
+) -> Result[Bytes, String] {
+    if let Some(n) = advertised {
+        if n > limit {
+            return Error(
+                if refused {
+                    "\(url): HTTP \(status)"
+                } else {
+                    "\(url) exceeds \(limit) bytes"
+                },
+            )
+        }
+    }
+    let mut out: Bytes = list.with_capacity(reserve_hint(advertised, limit))
+    let mut chunk: Bytes = list.with_capacity(FETCH_CHUNK_BYTES)
+    loop {
+        list.clear(mut chunk)
+        let n = next_chunk(mut chunk)?
+        if n == 0 {
+            break
+        }
+        if n > limit - list.len(out) {
+            return Error(
+                if refused {
+                    "\(url): HTTP \(status)"
+                } else {
+                    "\(url) exceeds \(limit) bytes"
+                },
+            )
+        }
+        list.append(mut out, chunk)
+    }
+    Ok(take out)
+}
+
+fn read_response_body(
+    mut response: std.http_client.Response,
+    url: String,
+    status: u16,
+    refused: bool,
+    advertised: Option[u64],
+    limit: u64,
+) -> Result[Bytes, String] {
+    read_body_chunks(
+        url,
+        status,
+        refused,
+        advertised,
+        limit,
+        scoped fn(mut chunk: Bytes) -> Result[u64, String] {
+            Ok(std.http_client.fetch_read(mut response, mut chunk) ?=> |_| "cannot read \(url)")
+        },
+    )
+}
+
 fn deny_redirect(_hop: std.http_client.RedirectHop) -> bool {
     false
 }
@@ -92,36 +164,14 @@ fn exchange(
                 | Proxy(..)
                 | RedirectDenied => "cannot fetch \(url)"
         }
-    let status = std.http_client.status(std.http_client.fetch_head(response))
+    let head = std.http_client.fetch_head(response)
+    let status = std.http_client.status(head)
+    let advertised = std.http_client.advertised_length(head)
     let refused = request.method == "POST" && status >= 400
     if status != 200 && !refused {
         return Error("\(url): HTTP \(status)")
     }
-    let mut out: Bytes = []
-    loop {
-        let remain = limit - list.len(out)
-        let mut chunk: Bytes = list.with_capacity(
-            if remain < 65536 {
-                remain + 1
-            } else {
-                65536u64
-            },
-        )
-        let n = std.http_client.fetch_read(mut response, mut chunk) ?=> |_| "cannot read \(url)"
-        if n == 0 {
-            break
-        }
-        if n > remain {
-            return Error(
-                if refused {
-                    "\(url): HTTP \(status)"
-                } else {
-                    "\(url) exceeds \(limit) bytes"
-                },
-            )
-        }
-        list.append(mut out, chunk)
-    }
+    let out = read_response_body(mut response, url, status, refused, advertised, limit)?
     if refused {
         let why = string.from_utf8(take out) ?=> |_| "\(url): HTTP \(status)"
         return Error("\(url): HTTP \(status) \(why)")
@@ -175,12 +225,52 @@ pub opaque type Session {
     net: Net,
     clock: Clock,
     tasks: Tasks,
-    roots: Option[Bytes],
-    pool: Option[std.http_client.Pool],
+    default_pool: Option[std.http_client.Pool],
+    custom_pools: List[(Bytes, std.http_client.Pool)],
 }
 
 pub fn session(net: Net, clock: Clock, tasks: Tasks) -> Session {
-    Session(net, clock, tasks, roots: None, pool: None)
+    Session(net, clock, tasks, default_pool: None, custom_pools: [])
+}
+
+pub fn session_client(
+    mut s: Session,
+    roots: Option[Bytes],
+) -> Result[std.http_client.Client, String] {
+    match roots {
+        None => {
+            if option.is_none(s.default_pool) {
+                let opened = registry_pool(s.net, s.clock, s.tasks, None)?
+                s.default_pool = Some(take opened)
+            }
+            let Some(pool) = view s.default_pool else {
+                return Error("cannot open registry HTTPS session")
+            }
+            Ok(std.http_client.handle(pool))
+        },
+        Some(pem) => {
+            for i in 0u64 .. list.len(s.custom_pools) {
+                if s.custom_pools[i].0 == pem {
+                    return Ok(std.http_client.handle(s.custom_pools[i].1))
+                }
+            }
+            let opened = registry_pool(s.net, s.clock, s.tasks, Some(clone(pem)))?
+            let client = std.http_client.handle(opened)
+            list.push(mut s.custom_pools, (clone(pem), take opened))
+            Ok(take client)
+        },
+    }
+}
+
+pub fn session_download(
+    mut s: Session,
+    roots: Option[Bytes],
+    url: String,
+    limit: u64,
+    deadline: u64,
+) -> Result[Bytes, String] {
+    let client = session_client(mut s, roots)?
+    download(client, url, limit, deadline)
 }
 
 pub fn session_request(
@@ -191,16 +281,8 @@ pub fn session_request(
     limit: u64,
     deadline: u64,
 ) -> Result[Bytes, String] {
-    if option.is_none(s.pool) || s.roots != roots {
-        s.pool = None
-        let opened = registry_pool(s.net, s.clock, s.tasks, clone(roots))?
-        s.roots = clone(roots)
-        s.pool = Some(take opened)
-    }
-    let Some(pool) = view s.pool else {
-        return Error("cannot open registry HTTPS session")
-    }
-    send(std.http_client.handle(pool), url, data, limit, deadline)
+    let client = session_client(mut s, roots)?
+    send(client, url, data, limit, deadline)
 }
 
 pub fn request(
@@ -215,4 +297,91 @@ pub fn request(
 ) -> Result[Bytes, String] {
     let pool = registry_pool(net, clock, tasks, roots)?
     send(std.http_client.handle(pool), url, data, limit, deadline)
+}
+
+@test
+fn transport_buffer_reuse_and_reserve_hint() -> Result[(), String] {
+    assert(reserve_hint(None, 4096) == 0)
+    assert(reserve_hint(Some(1024), 4096) == 1024)
+    assert(reserve_hint(Some(100000), 4096) == 4096)
+    assert(reserve_hint(Some(536870912), pkg_archive_core.ARCHIVE_LIMIT) == MAX_RESERVE_BYTES)
+
+    // Fast-fail when advertised Content-Length exceeds limit without invoking next_chunk.
+    let mut calls = 0u64
+    let Error(
+        over_adv,
+    ) = read_body_chunks(
+        "https://registry.example/c/x.zst",
+        200,
+        false,
+        Some(5000),
+        4096,
+        scoped fn(mut _chunk: Bytes) -> Result[u64, String] {
+            calls += 1
+            Ok(0)
+        },
+    ) else {
+        fail("accepted oversized Content-Length")
+    }
+    assert(calls == 0 && over_adv == "https://registry.example/c/x.zst exceeds 4096 bytes")
+
+    // Multi-chunk body reuses the single 64 KiB scratch buffer across iterations.
+    let mut emitted = 0u64
+    let mut seen_cap = 0u64
+    let mut iters = 0u64
+    let total = 150000u64
+    let body = read_body_chunks(
+        "https://registry.example/c/x.zst",
+        200,
+        false,
+        Some(total),
+        200000,
+        scoped fn(mut chunk: Bytes) -> Result[u64, String] {
+            assert(list.is_empty(chunk))
+            let cap = list.capacity(chunk)
+            assert(cap >= FETCH_CHUNK_BYTES)
+            if iters == 0 {
+                seen_cap = cap
+            } else {
+                assert(cap == seen_cap)
+            }
+            iters += 1
+            if emitted >= total {
+                return Ok(0)
+            }
+            let take_n = order.min(total - emitted, FETCH_CHUNK_BYTES)
+            for j in 0u64 .. take_n {
+                list.push(mut chunk, int.truncate((emitted + j) & 255))
+            }
+            emitted += take_n
+            Ok(take_n)
+        },
+    )?
+    assert(list.len(body) == total && iters == 4)
+    assert(body[0] == 0u8 && body[total - 1] == int.truncate((total - 1) & 255))
+
+    // Streaming overflow without Content-Length is rejected cleanly.
+    let mut step = 0u64
+    let Error(
+        over_stream,
+    ) = read_body_chunks(
+        "https://registry.example/c/y.zst",
+        200,
+        false,
+        None,
+        10,
+        scoped fn(mut chunk: Bytes) -> Result[u64, String] {
+            step += 1
+            if step == 1 {
+                list.append(mut chunk, b"1234567890")
+                return Ok(10)
+            }
+            list.push(mut chunk, b'!')
+            Ok(1)
+        },
+    ) else {
+        fail("accepted streaming overflow")
+    }
+    assert(over_stream == "https://registry.example/c/y.zst exceeds 10 bytes")
+    Ok(())
 }

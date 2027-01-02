@@ -46,6 +46,56 @@ fn pin_text(doc: source.hdata.Document, value: source.hdata.NodeId) -> Result[St
     Ok(take text)
 }
 
+fn stream_hash_regular(d: Dir, rel: String, limit: u64) -> Result[String, String] {
+    let mut f = match host.open(d, clone(rel), Read) {
+        Ok(take opened) => take opened,
+        Error(e) => match e {
+            NotFound => return Error("\(rel): not found"),
+            Denied | Exists | Closed | Other(..) | NoSpace => {
+                return Error("\(rel): \(pkg_archive_core.io_message(e))")
+            },
+        },
+    }
+    let meta = match host.stat_file(mut f) {
+        Ok(m) => m,
+        Error(e) => {
+            let _ = host.close(take f)
+            return Error("\(rel): \(pkg_archive_core.io_message(e))")
+        },
+    }
+    if let File = meta.kind {} else {
+        let _ = host.close(take f)
+        return Error("\(rel): expected a regular file")
+    }
+    if meta.size > limit {
+        let _ = host.close(take f)
+        return Error("\(rel): exceeds size limit")
+    }
+    let mut h = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut total = 0u64
+    loop {
+        list.clear(mut buf)
+        match host.read(mut f, mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n > limit - total {
+                    let _ = host.close(take f)
+                    return Error("\(rel): exceeds size limit")
+                }
+                total += n
+                std.sha256.add(mut h, buf, 0, n)
+            },
+            Error(e) => {
+                let _ = host.close(take f)
+                return Error("\(rel): \(pkg_archive_core.io_message(e))")
+            },
+        }
+    }
+    let _ = host.close(take f)
+    Ok(std.sha256.hex_of(std.sha256.finish(h)))
+}
+
 // Read only files directly declared by this local package. A stored library is a
 // content object, never a package directory with an editable hirsel.hdata.
 fn pin_files(
@@ -106,13 +156,7 @@ fn pin_files(
             if option.is_none(pkg_archive_core.parse_hex32(old)) {
                 return Error("foreign.\(module): invalid sha256 for \(file)")
             }
-            let data = pkg_resolve.dep_read_regular(
-                d,
-                map.new(),
-                file,
-                pkg_archive_core.ARCHIVE_LIMIT,
-            )?
-            let new = std.sha256.hex(data)
+            let new = stream_hash_regular(d, file, pkg_archive_core.ARCHIVE_LIMIT)?
             if old != new {
                 string.push(mut report, "\(module) \(target) \(file) \(old) -> \(new)\n")
                 list.push(mut changes, (source.hdata.node(doc, digest).span, take new))
@@ -137,6 +181,37 @@ fn pin_files(
         )
     }
     Ok((take report, [("hirsel.hdata", Some(take before), take after)]))
+}
+
+fn finish_lock(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    name: String,
+    path: String,
+    lock: Bytes,
+    mut report: String,
+    mut edits: List[pkg_resolve.Edit],
+) -> Result[(), String] {
+    let prior = pkg_resolve.dep_read_optional(
+        d,
+        overrides,
+        path,
+        dep_edit_core.dep_hdata_limits().bytes,
+    )?
+    let locked = name == "pkg verify" || name == "pkg audit"
+    let changed = pkg_resolve.reconcile_lock(path, prior, lock, locked, false)?
+    let rows = source.lock.read(lock)?
+    for row in rows {
+        if source.lock.published(row) {
+            return Error("published package \(row.id) requires authenticated registry history")
+        }
+    }
+    let changes = pkg_resolve.lock_changes(prior, lock)?
+    string.push(mut report, "\(path) \(list.len(rows)) packages, \(list.len(changes)) changes\n")
+    if changed {
+        list.push(mut edits, (clone(path), take prior, clone(lock)))
+    }
+    Ok(())
 }
 
 fn execute(
@@ -171,54 +246,22 @@ fn execute(
             tested = true
         }
     }
+    let table = pkg_resolve.standard_table()
+    let base = pkg_resolve.resolve(d, ws, cache, table, [], false, false)?
+    let test_result = if tested {
+        Some(pkg_resolve.resolve(d, ws, cache, table, [], true, false)?)
+    } else {
+        None
+    }
+    let inputs = match view test_result {
+        Some(res) => pkg_resolve.compiler_sources(d, clone(ws), true, overrides, res)?,
+        None => pkg_resolve.compiler_sources(d, clone(ws), true, overrides, base)?,
+    }
+    pkg_resolve.validate_sources(ws, inputs)?
     let mut report = ""
-    for tests in [false, true] {
-        if tests && !tested {
-            continue
-        }
-        let path = if tests {
-            "hirsel.test.lock"
-        } else {
-            "hirsel.lock"
-        }
-        let prior = pkg_resolve.dep_read_optional(
-            d,
-            overrides,
-            path,
-            dep_edit_core.dep_hdata_limits().bytes,
-        )?
-        let result = pkg_resolve.resolve(
-            d,
-            ws,
-            cache,
-            pkg_resolve.standard_table(),
-            [],
-            tests,
-            false,
-        )?
-        let inputs = pkg_resolve.compiler_sources(
-            d,
-            clone(ws),
-            tests || !tested,
-            overrides,
-            result,
-        )?
-        pkg_resolve.validate_sources(ws, inputs)?
-        let locked = name == "pkg verify" || name == "pkg audit"
-        let changed = pkg_resolve.reconcile_lock(path, prior, result.lock, locked, false)?
-        let rows = source.lock.read(result.lock)?
-        for row in rows {
-            if source.lock.published(row) {
-                return Error("published package \(row.id) requires authenticated registry history")
-            }
-        }
-        let changes = pkg_resolve.lock_changes(prior, result.lock)?
-        string.push(
-            mut report, "\(path) \(list.len(rows)) packages, \(list.len(changes)) changes\n",
-        )
-        if changed {
-            list.push(mut edits, (clone(path), take prior, clone(result.lock)))
-        }
+    finish_lock(d, overrides, name, "hirsel.lock", base.lock, mut report, mut edits)?
+    if let Some(res) = view test_result {
+        finish_lock(d, overrides, name, "hirsel.test.lock", res.lock, mut report, mut edits)?
     }
     Ok((take report, take edits))
 }
@@ -228,10 +271,7 @@ pub fn publish_fixes(
     edits: List[pkg_resolve.Edit],
     cmd: table.Command,
     json: bool,
-    replace: scoped fn(
-        String,
-        Bytes,
-    ) -> Result[(), std.failure.Failure[std.file.ReplaceError]],
+    replace: scoped fn(String, Bytes) -> Result[(), std.failure.Failure[std.file.ReplaceError]],
 ) -> Result[bool, render.Output] {
     let Error(
         f,
@@ -304,4 +344,22 @@ pub fn run(
         ) => render.edit_result(cmd, json, code, Ok((take report, !list.is_empty(changes)))),
         Error(f) => render.edit_failure(cmd, json, code, pkg_resolve.edit_reason(f.primary), f),
     }
+}
+
+@test
+fn stream_hash_regular_matches_full_hash_and_enforces_limits(parent: Dir) -> Result[(), String] {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(std.dir.create_temp(parent, mut name))
+    let mut payload: Bytes = list.with_capacity(140000)
+    for i in 0u64 .. 140000 {
+        list.push(mut payload, int.truncate((i * 13) & 255))
+    }
+    result.unwrap(std.file.write(dir, "libfoo.a", payload))
+    assert(stream_hash_regular(dir, "libfoo.a", 200000)? == std.sha256.hex(payload))
+    assert(stream_hash_regular(dir, "libfoo.a", 1000) == Error("libfoo.a: exceeds size limit"))
+    assert(stream_hash_regular(dir, "missing.a", 1000) == Error("missing.a: not found"))
+    result.unwrap(host.mkdir(dir, "sub.a"))
+    assert(stream_hash_regular(dir, "sub.a", 1000) == Error("sub.a: expected a regular file"))
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
 }

@@ -13,10 +13,60 @@ fn program(d: Dir, base: String, dir: String) -> Result[DepMember, String] {
     read_member(doc, source.hdata.root(), path, base, [], false)
 }
 
-pub fn installed_table(
-    d: Dir,
-    libraries: String,
-) -> Result[List[ToolchainLockEntry], String] {
+fn supplied_entry_known(
+    expected: String,
+    member: DepMember,
+    known: Map[String, bool],
+) -> Result[ToolchainLockEntry, String] {
+    if expected != member.id || !map.contains(known, expected) || expected == "std@1" {
+        return Error("cannot supply \(expected) from \(member.id)")
+    }
+    let mut bindings: List[ToolchainLockBinding] = []
+    let mut client = false
+    for edge in member.deps {
+        match edge.binding {
+            Open => {
+                if client {
+                    return Error("\(expected): a driver has one Open client")
+                }
+                client = true
+            },
+            Published(package_name: package_name, major: major, root: pin, ..) => {
+                list.push(
+                    mut bindings,
+                    ToolchainLockBinding(
+                        id: "\(package_name)@\(major)",
+                        root: pkg_archive_core.hex_of(pin),
+                    ),
+                )
+            },
+            Toolchain(package_name: package_name, major: major) => {
+                let id = "\(package_name)@\(major)"
+                if edge.alias != package_name || !map.contains(known, id) {
+                    return Error("dependencies.\(edge.alias): invalid installed binding \(id)")
+                }
+                list.push(mut bindings, ToolchainLockBinding(id: take id, root: ""))
+            },
+            Path(package_name: package_name, major: major, path: path, ..) => {
+                let id = "\(package_name)@\(major)"
+                if edge.alias != package_name
+                    || !map.contains(known, id)
+                    || path != "../\(edge.alias)" {
+                    return Error("dependencies.\(edge.alias): invalid installed binding \(id)")
+                }
+                list.push(mut bindings, ToolchainLockBinding(id: take id, root: ""))
+            },
+        }
+    }
+    Ok(ToolchainLockEntry(
+        id: clone(expected),
+        version: clone(member.version_str),
+        root: "",
+        bindings: take bindings,
+    ))
+}
+
+pub fn installed_table(d: Dir, libraries: String) -> Result[List[ToolchainLockEntry], String] {
     let base = dep_edit_core.dep_join_rel(libraries, "programs")
     let doc = read_doc(d, map.new(), dep_edit_core.dep_join_rel(base, "toolchain-packages.hdata"))?
     let items = field_node(doc, source.hdata.root(), "packages")?
@@ -25,6 +75,10 @@ pub fn installed_table(
         return Error("expected toolchain packages")
     }
     let mut table = standard_table()
+    let mut known: Map[String, bool] = map.new()
+    for item in table {
+        map.insert(mut known, clone(item.id), true)
+    }
     let mut members: List[DepMember] = []
     let mut seen: Map[String, bool] = map.new()
     for i in 0u32 .. n.count {
@@ -39,6 +93,10 @@ pub fn installed_table(
         if m.name != name {
             return Error("expected toolchain package \(name), found \(m.name)")
         }
+        if map.contains(known, m.id) {
+            return Error("duplicate toolchain supplier for \(m.id)")
+        }
+        map.insert(mut known, clone(m.id), true)
         list.push(
             mut table,
             ToolchainLockEntry(
@@ -51,7 +109,7 @@ pub fn installed_table(
         list.push(mut members, take m)
     }
     for i in 0u64 .. list.len(members) {
-        let entry = supplied_entry(members[i].id, members[i], table)?
+        let entry = supplied_entry_known(members[i].id, members[i], known)?
         table[i + 1] = take entry
     }
     Ok(take table)
@@ -241,7 +299,81 @@ pub fn registered_host(doc: source.hdata.Document, target: String) -> Result[Str
     Ok(take host_id)
 }
 
-fn source_files(d: Dir, standard: bool) -> Result[List[(String, String, Bytes)], String] {
+fn stream_file_into(
+    d: Dir,
+    rel: String,
+    limit: u64,
+    framed: bool,
+    mut hash: std.sha256.Sha256,
+    mut buf: Bytes,
+) -> Result[(), String] {
+    let mut f = match host.open(d, clone(rel), Read) {
+        Ok(take opened) => take opened,
+        Error(e) => match e {
+            NotFound => return Error("\(rel): not found"),
+            Denied | Exists | Closed | Other(..) | NoSpace => {
+                return Error("\(rel): \(pkg_archive_core.io_message(e))")
+            },
+        },
+    }
+    let meta = match host.stat_file(mut f) {
+        Ok(m) => m,
+        Error(e) => {
+            let _ = host.close(take f)
+            return Error("\(rel): \(pkg_archive_core.io_message(e))")
+        },
+    }
+    if let File = meta.kind {} else {
+        let _ = host.close(take f)
+        return Error("\(rel): expected a regular file")
+    }
+    if meta.size > limit {
+        let _ = host.close(take f)
+        return Error("\(rel): exceeds size limit")
+    }
+    if framed {
+        let mut size_hdr: Inline[u8, 8] = [0; 8]
+        inline.set_word_le(mut size_hdr, 0, meta.size)
+        std.sha256.add(mut hash, bytebuf.view_inline(size_hdr, 0, 8), 0, 8)
+    }
+    let mut total = 0u64
+    loop {
+        list.clear(mut buf)
+        match host.read(mut f, mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if n > limit - total {
+                    let _ = host.close(take f)
+                    return Error("\(rel): exceeds size limit")
+                }
+                total += n
+                std.sha256.add(mut hash, buf, 0, n)
+            },
+            Error(e) => {
+                let _ = host.close(take f)
+                return Error("\(rel): \(pkg_archive_core.io_message(e))")
+            },
+        }
+    }
+    let _ = host.close(take f)
+    if framed && total != meta.size {
+        return Error("\(rel): changed during inventory hash")
+    }
+    Ok(())
+}
+
+fn stream_file_digest(d: Dir, rel: String, limit: u64, mut buf: Bytes) -> Result[Pin, String] {
+    let mut hash = std.sha256.start()
+    stream_file_into(d, rel, limit, false, mut hash, mut buf)?
+    Ok(std.sha256.finish(hash))
+}
+
+fn stream_bundle_digest(
+    d: Dir,
+    standard: bool,
+    std_doc: source.hdata.Document,
+    mut buf: Bytes,
+) -> Result[(u64, Pin), String] {
     let base = if standard {
         "core/std"
     } else {
@@ -249,9 +381,8 @@ fn source_files(d: Dir, standard: bool) -> Result[List[(String, String, Bytes)],
     }
     let mut paths: List[(String, String)] = []
     if standard {
-        let doc = read_doc(d, map.new(), "core/std/hirsel.hdata")?
-        let items = field_node(doc, source.hdata.root(), "sources")?
-        for (path, parts) in dep_parse_sources(doc, items)? {
+        let items = field_node(std_doc, source.hdata.root(), "sources")?
+        for (path, parts) in dep_parse_sources(std_doc, items)? {
             let mut module = ""
             std.string.join(mut module, parts, "/")
             list.push(mut paths, (clone(path), take module))
@@ -284,17 +415,26 @@ fn source_files(d: Dir, standard: bool) -> Result[List[(String, String, Bytes)],
             list.push(mut paths, ("\(module).hirsel", clone(module)))
         }
     }
-    let mut files: List[(String, String, Bytes)] = []
+    let mut hash = std.sha256.start()
+    let prefix = if standard {
+        b"hirsel.bundled-library.v2STD_SOURCES"
+    } else {
+        b"hirsel.bundled-library.v2SOURCES"
+    }
+    std.sha256.add(mut hash, prefix, 0, list.len(prefix))
     for (path, module) in paths {
-        let data = dep_read_regular(
+        bundle_part(mut hash, string.as_bytes(path))
+        bundle_part(mut hash, string.as_bytes(module))
+        stream_file_into(
             d,
-            map.new(),
             dep_edit_core.dep_join_rel(base, path),
             pkg_archive_core.CONTENT_LIMIT,
+            true,
+            mut hash,
+            mut buf,
         )?
-        list.push(mut files, (clone(path), clone(module), take data))
     }
-    Ok(take files)
+    Ok((list.len(paths), std.sha256.finish(hash)))
 }
 
 pub fn inventory(d: Dir, target: String, release: Option[String]) -> Result[String, String] {
@@ -307,30 +447,35 @@ pub fn inventory(d: Dir, target: String, release: Option[String]) -> Result[Stri
     string.push(mut out, "sockets \(launcher) \(operator)\n")
     let std_doc = read_doc(d, map.new(), "core/std/hirsel.hdata")?
     let policy = policy_digest(envelope(std_doc, source.hdata.root())?)
+    let mut scratch: Bytes = list.with_capacity(65536)
     let mut digests: List[Pin] = []
     for standard in [false, true] {
-        let files = source_files(d, standard)?
+        let (count, digest) = stream_bundle_digest(d, standard, std_doc, mut scratch)?
         let label = if standard {
             "std"
         } else {
             "core"
         }
-        let digest = bundle_digest(standard, files)
         list.push(mut digests, digest)
-        string.push(
-            mut out, "\(label) \(list.len(files)) \(pkg_archive_core.root_display(digest))\n",
-        )
+        string.push(mut out, "\(label) \(count) \(pkg_archive_core.root_display(digest))\n")
     }
     let combined = standard_digest(policy, digests[0], digests[1])
     string.push(mut out, "standard \(pkg_archive_core.root_display(combined))\n")
-    let frame = dep_read_regular(
+    let frame_digest = stream_file_digest(
         d,
-        map.new(),
         "core/programs/runner/frame-schema.bin",
         pkg_archive_core.CONTENT_LIMIT,
+        mut scratch,
     )?
-    string.push(mut out, "frame \(pkg_archive_core.root_display(std.sha256.hash(frame)))\n")
+    string.push(mut out, "frame \(pkg_archive_core.root_display(frame_digest))\n")
     let mut table = installed_table(d, "core")?
+    let mut known: Map[String, bool] = map.new()
+    for item in table {
+        if map.contains(known, item.id) {
+            return Error("duplicate toolchain supplier for \(item.id)")
+        }
+        map.insert(mut known, clone(item.id), true)
+    }
     let mut helpers: List[String] = []
     for (_, node) in product_rows(doc, "helpers")? {
         if option.is_some(optional_node(doc, node, "source_workspace")?) {
@@ -346,25 +491,21 @@ pub fn inventory(d: Dir, target: String, release: Option[String]) -> Result[Stri
     list.sort_ordered(mut helpers)
     for name in dep_edit_core.dep_dedup_sorted(helpers) {
         let m = program(d, "core/programs", name)?
-        let mut known = clone(table)
-        list.push(
-            mut known,
-            ToolchainLockEntry(
-                id: clone(m.id),
-                version: clone(m.version_str),
-                root: "",
-                bindings: [],
-            ),
-        )
-        let entry = supplied_entry(m.id, m, known)?
+        if map.contains(known, m.id) {
+            return Error("duplicate toolchain supplier for \(m.id)")
+        }
+        map.insert(mut known, clone(m.id), true)
+        let entry = supplied_entry_known(m.id, m, known)?
         string.push(mut out, "helper \(name) \(m.id)\n")
         list.push(mut table, take entry)
     }
     let directory = std.dir.narrow(d, "core/vendor") ?=> |e| pkg_archive_core.io_message(e)
     let verified = vendor(directory, release)?
     let vendored = view verified.packages
+    let mut vendored_set: Map[(String, String), bool] = map.new()
     let mut pinned: List[String] = []
     for item in vendored {
+        map.insert(mut vendored_set, (clone(item.id), clone(item.root)), true)
         list.push(mut pinned, "vendor sha256:\(item.root) \(item.id) \(item.version)\n")
     }
     for (source_id, root) in verified.records {
@@ -386,13 +527,7 @@ pub fn inventory(d: Dir, target: String, release: Option[String]) -> Result[Stri
                         return Error("conflicting roots for \(binding.id)")
                     }
                 }
-                let mut present = false
-                for item in vendored {
-                    if item.id == binding.id && item.root == binding.root {
-                        present = true
-                    }
-                }
-                if !present {
+                if !map.contains(vendored_set, (clone(binding.id), clone(binding.root))) {
                     return Error("missing vendor pin for \(binding.id)")
                 }
                 map.insert(mut pins, clone(binding.id), clone(binding.root))
@@ -459,4 +594,33 @@ pub fn policy_digest(budget: publish_core.PublishBudget) -> Inline[u8, 32] {
     bundle_part(mut hash, list.slice(b, 16, 20))
     bundle_part(mut hash, list.slice(b, 20, 28))
     std.sha256.finish(hash)
+}
+
+@test
+fn stream_bundle_digest_matches_buffered_reference(parent: Dir) -> Result[(), String] {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(std.dir.create_temp(parent, mut name))
+    let core_dir = result.unwrap(std.dir.create_dir_all(root, "core/core"))
+    let mut big: Bytes = list.with_capacity(140000)
+    for i in 0u64 .. 140000 {
+        list.push(mut big, b'a')
+    }
+    let small = b"pub fn alpha() -> u64 { 1 }\n"
+    result.unwrap(std.file.write(core_dir, "alpha.hirsel", small))
+    result.unwrap(std.file.write(core_dir, "zeta.hirsel", big))
+    let dummy_doc = result
+        .unwrap(source.hdata.read(
+        string.into_bytes("pkg_v1.Package(name: \"std\", version: \"1.0.0\", sources: [])"),
+        dep_edit_core.dep_hdata_limits(),
+    ))
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let (count, streamed) = stream_bundle_digest(root, false, dummy_doc, mut scratch)?
+    assert(count == 2)
+    let expected = bundle_digest(
+        false,
+        [("alpha.hirsel", "alpha", clone(small)), ("zeta.hirsel", "zeta", clone(big))],
+    )
+    assert(streamed == expected)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
 }

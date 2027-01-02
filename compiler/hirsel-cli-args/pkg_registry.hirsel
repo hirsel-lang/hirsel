@@ -23,6 +23,10 @@ pub opaque type History {
     trust: Trust,
     log: Head,
     status: Head,
+    log_entries: List[Bytes],
+    log_tile_roots: List[Digest],
+    status_entries: List[Bytes],
+    status_tile_roots: List[Digest],
     releases: List[Release],
     by_root: Map[Digest, u64],
     by_id: Map[String, List[u64]],
@@ -83,28 +87,32 @@ fn matches_id(spec: String, item: Release) -> bool {
     spec == item.id || item.id == "\(spec)@\(item.parsed.0)"
 }
 
-fn json_raw(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
-    Ok(clone(std.json.read_raw(s, mut c)?))
-}
-
-fn json_array(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
-    let mut fields: List[String] = []
-    std.json.list_of(mut fields, s, mut c, json_raw)?
-    Ok(take fields)
+fn json_spans(s: String, mut c: std.json.Cursor) -> Result[List[std.json.Span], std.json.Error] {
+    let mut spans: List[std.json.Span] = []
+    std.json.list_of(mut spans, s, mut c, std.json.read_raw_span)?
+    Ok(take spans)
 }
 
 fn fields(s: String) -> Result[List[String], String] {
-    let parts = std.json.decode(s, json_array) ?=> |_| "invalid registry array"
-    let mut canonical = "["
-    for i in 0u64 .. list.len(parts) {
-        if i > 0 {
-            string.push_char(mut canonical, ',')
+    let spans = std.json.decode(s, json_spans) ?=> |_| "invalid registry array"
+    let n = string.byte_len(s)
+    let count = list.len(spans)
+    if count == 0 {
+        if n != 2 {
+            return Error("noncanonical registry array")
         }
-        string.push(mut canonical, parts[i])
+        return Ok([])
     }
-    string.push_char(mut canonical, ']')
-    if canonical != s {
+    if spans[0].start != 1 || spans[count - 1].end != n - 1 {
         return Error("noncanonical registry array")
+    }
+    let mut parts: List[String] = list.with_capacity(count)
+    list.push(mut parts, clone(string.slice(s, spans[0].start, spans[0].end)))
+    for i in 1u64 .. count {
+        if spans[i].start != spans[i - 1].end + 1 {
+            return Error("noncanonical registry array")
+        }
+        list.push(mut parts, clone(string.slice(s, spans[i].start, spans[i].end)))
     }
     Ok(take parts)
 }
@@ -115,11 +123,89 @@ fn json_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error
     Ok(take value)
 }
 
+fn is_lower_hex(b: u8) -> bool {
+    (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')
+}
+
+fn hex_val(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else {
+        b - b'a' + 10u8
+    }
+}
+
+fn is_canonical_json_string(s: String) -> bool {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n < 2 || b[0] != b'"' || b[n - 1] != b'"' {
+        return false
+    }
+    let mut i = 1u64
+    let end = n - 1
+    while i < end {
+        let c = b[i]
+        if c < 32u8 || c == b'"' {
+            return false
+        }
+        if c != b'\\' {
+            i += 1
+            continue
+        }
+        if i + 1 >= end {
+            return false
+        }
+        let esc = b[i + 1]
+        if esc == b'"'
+            || esc == b'\\'
+            || esc == b'b'
+            || esc == b'f'
+            || esc == b'n'
+            || esc == b'r'
+            || esc == b't' {
+            i += 2
+            continue
+        }
+        if esc == b'u'
+            && i + 5 < end
+            && b[i + 2] == b'0'
+            && b[i + 3] == b'0'
+            && is_lower_hex(b[i + 4])
+            && is_lower_hex(b[i + 5]) {
+            let code = (hex_val(b[i + 4]) << 4u8) | hex_val(b[i + 5])
+            if code < 32u8
+                && code != 8u8
+                && code != 9u8
+                && code != 10u8
+                && code != 12u8
+                && code != 13u8 {
+                i += 6
+                continue
+            }
+        }
+        return false
+    }
+    true
+}
+
 fn text(s: String) -> Result[String, String] {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    if n >= 2 && b[0] == b'"' && b[n - 1] == b'"' {
+        let mut plain = true
+        for i in 1u64 .. n - 1 {
+            let c = b[i]
+            if c < 32u8 || c == b'"' || c == b'\\' {
+                plain = false
+                break
+            }
+        }
+        if plain {
+            return Ok(clone(string.slice(s, 1, n - 1)))
+        }
+    }
     let value = std.json.decode(s, json_text) ?=> |_| "invalid registry string"
-    let mut canonical = string.new()
-    std.json.push_quoted(mut canonical, value)
-    if canonical != s {
+    if !is_canonical_json_string(s) {
         return Error("noncanonical registry string")
     }
     Ok(take value)
@@ -132,13 +218,21 @@ fn digest(s: String) -> Result[Digest, String] {
     Ok(value)
 }
 
-fn auth(s: String) -> Result[(), String] {
+type ParsedAuth {
+    signer: String,
+    intent: Digest,
+    kind: String,
+    key: Bytes,
+    signature: Bytes,
+}
+
+fn parse_auth(s: String) -> Result[ParsedAuth, String] {
     let row = fields(s)?
     if list.len(row) != 4 {
         return Error("invalid registry authentication")
     }
     let subject = fields(row[0])?
-    let _ = digest(row[1])?
+    let intent = digest(row[1])?
     if list.len(subject) < 2 {
         return Error("invalid registry subject")
     }
@@ -166,7 +260,13 @@ fn auth(s: String) -> Result[(), String] {
                 return Error("invalid repository id")
             }
         }
-        return Ok(())
+        return Ok(ParsedAuth(
+            signer: clone(row[0]),
+            intent,
+            kind: take kind,
+            key: [],
+            signature: [],
+        ))
     }
     if row[2] != "null" {
         return Error("unexpected registry token")
@@ -187,9 +287,20 @@ fn auth(s: String) -> Result[(), String] {
             && list.len(subject) == 2
             && list.len(key) == 1952
             && list.len(sig) == 3309 {
-        return Ok(())
+        return Ok(ParsedAuth(
+            signer: clone(row[0]),
+            intent,
+            kind: take kind,
+            key: take key,
+            signature: take sig,
+        ))
     }
     Error("invalid registry authentication")
+}
+
+fn auth(s: String) -> Result[(), String] {
+    let _ = parse_auth(s)?
+    Ok(())
 }
 
 fn release(row: List[String]) -> Result[(Release, Digest), String] {
@@ -227,8 +338,7 @@ fn release(row: List[String]) -> Result[(Release, Digest), String] {
     }
     let checked = digest(row[n - 4])?
     let _ = digest(row[n - 3])?
-    auth(row[n - 1])?
-    let evidence = fields(row[n - 1])?
+    let ParsedAuth(signer: take auth_signer, intent: auth_intent, ..) = parse_auth(row[n - 1])?
     let item = Release(
         id: take id,
         version: take version,
@@ -236,7 +346,7 @@ fn release(row: List[String]) -> Result[(Release, Digest), String] {
         root,
         checked,
         generation,
-        signer: clone(evidence[0]),
+        signer: take auth_signer,
         minimum,
         license: take license,
         time,
@@ -244,7 +354,7 @@ fn release(row: List[String]) -> Result[(Release, Digest), String] {
         taken_down: false,
         advisories: map.new(),
     )
-    Ok((take item, digest(evidence[1])?))
+    Ok((take item, auth_intent))
 }
 
 fn status_event(
@@ -255,7 +365,10 @@ fn status_event(
     mut recording: Recording,
     read: scoped fn(String, u64) -> Result[Bytes, String],
 ) -> Result[(), String] {
-    let row = fields(string.from_utf8(clone(entry)) ?=> |_| "invalid status entry")?
+    let Some(entry_text) = string.view_utf8(entry) else {
+        return Error("invalid status entry")
+    }
+    let row = fields(entry_text)?
     let n = list.len(row)
     if n < 6 || n > 7 {
         return Error("invalid registry status")
@@ -272,12 +385,14 @@ fn status_event(
     if option.copied(map.get(last, root)) != previous || history.releases[i].taken_down {
         return Error("invalid registry status transition")
     }
-    let _ = decimal(text(row[n - 2])?)?
-    auth(row[n - 1])?
+    let time = decimal(text(row[n - 2])?)?
+    let parsed_auth = parse_auth(row[n - 1])?
     let action = text(row[0])?
     let reason = text(row[3])?
-    if n == 7 {
-        let _ = text(row[4])?
+    let message = if n == 7 {
+        text(row[4])?
+    } else {
+        ""
     }
     if n == 7
         && action == "retire"
@@ -293,7 +408,9 @@ fn status_event(
     } else if n == 6 && action == "reinstate" && history.releases[i].retired {
         history.releases[i].retired = false
     } else if n == 7 && action == "advise" {
-        let hash = digest(row[4])?
+        let Some(hash) = pkg_archive_core.parse_hex32(message) else {
+            return Error("invalid registry digest")
+        }
         let evidence = recorded(
             mut recording,
             read, "\(history.trust.origin)/e/\(pkg_archive_core.hex_of(hash))",
@@ -305,19 +422,15 @@ fn status_event(
         if withdrawn(evidence, reason, history.releases[i])? {
             let _ = map.remove(mut history.releases[i].advisories, reason)
         } else {
-            map.insert(mut history.releases[i].advisories, take reason, take evidence)
+            map.insert(mut history.releases[i].advisories, clone(reason), take evidence)
         }
     } else if n == 7 && action == "takedown" {
-        let auth_row = fields(row[6])?
-        let subject = fields(auth_row[0])?
-        let key = decode64(text(subject[1])?)?
-        let signature = decode64(text(auth_row[3])?)?
         let mut at = 0u64
-        if text(subject[0])? != "ed25519"
-            || pkg_archive_core.read_digest(key, mut at)? != history.trust.legal_key {
+        if parsed_auth.kind != "ed25519"
+            || pkg_archive_core.read_digest(parsed_auth.key, mut at)? != history.trust.legal_key {
             return Error("untrusted registry takedown")
         }
-        let hash = digest(auth_row[1])?
+        let hash = parsed_auth.intent
         let evidence = recorded(
             mut recording,
             read, "\(history.trust.origin)/e/\(pkg_archive_core.hex_of(hash))",
@@ -334,32 +447,28 @@ fn status_event(
         let intent = "[\"hirsel-intent-v1\",\"\(history.trust.origin)\",\"takedown\",\"\(scope)\",\"0\",\(row[1]),[\(row[2]),[\(row[3]),\(row[4])]]]"
         if std.sha256.hash(evidence) != hash
             || evidence != string.as_bytes(intent)
-            || !ed25519.verify(key, evidence, signature) {
+            || !ed25519.verify(parsed_auth.key, evidence, parsed_auth.signature) {
             return Error("invalid registry takedown")
         }
         history.releases[i].taken_down = true
     } else {
         return Error("unverified registry status event \(action)")
     }
-    let evidence = fields(row[n - 1])?
-    map.insert(mut history.events, (true, index), (Some(root), digest(evidence[1])?))
+    let ParsedAuth(signer: take auth_signer, intent: auth_intent, ..) = take parsed_auth
+    map.insert(mut history.events, (true, index), (Some(root), auth_intent))
     list.push(
         mut history.changes,
         Change(
             leaf: index,
-            action: text(row[0])?,
+            action: take action,
             id: clone(history.releases[i].id),
             version: clone(history.releases[i].version),
             root,
-            reason: text(row[3])?,
-            message: if n == 7 {
-                text(row[4])?
-            } else {
-                ""
-            },
+            reason: take reason,
+            message: take message,
             previous,
-            time: decimal(text(row[n - 2])?)?,
-            signer: clone(evidence[0]),
+            time,
+            signer: take auth_signer,
         ),
     )
     map.insert(mut last, root, leaf(entry))
@@ -388,22 +497,30 @@ fn replay(
             != trust.origin {
         return Error("expected canonical HTTPS registry origin")
     }
-    let mut prior_log: Option[Head] = None
-    let mut prior_status: Option[Head] = None
+    let mut prior_log: Option[PriorLog] = None
+    let mut prior_status: Option[PriorLog] = None
     if let Some(old) = previous {
         if old.trust != trust {
             return Error("registry trust changed")
         }
-        prior_log = Some(clone(old.log))
-        prior_status = Some(clone(old.status))
+        prior_log = Some(PriorLog(
+            head: clone(old.log),
+            entries: clone(old.log_entries),
+            tile_roots: clone(old.log_tile_roots),
+        ))
+        prior_status = Some(PriorLog(
+            head: clone(old.status),
+            entries: clone(old.status_entries),
+            tile_roots: clone(old.status_tile_roots),
+        ))
     }
     replay_heads(trust, prior_log, prior_status, now, mut recording, read)
 }
 
 fn replay_heads(
     trust: Trust,
-    prior_log: Option[Head],
-    prior_status: Option[Head],
+    prior_log: Option[PriorLog],
+    prior_status: Option[PriorLog],
     now: u64,
     mut recording: Recording,
     read: scoped fn(String, u64) -> Result[Bytes, String],
@@ -415,6 +532,10 @@ fn replay_heads(
         trust: clone(trust),
         log: clone(log.head),
         status: clone(status.head),
+        log_entries: [],
+        log_tile_roots: clone(log.tile_roots),
+        status_entries: [],
+        status_tile_roots: clone(status.tile_roots),
         releases: [],
         by_root: map.new(),
         by_id: map.new(),
@@ -428,7 +549,10 @@ fn replay_heads(
     let mut versions: Map[(String, String), bool] = map.new()
     for index in 0u64 .. list.len(log.entries) {
         let entry = view log.entries[index]
-        let row = fields(string.from_utf8(clone(entry)) ?=> |_| "invalid registry entry")?
+        let Some(entry_text) = string.view_utf8(entry) else {
+            return Error("invalid registry entry")
+        }
+        let row = fields(entry_text)?
         if list.is_empty(row) {
             return Error("empty registry entry")
         }
@@ -455,6 +579,10 @@ fn replay_heads(
         let entry = view status.entries[index]
         status_event(mut history, mut last, entry, index, mut recording, read)?
     }
+    let Log(entries: take log_entries, ..) = take log
+    let Log(entries: take status_entries, ..) = take status
+    history.log_entries = take log_entries
+    history.status_entries = take status_entries
     history.last = take last
     index_releases(mut history)
     Ok(take history)
@@ -720,9 +848,12 @@ pub fn fetch(
 ) -> Result[pkg_archive_core.DecodedContent, String] {
     let i = select_index(history, query, now)?
     let item = view history.releases[i]
-    let content = load_frame(history, item, Some(store), offline, release, read)?
-    if !offline {
-        let _ = pkg_archive_core.store_install(store, item.root, content.raw)?
+    let (
+        take content,
+        from_store,
+    ) = load_frame_origin(history, item, Some(store), offline, release, read)?
+    if !offline && !from_store {
+        let _ = pkg_archive_core.store_install_verified(store, item.root, content.raw)?
     }
     Ok(take content)
 }
@@ -803,12 +934,24 @@ fn load_frame(
     release: Option[String],
     read: scoped fn(String, u64) -> Result[Bytes, String],
 ) -> Result[pkg_archive_core.DecodedContent, String] {
+    let (take content, _) = load_frame_origin(history, item, store, offline, release, read)?
+    Ok(take content)
+}
+
+fn load_frame_origin(
+    history: History,
+    item: Release,
+    store: Option[Dir],
+    offline: bool,
+    release: Option[String],
+    read: scoped fn(String, u64) -> Result[Bytes, String],
+) -> Result[(pkg_archive_core.DecodedContent, bool), String] {
     let cached = match store {
         Some(dir) => pkg_archive_core.store_read(dir, item.root, release)?,
         None => None,
     }
-    let content = match cached {
-        Some(take cached) => take cached,
+    let (take content, from_store) = match cached {
+        Some(take cached) => (take cached, true),
         None => {
             if offline {
                 return Error("\(item.id) is missing from the offline package store")
@@ -818,7 +961,7 @@ fn load_frame(
                 "\(history.trust.origin)/c/\(hex).zst",
                 pkg_archive_core.ARCHIVE_LIMIT,
             )?
-            pkg_archive_core.unpack_content(frame, item.root, release)?
+            (pkg_archive_core.unpack_content(frame, item.root, release)?, false)
         },
     }
     if content.id != item.id
@@ -826,7 +969,7 @@ fn load_frame(
         || content.min_hirsel != item.minimum {
         return Error("package frame disagrees with verified registry release")
     }
-    Ok(take content)
+    Ok((take content, from_store))
 }
 
 pub fn check_supplied(
@@ -846,5 +989,29 @@ pub fn check_supplied(
         || content.min_hirsel != history.releases[i].minimum {
         return Error("supplied content disagrees with verified registry release")
     }
+    Ok(())
+}
+
+@test
+fn canonical_json_fields_and_text_rules() -> Result[(), String] {
+    assert(fields("[]") == Ok([]))
+    assert(fields("[\"a\",\"b\",null]") == Ok(["\"a\"", "\"b\"", "null"]))
+    assert(fields("[[\"x\"],\"y\"]") == Ok(["[\"x\"]", "\"y\""]))
+    assert(fields("[ ]") == Error("noncanonical registry array"))
+    assert(fields(" [\"a\"]") == Error("noncanonical registry array"))
+    assert(fields("[\"a\"] ") == Error("noncanonical registry array"))
+    assert(fields("[\"a\", \"b\"]") == Error("noncanonical registry array"))
+    assert(fields("not-json") == Error("invalid registry array"))
+
+    assert(text("\"hello\"") == Ok("hello"))
+    assert(text("\"\"") == Ok(""))
+    assert(text("\"a\\nb\\tc\\\\d\\\"e\\u000b\\u001f\"") == Ok("a\nb\tc\\d\"e\u{000b}\u{001f}"))
+    assert(text("\"\\/\"") == Error("noncanonical registry string"))
+    assert(text("\"\\u0041\"") == Error("noncanonical registry string"))
+    assert(text("\"\\u000a\"") == Error("noncanonical registry string"))
+    assert(text("\"\\u000B\"") == Error("noncanonical registry string"))
+    assert(text(" \"a\"") == Error("noncanonical registry string"))
+    assert(text("\"a\" ") == Error("noncanonical registry string"))
+    assert(text("\"unterminated") == Error("invalid registry string"))
     Ok(())
 }

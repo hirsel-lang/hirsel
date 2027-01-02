@@ -728,7 +728,7 @@ fn missing(
             stamp = order.max(now_ms, int.saturating_add(last, 1))
         }
     }
-    let mut rows: Bytes = []
+    let mut rows: Bytes = list.with_capacity(list.len(fingerprints) * DIGEST)
     for fingerprint in fingerprints {
         list.append(mut rows, fingerprint)
     }
@@ -761,41 +761,72 @@ fn missing(
     take packs
 }
 
-fn store_packs(
-    b: Builder,
-    mut indexes: List[(String, Bytes)],
-    space: String,
-    packs: List[List[depot_pack.Entry]],
-    late: scoped fn() -> bool,
-    ask: scoped fn(Ask) -> Result[Answer, String],
-) -> Result[List[depot_pack.Listed], String] {
+type SealedPack {
+    data: Bytes,
+    listed: depot_pack.Listed,
+}
+
+fn seal_packs(b: Builder, take raw_packs: List[List[depot_pack.Entry]]) -> List[SealedPack] {
+    let mut packs = take raw_packs
     let sign = scoped fn(message: Bytes) -> Bytes {
         pkg_registry.prove(b.signer, message)
     }
-    let mut added: List[depot_pack.Listed] = []
-    for entries in packs {
+    let mut sealed: List[SealedPack] = list.with_capacity(list.len(packs))
+    for i in 0u64 .. list.len(packs) {
+        let entries = replace(mut packs[i], [])
+        let data = depot_pack.seal_pack(take entries, b.public, sign)
+        let digest = depot_pack.digest(data)
+        let start = option.unwrap(depot_pack.index_start(data))
+        let listed = depot_pack.Listed(digest: take digest, size: list.len(data), index: start)
+        list.push(mut sealed, SealedPack(data: take data, listed: take listed))
+    }
+    take sealed
+}
+
+fn store_packs(
+    space: String,
+    sealed: List[SealedPack],
+    late: scoped fn() -> bool,
+    ask: scoped fn(Ask) -> Result[Answer, String],
+) -> Result[(), String] {
+    for pack in sealed {
         if late() {
             return Error("host.remote.drain_s ran out before the upload finished")
         }
-        let data = depot_pack.seal_pack(clone(entries), b.public, sign)
-        let digest = depot_pack.digest(data)
         // 412 says the depot holds these very bytes: it replaces any others at a pack's path.
         let answer = ask(Ask(
-            path: pack_path(space, digest),
+            path: pack_path(space, pack.listed.digest),
             range: None,
             when: Absent,
-            body: Some(clone(data)),
+            body: Some(clone(pack.data)),
             limit: 65536,
         ))?
         if answer.status != 412 && (answer.status < 200 || answer.status > 299) {
             return Error(refused("pack", answer.status))
         }
-        let start = option.unwrap(depot_pack.index_start(data))
-        let listed = depot_pack.Listed(digest: take digest, size: list.len(data), index: start)
-        list.push(mut indexes, (kept_index(listed), clone(list.slice(data, start, list.len(data)))))
-        list.push(mut added, take listed)
     }
-    Ok(take added)
+    Ok(())
+}
+
+fn merge_listed(
+    current: List[depot_pack.Listed],
+    added: List[SealedPack],
+) -> List[depot_pack.Listed] {
+    let mut listed: List[
+        depot_pack.Listed,
+    ] = list.with_capacity(list.len(current) + list.len(added))
+    let mut seen: Map[Bytes, bool] = map.new()
+    for pack in current {
+        map.insert(mut seen, clone(pack.digest), true)
+        list.push(mut listed, clone(pack))
+    }
+    for pack in added {
+        if !map.contains(seen, pack.listed.digest) {
+            map.insert(mut seen, clone(pack.listed.digest), true)
+            list.push(mut listed, clone(pack.listed))
+        }
+    }
+    take listed
 }
 
 /// Writes the members this builder's own catalog lacks, and those damaged in every pack it lists,
@@ -866,8 +897,8 @@ pub fn publish_from(
     if list.is_empty(packs) {
         return Ok(())
     }
-    let mut added: List[depot_pack.Listed] = []
-    let mut indexes: List[(String, Bytes)] = []
+    let sealed = seal_packs(b, take packs)
+    let mut stored = false
     let mut retried = false
     let mut conflicts = 0u64
     while conflicts < ATTEMPTS {
@@ -876,24 +907,14 @@ pub fn publish_from(
             Tagged(tag) => Same(clone(tag)),
             Unknown => return Error("the remote cache did not return this builder's own catalog"),
         }
-        if list.is_empty(added) {
-            list.clear(mut indexes)
-            added = store_packs(b, mut indexes, space, packs, late, ask)?
+        if !stored {
+            store_packs(space, sealed, late, ask)?
+            stored = true
         }
         if late() {
             return Error("host.remote.drain_s ran out before the upload finished")
         }
-        let mut listed = clone(current.packs)
-        for pack in added {
-            if !std.list.any(
-                listed,
-                scoped fn(other: depot_pack.Listed) -> bool {
-                    other.digest == pack.digest
-                },
-            ) {
-                list.push(mut listed, clone(pack))
-            }
-        }
+        let listed = merge_listed(current.packs, sealed)
         let data = signed_catalog(b, listed)
         if list.len(data) > r.settings.limits.work_bytes {
             return Error("this builder's catalog is larger than host.remote.work_bytes")
@@ -907,14 +928,20 @@ pub fn publish_from(
         ))?
         if answer.status >= 200 && answer.status <= 299 {
             // The next request would read them back.
-            for (name, index) in indexes {
-                write_kept(r, kept_dir(r, space, b.public), name, index)
+            let dir = kept_dir(r, space, b.public)
+            for pack in sealed {
+                write_kept(
+                    r,
+                    dir,
+                    kept_index(pack.listed),
+                    list.slice(pack.data, pack.listed.index, list.len(pack.data)),
+                )
             }
             return Ok(())
         }
         if answer.status == 409 && !retried {
             retried = true
-            list.clear(mut added)
+            stored = false
             continue
         }
         if answer.status != 412 {
@@ -926,12 +953,66 @@ pub fn publish_from(
     Error("other writers kept moving this builder's catalog")
 }
 
+fn is_pack_path(rel: String) -> bool {
+    let Some((space, _)) = std.string.rsplit_once(rel, "/") else {
+        return false
+    }
+    space == "p" || string.ends_with(space, "/p")
+}
+
 // Whether `rel` is a pack's path and names bytes other than those of `tag`.
 fn mislaid(rel: String, tag: String) -> bool {
     let Some((space, name)) = std.string.rsplit_once(rel, "/") else {
         return false
     }
     (space == "p" || string.ends_with(space, "/p")) && tag != "\"\(name)\""
+}
+
+const STREAM_CHUNK: u64 = 65536
+
+// Computes a quoted SHA-256 ETag by streaming `rel` in bounded chunks.
+// Returns Ok(None) if absent, Error(()) if unreadable or not a regular file.
+fn stream_etag(d: Dir, rel: String) -> Result[Option[String], ()] {
+    let mut f = match host.open(d, rel, Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return Ok(None),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(()),
+    }
+    let meta = match host.stat_file(mut f) {
+        Ok(m) => m,
+        Error(_) => {
+            let _ = host.close(take f)
+            return Error(())
+        },
+    }
+    if let File = meta.kind {} else {
+        let _ = host.close(take f)
+        return Error(())
+    }
+    let mut h = std.sha256.start()
+    let mut chunk: Bytes = list.with_capacity(STREAM_CHUNK)
+    loop {
+        list.clear(mut chunk)
+        match host.read(mut f, mut chunk) {
+            Ok(0) => break,
+            Ok(n) => std.sha256.add(mut h, chunk, 0, n),
+            Error(_) => {
+                let _ = host.close(take f)
+                return Error(())
+            },
+        }
+    }
+    let _ = host.close(take f)
+    Ok(Some("\"\(std.sha256.hex_of(std.sha256.finish(h)))\""))
+}
+
+fn file_exists(d: Dir, rel: String) -> Result[bool, ()] {
+    match host.stat(d, rel) {
+        Ok(Stat(kind: File, ..)) => Ok(true),
+        Ok(Stat(kind: Directory | Symlink | Other, ..)) => Error(()),
+        Error(NotFound) => Ok(false),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => Error(()),
+    }
 }
 
 /// Answers from a depot kept as a directory. A write that asks for an absent pack also replaces
@@ -958,19 +1039,41 @@ pub fn directory_answer(
         }
         return Ok(Answer(status: 206, tag: None, body: take data))
     }
-    let mut held: Option[Bytes] = None
-    if let Some(d) = view at {
-        let mut data: Bytes = []
-        let limit = if option.is_some(want.body) {
-            18446744073709551615
-        } else {
-            want.limit
+    let Some(body) = view want.body else {
+        let Some(d) = view at else {
+            return Ok(Answer(status: 404, tag: None, body: []))
         }
-        match std.file.read_bounded(d, mut data, rel, limit) {
-            Ok(()) => {
-                held = Some(take data)
+        let size = match host.stat(d, rel) {
+            Ok(Stat(kind: File, size, ..)) => size,
+            Ok(Stat(kind: Directory | Symlink | Other, ..)) => {
+                return Ok(Answer(status: 413, tag: None, body: []))
             },
-            Error(ReadError(Io(NotFound))) => {},
+            Error(NotFound) => return Ok(Answer(status: 404, tag: None, body: [])),
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
+                return Ok(Answer(status: 413, tag: None, body: []))
+            },
+        }
+        if size > want.limit {
+            return Ok(Answer(status: 413, tag: None, body: []))
+        }
+        if let Changed(known) = view want.when {
+            if size > STREAM_CHUNK {
+                let current = match stream_etag(d, rel) {
+                    Ok(Some(take tag)) => take tag,
+                    Ok(None) => return Ok(Answer(status: 404, tag: None, body: [])),
+                    Error(()) => return Ok(Answer(status: 413, tag: None, body: [])),
+                }
+                if known == current {
+                    return Ok(Answer(status: 304, tag: Some(take current), body: []))
+                }
+            }
+        }
+        let mut data: Bytes = list.with_capacity(size)
+        match std.file.read_bounded(d, mut data, rel, want.limit) {
+            Ok(()) => {},
+            Error(ReadError(Io(NotFound))) => {
+                return Ok(Answer(status: 404, tag: None, body: []))
+            },
             Error(
                 std.file.ReadError(
                     std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
@@ -980,28 +1083,38 @@ pub fn directory_answer(
                     | std.file.TooLarge(..),
             ) => return Ok(Answer(status: 413, tag: None, body: [])),
         }
-    }
-    let tag = match view held {
-        Some(data) => Some("\"\(std.sha256.hex(data))\""),
-        None => None,
-    }
-    let Some(body) = view want.body else {
-        let Some(take data) = take held else {
-            return Ok(Answer(status: 404, tag: None, body: []))
-        }
-        if let (Changed(known), Some(current)) = (view want.when, view tag) {
+        let current = "\"\(std.sha256.hex(data))\""
+        if let Changed(known) = view want.when {
             if known == current {
-                return Ok(Answer(status: 304, tag: Some(clone(current)), body: []))
+                return Ok(Answer(status: 304, tag: Some(take current), body: []))
             }
         }
-        return Ok(Answer(status: 200, tag: take tag, body: take data))
+        return Ok(Answer(status: 200, tag: Some(take current), body: take data))
     }
     let holds = match view want.when {
-        Absent => match view tag {
-            Some(current) => mislaid(rel, current),
+        Absent => match view at {
             None => true,
+            Some(d) => if !is_pack_path(rel) {
+                match file_exists(d, rel) {
+                    Ok(exists) => !exists,
+                    Error(()) => return Ok(Answer(status: 413, tag: None, body: [])),
+                }
+            } else {
+                match stream_etag(d, rel) {
+                    Ok(Some(current)) => mislaid(rel, current),
+                    Ok(None) => true,
+                    Error(()) => return Ok(Answer(status: 413, tag: None, body: [])),
+                }
+            },
         },
-        Same(known) => tag == Some(clone(known)),
+        Same(known) => match view at {
+            None => false,
+            Some(d) => match stream_etag(d, rel) {
+                Ok(Some(current)) => current == known,
+                Ok(None) => false,
+                Error(()) => return Ok(Answer(status: 413, tag: None, body: [])),
+            },
+        },
         depot_cache.Always | depot_cache.Changed(..) => false,
     }
     if !holds {
@@ -1009,4 +1122,180 @@ pub fn directory_answer(
     }
     write(clone(rel), body)?
     Ok(Answer(status: 201, tag: Some("\"\(std.sha256.hex(body))\""), body: []))
+}
+
+@test
+fn directory_answer_streaming_etag_and_catalog_merge(parent: Dir) -> Result[(), String] {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(std.dir.create_temp(parent, mut name))
+    let write = scoped fn(rel: String, data: Bytes) -> Result[(), String] {
+        let Some((sub, leaf)) = std.string.rsplit_once(rel, "/") else {
+            let _ = std.file.replace(dir, rel, data) ?=> |_| "write failed"
+            return Ok(())
+        }
+        let target = std.dir.create_dir_all(dir, sub) ?=> |_| "mkdir failed"
+        let _ = std.file.replace(target, leaf, data) ?=> |_| "write failed"
+        Ok(())
+    }
+    // Large (> 64 KiB) payload exercises streaming ETag path on both PUT and conditional GET.
+    let mut large: Bytes = list.with_capacity(140000)
+    for i in 0u64 .. 140000 {
+        list.push(mut large, int.truncate(i & 255))
+    }
+    let large_hex = std.sha256.hex(large)
+    let large_tag = "\"\(large_hex)\""
+    let pack_rel = "/m/p/\(large_hex)"
+    let put_new = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(pack_rel),
+            range: None,
+            when: Absent,
+            body: Some(clone(large)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(put_new.status == 201 && put_new.tag == Some(clone(large_tag)))
+    // Second Absent PUT on valid pack returns 412.
+    let put_dup = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(pack_rel),
+            range: None,
+            when: Absent,
+            body: Some(clone(large)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(put_dup.status == 412)
+    // Conditional GET on large file returns 304 without full-body load, stale tag returns 200.
+    let get_304 = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(pack_rel),
+            range: None,
+            when: Changed(clone(large_tag)),
+            body: None,
+            limit: 200000,
+        ),
+        write,
+    )?
+    assert(
+        get_304.status == 304
+            && get_304.tag == Some(clone(large_tag))
+            && list.is_empty(get_304.body),
+    )
+    let get_200 = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(pack_rel),
+            range: None,
+            when: Changed("\"stale\""),
+            body: None,
+            limit: 200000,
+        ),
+        write,
+    )?
+    assert(get_200.status == 200 && get_200.tag == Some(clone(large_tag)) && get_200.body == large)
+    // GET over limit returns 413.
+    let get_413 = directory_answer(
+        Some(dir),
+        Ask(path: clone(pack_rel), range: None, when: Always, body: None, limit: 1000),
+        write,
+    )?
+    assert(get_413.status == 413)
+    // Mislaid pack on disk is replaced by Absent PUT.
+    write("m/p/\(large_hex)", b"corrupted")?
+    let put_repair = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(pack_rel),
+            range: None,
+            when: Absent,
+            body: Some(clone(large)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(put_repair.status == 201 && put_repair.tag == Some(clone(large_tag)))
+    // Non-pack catalog path: Absent PUT succeeds once, second returns 412, Same(tag) updates.
+    let cat_path = "/m/c/key/scope"
+    let cat1 = b"catalog-v1"
+    let cat2 = b"catalog-v2"
+    let c_put = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(cat_path),
+            range: None,
+            when: Absent,
+            body: Some(clone(cat1)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(c_put.status == 201)
+    let Some(c_tag) = c_put.tag else {
+        fail("missing catalog ETag")
+    }
+    let c_dup = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(cat_path),
+            range: None,
+            when: Absent,
+            body: Some(clone(cat2)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(c_dup.status == 412)
+    let c_bad_same = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(cat_path),
+            range: None,
+            when: Same("\"wrong\""),
+            body: Some(clone(cat2)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(c_bad_same.status == 412)
+    let c_ok_same = directory_answer(
+        Some(dir),
+        Ask(
+            path: clone(cat_path),
+            range: None,
+            when: Same(clone(c_tag)),
+            body: Some(clone(cat2)),
+            limit: 65536,
+        ),
+        write,
+    )?
+    assert(c_ok_same.status == 201 && c_ok_same.tag == Some("\"\(std.sha256.hex(cat2))\""))
+
+    // Map-indexed catalog merging deduplicates by digest and preserves order.
+    let d1 = b"11111111111111111111111111111111"
+    let d2 = b"22222222222222222222222222222222"
+    let d3 = b"33333333333333333333333333333333"
+    let current: List[
+        depot_pack.Listed,
+    ] = [
+        depot_pack.Listed(digest: clone(d1), size: 100, index: 50),
+        depot_pack.Listed(digest: clone(d2), size: 200, index: 120),
+    ]
+    let added: List[
+        SealedPack,
+    ] = [
+        SealedPack(data: [], listed: depot_pack.Listed(digest: clone(d2), size: 200, index: 120)),
+        SealedPack(data: [], listed: depot_pack.Listed(digest: clone(d3), size: 300, index: 180)),
+        SealedPack(data: [], listed: depot_pack.Listed(digest: clone(d3), size: 300, index: 180)),
+    ]
+    let merged = merge_listed(current, added)
+    assert(list.len(merged) == 3)
+    assert(merged[0].digest == d1 && merged[1].digest == d2 && merged[2].digest == d3)
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
 }
