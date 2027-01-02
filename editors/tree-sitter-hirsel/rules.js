@@ -38,7 +38,7 @@ function infix(left, operator, right) {
 }
 
 const binaryTiers = [
-  ['range', 'logical_or', ['..', '..='], false],
+  ['range', 'coalesce', ['..', '..='], false],
   ['logical_or', 'logical_and', ['||']],
   ['logical_and', 'comparison', ['&&']],
   ['comparison', 'bit_or', ['==', '!=', '<', '<=', '>', '>='], false],
@@ -46,15 +46,18 @@ const binaryTiers = [
   ['bit_xor', 'bit_and', ['^']],
   ['bit_and', 'shift', ['&']],
   ['shift', 'sum', ['<<', '>>']],
-  ['sum', 'product', ['+', '-']],
-  ['product', 'prefix', ['*', '/', '%']],
+  ['sum', 'product', ['+', '-', '+%', '-%']],
+  ['product', 'prefix', ['*', '/', '%', '*%']],
 ];
 
 const binaryRules = Object.fromEntries(binaryTiers.flatMap(([tier, operand, operators, leftAssociative = true]) => {
   const rule = `_${tier}`;
   const operation = `_${tier}_operation`;
   return [
-    [rule, $ => choice($[`_${operand}`], alias($[operation], $.binary_expression))],
+    // The exit in `a ?? break b .. c` takes the whole range.
+    [rule, $ => (tier === 'range' ? prec.right : choice)(
+      choice($[`_${operand}`], alias($[operation], $.binary_expression)),
+    )],
     [operation, $ => infix(
       $[leftAssociative ? rule : `_${operand}`],
       operators.length === 1 ? operators[0] : choice(...operators),
@@ -228,7 +231,7 @@ module.exports = (name, entry, data = false) => grammar({
     )),
     _slot_type: $ => prec.right(seq($._type_atom, optional(seq($.anchor, repeat(seq(',', $.type_path)))))),
     assignment: $ => infix($._range, choice(
-      '=', '+=', '-=', '*=', '/=', '%=', '<<=', '>>=', '&=', '|=', '^=',
+      '=', '+=', '-=', '*=', '/=', '%=', '<<=', '>>=', '&=', '|=', '^=', '+%=', '-%=', '*%=',
     ), $._expression),
     _condition: $ => choice($._expression, $.let_condition),
     if_let_condition: $ => seq('let', field('pattern', $._pattern), '=', field('value', $._comparison),
@@ -237,6 +240,10 @@ module.exports = (name, entry, data = false) => grammar({
 
     _expression: $ => choice($._range, $.return_expression, $.break_expression, $.continue_expression),
     ...binaryRules,
+    _coalesce: $ => choice($._logical_or, alias($._coalesce_operation, $.binary_expression)),
+    _coalesce_operation: $ => infix($._logical_or, '??', choice(
+      $._coalesce, $.return_expression, $.break_expression, $.continue_expression,
+    )),
     _prefix: $ => choice($.unary_expression, $._postfix, $.try_map_expression),
     unary_expression: $ => seq(
       field('operator', choice('-', '!', '~', 'take', 'mut', 'copy', 'view')),

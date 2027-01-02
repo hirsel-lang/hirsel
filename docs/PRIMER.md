@@ -211,7 +211,9 @@ per line. Use the protocol's writer to escape JSON, HTML, or URL components.
 
 Expected failures are `Result` values. `e?` returns the `Error` unchanged, so error types
 must match exactly. On a field or a view parameter, `e?` reads the payload in place;
-keeping or changing the payload copies it. `e ?=> m` converts the error on the way out:
+keeping or changing the payload copies it. `e ?? d` takes `d` when `e` is `None` or an `Error`;
+`d` runs only then and can be `return`, `break` or `continue`. An owned `String` or list moves
+with `take e ?? d`. `e ?=> m` converts the error on the way out:
 
 ```hirsel
 type ReadError = Parse(ParseError) | Short(u64)

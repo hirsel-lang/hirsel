@@ -3,9 +3,10 @@
 ### SEM-1: Integers
 
 The integer types are `i8` to `i64` and `u8` to `u64`. `+`, `-`, `*` and unary `-` fail
-with `Overflow` when the result does not fit ([FAIL-2](failure.md#fail-2-causes)). Other
-arithmetic is named: `int.wrapping_add`, `int.checked_add` (an `Option`),
-`int.saturating_add` and their siblings; the `checked_` operations return `Option[T]`. `/`
+with `Overflow` when the result does not fit ([FAIL-2](failure.md#fail-2-causes)). `+%`, `-%`
+and `*%` keep the low bits of the result instead, so they never fail and a `nofail` body can
+use them: `a +% b` is `int.wrapping_add(a, b)`. Other arithmetic is named: `int.checked_add`
+(an `Option`), `int.saturating_add`, `int.wrapping_neg` and their siblings; the `checked_` operations return `Option[T]`. `/`
 truncates toward zero and `%` takes the dividend's sign; division or remainder by zero
 fails with `Division`, `MIN / -1` fails with `Overflow`, and `MIN % -1` is 0. A shift count
 has the left operand's type; a count that is negative or at least the width fails with

@@ -150,12 +150,12 @@ No semicolons are inserted. These rules use syntax only:
    `a +\n b` continue.
 3. At a complete statement or item a newline ends it, unless the next token after it,
    past comments and blank lines, is a continuation token that continues the expression,
-   assignment or variant list being parsed. The continuation tokens are a closed set: `&&` `||` `==`
-   `!=` `<` `<=` `>` `>=` `+` `*` `/` `%` `&` `|` `^` `<<` `>>` `..` `..=`, `.`, `?` and `?=>`,
-   and, at an assignment position, `=` and every compound assignment operator. A token is
-   classified whole, so `!=` and `-=` are continuation tokens though `!` and `-` are not,
-   and `?=>` written without spaces is always the one token: a guard ending in `?` is
-   written `c? =>`.
+   assignment or variant list being parsed. The continuation tokens are a closed set: `??` `&&` `||`
+   `==` `!=` `<` `<=` `>` `>=` `+` `+%` `-%` `*` `*%` `/` `%` `&` `|` `^` `<<` `>>` `..` `..=`, `.`,
+   `?` and `?=>`, and, at an assignment position, `=` and every compound assignment operator. A
+   token is classified whole, so `!=`, `-=` and `-%` are continuation tokens though `!` and `-`
+   are not, and `?=>` written without spaces is always the one token: a guard ending in `?` is
+   written `c? =>`. `??` is always the one token too: propagating twice is written `(e?)?`.
    `-`, `!`, `~`, `(`, `[` and `{` never continue a line: each starts the next statement.
    A continued statement is exactly the statement its tokens make on one line, with the
    same precedence and the same refusals, so `a < b\n < c` is refused as a chained
@@ -340,12 +340,14 @@ block       = "{", { statement, END }, [ statement ], "}" ;
 statement   = "let", [ "mut" ], pattern, [ ":", slot-type ], [ "=", expression, [ "else", block ] ]
             | expression, assign-op, expression
             | expression ;
-assign-op   = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^=" ;
+assign-op   = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^="
+            | "+%=" | "-%=" | "*%=" ;
 if-cond     = expression | "let", pattern, "=", compare, [ "&&", expression ] ;
 while-cond  = expression | "let", pattern, "=", expression ;
 label       = "'", name, ":" ;
 expression  = range ;
-range       = or-expr, [ ( ".." | "..=" ), or-expr ] ;
+range       = coalesce, [ ( ".." | "..=" ), coalesce ] ;
+coalesce    = or-expr, [ "??", ( coalesce | exit ) ] ;
 or-expr     = and-expr, { "||", and-expr } ;
 and-expr    = compare, { "&&", compare } ;
 compare     = bit-or, [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ), bit-or ] ;
@@ -353,8 +355,8 @@ bit-or      = bit-xor, { "|", bit-xor } ;
 bit-xor     = bit-and, { "^", bit-and } ;
 bit-and     = shift, { "&", shift } ;
 shift       = additive, { ( "<<" | ">>" ), additive } ;
-additive    = product, { ( "+" | "-" ), product } ;
-product     = prefix, { ( "*" | "/" | "%" ), prefix } ;
+additive    = product, { ( "+" | "-" | "+%" | "-%" ), product } ;
+product     = prefix, { ( "*" | "/" | "%" | "*%" ), prefix } ;
 prefix      = ( "-" | "!" | "~" | "take" | "mut" | "copy" | "view" ), prefix | postfix ;
 move-update = "take", prefix, "with", "{", list(override), "}" ;
 override    = member-name, ":", expression ;
@@ -371,7 +373,8 @@ primary     = literal | format-string | raw-lines | type-path | move-update
             | "[", list(expression), "]" | "[", expression, ";", integer, "]"
             | [ label ], ( block | loop-expr ) | if-expr | match-expr | closure
             | "region", name, block | "bound", ( "bytes", expression | "steps", [ "<=" ], expression ), block
-            | "return", [ expression ] | "break", [ "'", name ], [ expression ]
+            | exit ;
+exit        = "return", [ expression ] | "break", [ "'", name ], [ expression ]
             | "continue", [ "'", name ] ;
 loop-expr   = "loop", [ loop-bound ], block | "while", while-cond, [ loop-bound ], block
             | "for", [ "take" ], pattern, "in", expression, block ;
@@ -425,15 +428,21 @@ Precedence, strongest first:
 |---|---|
 | call, index, `.`, `?`, then `?=>` and its mapper | left, postfix; `?=>` ends the chain |
 | `- ! ~ take mut copy view` | prefix |
-| `* / %` | left |
-| `+ -` | left |
+| `* / % *%` | left |
+| `+ - +% -%` | left |
 | `<< >>` | left |
 | `&`, then `^`, then `\|` | left at each level |
 | `== != < <= > >=` | none: comparisons do not chain |
 | `&&`, then `\|\|` | left, short-circuit |
+| `??` | right, short-circuit |
 | `.. ..=` | none |
 | `return e`, `break e`, `break 'l e` | take a whole expression |
 | assignment | statement only, no chaining |
+
+So `a + 1 ?? 0` is `(a + 1) ?? 0`, `a ?? b || c` is `a ?? (b || c)`, `a ?? b ?? c` is
+`a ?? (b ?? c)` and `a ?? 0 .. n` is `(a ?? 0) .. n`. An exit after `??` takes a whole
+expression as it does elsewhere. The subject of an `if let` ends before `&&`, so a `??`
+there is written in parentheses.
 
 The grammar is context-free. Parsing needs no names or types: types appear only after
 `:` and `->`, an **ascription** `(e : T)` included, inside `[ ]` after a type path or after the keyword `bytes` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge); as an argument, `bytes [` always begins that form, so a marked argument that starts with an array literal, such as `[a, b][i]`, is parenthesized) or the contextual word `plain` (LANG-2) and on the right of a type definition; only a direct path immediately followed by `::[types](args)` takes explicit call types. Without `(args)`, `path::[types]` reads a constant declared per type ([LANG-20](language.md#lang-20-constants)).

@@ -37,6 +37,7 @@ Work from the package directory.
   Write `list.push(mut xs, 1)` to change the caller's list. Use `take xs` to
   transfer ownership to a consuming parameter. Pass fresh values bare.
   Repeat `bytes` and `steps` at calls. Propagate a `Result` with `?` or match it.
+  Supply a default with `x ?? d`; move an owned `x` with `take x ?? d`.
 - Waiting is inferred. Require `fn() -> u64 nowait` for a callback that must
   never wait. `noalloc` separately forbids allocation. Reserve outside the
   function, then check `list.append_within(mut dst, src)`. On `false`, report

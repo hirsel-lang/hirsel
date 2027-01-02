@@ -5,7 +5,8 @@
 Evaluation is strictly left to right: a call's arguments, then the call; a construction's
 operands as written, whatever their fields' declaration order; an operator's operands; an assignment's place, then its value
 ([OWN-12](ownership.md#own-12-assignment)). `&&` and `||` skip their right operand when the
-left decides. A temporary lives to the end of its statement; in the condition of an `if` or
+left decides, and `a ?? b` runs `b` only when `a` has no payload; `??` orders and ends its
+temporaries as the `match` it stands for ([LANG-18](#lang-18-errors)). A temporary lives to the end of its statement; in the condition of an `if` or
 `while`, it ends when the condition has been evaluated, before a branch or the loop body
 runs, except that one an `if let` or `while let` binding reaches lives as long as that
 binding ([OWN-8](ownership.md#own-8-views)), or as long as the value of an `if let` branch when
@@ -497,6 +498,8 @@ described below.
   reaches its operand;
 - the expected type `T` of `e?`: `e`'s payload, and nothing else of `e`
   ([LANG-18](#lang-18-errors));
+- the expected type `T` of `a ?? b`: `a`'s payload and `b`. With none, `b` is checked against
+  the payload type that `a` has;
 - the expected type of a tuple, an `Inline` array or a `List` literal ([SEM-9](semantics.md#sem-9-inline-arrays)):
   each component or element;
 - `bool` for a condition, a guard and each operand of `!`, `&&` and `||`; `u64` for an index, which a narrower unsigned index
@@ -563,6 +566,16 @@ finds its type parameters and regions from its signature, expected result and ar
    is such an argument, takes its type from the resulting parameter type. Thus
    `f(1, x)` with `x: u8` types `1` as `u8`. Mixed aggregates and constructor
    fields still need an expected type at each unsuffixed component.
+
+A closure that leaves out its parameter types is an argument that needs more context. The
+call reads its other arguments first, wherever they stand, and then checks each such closure
+against its callable type with the parts they fixed. So `fold(xs, fn(acc, x) { acc + x }, 0u64)`
+takes `acc: u64` from `0u64` and `x` from `xs`. Nothing outside the call takes part: neither
+a later statement nor another use of the result reaches back into it. Each argument is
+checked once its types are known, and no choice is undone. A closure parameter whose type
+is still open after the other arguments and the expected result is refused at that
+parameter. Its `take`, `mut` or `bytes` is always written ([LANG-13](#lang-13-callables)),
+and a top-level `fn` states its whole signature ([LANG-8](#lang-8-signatures)).
 
 Argument evaluation and ownership checks follow source order ([LANG-6](#lang-6-evaluation-order)).
 A constructor checks fields left to right with the types known so far, then checks its
@@ -641,7 +654,12 @@ fn g() -> u64 { apply(fn(a, b: u64) { a + b }, 1) }      // refused: LANG-11, at
 ```
 ```hirsel
 fn fold[A, T](xs: List[T], f: fn(A, T) -> A, take init: A) -> A { init }
-fn total(xs: List[u64]) -> u64 { let sum = fold(xs, fn(acc, x) { acc + x }, 0); sum }   // refused: LANG-11, at acc: A is open
+fn total(xs: List[u64]) -> u64 { let sum = fold(xs, fn(acc, x) { acc + x }, 0u64); sum }   // 0u64 fixes A before the closure is read
+fn wide(xs: List[u64]) -> u64 { fold(xs, fn(acc, x) { acc + x }, 0) }                       // the expected result fixes A
+```
+```hirsel
+fn fold[A, T](xs: List[T], f: fn(A, T) -> A, take init: A) -> A { init }
+fn total(xs: List[u64]) -> u64 { let sum = fold(xs, fn(acc, x) { acc + x }, 0); sum }   // refused: LANG-11, at acc: a bare 0 leaves A open
 ```
 ```hirsel
 fn f(c: bool, x: u8) -> u16 { if c { x } else { 0 } }     // refused: LANG-11, at x: u8 is not u16
@@ -1237,6 +1255,26 @@ allocate, as `clone` does. `e?` never copies a lent payload: keeping it is refus
 would need one at any depth of the payload or the error. A `noalloc` body is refused any of
 these copies ([LANG-8](#lang-8-signatures)).
 
+`a ?? b` supplies a default instead of leaving. It is `match a { Some(v) => v, None => b }` for
+an `Option[T]` and `match a { Ok(v) => v, Error(_) => b }` for a `Result[T, E]`, whose error
+it releases. Both sides give `T`, and `b` runs only when `a` is `None` or `Error`. `b` can also
+leave: `return e`, `break` and `continue` have type `Never` and fit any `T`, as in
+`let n = next(p) ?? return None`. What `??` does to `a` is what that `match` does, which is not
+what `e?` does to an owned slot: a fresh payload moves out, a payload a call lends stays lent,
+and a place is read where it lies. Giving away the payload of an owned slot of a type that
+moves is written `take a ?? b`, and keeping a borrowed one is refused
+([OWN-8](ownership.md#own-8-views)). Any other left operand is refused by
+[LANG-21](#lang-21-operators).
+
+```hirsel
+fn port(text: String) -> u16 { int.parse(text) ?? 8080 }
+fn name(take given: Option[String]) -> String { take given ?? "anonymous" }
+fn sum(xs: List[Option[u64]]) -> u64 { let mut n = 0u64; for x in xs { n += x ?? continue }; n }
+```
+```hirsel
+fn name(given: Option[String]) -> String { given ?? "anonymous" }   // refused: OWN-8, given keeps its payload
+```
+
 A different error type is converted at the exit with a **mapping propagate**, `e ?=> m`,
 or with `match`. The enclosing function returns `Result[_, F]`. `e ?=> m` evaluates to the
 `Ok` payload of a `Result[T, E]` operand and to the `Some` payload of an `Option[T]`
@@ -1678,10 +1716,12 @@ shift takes a scalar count of its lane type. A compound assignment `a op= b` typ
 |---|---|---|
 | `+ - * /` | one integer type, or one float type | the operand type |
 | `%` | one integer type | the operand type |
+| `+% -% *%` | one integer type; the result wraps ([SEM-1](semantics.md#sem-1-integers)) | the operand type |
 | unary `-` | a signed integer type, or a float type | the operand type |
 | `& \| ^`, unary `~` | one integer type, or one integer vector type ([SEM-11](semantics.md#sem-11-vectors)) | the operand type |
 | `<< >>` | an integer left operand and a count of its type ([SEM-1](semantics.md#sem-1-integers)), or a `Simd[T, n]` left operand with integer lanes and a count of type `T` (SEM-11) | the left type |
 | unary `!`, `&&`, `\|\|` | `bool` | `bool` |
+| `??` | an `Option[T]` or a `Result[T, E]`, and a `T` ([LANG-18](#lang-18-errors)) | `T` |
 | `== !=` | one `key` type ([SEM-7](semantics.md#sem-7-equality-and-order)) | `bool` |
 | `< <= > >=` | one float type (SEM-2), or one `ordered` type (SEM-7) | `bool` |
 | index `a[i]` | `a` a `List[T]`, an `Inline[T, n]` or a `FixedSpan[T]`, or a view of one; `i` a `u8`, `u16`, `u32` or `u64` | a place of type `T` |
@@ -1710,6 +1750,15 @@ fn byte(b: Bytes, i: u8) -> u8 { b[(i)] }
 ```
 ```hirsel
 fn at(xs: List[u64], i: i32) -> u64 { xs[i] }              // refused: LANG-11, at i: i32 is not u64
+```
+```hirsel
+fn mix(h: u64, b: u8) -> u64 nofail { (h ^ int.widen(b)) *% 1099511628211 }   // wraps, never fails
+```
+```hirsel
+fn scale(x: f64) -> f64 { x *% 2.0 }                       // refused: LANG-21, *% takes an integer
+```
+```hirsel
+fn or_one(n: u64) -> u64 { n ?? 1 }                        // refused: LANG-21, n is no Option or Result
 ```
 ```hirsel
 fn get(xs: List[u64], i: u32) -> Option[u64] { list.get(xs, i) }   // refused: LANG-11, at i: u32 is not u64

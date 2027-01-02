@@ -94,7 +94,10 @@ static bool continues_expression(TSLexer *lexer, int32_t next) {
     case '+': case '*': case '/': case '%': case '^': case '.': case '?':
     case ',': case '}':  // The parser accepts the delimiter without an END.
       return true;
-    case '-': case '!':
+    case '-':
+      advance(lexer);
+      return lexer->lookahead == '=' || lexer->lookahead == '%';
+    case '!':
       advance(lexer);
       return lexer->lookahead == '=';
     case 'e':
