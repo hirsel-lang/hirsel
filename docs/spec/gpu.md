@@ -264,7 +264,7 @@ pub fn sum_halves(i: u32, table: gpu.Read) -> u32 {
     let pair = gpu.load(table, i)
     let low: u16 = int.truncate(pair)
     let high: u16 = int.truncate(pair >> 16u32)
-    let sum = float.from_bits16(low) + float.from_bits16(high)
+    let sum = float.from_bits16::[f16](low) + float.from_bits16::[f16](high)
     int.widen(float.to_bits16(sum))
 }
 ```
@@ -275,7 +275,9 @@ For example, save the entry in `sum.hirsel` and use this `sum.gpu.json` plan.
 {"stage":"map","entry":"sum_halves","workgroup":[64,1,1],"product":"web","sources":["sum.hirsel"]}
 ```
 
-This map reads two values from one word and returns one half in the low bits. Use `float.narrow16` to round an f32 to f16 and `float.widen16` for the reverse. Supported operations include unary minus, `float.abs`, `float.eq`, ordered comparisons and addition, subtraction and multiplication. Each arithmetic result rounds to nearest with ties to even. Finite values include subnormals, zero retains its sign and a half NaN encodes as `0x7e00`. Dynamic half division, square root, fused multiply-add and direct f64 conversion are outside this profile.
+This map reads two values from one word and returns one half in the low bits. Choose the [float type](core.md) explicitly or by context. Use `let x: f16 = float.narrow(value)` for an f32 input and `float.widen::[f16, f32](x)` to widen it back. `float.narrow_saturating::[f32, f16](value)` maps overflow and infinity to the largest finite half with the same sign. NaNs stay NaNs.
+
+Supported operations include unary minus, `float.abs`, `float.eq`, ordered comparisons and addition, subtraction and multiplication. Each arithmetic result rounds to nearest with ties to even. Finite values include subnormals, zero retains its sign and a half NaN encodes as `0x7e00`. Dynamic half division, square root, fused multiply-add, direct f64 conversion, bf16 and 8-bit float values are outside this device profile.
 
 The portable lowering represents the exact f32 widening as bits and handles rounding and special values explicitly. It requires no optional device half feature. Packing reduces bytes transferred when both ends use packed words. Explicit rounding adds instructions. Measure the complete workload before selecting this representation.
 
