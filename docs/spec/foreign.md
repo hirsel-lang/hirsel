@@ -1186,10 +1186,10 @@ minimizes the window, and 4 takes the display again. The package decides when.
 
 **Isolation of a decision.** Each decision runs in memory of its own, with a guard range for every
 32-bit address and 5,000,000 steps. At most 64 run at once. Memory is committed as a decision
-reaches it. A decision starts with 4 KiB of stack. One that needs more starts again from its
+reaches it. A decision starts with 2 KiB of stack. One that needs more starts again from its
 unchanged input with twice as much, up to 48 KiB, and then fails. After each run the runtime clears
 all the stack that the run was allowed and all the memory that it could reach, or decommits it, also
-after a failure, so a later decision finds only zeros and a call costs what it used. The fault
+after a failure, so a later decision finds only its own constants and zeros, and a call costs what it used. The fault
 handler recognizes only bounds faults from this image. No pointer to checked state survives into an
 external call.
 
