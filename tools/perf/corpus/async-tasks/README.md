@@ -1,6 +1,6 @@
 # Async tasks benchmark corpus
 
-Matched Hirsel, Rust (Tokio `=1.53.2`), and Go (`1.27`) benchmarks covering task spawn/join, fork-join trees, actors/mailboxes, parallel map/reduce, pipelines, scheduling fairness, and memory per parked task.
+Matched Hirsel, Rust (Tokio `=1.53.2`), and Go (`1.27`) benchmarks (37 runnable cells across 1/2/4/8 cores; `parked_tasks_1m_1c` is callable directly and recorded as blocked in `ledger.tsv`) covering task spawn/join, payload transfer, fork-join trees, DAGs, actors/mailboxes, RPCs, rendezvous, parallel map/reduce/sort/scan, pipelines, scheduling fairness, blocking offload, work stealing, and memory per parked task.
 
 ## CLI contract
 
@@ -34,7 +34,7 @@ Pin to idle physical cores whose SMT siblings are idle:
   --hirsel /tmp/async-tasks-hi \
   --tokio tools/perf/corpus/async-tasks/tokio/target/release/async-tasks-tokio \
   --go /tmp/async-tasks-go \
-  --cpus 0,1,2,3 \
+  --cpus 0,1,2,3,4,5,6,7 \
   --out /tmp/async-tasks-out \
   --futex
 ```

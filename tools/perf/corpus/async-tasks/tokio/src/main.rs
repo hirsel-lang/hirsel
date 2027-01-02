@@ -5,7 +5,7 @@ use std::process;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Builder;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 const STOP: u64 = u64::MAX;
@@ -985,6 +985,481 @@ async fn taskset_unordered_4c(rounds: u64) -> BenchOut {
     }
 }
 
+fn chain_step(rem: u64, v: u64) -> Pin<Box<dyn Future<Output = u64> + Send>> {
+    Box::pin(async move {
+        let next_v = mix64(v);
+        if rem == 0 {
+            return next_v;
+        }
+        tokio::spawn(chain_step(rem - 1, next_v)).await.unwrap()
+    })
+}
+
+async fn spawn_chain_1c(rounds: u64) -> BenchOut {
+    let chains = 16u64;
+    let depth = 256u64;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        for k in 0..chains {
+            let v = chain_step(depth, r * chains + k + 1).await;
+            digest = digest.wrapping_add(v);
+        }
+    }
+    BenchOut {
+        ops: rounds * chains * depth,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+struct RpcReq {
+    key: u64,
+    delta: u64,
+    reply: oneshot::Sender<u64>,
+}
+
+async fn actor_stateful_rpc(rounds: u64) -> BenchOut {
+    let clients = 4u64;
+    let per_client = 2500u64;
+    let total = clients * per_client;
+    let mut all_lat = Vec::with_capacity((rounds * total) as usize);
+    let mut digest = 0u64;
+    let origin = Instant::now();
+    for r in 0..rounds {
+        let (srv_tx, mut srv_rx) = mpsc::channel::<RpcReq>(64);
+        let srv = tokio::spawn(async move {
+            let mut table: Vec<u64> = (1..=256u64).collect();
+            let mut served = 0u64;
+            for _ in 0..total {
+                let req = srv_rx.recv().await.unwrap();
+                let idx = (req.key & 255) as usize;
+                let next = mix64(table[idx] ^ req.delta);
+                table[idx] = next;
+                req.reply.send(next).unwrap();
+                served += 1;
+            }
+            served
+        });
+        let mut jobs = Vec::with_capacity(clients as usize);
+        for cid in 0..clients {
+            let tx = srv_tx.clone();
+            let round_base = r * 1_000_000;
+            jobs.push(tokio::spawn(async move {
+                let mut lat = Vec::with_capacity(per_client as usize);
+                let mut acc = 0u64;
+                for i in 0..per_client {
+                    let (rtx, rrx) = oneshot::channel::<u64>();
+                    let key = cid * 64 + (i & 63);
+                    let delta = round_base + cid * 100_000 + i + 1;
+                    let t0 = origin.elapsed().as_nanos() as u64;
+                    tx.send(RpcReq { key, delta, reply: rtx }).await.unwrap();
+                    let v = rrx.await.unwrap();
+                    lat.push(origin.elapsed().as_nanos() as u64 - t0);
+                    acc = acc.wrapping_add(v);
+                }
+                (acc, lat)
+            }));
+        }
+        drop(srv_tx);
+        for h in jobs {
+            let (acc, lats) = h.await.unwrap();
+            digest = digest.wrapping_add(acc);
+            all_lat.extend_from_slice(&lats);
+        }
+        assert_eq!(srv.await.unwrap(), total);
+    }
+    let elapsed_ns = origin.elapsed().as_nanos() as u64;
+    BenchOut {
+        ops: rounds * total,
+        digest,
+        elapsed_ns,
+        latency: Some(percentile_stats(all_lat)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BigMsg {
+    kind: u64,
+    from_id: u64,
+    tag: u64,
+}
+
+async fn actor_all_to_all_big_4c(rounds: u64) -> BenchOut {
+    let n_actors = 32usize;
+    let pings = 250u64;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let mut txs = Vec::with_capacity(n_actors);
+        let mut rxs = Vec::with_capacity(n_actors);
+        for _ in 0..n_actors {
+            let (tx, rx) = mpsc::channel::<BigMsg>(64);
+            txs.push(tx);
+            rxs.push(rx);
+        }
+        let peers = Arc::new(txs);
+        let (done_tx, mut done_rx) = mpsc::channel::<u64>(n_actors);
+        let mut jobs = Vec::with_capacity(n_actors);
+        for (id, mut rx) in rxs.into_iter().enumerate() {
+            let id_u = id as u64;
+            let n_u = n_actors as u64;
+            let peers = Arc::clone(&peers);
+            let done_tx = done_tx.clone();
+            jobs.push(tokio::spawn(async move {
+                let mut sent = 0u64;
+                let mut acc = 0u64;
+                let mut finished_sent = false;
+                if pings > 0 {
+                    let target = ((id_u + 1) % n_u) as usize;
+                    let tag = id_u * 1000 + sent;
+                    peers[target]
+                        .send(BigMsg { kind: 1, from_id: id_u, tag })
+                        .await
+                        .unwrap();
+                    sent += 1;
+                }
+                loop {
+                    let m = rx.recv().await.unwrap();
+                    if m.kind == 0 {
+                        return acc;
+                    }
+                    if m.kind == 1 {
+                        let reply_val = mix64(m.tag ^ id_u);
+                        peers[m.from_id as usize]
+                            .send(BigMsg { kind: 2, from_id: id_u, tag: reply_val })
+                            .await
+                            .unwrap();
+                    } else {
+                        acc = acc.wrapping_add(m.tag);
+                        if sent < pings {
+                            let target = ((id_u + sent * 7 + 1) % n_u) as usize;
+                            let tag = id_u * 1000 + sent;
+                            peers[target]
+                                .send(BigMsg { kind: 1, from_id: id_u, tag })
+                                .await
+                                .unwrap();
+                            sent += 1;
+                        } else if !finished_sent {
+                            finished_sent = true;
+                            done_tx.send(id_u).await.unwrap();
+                        }
+                    }
+                }
+            }));
+        }
+        drop(done_tx);
+        for _ in 0..n_actors {
+            done_rx.recv().await.unwrap();
+        }
+        for tx in peers.iter() {
+            tx.send(BigMsg { kind: 0, from_id: 0, tag: 0 }).await.unwrap();
+        }
+        for h in jobs {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+    }
+    BenchOut {
+        ops: rounds * (n_actors as u64) * pings * 2,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+#[inline]
+fn chameneos_complement(c1: u64, c2: u64) -> u64 {
+    if c1 == c2 {
+        c1
+    } else {
+        3 - c1 - c2
+    }
+}
+
+struct MeetReq {
+    color: u64,
+    reply: mpsc::Sender<(u64, u64)>,
+}
+
+async fn actor_chameneos_4c(rounds: u64) -> BenchOut {
+    let meetings = 10_000u64;
+    let n_creatures = 8u64;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        let (btx, mut brx) = mpsc::channel::<MeetReq>(32);
+        let broker = tokio::spawn(async move {
+            let mut seq = 0u64;
+            let mut waiting: Option<MeetReq> = None;
+            let mut stopped = 0u64;
+            while stopped < n_creatures {
+                let req = brx.recv().await.unwrap();
+                if seq >= meetings {
+                    req.reply.send((0, 0)).await.unwrap();
+                    stopped += 1;
+                } else if let Some(first) = waiting.take() {
+                    seq += 1;
+                    first.reply.send((seq, req.color)).await.unwrap();
+                    req.reply.send((seq, first.color)).await.unwrap();
+                } else {
+                    waiting = Some(req);
+                }
+            }
+            seq
+        });
+        let mut jobs = Vec::with_capacity(n_creatures as usize);
+        for i in 0..n_creatures {
+            let btx = btx.clone();
+            jobs.push(tokio::spawn(async move {
+                let mut color = i % 3;
+                let mut seq_sum = 0u64;
+                let (rtx, mut rrx) = mpsc::channel::<(u64, u64)>(1);
+                loop {
+                    btx.send(MeetReq { color, reply: rtx.clone() }).await.unwrap();
+                    let (seq, peer_color) = rrx.recv().await.unwrap();
+                    if seq == 0 {
+                        return seq_sum;
+                    }
+                    color = chameneos_complement(color, peer_color);
+                    seq_sum = seq_sum.wrapping_add(seq);
+                }
+            }));
+        }
+        drop(btx);
+        let mut round_sum = 0u64;
+        for h in jobs {
+            round_sum = round_sum.wrapping_add(h.await.unwrap());
+        }
+        let done_meetings = broker.await.unwrap();
+        let want = meetings * (meetings + 1);
+        assert_eq!(done_meetings, meetings);
+        assert_eq!(round_sum, want);
+        digest = digest.wrapping_add(round_sum ^ (done_meetings << 32));
+    }
+    BenchOut {
+        ops: rounds * meetings,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn pipeline_fanout_fanin_4c(rounds: u64) -> BenchOut {
+    let workers = 4usize;
+    let per_worker = 5000u64;
+    let total = (workers as u64) * per_worker;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    for r in 0..rounds {
+        let (coll_tx, mut coll_rx) = mpsc::channel::<[u64; 8]>(64);
+        let coll = tokio::spawn(async move {
+            let mut sum = 0u64;
+            for _ in 0..total {
+                let pkt = coll_rx.recv().await.unwrap();
+                sum = sum.wrapping_add(pkt[0] ^ pkt[7]);
+            }
+            sum
+        });
+        let mut w_txs = Vec::with_capacity(workers);
+        let mut w_jobs = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (tx, mut rx) = mpsc::channel::<[u64; 8]>(16);
+            let out_tx = coll_tx.clone();
+            w_txs.push(tx);
+            w_jobs.push(tokio::spawn(async move {
+                for _ in 0..per_worker {
+                    let mut pkt = rx.recv().await.unwrap();
+                    for j in 0..8usize {
+                        pkt[j] = fnv_work(pkt[j] ^ (j as u64), 8);
+                    }
+                    out_tx.send(pkt).await.unwrap();
+                }
+            }));
+        }
+        drop(coll_tx);
+        let base = r * total;
+        for i in 0..total {
+            let v = base + i + 1;
+            let pkt = [
+                v,
+                v.wrapping_mul(3),
+                v.wrapping_mul(5),
+                v.wrapping_mul(7),
+                v.wrapping_mul(11),
+                v.wrapping_mul(13),
+                v.wrapping_mul(17),
+                v.wrapping_mul(19),
+            ];
+            w_txs[(i & 3) as usize].send(pkt).await.unwrap();
+        }
+        drop(w_txs);
+        for h in w_jobs {
+            h.await.unwrap();
+        }
+        digest = digest.wrapping_add(coll.await.unwrap());
+    }
+    BenchOut {
+        ops: rounds * total,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn sched_hog_and_short(cores: usize, rounds: u64) -> BenchOut {
+    let iters = 4000u64;
+    let hogs = (cores - 1) as u64;
+    let hog_iters = 2_500_000u64;
+    let mut lat = Vec::with_capacity((rounds * iters) as usize);
+    let mut digest = 0u64;
+    let origin = Instant::now();
+    for r in 0..rounds {
+        let (ping_tx, mut ping_rx) = mpsc::channel::<u64>(1);
+        let (pong_tx, mut pong_rx) = mpsc::channel::<u64>(1);
+        let peer = tokio::spawn(async move {
+            let mut seen = 0u64;
+            for _ in 0..iters {
+                let v = ping_rx.recv().await.unwrap();
+                pong_tx.send(v + 1).await.unwrap();
+                seen += 1;
+            }
+            seen
+        });
+        let mut hog_jobs = Vec::with_capacity(hogs as usize);
+        for h_idx in 0..hogs {
+            let seed = r * 31 + h_idx + 1;
+            hog_jobs.push(tokio::spawn(async move { fnv_work(seed, hog_iters) }));
+        }
+        let base = r * iters;
+        for i in 0..iters {
+            let t0 = origin.elapsed().as_nanos() as u64;
+            ping_tx.send(base + i).await.unwrap();
+            let reply = pong_rx.recv().await.unwrap();
+            lat.push(origin.elapsed().as_nanos() as u64 - t0);
+            digest = digest.wrapping_add(reply);
+        }
+        assert_eq!(peer.await.unwrap(), iters);
+        for hh in hog_jobs {
+            digest = digest.wrapping_add(hh.await.unwrap());
+        }
+    }
+    let elapsed_ns = origin.elapsed().as_nanos() as u64;
+    BenchOut {
+        ops: rounds * iters,
+        digest,
+        elapsed_ns,
+        latency: Some(percentile_stats(lat)),
+    }
+}
+
+async fn sched_blocking_beside_async_4c(rounds: u64) -> BenchOut {
+    let async_count = 2048u64;
+    let block_jobs = 32u64;
+    let block_iters = 200_000u64;
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(async_count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let rseed = r * 1000;
+        let blocker = tokio::task::spawn_blocking(move || {
+            let mut acc = 0u64;
+            for j in 0..block_jobs {
+                acc = acc.wrapping_add(fnv_work(rseed + j * 17 + 1, block_iters));
+            }
+            acc
+        });
+        let base = r * async_count;
+        for i in 0..async_count {
+            jobs.push(tokio::spawn(async move { fnv_work(base + i, 64) }));
+        }
+        for h in jobs.drain(..) {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+        digest = digest.wrapping_add(blocker.await.unwrap());
+    }
+    BenchOut {
+        ops: rounds * (async_count + block_jobs),
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn sched_uneven_work_steal(rounds: u64) -> BenchOut {
+    let count = 2048u64;
+    let mut digest = 0u64;
+    let mut jobs = Vec::with_capacity(count as usize);
+    let start = Instant::now();
+    for r in 0..rounds {
+        let base = r * count;
+        for i in 0..count {
+            let iters = if (i & 63) == 0 {
+                4096
+            } else if (i & 15) == 0 {
+                512
+            } else {
+                16
+            };
+            jobs.push(tokio::spawn(async move { fnv_work(base + i, iters) }));
+        }
+        for h in jobs.drain(..) {
+            digest = digest.wrapping_add(h.await.unwrap());
+        }
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
+async fn parked_tasks_n_1c(count: u64, rounds: u64) -> BenchOut {
+    let mut digest = 0u64;
+    let start = Instant::now();
+    let want = count * (count + 1) / 2;
+    for _ in 0..rounds {
+        let (ready_tx, mut ready_rx) = mpsc::channel::<u64>(count as usize);
+        let (gate_tx, mut gate_rx) = mpsc::channel::<u64>(1);
+        gate_tx.send(0).await.unwrap();
+        let mut jobs = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let id = i + 1;
+            let rtx = ready_tx.clone();
+            let gtx = gate_tx.clone();
+            jobs.push(tokio::spawn(async move {
+                rtx.send(1).await.unwrap();
+                gtx.send(id).await.unwrap();
+                id
+            }));
+        }
+        drop(ready_tx);
+        drop(gate_tx);
+        for _ in 0..count {
+            ready_rx.recv().await.unwrap();
+        }
+        assert_eq!(gate_rx.recv().await.unwrap(), 0);
+        let mut sum = 0u64;
+        for _ in 0..count {
+            sum = sum.wrapping_add(gate_rx.recv().await.unwrap());
+        }
+        let mut joined_sum = 0u64;
+        for h in jobs {
+            joined_sum = joined_sum.wrapping_add(h.await.unwrap());
+        }
+        assert_eq!(sum, want);
+        assert_eq!(joined_sum, want);
+        digest = digest.wrapping_add(sum);
+    }
+    BenchOut {
+        ops: rounds * count,
+        digest,
+        elapsed_ns: start.elapsed().as_nanos() as u64,
+        latency: None,
+    }
+}
+
 const KERNELS: &[(&str, usize, u64)] = &[
     ("skynet_100k_1c", 1, 1),
     ("fib_fork_join_1c", 1, 2),
@@ -1002,15 +1477,27 @@ const KERNELS: &[(&str, usize, u64)] = &[
     ("spawn_payload_4k_owned_4c", 4, 10),
     ("spawn_payload_4k_shared_4c", 4, 12),
     ("spawn_remote_busy_4c", 4, 10),
+    ("spawn_chain_1c", 1, 12),
     ("join_ready_batch_1c", 1, 10),
     ("taskset_unordered_4c", 4, 12),
     ("actor_ping_pong_1c", 1, 10),
     ("actor_ping_pong_2c", 2, 4),
     ("actor_thread_ring_1c", 1, 8),
     ("actor_counting_4c", 4, 12),
+    ("actor_stateful_rpc_1c", 1, 8),
+    ("actor_stateful_rpc_4c", 4, 8),
+    ("actor_all_to_all_big_4c", 4, 12),
+    ("actor_chameneos_4c", 4, 6),
     ("par_map_bounded_4c", 4, 10),
     ("pipeline_linear_4c", 4, 10),
+    ("pipeline_fanout_fanin_4c", 4, 10),
+    ("sched_hog_and_short_2c", 2, 6),
+    ("sched_hog_and_short_4c", 4, 6),
+    ("sched_blocking_beside_async_4c", 4, 8),
+    ("sched_uneven_work_steal_4c", 4, 12),
+    ("sched_uneven_work_steal_8c", 8, 12),
     ("parked_tasks_10k_1c", 1, 1),
+    ("parked_tasks_100k_1c", 1, 1),
 ];
 
 fn main() {
@@ -1037,6 +1524,12 @@ fn main() {
     };
     let rt = if cores == 1 {
         Builder::new_current_thread().build().unwrap()
+    } else if name == "sched_blocking_beside_async_4c" {
+        Builder::new_multi_thread()
+            .worker_threads(3)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
     } else {
         Builder::new_multi_thread()
             .worker_threads(cores)
@@ -1061,15 +1554,28 @@ fn main() {
             "spawn_payload_4k_owned_4c" => spawn_payload_4k_owned_4c(rounds).await,
             "spawn_payload_4k_shared_4c" => spawn_payload_4k_shared_4c(rounds).await,
             "spawn_remote_busy_4c" => spawn_remote_busy_4c(rounds).await,
+            "spawn_chain_1c" => spawn_chain_1c(rounds).await,
             "join_ready_batch_1c" => join_ready_batch_1c(rounds).await,
             "taskset_unordered_4c" => taskset_unordered_4c(rounds).await,
             "actor_ping_pong_1c" => actor_ping_pong(rounds, 20_000).await,
             "actor_ping_pong_2c" => actor_ping_pong(rounds, 10_000).await,
             "actor_thread_ring_1c" => actor_thread_ring_1c(rounds).await,
             "actor_counting_4c" => actor_counting_4c(rounds).await,
+            "actor_stateful_rpc_1c" | "actor_stateful_rpc_4c" => actor_stateful_rpc(rounds).await,
+            "actor_all_to_all_big_4c" => actor_all_to_all_big_4c(rounds).await,
+            "actor_chameneos_4c" => actor_chameneos_4c(rounds).await,
             "par_map_bounded_4c" => par_map_bounded_4c(rounds).await,
             "pipeline_linear_4c" => pipeline_linear_4c(rounds).await,
+            "pipeline_fanout_fanin_4c" => pipeline_fanout_fanin_4c(rounds).await,
+            "sched_hog_and_short_2c" => sched_hog_and_short(2, rounds).await,
+            "sched_hog_and_short_4c" => sched_hog_and_short(4, rounds).await,
+            "sched_blocking_beside_async_4c" => sched_blocking_beside_async_4c(rounds).await,
+            "sched_uneven_work_steal_4c" | "sched_uneven_work_steal_8c" => {
+                sched_uneven_work_steal(rounds).await
+            }
             "parked_tasks_10k_1c" => parked_tasks_10k_1c(rounds).await,
+            "parked_tasks_100k_1c" => parked_tasks_n_1c(100_000, rounds).await,
+            "parked_tasks_1m_1c" => parked_tasks_n_1c(1_000_000, rounds).await,
             _ => unreachable!(),
         }
     });

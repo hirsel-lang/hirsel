@@ -996,6 +996,489 @@ func tasksetUnordered4c(rounds uint64) benchOut {
 	}
 }
 
+func chainStep(rem, v uint64) uint64 {
+	nextV := mix64(v)
+	if rem == 0 {
+		return nextV
+	}
+	ch := make(chan uint64, 1)
+	go func() {
+		ch <- chainStep(rem-1, nextV)
+	}()
+	return <-ch
+}
+
+func spawnChain1c(rounds uint64) benchOut {
+	const chains uint64 = 16
+	const depth uint64 = 256
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		for k := range chains {
+			digest += chainStep(depth, r*chains+k+1)
+		}
+	}
+	return benchOut{
+		ops:       rounds * chains * depth,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+type rpcReq struct {
+	key   uint64
+	delta uint64
+	reply chan uint64
+}
+
+func actorStatefulRPC(rounds uint64) benchOut {
+	const clients uint64 = 4
+	const perClient uint64 = 2500
+	const total uint64 = clients * perClient
+	allLat := make([]uint64, 0, rounds*total)
+	var digest uint64
+	origin := time.Now()
+	for r := range rounds {
+		srvCh := make(chan rpcReq, 64)
+		srvDone := make(chan uint64, 1)
+		go func() {
+			table := make([]uint64, 256)
+			for i := range 256 {
+				table[i] = uint64(i + 1)
+			}
+			var served uint64
+			for range total {
+				req := <-srvCh
+				idx := req.key & 255
+				next := mix64(table[idx] ^ req.delta)
+				table[idx] = next
+				req.reply <- next
+				served++
+			}
+			srvDone <- served
+		}()
+		accs := make([]uint64, clients)
+		lats := make([][]uint64, clients)
+		var wg sync.WaitGroup
+		for cid := range clients {
+			c := cid
+			roundBase := r * 1000000
+			wg.Go(func() {
+				localLat := make([]uint64, 0, perClient)
+				var acc uint64
+				for i := range perClient {
+					rch := make(chan uint64, 1)
+					key := c*64 + (i & 63)
+					delta := roundBase + c*100000 + i + 1
+					t0 := uint64(time.Since(origin).Nanoseconds())
+					srvCh <- rpcReq{key: key, delta: delta, reply: rch}
+					v := <-rch
+					localLat = append(localLat, uint64(time.Since(origin).Nanoseconds())-t0)
+					acc += v
+				}
+				accs[c] = acc
+				lats[c] = localLat
+			})
+		}
+		wg.Wait()
+		for c := range clients {
+			digest += accs[c]
+			allLat = append(allLat, lats[c]...)
+		}
+		if <-srvDone != total {
+			panic("actor_stateful_rpc count mismatch")
+		}
+	}
+	elapsedNs := uint64(time.Since(origin).Nanoseconds())
+	p50, p99, p999 := percentileStats(allLat)
+	return benchOut{
+		ops:        rounds * total,
+		digest:     digest,
+		elapsedNs:  elapsedNs,
+		hasLatency: true,
+		p50Ns:      p50,
+		p99Ns:      p99,
+		p999Ns:     p999,
+	}
+}
+
+type bigMsg struct {
+	kind   uint64
+	fromID uint64
+	tag    uint64
+}
+
+func actorAllToAllBig4c(rounds uint64) benchOut {
+	const nActors uint64 = 32
+	const pings uint64 = 250
+	var digest uint64
+	start := time.Now()
+	for range rounds {
+		peers := make([]chan bigMsg, nActors)
+		for i := range nActors {
+			peers[i] = make(chan bigMsg, 64)
+		}
+		doneCh := make(chan uint64, nActors)
+		res := make([]uint64, nActors)
+		var wg sync.WaitGroup
+		for i := range nActors {
+			id := i
+			in := peers[id]
+			wg.Go(func() {
+				var sent, acc uint64
+				finishedSent := false
+				if pings > 0 {
+					target := (id + 1) % nActors
+					peers[target] <- bigMsg{kind: 1, fromID: id, tag: id*1000 + sent}
+					sent++
+				}
+				for {
+					m := <-in
+					if m.kind == 0 {
+						res[id] = acc
+						return
+					}
+					if m.kind == 1 {
+						replyVal := mix64(m.tag ^ id)
+						peers[m.fromID] <- bigMsg{kind: 2, fromID: id, tag: replyVal}
+					} else {
+						acc += m.tag
+						if sent < pings {
+							target := (id + sent*7 + 1) % nActors
+							peers[target] <- bigMsg{kind: 1, fromID: id, tag: id*1000 + sent}
+							sent++
+						} else if !finishedSent {
+							finishedSent = true
+							doneCh <- id
+						}
+					}
+				}
+			})
+		}
+		for range nActors {
+			<-doneCh
+		}
+		for i := range nActors {
+			peers[i] <- bigMsg{kind: 0}
+		}
+		wg.Wait()
+		for _, v := range res {
+			digest += v
+		}
+	}
+	return benchOut{
+		ops:       rounds * nActors * pings * 2,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func chameneosComplement(c1, c2 uint64) uint64 {
+	if c1 == c2 {
+		return c1
+	}
+	return 3 - c1 - c2
+}
+
+type meetReply struct {
+	seq       uint64
+	peerColor uint64
+}
+
+type meetReq struct {
+	color uint64
+	reply chan meetReply
+}
+
+func actorChameneos4c(rounds uint64) benchOut {
+	const meetings uint64 = 10000
+	const nCreatures uint64 = 8
+	var digest uint64
+	start := time.Now()
+	for range rounds {
+		bCh := make(chan meetReq, 32)
+		bDone := make(chan uint64, 1)
+		go func() {
+			var seq, stopped uint64
+			var waiting *meetReq
+			for stopped < nCreatures {
+				req := <-bCh
+				if seq >= meetings {
+					req.reply <- meetReply{seq: 0, peerColor: 0}
+					stopped++
+				} else if waiting == nil {
+					r := req
+					waiting = &r
+				} else {
+					seq++
+					first := waiting
+					waiting = nil
+					first.reply <- meetReply{seq: seq, peerColor: req.color}
+					req.reply <- meetReply{seq: seq, peerColor: first.color}
+				}
+			}
+			bDone <- seq
+		}()
+		res := make([]uint64, nCreatures)
+		var wg sync.WaitGroup
+		for i := range nCreatures {
+			idx := i
+			wg.Go(func() {
+				color := idx % 3
+				var seqSum uint64
+				rch := make(chan meetReply, 1)
+				for {
+					bCh <- meetReq{color: color, reply: rch}
+					rep := <-rch
+					if rep.seq == 0 {
+						res[idx] = seqSum
+						return
+					}
+					color = chameneosComplement(color, rep.peerColor)
+					seqSum += rep.seq
+				}
+			})
+		}
+		wg.Wait()
+		var roundSum uint64
+		for _, v := range res {
+			roundSum += v
+		}
+		doneMeetings := <-bDone
+		want := meetings * (meetings + 1)
+		if doneMeetings != meetings || roundSum != want {
+			panic("actor_chameneos_4c mismatch")
+		}
+		digest += roundSum ^ (doneMeetings << 32)
+	}
+	return benchOut{
+		ops:       rounds * meetings,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func pipelineFanoutFanin4c(rounds uint64) benchOut {
+	const workers uint64 = 4
+	const perWorker uint64 = 5000
+	const total uint64 = workers * perWorker
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		collCh := make(chan [8]uint64, 64)
+		collDone := make(chan uint64, 1)
+		go func() {
+			var sum uint64
+			for range total {
+				pkt := <-collCh
+				sum += pkt[0] ^ pkt[7]
+			}
+			collDone <- sum
+		}()
+		wChs := make([]chan [8]uint64, workers)
+		var wg sync.WaitGroup
+		for w := range workers {
+			ch := make(chan [8]uint64, 16)
+			wChs[w] = ch
+			wg.Go(func() {
+				for range perWorker {
+					pkt := <-ch
+					for j := range uint64(8) {
+						pkt[j] = fnvWork(pkt[j]^j, 8)
+					}
+					collCh <- pkt
+				}
+			})
+		}
+		base := r * total
+		for i := range total {
+			v := base + i + 1
+			wChs[i&3] <- [8]uint64{v, v * 3, v * 5, v * 7, v * 11, v * 13, v * 17, v * 19}
+		}
+		wg.Wait()
+		digest += <-collDone
+	}
+	return benchOut{
+		ops:       rounds * total,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func schedHogAndShort(cores int, rounds uint64) benchOut {
+	const iters uint64 = 4000
+	hogs := uint64(cores - 1)
+	const hogIters uint64 = 2500000
+	lat := make([]uint64, 0, rounds*iters)
+	var digest uint64
+	origin := time.Now()
+	for r := range rounds {
+		ping := make(chan uint64, 1)
+		pong := make(chan uint64, 1)
+		done := make(chan uint64, 1)
+		go func() {
+			var seen uint64
+			for range iters {
+				v := <-ping
+				pong <- v + 1
+				seen++
+			}
+			done <- seen
+		}()
+		hogRes := make([]uint64, hogs)
+		var hwg sync.WaitGroup
+		for hIdx := range hogs {
+			idx := hIdx
+			seed := r*31 + idx + 1
+			hwg.Go(func() {
+				hogRes[idx] = fnvWork(seed, hogIters)
+			})
+		}
+		base := r * iters
+		for i := range iters {
+			t0 := uint64(time.Since(origin).Nanoseconds())
+			ping <- base + i
+			reply := <-pong
+			lat = append(lat, uint64(time.Since(origin).Nanoseconds())-t0)
+			digest += reply
+		}
+		if <-done != iters {
+			panic("sched_hog_and_short count mismatch")
+		}
+		hwg.Wait()
+		for _, v := range hogRes {
+			digest += v
+		}
+	}
+	elapsedNs := uint64(time.Since(origin).Nanoseconds())
+	p50, p99, p999 := percentileStats(lat)
+	return benchOut{
+		ops:        rounds * iters,
+		digest:     digest,
+		elapsedNs:  elapsedNs,
+		hasLatency: true,
+		p50Ns:      p50,
+		p99Ns:      p99,
+		p999Ns:     p999,
+	}
+}
+
+func schedBlockingBesideAsync4c(rounds uint64) benchOut {
+	const asyncCount uint64 = 2048
+	const blockJobs uint64 = 32
+	const blockIters uint64 = 200000
+	res := make([]uint64, asyncCount)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		blockDone := make(chan uint64, 1)
+		rseed := r * 1000
+		go func() {
+			var acc uint64
+			for j := range blockJobs {
+				acc += fnvWork(rseed+j*17+1, blockIters)
+			}
+			blockDone <- acc
+		}()
+		base := r * asyncCount
+		var wg sync.WaitGroup
+		for i := range asyncCount {
+			idx := i
+			wg.Go(func() {
+				res[idx] = fnvWork(base+idx, 64)
+			})
+		}
+		wg.Wait()
+		for _, v := range res {
+			digest += v
+		}
+		digest += <-blockDone
+	}
+	return benchOut{
+		ops:       rounds * (asyncCount + blockJobs),
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func schedUnevenWorkSteal(rounds uint64) benchOut {
+	const count uint64 = 2048
+	res := make([]uint64, count)
+	var digest uint64
+	start := time.Now()
+	for r := range rounds {
+		base := r * count
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			var iters uint64 = 16
+			if (idx & 63) == 0 {
+				iters = 4096
+			} else if (idx & 15) == 0 {
+				iters = 512
+			}
+			wg.Go(func() {
+				res[idx] = fnvWork(base+idx, iters)
+			})
+		}
+		wg.Wait()
+		for _, v := range res {
+			digest += v
+		}
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
+func parkedTasksN1c(count, rounds uint64) benchOut {
+	var digest uint64
+	start := time.Now()
+	want := count * (count + 1) / 2
+	for range rounds {
+		ready := make(chan uint64, count)
+		gate := make(chan uint64, 1)
+		gate <- 0
+		joined := make([]uint64, count)
+		var wg sync.WaitGroup
+		for i := range count {
+			idx := i
+			id := i + 1
+			wg.Go(func() {
+				ready <- 1
+				gate <- id
+				joined[idx] = id
+			})
+		}
+		for range count {
+			<-ready
+		}
+		if <-gate != 0 {
+			panic("parked_tasks_n_1c dummy mismatch")
+		}
+		var sum uint64
+		for range count {
+			sum += <-gate
+		}
+		wg.Wait()
+		var joinedSum uint64
+		for _, v := range joined {
+			joinedSum += v
+		}
+		if sum != want || joinedSum != want {
+			panic("parked_tasks_n_1c sum mismatch")
+		}
+		digest += sum
+	}
+	return benchOut{
+		ops:       rounds * count,
+		digest:    digest,
+		elapsedNs: uint64(time.Since(start).Nanoseconds()),
+	}
+}
+
 type kernelSpec struct {
 	name   string
 	cores  int
@@ -1019,15 +1502,27 @@ var kernels = []kernelSpec{
 	{"spawn_payload_4k_owned_4c", 4, 10},
 	{"spawn_payload_4k_shared_4c", 4, 12},
 	{"spawn_remote_busy_4c", 4, 10},
+	{"spawn_chain_1c", 1, 12},
 	{"join_ready_batch_1c", 1, 10},
 	{"taskset_unordered_4c", 4, 12},
 	{"actor_ping_pong_1c", 1, 10},
 	{"actor_ping_pong_2c", 2, 4},
 	{"actor_thread_ring_1c", 1, 8},
 	{"actor_counting_4c", 4, 12},
+	{"actor_stateful_rpc_1c", 1, 8},
+	{"actor_stateful_rpc_4c", 4, 8},
+	{"actor_all_to_all_big_4c", 4, 12},
+	{"actor_chameneos_4c", 4, 6},
 	{"par_map_bounded_4c", 4, 10},
 	{"pipeline_linear_4c", 4, 10},
+	{"pipeline_fanout_fanin_4c", 4, 10},
+	{"sched_hog_and_short_2c", 2, 6},
+	{"sched_hog_and_short_4c", 4, 6},
+	{"sched_blocking_beside_async_4c", 4, 8},
+	{"sched_uneven_work_steal_4c", 4, 12},
+	{"sched_uneven_work_steal_8c", 8, 12},
 	{"parked_tasks_10k_1c", 1, 1},
+	{"parked_tasks_100k_1c", 1, 1},
 }
 
 func main() {
@@ -1090,6 +1585,8 @@ func main() {
 		out = spawnPayload4kShared4c(rounds)
 	case "spawn_remote_busy_4c":
 		out = spawnRemoteBusy4c(rounds)
+	case "spawn_chain_1c":
+		out = spawnChain1c(rounds)
 	case "join_ready_batch_1c":
 		out = joinReadyBatch1c(rounds)
 	case "taskset_unordered_4c":
@@ -1102,12 +1599,32 @@ func main() {
 		out = actorThreadRing1c(rounds)
 	case "actor_counting_4c":
 		out = actorCounting4c(rounds)
+	case "actor_stateful_rpc_1c", "actor_stateful_rpc_4c":
+		out = actorStatefulRPC(rounds)
+	case "actor_all_to_all_big_4c":
+		out = actorAllToAllBig4c(rounds)
+	case "actor_chameneos_4c":
+		out = actorChameneos4c(rounds)
 	case "par_map_bounded_4c":
 		out = parMapBounded4c(rounds)
 	case "pipeline_linear_4c":
 		out = pipelineLinear4c(rounds)
+	case "pipeline_fanout_fanin_4c":
+		out = pipelineFanoutFanin4c(rounds)
+	case "sched_hog_and_short_2c":
+		out = schedHogAndShort(2, rounds)
+	case "sched_hog_and_short_4c":
+		out = schedHogAndShort(4, rounds)
+	case "sched_blocking_beside_async_4c":
+		out = schedBlockingBesideAsync4c(rounds)
+	case "sched_uneven_work_steal_4c", "sched_uneven_work_steal_8c":
+		out = schedUnevenWorkSteal(rounds)
 	case "parked_tasks_10k_1c":
 		out = parkedTasks10k1c(rounds)
+	case "parked_tasks_100k_1c":
+		out = parkedTasksN1c(100000, rounds)
+	case "parked_tasks_1m_1c":
+		out = parkedTasksN1c(1000000, rounds)
 	default:
 		os.Exit(2)
 	}
