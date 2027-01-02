@@ -19,7 +19,7 @@ from typing import Any
 import tempfile
 import time
 
-from tools.lib.hashutil import fetch_verified, sha256_bytes
+from tools.lib.hashutil import fetch_verified
 
 from .errors import Refused
 from .cache import ROOT, _read_regular_nofollow
@@ -69,7 +69,8 @@ def _empty_cache(work: Path) -> dict:
     return dict(os.environ, HIRSEL_CACHE_DIR=str(cache))
 
 
-def _generation_sizes(pid: int, sizes: dict[str, int], seen: set[str]) -> None:
+def _generation_sizes(pid: int, sizes: dict[str, int], seen: set[str],
+                      seen_exes: set[tuple[int, int, int, int]] | None = None) -> None:
     """Add the size of each compiler generation that bootstrap `pid` is running, by digest."""
     try:
         children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
@@ -79,21 +80,43 @@ def _generation_sizes(pid: int, sizes: dict[str, int], seen: set[str]) -> None:
         if child in seen:
             continue
         try:
-            if Path(f"/proc/{child}/cmdline").read_bytes().startswith(b"hirsel-compiler\0"):
-                image = Path(f"/proc/{child}/exe").read_bytes()
-                sizes[sha256_bytes(image)] = len(image)
+            if not Path(f"/proc/{child}/cmdline").read_bytes().startswith(b"hirsel-compiler\0"):
+                continue
+            exe_path = f"/proc/{child}/exe"
+            if seen_exes is not None:
+                st = os.stat(exe_path)
+                if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) in seen_exes:
+                    seen.add(child)
+                    continue
+            fd = os.open(exe_path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                st = os.fstat(fd)
+                exe_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                if seen_exes is not None and exe_key in seen_exes:
+                    seen.add(child)
+                    continue
+                h = hashlib.sha256()
+                total = 0
+                while chunk := os.read(fd, 1 << 20):
+                    total += len(chunk)
+                    h.update(chunk)
+                sizes[h.hexdigest()] = total
+                if seen_exes is not None:
+                    seen_exes.add(exe_key)
                 seen.add(child)
+            finally:
+                os.close(fd)
         except OSError:
             pass  # The child ended first.
 
 
 def _compare_generations(seed: Path, compiler: Path, env: dict) -> tuple[subprocess.CompletedProcess, dict[str, int]]:
     cmd = [str(seed), "self-host", "bootstrap-driver", "--fresh", "--compiler", str(compiler.relative_to(ROOT))]
-    sizes, seen = {}, set()
+    sizes, seen, seen_exes = {}, set(), set()
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=out, stderr=err)
         while proc.poll() is None:
-            _generation_sizes(proc.pid, sizes, seen)
+            _generation_sizes(proc.pid, sizes, seen, seen_exes)
             time.sleep(0.1)
         out.seek(0)
         err.seek(0)

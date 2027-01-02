@@ -52,14 +52,32 @@ fn put_digest(mut b: Bytes, at: u64, hash: Inline[u8, 32]) noalloc {
     }
 }
 
-fn put_u16_le(mut b: Bytes, at: u64, value: u64) noalloc {
-    b[at] = int.truncate(value)
-    b[at + 1] = int.truncate(value >> 8)
+fn push_u16_le(mut b: Bytes, value: u64) {
+    list.push(mut b, int.truncate(value))
+    list.push(mut b, int.truncate(value >> 8))
 }
 
-fn put_u32_le(mut b: Bytes, at: u64, value: u64) noalloc {
+fn push_u32_le(mut b: Bytes, value: u64) {
     for i in 0u64 .. 4 {
-        b[at + i] = int.truncate(value >> (8 * i))
+        list.push(mut b, int.truncate(value >> (8 * i)))
+    }
+}
+
+fn push_u64_le(mut b: Bytes, value: u64) {
+    for i in 0u64 .. 8 {
+        list.push(mut b, int.truncate(value >> (8 * i)))
+    }
+}
+
+fn push_zeros(mut b: Bytes, count: u64) {
+    for _ in 0u64 .. count {
+        list.push(mut b, 0u8)
+    }
+}
+
+fn push_digest(mut b: Bytes, hash: Inline[u8, 32]) {
+    for i in 0u64 .. 32 {
+        list.push(mut b, hash[i])
     }
 }
 
@@ -402,10 +420,15 @@ pub type WriteRefusal = Invalid | TooLarge
 pub opaque type Unsealed: send {
     data: Bytes,
     root: Inline[u8, 32],
+    index_start: u64,
 }
 
 pub fn unsealed_root(pack: Unsealed) -> Inline[u8, 32] noalloc {
     pack.root
+}
+
+pub fn unsealed_index_start(pack: Unsealed) -> u64 noalloc {
+    pack.index_start
 }
 
 pub fn unsealed_len(pack: Unsealed) -> u64 noalloc {
@@ -418,42 +441,51 @@ pub fn inspect_unsealed(
     name: Bytes,
     limits: Limits,
 ) -> Result[Unverified, Refusal] noalloc {
-    let Unsealed(data: take data, root: _) = take pack
+    let Unsealed(data: take data, root: _, index_start: _) = take pack
     inspect(take data, scope, name, limits)
 }
 
 // Export the unsealed format-3 bytes (zeroed 32-byte tag slot) solely so a
 // trusted host controller can seal the root without passing key bytes here.
 pub fn unsealed_bytes(take pack: Unsealed) -> Bytes noalloc {
-    let Unsealed(data: take data, root: _) = take pack
+    let Unsealed(data: take data, root: _, index_start: _) = take pack
     take data
 }
 
 // Write a controller-computed 32-byte public HMAC tag into an unsealed
-// format-3 pack whose root matches expected_root, and refresh its tail check.
+// format-3 pack whose root and index_start match, and refresh its tail check.
 pub fn restamp_unsealed(
     take data: Bytes,
     expected_root: Bytes,
     tag: Bytes,
+    index_start: u64,
     max_bytes: u64,
 ) -> Option[Bytes] noalloc {
     if list.len(expected_root) != 32 || list.len(tag) != 32 {
         return None
     }
-    let lim = Limits(bytes: max_bytes, rows: 65535, candidates: 65535, payload_bytes: max_bytes)
-    let Ok(index) = open_index(data, lim) else {
+    let size = list.len(data)
+    if size > max_bytes
+        || size < HEAD + AUTH + TAIL
+        || list.compare_bytes(list.slice(data, 0, 8), string.as_bytes("HIRSELPK")) != Equal
+        || list.word_le(data, 8) != 3u64
+        || list.word_le(data, 16) != 4u64
+        || list.compare_bytes(list.slice(data, size - 8, size), string.as_bytes("HPACKEND"))
+            != Equal {
         return None
     }
-    let size = list.len(data)
     let tail = size - TAIL
     let auth = tail - AUTH
-    if list.compare_bytes(digest(data, tail + 24), expected_root) != Equal
+    if index_start < HEAD
+        || index_start > auth
+        || list.word_le(data, tail) != index_start
+        || list.compare_bytes(digest(data, tail + 24), expected_root) != Equal
         || !zero(data, auth + 56, auth + 88) {
         return None
     }
     let mut out = take data
     list.copy_from_slice(mut out, auth + 56, tag)
-    let check = tail_check(out, index.start, tail)
+    let check = tail_check(out, index_start, tail)
     list.set_word_le(mut out, tail + 56, check)
     Some(take out)
 }
@@ -715,53 +747,64 @@ pub fn write_unsealed_records(
     let table = fanout + fan
     let auth = table + (rows + 1) * 32
     let tail = auth + AUTH
-    let mut out: Bytes = list.new()
-    list.fill(mut out, total, 0)
-    list.copy_from_slice(mut out, 0, b"HIRSELPK")
-    put_u32_le(mut out, 8, 3)
-    put_u32_le(mut out, 16, 4)
+    let mut out: Bytes = list.with_capacity(total)
+    list.append(mut out, string.as_bytes("HIRSELPK"))
+    push_u64_le(mut out, 3u64)
+    push_u64_le(mut out, 4u64)
+    for i in 0u64 .. rows {
+        let body = entries[unique[i]].body
+        let n = list.len(body)
+        list.append(mut out, body)
+        push_zeros(mut out, padded_len(n) - n)
+    }
     let mut next = HEAD
-    let mut bucket = 0u64
     for i in 0u64 .. rows {
         let idx = unique[i]
         let name = entries[idx].name
         let body = entries[idx].body
         let n = list.len(body)
-        list.copy_from_slice(mut out, next, body)
-        let row = start + i * ROW
-        out[row] = 1
-        put_u16_le(mut out, row + 2, int.widen(origin_slot[i]))
-        list.copy_from_slice(mut out, row + 8, name)
-        list.set_word_le(mut out, row + 40, next)
-        put_u32_le(mut out, row + 48, n)
-        put_u32_le(mut out, row + 52, n)
-        list.set_word_le(mut out, row + 56, std.check.xxh3(body, 0, n))
+        list.push(mut out, 1u8)
+        list.push(mut out, 0u8)
+        push_u16_le(mut out, int.widen(origin_slot[i]))
+        push_u32_le(mut out, 0u64)
+        list.append(mut out, name)
+        push_u64_le(mut out, next)
+        push_u32_le(mut out, n)
+        push_u32_le(mut out, n)
+        push_u64_le(mut out, std.check.xxh3(body, 0, n))
         next += padded_len(n)
+    }
+    let mut bucket = 0u64
+    for i in 0u64 .. rows {
+        let name = entries[unique[i]].name
         let prefix: u16 = list.word_be(name, 0)
         let slot: u64 = int.widen(prefix)
         while bucket < (slot >> (16 - bits)) {
-            put_u32_le(mut out, fanout + bucket * 4, i)
+            push_u32_le(mut out, i)
             bucket += 1
         }
     }
     while bucket < (1u64 << bits) {
-        put_u32_le(mut out, fanout + bucket * 4, rows)
+        push_u32_le(mut out, rows)
         bucket += 1
     }
+    push_zeros(mut out, 32)
     for i in 0u64 .. rows {
         let src_o = unique[origin_order[i]] * 32
-        list.copy_from_slice(mut out, table + (i + 1) * 32, digest(origins, src_o))
+        list.append(mut out, digest(origins, src_o))
     }
-    list.set_word_le(mut out, auth, 1u64)
-    list.set_word_le(mut out, auth + 8, 1u64)
-    list.set_word_le(mut out, auth + 48, 32u64)
-    list.set_word_le(mut out, tail, start)
-    put_u32_le(mut out, tail + 8, rows)
-    put_u32_le(mut out, tail + 12, rows + 1)
-    list.set_word_le(mut out, tail + 16, bits)
+    push_u64_le(mut out, 1u64)
+    push_u64_le(mut out, 1u64)
+    push_zeros(mut out, 32)
+    push_u64_le(mut out, 32u64)
+    push_zeros(mut out, 32)
+    push_u64_le(mut out, start)
+    push_u32_le(mut out, rows)
+    push_u32_le(mut out, rows + 1)
+    push_u64_le(mut out, bits)
     let root = index_root(out, start, auth, tail)
-    put_digest(mut out, tail + 24, root)
-    list.set_word_le(mut out, tail + 56, tail_check(out, start, tail))
-    list.copy_from_slice(mut out, tail + 64, b"HPACKEND")
-    Ok(Unsealed(data: take out, root: root))
+    push_digest(mut out, root)
+    push_u64_le(mut out, tail_check(out, start, tail))
+    list.append(mut out, string.as_bytes("HPACKEND"))
+    Ok(Unsealed(data: take out, root: root, index_start: start))
 }

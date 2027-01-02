@@ -126,7 +126,18 @@ pub fn same_digest(a: Inline[u8, 32], b: Inline[u8, 32]) -> bool noalloc {
     true
 }
 
-pub fn encode_block(level_num: u8, block: Bytes) -> Option[Bytes] {
+pub opaque type Writer: send {
+    level_a: u8,
+    enc_a: Option[std.zstd.Encoder],
+    level_b: u8,
+    enc_b: Option[std.zstd.Encoder],
+}
+
+pub fn new_writer() -> Writer noalloc {
+    Writer(level_a: 0, enc_a: None, level_b: 0, enc_b: None)
+}
+
+pub fn encode_block_with(mut writer: Writer, level_num: u8, block: Bytes) -> Option[Bytes] {
     let n = list.len(block)
     if n == 0 || n > BLOCK {
         return None
@@ -138,15 +149,43 @@ pub fn encode_block(level_num: u8, block: Bytes) -> Option[Bytes] {
     let Some(cap) = std.zstd.encode_bound(profile, n) else {
         return None
     }
-    let mut enc = std.zstd.encoder(level)
     let mut out: Bytes = list.with_capacity(cap)
+    if writer.level_a == level_num {
+        if let Some(mut enc) = writer.enc_a {
+            let std.zstd.Fit = std.zstd.encode_bounded(mut enc, mut out, block, cap) else {
+                return None
+            }
+            return Some(take out)
+        }
+    }
+    if writer.level_b == level_num {
+        if let Some(mut enc) = writer.enc_b {
+            let std.zstd.Fit = std.zstd.encode_bounded(mut enc, mut out, block, cap) else {
+                return None
+            }
+            return Some(take out)
+        }
+    }
+    let mut enc = std.zstd.encoder(level)
     let std.zstd.Fit = std.zstd.encode_bounded(mut enc, mut out, block, cap) else {
         return None
+    }
+    if option.is_none(writer.enc_a) {
+        writer.level_a = level_num
+        writer.enc_a = Some(take enc)
+    } else {
+        writer.level_b = level_num
+        writer.enc_b = Some(take enc)
     }
     Some(take out)
 }
 
-pub fn decode_block(compressed: Bytes, max_output: u64) -> Option[Bytes] {
+pub fn encode_block(level_num: u8, block: Bytes) -> Option[Bytes] {
+    let mut writer = new_writer()
+    encode_block_with(mut writer, level_num, block)
+}
+
+fn inspect_declared_size(compressed: Bytes, max_output: u64) -> Option[u64] {
     let limit = if max_output < BLOCK {
         max_output
     } else {
@@ -164,6 +203,11 @@ pub fn decode_block(compressed: Bytes, max_output: u64) -> Option[Bytes] {
         || option.is_some(hdr.dictionary_id) {
         return None
     }
+    Some(declared)
+}
+
+pub fn decode_block(compressed: Bytes, max_output: u64) -> Option[Bytes] {
+    let declared = inspect_declared_size(compressed, max_output)?
     let mut dec = std.zstd.decoder(BLOCK, declared, None())
     let mut out: Bytes = list.with_capacity(declared)
     let Ok(()) = std.zstd.decode_frame(mut dec, mut out, compressed) else {
@@ -189,29 +233,98 @@ pub fn extract_slice(decoded: Bytes, item: FrameRef) -> Option[Bytes] {
     Some(take out)
 }
 
-// Retain at most one decoded frame. Every read still checks the live
-// compressed frame digest against the descriptor name before returning.
+// A compressed frame whose SHA-256 digest has already been checked against its
+// content-addressed name. Callers holding an immutable handle can serve cached
+// decoded frames without re-hashing up to 2 MiB on every hit.
+pub opaque type VerifiedFrame: shareable + send {
+    name: Inline[u8, 32],
+    compressed: Bytes,
+}
+
+pub fn verify_frame(
+    expected_name: Inline[u8, 32],
+    take compressed: Bytes,
+) -> Option[VerifiedFrame] noalloc {
+    if !same_digest(frame_digest(compressed), expected_name) {
+        return None
+    }
+    Some(VerifiedFrame(name: expected_name, compressed: take compressed))
+}
+
+pub fn verified_frame_name(frame: VerifiedFrame) -> Inline[u8, 32] noalloc {
+    frame.name
+}
+
+// Retain at most one decoded frame and reuse one zstd decoder across frames.
 pub opaque type Reader: send {
     has_frame: bool,
     name: Inline[u8, 32],
     decoded: Bytes,
+    decoder: Option[std.zstd.Decoder],
 }
 
 pub fn new_reader() -> Reader noalloc {
-    Reader(has_frame: false, name: [0; 32], decoded: list.new())
+    Reader(has_frame: false, name: [0; 32], decoded: list.new(), decoder: None)
 }
 
+fn decode_into_reader(mut reader: Reader, name: Inline[u8, 32], compressed: Bytes) -> bool {
+    let Some(declared) = inspect_declared_size(compressed, BLOCK) else {
+        return false
+    }
+    reader.has_frame = false
+    list.clear(mut reader.decoded)
+    list.reserve(mut reader.decoded, declared)
+    if let Some(mut dec) = reader.decoder {
+        std.zstd.reset_decoder(mut dec, declared)
+        let Ok(()) = std.zstd.decode_frame(mut dec, mut reader.decoded, compressed) else {
+            list.clear(mut reader.decoded)
+            return false
+        }
+    } else {
+        let mut dec = std.zstd.decoder(BLOCK, declared, None())
+        let res = std.zstd.decode_frame(mut dec, mut reader.decoded, compressed)
+        reader.decoder = Some(take dec)
+        let Ok(()) = res else {
+            list.clear(mut reader.decoded)
+            return false
+        }
+    }
+    if list.len(reader.decoded) != declared {
+        list.clear(mut reader.decoded)
+        return false
+    }
+    reader.name = name
+    reader.has_frame = true
+    true
+}
+
+// Read from an already-verified immutable frame handle without re-hashing
+// compressed bytes on cache hits.
+pub fn read_verified_frame(
+    mut reader: Reader,
+    item: FrameRef,
+    frame: VerifiedFrame,
+) -> Option[Bytes] {
+    if !same_digest(frame.name, item.name) {
+        return None
+    }
+    if !reader.has_frame || !same_digest(reader.name, item.name) {
+        if !decode_into_reader(mut reader, item.name, frame.compressed) {
+            return None
+        }
+    }
+    extract_slice(reader.decoded, item)
+}
+
+// Read from live (unverified) compressed bytes, re-checking SHA-256 on every call.
 pub fn read_framed(mut reader: Reader, item: FrameRef, live_compressed: Bytes) -> Option[Bytes] {
     if !same_digest(frame_digest(live_compressed), item.name) {
         return None
     }
     if !reader.has_frame || !same_digest(reader.name, item.name) {
-        let Some(fresh) = decode_block(live_compressed, BLOCK) else {
+        if !decode_into_reader(mut reader, item.name, live_compressed) {
             return None
         }
-        reader.has_frame = true
-        reader.name = item.name
-        reader.decoded = take fresh
     }
     extract_slice(reader.decoded, item)
 }

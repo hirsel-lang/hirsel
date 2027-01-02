@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -34,6 +35,16 @@ ARM64_LINUX = "aarch64-unknown-linux-gnu"
 os.environ["LC_ALL"] = "C"
 
 
+_STREAM_CHUNK = 1 << 20
+_FICLONE = 0x40049409
+_RACY_STAT_NS = 50_000_000
+_STAT_CACHE_LIMIT = 65536
+_FILE_DIGEST_CACHE: dict[tuple[str, int, int, int, int, int], bytes] = {}
+_TOOL_VERSION_CACHE: dict[tuple[str, int, int], bytes] = {}
+_PROGRAM_REFS_CACHE: dict[tuple[str, int, int, int, int, int], frozenset[bytes]] = {}
+_PROGRAM_REF_RE = re.compile(rb"core/programs/[A-Za-z0-9_./-]+")
+
+
 def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -52,6 +63,111 @@ def _read_regular_nofollow(path: Path, *, max_bytes: int | None = None) -> bytes
         return data
     finally:
         os.close(fd)
+
+
+_DEFAULT_READ_REGULAR_NOFOLLOW = _read_regular_nofollow
+
+
+def _stat_cache_key(path: Path, st: os.stat_result) -> tuple[str, int, int, int, int, int] | None:
+    if time.time_ns() - max(st.st_mtime_ns, st.st_ctime_ns) <= _RACY_STAT_NS:
+        return None
+    return (str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _file_sha256_digest(path: Path, st: os.stat_result | None = None, *,
+                        follow_symlinks: bool = False) -> bytes:
+    """SHA-256 digest of regular file `path`, streaming in chunks and memoized by stat when non-racy."""
+    if _read_regular_nofollow is not _DEFAULT_READ_REGULAR_NOFOLLOW:
+        data = path.read_bytes() if follow_symlinks else _read_regular_nofollow(path)
+        return hashlib.sha256(data).digest()
+    flags = os.O_RDONLY | os.O_CLOEXEC | (0 if follow_symlinks else os.O_NOFOLLOW)
+    if st is not None and stat.S_ISREG(st.st_mode):
+        cache_key = _stat_cache_key(path, st)
+        if cache_key is not None and (cached := _FILE_DIGEST_CACHE.get(cache_key)) is not None:
+            return cached
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise Refused(f"cannot open {path}: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise Refused(f"expected a regular file: {path}")
+        cache_key = _stat_cache_key(path, fst)
+        if cache_key is not None and (cached := _FILE_DIGEST_CACHE.get(cache_key)) is not None:
+            return cached
+        h = hashlib.sha256()
+        while chunk := os.read(fd, _STREAM_CHUNK):
+            h.update(chunk)
+        digest = h.digest()
+        if cache_key is not None:
+            if len(_FILE_DIGEST_CACHE) >= _STAT_CACHE_LIMIT:
+                _FILE_DIGEST_CACHE.clear()
+            _FILE_DIGEST_CACHE[cache_key] = digest
+        return digest
+    finally:
+        os.close(fd)
+
+
+def _copy_and_hash_regular_nofollow(src: Path, dst: Path, *, max_bytes: int | None = None,
+                                    mode: int = 0o600) -> str:
+    """Copy regular file `src` to `dst` using reflink or streaming chunks, returning its SHA-256 hex digest."""
+    try:
+        sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise Refused(f"cannot open {src}: {exc}") from exc
+    try:
+        st = os.fstat(sfd)
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused(f"expected a regular file: {src}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise Refused(f"file exceeds limit ({st.st_size} > {max_bytes}): {src}")
+        dfd = os.open(dst, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+        try:
+            cloned = False
+            if sys.platform == "linux":
+                try:
+                    fcntl.ioctl(dfd, _FICLONE, sfd)
+                    cloned = True
+                except OSError:
+                    pass
+            h = hashlib.sha256()
+            total = 0
+            read_fd = dfd if cloned else sfd
+            if cloned:
+                os.lseek(dfd, 0, os.SEEK_SET)
+            while chunk := os.read(read_fd, _STREAM_CHUNK):
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise Refused(f"file grew past limit while reading: {src}")
+                h.update(chunk)
+                if not cloned:
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(dfd, view)
+                        view = view[written:]
+            os.fchmod(dfd, mode)
+            return h.hexdigest()
+        except BaseException:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(sfd)
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    """Hard-link `src` to `dst` when on the same filesystem, else copy via reflink or streaming."""
+    try:
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+    shutil.copyfile(src, dst)
 
 
 def _hash_field(h: hashlib._Hash, data: bytes) -> None:
@@ -102,8 +218,10 @@ def _discard(entry: Path) -> None:
     shutil.rmtree(gone, ignore_errors=True)
 
 
-def _keep(kind: str, key: str, tree: Tree) -> None:
-    """Store `tree` under `key` in one rename. A store that fails costs only a later miss."""
+def _keep(kind: str, key: str, source: Tree | Path) -> None:
+    """Store `source` (an in-memory `Tree` or a directory `Path`) under `key` in one rename.
+
+    A store that fails costs only a later miss."""
     store = _local_store(kind)
     if store is None:
         return
@@ -112,10 +230,30 @@ def _keep(kind: str, key: str, tree: Tree) -> None:
             new = Path(held) / key
             new.mkdir()
             rows = []
-            for name, (mode, data) in sorted(tree.items()):
-                rows.append([name, mode, None if data is None else sha256_bytes(data)])
-                if data is not None:
-                    (new / rows[-1][2]).write_bytes(data)
+            if isinstance(source, Path):
+                for each in sorted(source.rglob("*")):
+                    st = each.lstat()
+                    rel = str(each.relative_to(source))
+                    mode = stat.S_IMODE(st.st_mode)
+                    if stat.S_ISDIR(st.st_mode):
+                        rows.append([rel, mode, None])
+                    else:
+                        tmp_blob = new / f".blob-{len(rows)}"
+                        digest = _copy_and_hash_regular_nofollow(each, tmp_blob, mode=0o600)
+                        blob = new / digest
+                        if blob.exists():
+                            tmp_blob.unlink()
+                        else:
+                            tmp_blob.replace(blob)
+                        rows.append([rel, mode, digest])
+            else:
+                for name, (mode, data) in sorted(source.items()):
+                    digest = None if data is None else sha256_bytes(data)
+                    rows.append([name, mode, digest])
+                    if data is not None:
+                        blob = new / digest
+                        if not blob.exists():
+                            blob.write_bytes(data)
             listed = canonical_json(rows)
             (new / "entry.json").write_bytes(sha256_bytes(listed).encode() + b"\n" + listed)
             if os.environ.get("HIRSEL_FRESH") == "1":
@@ -139,7 +277,7 @@ def _keep(kind: str, key: str, tree: Tree) -> None:
             # A run that was killed left these.
             if entry.name.startswith(".") and time.time() - used > 86400:
                 shutil.rmtree(entry, ignore_errors=True)
-    except OSError as exc:
+    except (OSError, Refused) as exc:
         print(f"compiler-cycle: {kind} entry not kept: {exc}", file=sys.stderr)
 
 
@@ -162,6 +300,48 @@ def _recall(kind: str, key: str) -> Tree | None:
         os.utime(entry)
         return tree
     except (OSError, Refused, ValueError) as exc:
+        print(f"compiler-cycle: {kind} entry {key} ignored: {exc}", file=sys.stderr)
+        _discard(entry)
+        return None
+
+
+def _recall_to_dir(kind: str, key: str, dest: Path) -> dict[str, str] | None:
+    """Stream-restore the verified entry stored under `key` into new directory `dest`.
+
+    Returns `{rel_path: verified_sha256}` on hit, or None on miss/damage. Uses copies or reflinks
+    (never hard links), so a CLI executable always has `st_nlink == 1`."""
+    store = _local_store(kind)
+    if store is None or os.environ.get("HIRSEL_FRESH") == "1" or not (store / key).is_dir():
+        return None
+    entry = store / key
+    try:
+        digest, _, listed = _read_regular_nofollow(entry / "entry.json").partition(b"\n")
+        if sha256_bytes(listed).encode() != digest:
+            raise ValueError("its list is damaged")
+        rows = json.loads(listed)
+        dest.mkdir(mode=0o700)
+        dirs: list[tuple[Path, int]] = []
+        verified: dict[str, str] = {}
+        for name, mode, expected_sha256 in rows:
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"invalid entry path {name!r}")
+            path = dest / rel
+            if expected_sha256 is None:
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                dirs.append((path, mode))
+            else:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                got = _copy_and_hash_regular_nofollow(entry / expected_sha256, path, mode=mode)
+                if got != expected_sha256:
+                    raise ValueError(f"{name} is damaged")
+                verified[name] = got
+        for dir_path, mode in sorted(dirs, key=lambda item: len(item[0].parts), reverse=True):
+            dir_path.chmod(mode)
+        os.utime(entry)
+        return verified
+    except (OSError, Refused, ValueError) as exc:
+        shutil.rmtree(dest, ignore_errors=True)
         print(f"compiler-cycle: {kind} entry {key} ignored: {exc}", file=sys.stderr)
         _discard(entry)
         return None
@@ -192,50 +372,39 @@ def _reads_local() -> bool:
     return not _settings() and os.environ.get("HIRSEL_FRESH") != "1" and os.environ.get("HIRSEL_LOCAL_CACHE") != "0"
 
 
+def _tool_version(tool: str) -> bytes:
+    path = shutil.which(tool)
+    if path is None:
+        return b"none"
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(path)
+        cache_key = (path, st.st_mtime_ns, st.st_size)
+        if (cached := _TOOL_VERSION_CACHE.get(cache_key)) is not None:
+            return cached
+    except OSError:
+        pass
+    out = path.encode() + b"\0" + subprocess.run([path, "--version"], capture_output=True).stdout
+    if cache_key is not None:
+        _TOOL_VERSION_CACHE[cache_key] = out
+    return out
+
+
 def _key(kind: str, *fields: bytes) -> str:
     """A key of `fields`, this machine's target, the settings a build can read and the C tools that link."""
     h = hashlib.sha256(f"hirsel.{kind}.v1\0".encode())
-    tools = []
-    for tool in ("gcc", "ld"):
-        path = shutil.which(tool)
-        tools.append(b"none" if path is None else path.encode() + b"\0" + subprocess.run(
-            [path, "--version"], capture_output=True).stdout)
+    tools = [_tool_version(tool) for tool in ("gcc", "ld")]
     for field in (_host_target().encode(), canonical_json(_settings()), *tools, *fields):
         _hash_field(h, field)
     return h.hexdigest()
 
 
-def _files_digest(files: Iterable[tuple[bytes, bytes]]) -> bytes:
+def _digests_hash(entries: Iterable[tuple[bytes, bytes]]) -> bytes:
     h = hashlib.sha256()
-    for name, data in files:
+    for name, digest in entries:
         _hash_field(h, name)
-        _hash_field(h, hashlib.sha256(data).digest())
+        _hash_field(h, digest)
     return h.digest()
-
-
-def _tree_of(path: Path) -> Tree:
-    """The files and directories under `path`. A kit holds no symlink."""
-    tree: Tree = {}
-    for each in sorted(path.rglob("*")):
-        st = each.lstat()
-        tree[str(each.relative_to(path))] = (stat.S_IMODE(st.st_mode),
-                                             None if stat.S_ISDIR(st.st_mode) else _read_regular_nofollow(each))
-    return tree
-
-
-def _put_tree(tree: Tree, dest: Path) -> None:
-    """Write `tree` as the new directory `dest`. A CLI refuses a program with a second hard link, so these are copies."""
-    dest.mkdir(mode=0o700)
-    for name, (mode, data) in sorted(tree.items()):
-        path = dest / name
-        if data is None:
-            path.mkdir(mode=0o700)
-        else:
-            path.write_bytes(data)
-            path.chmod(mode)
-    for name, (mode, data) in tree.items():
-        if data is None:
-            (dest / name).chmod(mode)
 
 
 def staged_hirsel_dir(root: Path = ROOT) -> Path:
@@ -559,19 +728,20 @@ def _held_windows_session(kit: Path) -> Shells:
     return {"windows_session": data}
 
 
-def _tree_files(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, bytes]]:
-    """The tracked and untracked files of `trees` in path order, as the working tree holds them."""
+def _tree_file_digests(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, bytes]]:
+    """The tracked and untracked files of `trees` in path order, as `(rel_bytes, sha256_digest)` pairs."""
     listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
                              *trees], cwd=root, capture_output=True, check=True).stdout
     for rel in sorted(set(filter(None, listed.split(b"\0")))):
         path = root / os.fsdecode(rel)
-        if path.is_symlink():
-            data = b"link:" + os.fsencode(os.readlink(path))
-        elif path.is_file():
-            data = _read_regular_nofollow(path)
-        else:
+        try:
+            st = path.lstat()
+        except OSError:
             continue
-        yield rel, data
+        if stat.S_ISLNK(st.st_mode):
+            yield rel, hashlib.sha256(b"link:" + os.fsencode(os.readlink(path))).digest()
+        elif stat.S_ISREG(st.st_mode):
+            yield rel, _file_sha256_digest(path, st)
 
 
 # The keyword arguments of `stage_hirsel` that carry a kit's core shells.
@@ -642,15 +812,33 @@ SHELL_TREES = ("compiler", "core/vendor", "hirsel.hdata", "hirsel.lock", "runtim
                "tools/lib/atomic.py", "tools/lib/hashutil.py", "tools/self-hosting")
 
 
-def _cli_files(cli: Path) -> Iterator[tuple[bytes, bytes]]:
-    """`cli` and what it builds with. It starts the language server and the kit's programs only on request."""
+def _cli_file_digests(cli: Path) -> Iterator[tuple[bytes, bytes]]:
+    """`cli` and what it builds with, as `(rel_bytes, sha256_digest)` pairs.
+
+    It starts the language server and the kit's programs only on request."""
     kit = cli.parent
-    yield b"hirsel", _read_regular_nofollow(cli)
+    yield b"hirsel", _file_sha256_digest(cli)
     for part in ("toolchain", "core-packages"):
-        for path in sorted((kit / part).rglob("*")):
-            name = path.relative_to(kit)
-            if path.is_file() and name.parts[:2] not in (("toolchain", "libexec"), ("toolchain", "lsp")):
-                yield os.fsencode(name), path.read_bytes()
+        base = kit / part
+        if not base.is_dir():
+            continue
+        found: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            cur = Path(dirpath)
+            if part == "toolchain" and cur == base:
+                dirnames[:] = [d for d in dirnames if d not in ("libexec", "lsp")]
+            for fname in filenames:
+                if part == "toolchain" and cur == base and fname in ("libexec", "lsp"):
+                    continue
+                found.append(cur / fname)
+        found.sort()
+        for path in found:
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                yield os.fsencode(path.relative_to(kit)), _file_sha256_digest(path, st, follow_symlinks=True)
 
 
 def link_shells(cli: Path, root: Path = ROOT, *, compiler_kit: bool = False) -> Shells:
@@ -666,7 +854,7 @@ def link_shells(cli: Path, root: Path = ROOT, *, compiler_kit: bool = False) -> 
     tag = "linked-compiler-shells" if compiler_kit else "linked-shells"
 
     def key() -> str:
-        return _key(tag, _files_digest(_cli_files(cli)), _files_digest(_tree_files(root, SHELL_TREES)))
+        return _key(tag, _digests_hash(_cli_file_digests(cli)), _digests_hash(_tree_file_digests(root, SHELL_TREES)))
 
     asked = key()
     if (held := _recall("linked-shells", asked)) is not None:
@@ -709,7 +897,8 @@ def link_variant_shells(cli: Path, root: Path = ROOT) -> Shells:
         return {}
 
     def key() -> str:
-        return _key("linked-variant-shells", _files_digest(_cli_files(cli)), _files_digest(_tree_files(root, SHELL_TREES)))
+        return _key("linked-variant-shells", _digests_hash(_cli_file_digests(cli)),
+                    _digests_hash(_tree_file_digests(root, SHELL_TREES)))
 
     asked = key()
     if (held := _recall("linked-shells", asked)) is not None:
@@ -1027,10 +1216,10 @@ KIT_INPUTS = "inputs.sha256"
 
 def _kit_inputs(root: Path) -> bytes:
     rows = []
-    for rel, data in _tree_files(root, KIT_TREES):
+    for rel, digest in _tree_file_digests(root, KIT_TREES):
         if b"\n" in rel:
             raise Refused(f"a kit input path holds a newline: {os.fsdecode(rel)!r}")
-        rows.append(sha256_bytes(data).encode() + b"  " + rel + b"\n")
+        rows.append(digest.hex().encode() + b"  " + rel + b"\n")
     return b"".join(rows)
 
 
@@ -1084,20 +1273,48 @@ def _publish_kit(kit: Path, key: str, *, root: Path, compiler: str, archive: Pat
 
 def _recall_kit(key: str, kit: Path, inputs: bytes, *, compiler_kit: bool = False) -> bool:
     """Restore the kit stored under `key` to the new directory `kit` if it is whole and was staged from `inputs`."""
-    tree = _recall("core-kits", key)
-    if tree is None:
+    verified = _recall_to_dir("core-kits", key, kit)
+    if verified is None:
         return False
-    _put_tree(tree, kit)
-    if _unlike(kit, inputs, compiler_kit=compiler_kit) is None:
+    if _unlike(kit, inputs, compiler_kit=compiler_kit, verified_digests=verified) is None:
         return True
     shutil.rmtree(kit)
     return False
 
 
-def _unlike(kit: Path, inputs: bytes, *, compiler_kit: bool = False) -> str | None:
+def _verified_shell_digests(verified: dict[str, str], record: dict, *, compiler_kit: bool) -> dict[str, str] | None:
+    """Check shell presence and helper digest from already-verified `_recall_to_dir` digests."""
+    if "toolchain/exec-shell" not in verified:
+        return None
+    helpers = [path for path in verified
+               if path.startswith("toolchain/runtime/linux-x86_64/") and path.endswith("/hirsel-exec-helper")
+               and path.count("/") == 4]
+    if len(helpers) != 1 or helpers[0].split("/")[3] != verified[helpers[0]]:
+        return None
+    required = ("launcher", "tasks") if compiler_kit else ("launcher", "tasks", "recording", "memory", "observing")
+    digests: dict[str, str] = {}
+    for name in required:
+        digest = verified.get(f"toolchain/{name}-shell")
+        if digest is None:
+            return None
+        digests[f"{name}_shell"] = digest
+    if not compiler_kit:
+        win = verified.get("toolchain/targets/x86_64-pc-windows-msvc/system/session.o")
+        if win is not None:
+            if record.get("windows_session_digest") != win:
+                return None
+            digests["windows_session"] = win
+    return digests
+
+
+def _unlike(kit: Path, inputs: bytes, *, compiler_kit: bool = False,
+            verified_digests: dict[str, str] | None = None) -> str | None:
     """Why `kit` is not a whole kit staged from `inputs`, or None when it is one."""
     listed = _read_regular_nofollow(kit / KIT_INPUTS)
-    if listed != _input_list(kit, inputs):
+    expected_listed = (verified_digests["record.json"].encode() + b"  record.json\n" + inputs
+                       if verified_digests is not None and "record.json" in verified_digests
+                       else _input_list(kit, inputs))
+    if listed != expected_listed:
         rows = [dict(reversed(row.split(b"  ", 1)) for row in text.splitlines())
                 for text in (listed.partition(b"\n")[2], inputs)]
         changed = sorted(name for name in rows[0].keys() | rows[1].keys() if rows[0].get(name) != rows[1].get(name))
@@ -1110,12 +1327,21 @@ def _unlike(kit: Path, inputs: bytes, *, compiler_kit: bool = False) -> str | No
     stage_mode = record.get("stage_mode", "full")
     if stage_mode != want_mode:
         return f"it is a {stage_mode} kit, not {want_mode}"
-    pins = {"digest": sha256_bytes(_read_regular_nofollow(kit / "hirsel"))}
-    shells = _held_core_shells(kit) if compiler_kit else _held_shells(kit)
-    if shells is not None:
-        pins |= {f"{name}_digest": sha256_bytes(data) for name, data in shells.items() if isinstance(data, bytes)}
-    elif _links_every_shell():
-        return "it lacks a shell"
+    hirsel_digest = (verified_digests["hirsel"] if verified_digests is not None and "hirsel" in verified_digests
+                     else _file_sha256_digest(kit / "hirsel").hex())
+    pins = {"digest": hirsel_digest}
+    if verified_digests is not None:
+        shell_digests = _verified_shell_digests(verified_digests, record, compiler_kit=compiler_kit)
+        if shell_digests is not None:
+            pins |= {f"{name}_digest": digest for name, digest in shell_digests.items()}
+        elif _links_every_shell():
+            return "it lacks a shell"
+    else:
+        shells = _held_core_shells(kit) if compiler_kit else _held_shells(kit)
+        if shells is not None:
+            pins |= {f"{name}_digest": sha256_bytes(data) for name, data in shells.items() if isinstance(data, bytes)}
+        elif _links_every_shell():
+            return "it lacks a shell"
     damaged = sorted(name for name, pin in pins.items() if record.get(name) != pin)
     return f"its record.json has another {damaged[0]}" if damaged else None
 
@@ -1243,6 +1469,22 @@ def _compiler_linked_packages(root: Path) -> set[str]:
     return linked
 
 
+def _file_program_refs(path: Path, st: os.stat_result) -> frozenset[bytes]:
+    cache_key = _stat_cache_key(path, st)
+    if cache_key is not None and (cached := _PROGRAM_REFS_CACHE.get(cache_key)) is not None:
+        return cached
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return frozenset()
+    refs = frozenset(_PROGRAM_REF_RE.findall(raw)) if b"core/programs/" in raw else frozenset()
+    if cache_key is not None:
+        if len(_PROGRAM_REFS_CACHE) >= _STAT_CACHE_LIMIT:
+            _PROGRAM_REFS_CACHE.clear()
+        _PROGRAM_REFS_CACHE[cache_key] = refs
+    return refs
+
+
 def _package_only_changes(live: Path, inputs: bytes, root: Path) -> list[str] | None:
     """Return changed paths if `live` and `root` differ only in non-compiler core/programs packages, else None."""
     try:
@@ -1254,28 +1496,40 @@ def _package_only_changes(live: Path, inputs: bytes, root: Path) -> list[str] | 
     changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
     if not changed:
         return None
-    linked = _compiler_linked_packages(root)
-    ref_re = re.compile(r"core/programs/[A-Za-z0-9_./-]+")
-    referenced: set[str] = set()
+    changed_pkgs: set[str] = set()
+    for path in changed:
+        if path == "core/programs/toolchain-packages.hdata" or path.endswith("/hirsel.lock"):
+            return None
+        if not path.startswith("core/programs/"):
+            return None
+        changed_pkgs.add(path.removeprefix("core/programs/").split("/", 1)[0])
+    if changed_pkgs & _compiler_linked_packages(root):
+        return None
+    changed_bytes = {p.encode() for p in changed}
     for tree in KIT_TREES:
         if tree.startswith("core/programs/"):
             continue
         base = root / tree
-        files = [base] if base.is_file() else sorted(base.rglob("*")) if base.is_dir() else []
-        for path in files:
-            if path.is_file() and not path.is_symlink():
+        try:
+            bst = base.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(bst.st_mode):
+            if _file_program_refs(base, bst) & changed_bytes:
+                return None
+            continue
+        if not stat.S_ISDIR(bst.st_mode):
+            continue
+        for dirpath, _, filenames in os.walk(base):
+            cur = Path(dirpath)
+            for fname in filenames:
+                path = cur / fname
                 try:
-                    referenced.update(ref_re.findall(path.read_text(errors="ignore")))
+                    st = path.lstat()
                 except OSError:
                     continue
-    for path in changed:
-        if path in ("core/programs/toolchain-packages.hdata",) or path.endswith("/hirsel.lock"):
-            return None
-        if not path.startswith("core/programs/"):
-            return None
-        pkg_name = path.removeprefix("core/programs/").split("/", 1)[0]
-        if pkg_name in linked or path in referenced:
-            return None
+                if stat.S_ISREG(st.st_mode) and (_file_program_refs(path, st) & changed_bytes):
+                    return None
     return changed
 
 
@@ -1309,12 +1563,23 @@ def _derive_core_packages(live: Path, kit: Path, inputs: bytes, remote: bytes | 
             manifests = dict(zip(packages, pool.map(described, packages)))
         pkg_set = set(packages)
         needs = {name: {row[0] for row in manifests[name]["dependencies"]} & pkg_set for name in packages}
-        dirty = {name for name in packages if any(path.startswith(f"core/programs/{name}/") for path in changed)}
-        while more := {name for name in packages if name not in dirty and needs[name] & dirty}:
-            dirty |= more
+        dependents: dict[str, list[str]] = {name: [] for name in packages}
+        for name, deps in needs.items():
+            for dep in deps:
+                dependents[dep].append(name)
+        changed_pkgs = {path.removeprefix("core/programs/").split("/", 1)[0] for path in changed}
+        dirty = changed_pkgs & pkg_set
+        queue = deque(dirty)
+        while queue:
+            cur = queue.popleft()
+            for dep in dependents[cur]:
+                if dep not in dirty:
+                    dirty.add(dep)
+                    queue.append(dep)
 
         from concurrent.futures import Future
         packed: dict[str, Future] = {name: Future() for name in dirty}
+        vendor_root = (root / "core/vendor").resolve()
 
         def pack_one(name: str) -> None:
             for need in needs[name] & dirty:
@@ -1327,10 +1592,10 @@ def _derive_core_packages(live: Path, kit: Path, inputs: bytes, remote: bytes | 
                 shutil.copyfile(root / f"core/programs/{name}/{source}", at / source)
             if any(isinstance(row[1], dict) and row[1].get("case") == "Open" for row in manifest["dependencies"]):
                 shutil.copytree(root / f"core/programs/{name}/fixtures/example_client", at / "closed-example")
-            shutil.copytree(root / "core/vendor", at / "vendor")
+            os.symlink(vendor_root, at / "vendor")
             for archive in archives.glob("*.hpkg"):
                 if archive.name != f"{name}-1.hpkg":
-                    shutil.copy(archive, at)
+                    _link_or_copy_file(archive, at / archive.name)
             run = subprocess.run([seed_cli, "self-host", "pack-toolchain", name],
                                  cwd=at, capture_output=True, text=True)
             if run.returncode:
@@ -1568,6 +1833,8 @@ def _reuse_programs(top: Path, kits: Iterable[Path], rows: dict) -> set[str]:
 
     They were not built here, so they join the fetched ones, which a release or seed is refused."""
     found = set()
+    images_dir = top / "cache/images"
+    images_dir.mkdir(parents=True, exist_ok=True)
     for kit in kits:
         try:
             prior = json.loads(_read_regular_nofollow(kit / "record.json")).get("programs", {})
@@ -1575,18 +1842,24 @@ def _reuse_programs(top: Path, kits: Iterable[Path], rows: dict) -> set[str]:
                 old = prior.get(name)
                 if name in found or old is None or any(old[field] != row[field] for field in ("key", "compiler", "shells")):
                     continue
-                image = _read_regular_nofollow(kit / KIT_PROGRAMS / name, max_bytes=256 << 20)
-                if sha256_bytes(image) != old["sha256"]:
+                expected = old["sha256"]
+                tmp = images_dir / f".reuse-{os.getpid()}-{time.monotonic_ns()}"
+                digest = _copy_and_hash_regular_nofollow(kit / KIT_PROGRAMS / name, tmp, max_bytes=256 << 20,
+                                                         mode=0o600)
+                if digest != expected:
+                    tmp.unlink(missing_ok=True)
                     continue
-                _keep_fetched(top, row["key"], image)
+                tmp.replace(images_dir / digest)
+                atomic_write_bytes(top / "cache/fetched" / row["key"], digest.encode(), mode=0o600)
                 found.add(name)
         except (OSError, Refused, ValueError, KeyError, TypeError, AttributeError):
             continue
     return found
 
 
-def _keep_fetched(top: Path, key: str, image: bytes) -> None:
-    digest = sha256_bytes(image)
+def _keep_fetched(top: Path, key: str, image: bytes, *, digest: str | None = None) -> None:
+    if digest is None:
+        digest = sha256_bytes(image)
     atomic_write_bytes(top / "cache/images" / digest, image, mode=0o600)
     atomic_write_bytes(top / "cache/fetched" / key, digest.encode(), mode=0o600)
 
@@ -1687,10 +1960,12 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
             if not re.fullmatch("[0-9a-f]{64}", row["sha256"]):
                 raise Refused(f"invalid program digest for {name}")
             cached = top / "cache/images" / row["sha256"]
-            image = _read_regular_nofollow(cached, max_bytes=256 << 20)
-            if sha256_bytes(image) != row["sha256"]:
+            tmp = out / f".{name}-{os.getpid()}-{time.monotonic_ns()}"
+            digest = _copy_and_hash_regular_nofollow(cached, tmp, max_bytes=256 << 20, mode=0o500)
+            if digest != row["sha256"]:
+                tmp.unlink(missing_ok=True)
                 raise Refused(f"the program builder's {name} does not match its digest")
-            atomic_write_bytes(out / name, image, mode=0o500)
+            tmp.replace(out / name)
             os.utime(cached, follow_symlinks=False)
             if row["source"] == "kept":
                 row["source"] = "built"
@@ -1739,7 +2014,7 @@ def _fetch_program(cli: Path, top: Path, name: str, row: dict, root: Path) -> bo
     if stated != {"name": name, "key": row["key"], "sha256": digest, "compiler": row["compiler"],
                   "shells": row["shells"], "commit": stated.get("commit")}:
         raise Refused(f"the published {name} does not match its key {row['key']}")
-    _keep_fetched(top, row["key"], image)
+    _keep_fetched(top, row["key"], image, digest=digest)
     return True
 
 
@@ -1874,7 +2149,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
         kit, archive = work / "kit", work / "archive"
         held_kits = [each for each in (reuse_core_kit, seed.parent, out) if each and _is_kit(each)]
         local_tag = "compiler-core-kit" if compiler_kit else "core-kit"
-        local = _key(local_tag, _files_digest(_cli_files(seed)), inputs, remote or b"")
+        local = _key(local_tag, _digests_hash(_cli_file_digests(seed)), inputs, remote or b"")
         t_cache = time.monotonic()
         upgraded = False
         derived = False
@@ -1931,7 +2206,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
                 raise Refused("the kit's sources changed while it was staged")
             t_pack = time.monotonic()
             atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
-            _keep("core-kits", local, _tree_of(kit))
+            _keep("core-kits", local, kit)
             published = False
             if key is not None and not _offline():
                 unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
