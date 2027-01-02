@@ -620,6 +620,8 @@ const OBS_RAW: u8 = 4
 
 type DeferredFloatInfo {
     store_kind: List[u8],
+    // The vector stores whose NaN bits nothing sees, with the kind of their lanes.
+    vectors: List[(u64, u8)],
     val_obs: List[u8],
     val_deferred_f32: List[bool],
     val_deferred_f64: List[bool],
@@ -660,6 +662,37 @@ fn merge_slot_kind(cur: u8, want: u8, s: u64, mut escaped: List[bool]) -> u8 {
     SLOT_KIND_BAD
 }
 
+// What the two slots that a vector store at `s` writes hold.
+fn vector_kind(slot_kind: List[u8], escaped: List[bool], s: u64) -> u8 {
+    if s == 0 || escaped[s] || escaped[s - 1] {
+        return SLOT_KIND_BAD
+    }
+    let (x, y) = (slot_kind[s], slot_kind[s - 1])
+    if x == y || y == SLOT_KIND_NONE {
+        x
+    } else if x == SLOT_KIND_NONE {
+        y
+    } else {
+        SLOT_KIND_BAD
+    }
+}
+
+// The vector stores of `b` into slots that only float math of their kind reads, and whether that
+// kind is `f64`.
+pkg fn unseen_vector_stores(b: ir.Body) -> List[(u64, bool)] {
+    let mut out: List[(u64, bool)] = []
+    for inst in view b.insts {
+        if let ir.Store(value: v, ..) = inst && machine.is_wide(b, v) {
+            let found = deferred_float_stores(b, bank_copies(b, true))
+            for (k, kind) in found.vectors {
+                ir.push(mut out, (k, kind == SLOT_KIND_F64))
+            }
+            break
+        }
+    }
+    out
+}
+
 // Identifies local, non-escaping float-only stack slots whose scalar loads only ever feed
 // matching-precision inline float operations (or copies to other such slots). Stores of
 // float-math results into these slots need not canonicalize NaN payloads on every store,
@@ -679,6 +712,7 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
     if n_slots == 0 {
         return DeferredFloatInfo(
             store_kind: ir.empty_list(),
+            vectors: ir.empty_list(),
             val_obs: ir.empty_list(),
             val_deferred_f32: ir.empty_list(),
             val_deferred_f64: ir.empty_list(),
@@ -716,7 +750,7 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
 
     // Phase 1: Propagate local-slot provenance across addresses, Locate, non-negative pointer
     // Add, and SSA block-parameter edges. Any address offset past word 0 of a slot can reach
-    // lower-numbered sibling slots (`other < s`) because frame addresses rise as slot IDs fall.
+    // the lower-numbered slots of its object because frame addresses rise as slot IDs fall.
     let mut changed = true
     while changed {
         changed = false
@@ -873,6 +907,8 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
     ir.fill(mut val_obs, n_vals, 0)
     let mut slot_reads: List[(u64, u64)] = ir.empty_list()
     let mut store_links: List[(u64, u64, u64)] = ir.empty_list()
+    // The same for the first slot that each vector store writes.
+    let mut vector_links: List[(u64, u64, u64)] = ir.empty_list()
     // From each packed result to the operands whose NaN bits it may still hold.
     let mut carried_heads: List[u64] = ir.empty_list()
     ir.fill(mut carried_heads, n_vals, 0)
@@ -927,11 +963,10 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                 if tag >= 2 {
                     let s = tag - 2
                     let (width, _) = access(b, a)
-                    if machine.is_wide(b, v) {
-                        // A wide store (e.g. `v128_join` initialization of adjacent float
-                        // words) overwrites memory without observing stored NaN payloads.
-                        // Its own operands already received `OBS_RAW` at their producer call.
+                    if machine.is_doubled(b, v) {
                         val_obs[vx] = val_obs[vx] | OBS_RAW
+                    } else if machine.is_wide(b, v) {
+                        ir.push(mut vector_links, (k, vx, s))
                     } else if width == 8 {
                         slot_kind[s] = merge_slot_kind(slot_kind[s], SLOT_KIND_F64, s, mut escaped)
                         val_obs[vx] = val_obs[vx] | OBS_F64
@@ -993,6 +1028,16 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                                 ir.push(mut carried, (x, carried_heads[made]))
                                 carried_heads[made] = list.len(carried)
                             }
+                        }
+                    }
+                } else if let Some(machine.PackLow)
+                    | Some(machine.PackHigh)
+                    | Some(machine.PackJoin) = machine.inline_pack(b, k) {
+                    // A moved lane is as visible as what it becomes.
+                    for x in uses {
+                        for made in defs {
+                            ir.push(mut carried, (x, carried_heads[made]))
+                            carried_heads[made] = list.len(carried)
                         }
                     }
                 } else {
@@ -1079,6 +1124,19 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
     let mut round = true
     while round {
         round = false
+        for (_, vx, s) in vector_links {
+            let kind = vector_kind(slot_kind, escaped, s)
+            let bit = if kind == SLOT_KIND_NONE {
+                0u8
+            } else if kind == SLOT_KIND_F64 {
+                OBS_F64
+            } else if kind == SLOT_KIND_F32 {
+                OBS_F32
+            } else {
+                OBS_RAW
+            }
+            val_obs[vx] = val_obs[vx] | bit
+        }
         for x in 0u64 .. n_vals {
             if val_obs[x] != 0 && (rev_copies.heads[x] != 0 || carried_heads[x] != 0) {
                 ir.push(mut work, x)
@@ -1150,7 +1208,7 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                 // any higher-address sibling word (`other < s`) even when the IR itself
                 // folded the sibling stores straight to `SlotBase(other)` with no pointer
                 // arithmetic on `s`.
-                for other in 0u64 .. s {
+                for other in ir.slot_floor(b, s) .. s {
                     if !escaped[other] {
                         escaped[other] = true
                         round = true
@@ -1162,7 +1220,7 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
                     }
                 }
             } else if ptr_arith[s] {
-                for other in 0u64 .. s {
+                for other in ir.slot_floor(b, s) .. s {
                     if escaped[other]
                         || (
                             slot_kind[other] != SLOT_KIND_NONE && slot_kind[other] != slot_kind[s]
@@ -1229,14 +1287,35 @@ fn deferred_float_stores(b: ir.Body, rev_copies: BankCopies) -> DeferredFloatInf
             }
         }
     }
+    let mut vectors: List[(u64, u8)] = ir.empty_list()
+    for (k, _, s) in vector_links {
+        let kind = vector_kind(slot_kind, escaped, s)
+        if kind == SLOT_KIND_F32 || kind == SLOT_KIND_F64 {
+            ir.push(mut vectors, (k, kind))
+        }
+    }
     let mut loose_reads: List[u64] = ir.empty_list()
-    for (r, s) in slot_reads {
-        if !escaped[s] {
-            ir.push(mut loose_reads, r)
+    if list.is_empty(vector_links) {
+        for (r, s) in slot_reads {
+            if !escaped[s] {
+                ir.push(mut loose_reads, r)
+            }
+        }
+    } else {
+        // The body may have left out the normalization of a stored vector when it could still
+        // tell more about its slots, so any word read from a slot can hold another NaN.
+        for k in 0u64 .. n_insts {
+            if let ir.Read(
+                result: r,
+                address: a,
+            ) = b.insts[k] && addr_slot[int.widen(a.id)] != SLOT_NONE {
+                ir.push(mut loose_reads, ir.value_name(r))
+            }
         }
     }
     DeferredFloatInfo(
         store_kind: take store_kind,
+        vectors: take vectors,
         val_obs: take val_obs,
         val_deferred_f32: take val_deferred_f32,
         val_deferred_f64: take val_deferred_f64,

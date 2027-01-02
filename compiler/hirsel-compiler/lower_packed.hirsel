@@ -121,7 +121,11 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     if !any && (multiplies >= 4 || roots >= 2) {
-        if let Some(take lanes) = paired_scales(b, roots >= 2) {
+        let paired = match joined_math(b) {
+            Some(w) => paired_scales(w, roots >= 2),
+            None => paired_scales(b, roots >= 2),
+        }
+        if let Some(take lanes) = take paired {
             let mut fresh = nothing_known()
             return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
         }
@@ -352,6 +356,139 @@ fn double_pair(mut w: ir.Body, pair: DoublePair, mut gone: List[bool]) {
     gone[first] = false
 }
 
+// Where a plain word lies: the value its address starts from, or `SLOT_ROOTS` for the whole frame,
+// and how many bytes above that.
+fn double_word(b: ir.Body, a: ir.AddressId) -> Option[(u64, u64)] {
+    let at = address_word(b, None, a)?
+    if at.index != PR_NONE || at.width != 8 {
+        return None
+    }
+    if at.root < SLOT_ROOTS {
+        return Some((at.root, at.offset))
+    }
+    if !list.is_empty(b.slot_words) {
+        return None
+    }
+    let slot = at.root - SLOT_ROOTS
+    Some((SLOT_ROOTS, int.wrapping_sub(at.offset, slot * 8)))
+}
+
+// Where the second of two scaled updates reads its base or its scaled word only after the first is
+// written, read it before both of them. The places in between must be other bytes of the same
+// object.
+fn raise_read(mut w: ir.Body, k: u64, end: u64) -> bool {
+    let Some(a) = double_step(w, k) else {
+        return false
+    }
+    let Some(x) = double_step(w, k + 1) else {
+        return false
+    }
+    let j = double_next(w, k + 1, end)
+    if a.op != machine.FMul || x.op == machine.FMul || x.right != a.out || j + 1 >= end {
+        return false
+    }
+    let Some(d) = double_step(w, j) else {
+        return false
+    }
+    let Some(y) = double_step(w, j + 1) else {
+        return false
+    }
+    if d.op != machine.FMul || x.op != y.op || y.right != d.out {
+        return false
+    }
+    let scaled = if a.left == d.left {
+        d.right
+    } else if a.right == d.right {
+        d.left
+    } else {
+        return false
+    }
+    let seen = !double_later(w, x.out, k + 1, j + 1)
+    let mut at = k + 2
+    while at < j
+        && !rw_defs_name(w, w.insts[at], scaled)
+        && !(seen && rw_defs_name(w, w.insts[at], y.left)) {
+        at += 1
+    }
+    let ir.Read(address: from, ..) = w.insts[at] else {
+        return false
+    }
+    if w.insts[at - 1] != ir.Place(address: from, fail: None) {
+        return false
+    }
+    let Some((root, offset)) = double_word(w, from) else {
+        return false
+    }
+    if root < SLOT_ROOTS && !double_available(w, root, k, at) {
+        return false
+    }
+    for i in k + 2 .. at - 1 {
+        if let ir.Store(address: to, value: v) = w.insts[i] {
+            let Some((other, start)) = double_word(w, to) else {
+                return false
+            }
+            let apart = int.wrapping_sub(start, offset)
+            if other != root || machine.is_wide(w, v) || apart < 8 || apart > 0xffff_ffff_ffff_fff8 {
+                return false
+            }
+        }
+    }
+    let insts = (w.insts[at - 1], w.insts[at])
+    let origins = (w.origins[at - 1], w.origins[at])
+    let mut i = at
+    while i > k + 1 {
+        w.insts[i] = w.insts[i - 2]
+        w.origins[i] = w.origins[i - 2]
+        i -= 1
+    }
+    w.insts[k] = insts.0
+    w.insts[k + 1] = insts.1
+    w.origins[k] = origins.0
+    w.origins[k + 1] = origins.1
+    true
+}
+
+// How many instructions around an update are searched for its memory.
+const DOUBLE_REACH: u64 = 32
+
+// Whether instructions `from` up to `to` read (or store) `lo` and `hi` in two words side by side,
+// when they do both.
+fn double_beside(
+    b: ir.Body,
+    lo: u64,
+    hi: u64,
+    from: u64,
+    to: u64,
+    stored: bool,
+) -> Option[bool] {
+    let mut low: Option[(u64, u64)] = None
+    let mut high: Option[(u64, u64)] = None
+    let (first, last) = if to - from <= DOUBLE_REACH {
+        (from, to)
+    } else if stored {
+        (from, from + DOUBLE_REACH)
+    } else {
+        (to - DOUBLE_REACH, to)
+    }
+    for k in first .. last {
+        let (a, x) = if let ir.Read(result: r, address: a) = b.insts[k] && !stored {
+            (a, ir.value_name(r))
+        } else if let ir.Store(address: a, value: v) = b.insts[k] && stored {
+            (a, ir.value_name(v))
+        } else {
+            continue
+        }
+        if x == lo {
+            low = double_word(b, a)
+        } else if x == hi {
+            high = double_word(b, a)
+        }
+    }
+    let (root, offset) = low?
+    let (other, next) = high?
+    Some(root == other && next == int.wrapping_add(offset, 8))
+}
+
 fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
     if b.task_base != 0 || !single_words(b) {
         return None
@@ -362,6 +499,7 @@ fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
     let mut mate: List[ScaleMate] = []
     ir.fill(mut mate, int.widen(b.values), ScaleMate(other: PR_NONE, block: PR_NONE))
     let mut pairs: List[DoublePair] = []
+    let mut w = ir.dup(b)
     for block in b.blocks {
         let start = int.widen::[u32, u64](block.insts.start)
         let end = ir.end(block.insts)
@@ -369,7 +507,10 @@ fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
         let mut joined = false
         let mut part: List[DoublePair] = []
         while k + 3 < end {
-            let Some(step) = double_step(b, k) else {
+            while raise_read(mut w, k, end) {
+                k += 2
+            }
+            let Some(step) = double_step(w, k) else {
                 k += 1
                 continue
             }
@@ -380,15 +521,28 @@ fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
             if first[step.right] == PR_NONE {
                 first[step.right] = k
             }
-            let Some((product, sum, l, r)) = double_products(b, step, end, mate) else {
+            let Some((product, sum, l, r)) = double_products(w, step, end, mate) else {
                 k += 1
                 continue
             }
             let (x, y) = (sum.lo, sum.hi)
-            if mate[l].other == PR_NONE {
-                double_inputs(b, l, r, start, k, def, first, mut part)
+            if mate[l].block != start && mate[x.left].block != start {
+                let base = double_beside(w, x.left, y.left, start, k, false)
+                let made = double_beside(w, x.out, y.out, k, end, true)
+                if base == Some(false) && made == Some(false) {
+                    k += 1
+                    continue
+                }
+                joined = joined
+                    || base == Some(true)
+                        && made == Some(true)
+                        && double_beside(w, l, r, start, k, false) == Some(true)
+            } else {
+                joined = true
             }
-            joined = joined || mate[l].block == start || mate[x.left].block == start
+            if mate[l].other == PR_NONE {
+                double_inputs(w, l, r, start, k, def, first, mut part)
+            }
             double_link(mut mate, l, r, start)
             if x.left != y.left && double_fits(mate, x.left, y.left) {
                 double_link(mut mate, x.left, y.left, start)
@@ -404,7 +558,6 @@ fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
     }
     if list.is_empty(pairs) {
         if roots {
-            let mut w = ir.dup(b)
             if double_roots(mut w) {
                 return Some(take w)
             }
@@ -420,7 +573,6 @@ fn paired_scales(b: ir.Body, roots: bool) -> Option[ir.Body] {
         gone[pair.lo.at] = true
         gone[pair.hi.at] = true
     }
-    let mut w = ir.dup(b)
     for pair in pairs {
         double_pair(mut w, pair, mut gone)
     }
@@ -3262,6 +3414,14 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
     let mut uses: List[u64] = []
     let mut defs: List[u64] = []
     let source = pk_loop_sources(w, depth, def, consts)
+    let mut unseen: List[u8] = []
+    let vectors = direct.unseen_vector_stores(w)
+    for (k, wide) in vectors {
+        if list.is_empty(unseen) {
+            ir.fill(mut unseen, list.len(w.insts), 0)
+        }
+        unseen[k] = pk_nan_width(wide)
+    }
     for t in 0u64 .. list.len(w.blocks) {
         let r = w.blocks[t].insts
         for k in int.widen(r.start) .. ir.end(r) {
@@ -3271,7 +3431,10 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
             if list.is_empty(uses) {
                 continue
             }
-            let (base_lanes, base_carries) = pk_nan_use(w, k, def, consts, uses)
+            let (mut base_lanes, base_carries) = pk_nan_use(w, k, def, consts, uses)
+            if !list.is_empty(unseen) {
+                base_lanes = base_lanes | unseen[k]
+            }
             let pack_op = machine.vector_pack(w, k)
             let math = if let Some((machine.FCanonical, _)) = machine.inline_float(w, k) {
                 0u8
