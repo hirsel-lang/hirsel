@@ -1630,7 +1630,7 @@ An unknown foreign module or an unreadable file stops the whole
 ## Checking packages
 
 `hirsel check [package-dir] --gpu PLAN [--emit PRODUCT]` validates the
-[selected shader product](gpu.md#implemented-command-and-source-profile).
+[selected shader product](gpu.md#plans-and-command-behavior).
 Use this in an editor or CI when no output file is needed. It checks the
 declared sources, links paired stages, and emits the product into the same
 build cache used by `build --gpu`. Choose `--no-cache-write` for read-only
@@ -2231,8 +2231,10 @@ with the build's `result.native.plan` ([native selection](programs.md#prog-10-co
 ## Native build options
 
 `hirsel build MEMBER --gpu PLAN -o FILE` compiles the ordered Hirsel sources in a
-[GPU plan](gpu.md#implemented-command-and-source-profile). The plan selects a
-stage, entry and product such as SPIR-V, MSL, WGSL or host bindings. The same
+[GPU plan](gpu.md#plans-and-command-behavior). The plan selects the stage,
+entry and product. Choose raw SPIR-V, MSL, WGSL, native bindings or a
+[linked product](gpu.md#linked-metal-vulkan-and-webgpu-products) with a
+reflected interface and source locations. The same
 request works with a Codebase source tree, the build store, phase reports,
 metrics, tracing and a matching remote builder. With `--json`, read
 `result.gpu.origin` for the source of the bytes, `result.gpu.compiler` for the
@@ -3706,7 +3708,7 @@ For `check --gpu PLAN --watch`, file discovery follows the plan and the
 exact source bytes. Each completed check reports the current input revision,
 including failures. Repairing a plan or creating a missing source resumes
 checking. This mode requires a local plan and compiler. To replace a file
-after successful edits use `dev --gpu PLAN -o FILE`.
+after successful edits use [`dev --gpu PLAN -o FILE`](gpu.md#editing-and-replay).
 
 After an accepted upload, `test --remote` uses the Runner's
 `Hirsel-Custody-Remaining-Ms` response header to bound polling and artifact

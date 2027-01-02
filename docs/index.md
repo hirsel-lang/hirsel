@@ -56,7 +56,7 @@ Run `hirsel explain index` for this map. Open any ID below offline, for example
 
 - Run one test? Copy a full name from `hirsel test --list` into `hirsel test --exact NAME`. See `guide/cookbook#9-testing`.
 - Run `@sim` simulations or `@rule` / `@prove` verification? Use `hirsel sim` (or `hirsel test --exact NAME --sim --seed 7`) and `hirsel prove`. For properties, schedules and fault injection see `guide/testing-and-simulation`, `guide/laws`.
-- Build or hot-reload GPU shaders? Use `hirsel build MEMBER --gpu PLAN` and `hirsel dev --gpu PATH -o PATH`. See `spec/gpu`.
+- Write a GPU shader? Start with [a shared CPU and GPU function](spec/gpu.md#a-shared-cpu-and-gpu-function). Run `hirsel check MEMBER --gpu PLAN --watch` for diagnostics or `hirsel dev MEMBER --gpu PLAN -o FILE` to rebuild on save.
 - Merge Hirsel files structurally? Use `hirsel merge BASE LEFT RIGHT`. See `guide/editors`.
 
 ## Hot reload, debugging and profiling

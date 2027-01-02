@@ -3012,10 +3012,12 @@ replay timings. Inspect bounded windows with `hirsel prof timeline`,
 Three `hirsel prof` subcommands work offline without reading a `.hprof`
 file. `hirsel prof builds REPORT.json...` reads saved `hirsel build
 --json --report-phases` responses and the JSON files that `--metrics` writes.
-For a [GPU build](gpu.md), the report identifies the product, stage, entry
-and origin. Compare a local or remote miss with a hit for the same entry.
-A hit skips the backend and publication. The build profile measures time
-through output writing. Measure GPU dispatch and completion separately.
+For a [GPU check or build](gpu.md#source-cache-and-profiling), the report
+identifies the product, stage, entry and origin. Compare the same entry and
+product across requests. A disk hit skips the backend. A signed remote hit
+still includes the lookup and transport and may populate the disk cache.
+Use either `gpu_backend` or its child times when totaling the work.
+Measure device submission and completion separately from compiler work.
 
 To compare checks before and after an edit, run
 `hirsel check --self-profile --metrics before.json`, make the edit, then run

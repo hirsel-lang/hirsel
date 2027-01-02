@@ -71,3 +71,50 @@ the exact UTF-8 source. A change to the input hash alone fails this check.
 Raw products have a null interface and no separate kernel digests.
 These are timings to a file on disk. Pipeline creation, submission and
 presentation must be measured by the consumer.
+
+## Saving into two running GPU watchers
+
+Use the same runner, kit and logical CPU as for `edit`. The commands
+below compare fresh builds and persistent sessions for a linked Vulkan map.
+
+```sh
+taskset -c "$CPU" ./gpu-bench edit 31 "$HIRSEL" vulkan > builds.json
+taskset -c "$CPU" ./gpu-bench save 31 "$HIRSEL" vulkan > saves.json
+taskset -c "$CPU" ./gpu-bench save 31 "$HIRSEL" vulkan --spaced > spaced.json
+```
+
+`save` runs one local `hirsel dev` and one `hirsel check --watch --report-phases`
+in separate directories. Both inherit the same cache and use the same plan,
+entry point and helper as `edit`. Each edit increments the multiplier. The
+runner stages the helper, starts the clock immediately before atomic rename,
+and stops at a complete v2 JSON line. It repeats that save with identical bytes
+on the other side only after receiving the first answer. The first command must
+compile locally and the second must hit the shared cache. They swap roles for
+the next edit. The command that leads a pair alternates between rounds.
+
+The default measures bursts. On small plans, the watcher looks for another
+save more frequently just after a result. Use `--spaced` to measure isolated
+edits after this window. Before each new edit, the runner waits 100 to 110 ms
+after the previous pair has finished. The delay varies to sample different
+parts of a polling interval. `pause_before_ns` records the actual pause per
+edition in source order, including zero for startup. Both watchers have been
+idle for at least that long. The delay is outside the save measurements.
+
+The initial source starts both processes. The next pair warms up both paths.
+Each of the requested rounds then gives each command one `changed` and one
+`repeat` sample. For each of these four series, `save_to_response` covers the
+whole interval. `compiler_work` uses the reported dev elapsed time or the sum
+of check phases, each verified against the non-overlapping stage durations.
+`outside_compiler` subtracts those durations per sample. It includes watcher
+detection, filesystem and scheduling delays, and response delivery. It cannot
+isolate polling time. `phases_ns` starts with the warmup. The per-sample RSS
+fields stay zero because the child survives the sample.
+
+`local_first`, `helper_sha256` and the editions, product digests and linked kernel
+digests in `history` follow source order, including startup and warmup. Both
+commands must agree on compiler, edition, artifact size and SHA-256. The runner
+checks the captured plan and both input hashes, reads and removes the dev
+product, and requires the check directory to contain just the three inputs.
+It applies the same product and kernel checks as `edit`. Each reply is bounded
+to 64 KiB and 15 seconds. Each owned watcher must stop on interrupt with exit
+130 and no extra output within five seconds.

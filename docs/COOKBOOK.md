@@ -1165,11 +1165,21 @@ beside it in `map.json`.
 {"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
 ```
 
-Run `hirsel build . --gpu map.json -o triple.spv --report-phases` for a one-shot
-build, or `hirsel dev . --gpu map.json -o triple.spv` to watch and reload exact
-shader edits live. Captured shader modules can be linked into native and web
-products; the generated shader skips lanes outside the requested count. Select
-`bindings` to generate the [host packer and dispatch guard](spec/gpu.md).
+Run `hirsel check . --gpu map.json --watch` for editor diagnostics. A successful
+check can supply the next build from the ordinary disk cache. To compare the
+generated products, keep the same plan and select a target on the command line.
+
+```sh
+hirsel build . --gpu map.json -o triple.spv --report-phases
+hirsel build . --gpu map.json --emit web -o triple.web.json
+hirsel build . --gpu map.json --emit native -o triple_gpu.hirsel
+```
+
+Use `hirsel dev . --gpu map.json -o triple.spv` to rebuild on save. A failed
+edit leaves the last successful file in place. The application chooses when
+to load it. The generated kernel skips lanes beyond the requested count.
+See the [host packer and dispatch guard](spec/gpu.md#entry-points-and-resources)
+and [a complete graphics pair](spec/gpu.md#a-pair-of-graphics-stages).
 A normal CPU build needs no GPU configuration.
 
 For dense FIFO/ring queues, use `Deque[T]` (`deque.new`, `deque.push_back`,

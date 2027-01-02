@@ -1,0 +1,473 @@
+//! One persistent dev session and one persistent check. Only the first reader of each edit compiles.
+
+type DevSubject: codec + buildable {
+    kind: String,
+    member: String,
+    gpu: String
+}
+
+type Publication: codec + buildable {
+    state: String,
+    artifact: String,
+    sources: List[String],
+    edition: String,
+    compiler: String,
+    origin: String,
+    sha256: String,
+    error: (),
+    elapsed_ns: u64,
+    phases_ns: Map[String, u64]
+}
+
+type DevEvent: codec + buildable {
+    v: u64,
+    kind: String,
+    subject: DevSubject,
+    payload: Publication
+}
+
+type CheckTarget: codec + buildable {
+    member: String,
+    gpu: String,
+    compiler: String,
+    plan_sha256: String,
+    inputs: List[(String, String, String)]
+}
+
+type Phase: codec + buildable {
+    name: String,
+    ns: u64
+}
+
+type Stage: codec + buildable {
+    name: String,
+    self_ns: u64
+}
+
+type Checked: codec + buildable {
+    accepted: bool,
+    artifact: (),
+    gpu: GpuOrigin,
+    bytes: u64,
+    sha256: String,
+    phases: List[Phase],
+    stages: List[Stage]
+}
+
+type CheckAnswer: codec + buildable {
+    v: u64,
+    command: String,
+    contract: String,
+    exit: u64,
+    error: (),
+    target: CheckTarget,
+    result: Checked
+}
+
+type Observation {
+    result: GpuResult,
+    wall_ns: u64,
+    work_ns: u64,
+    phases_ns: Map[String, u64]
+}
+
+fn accounting(parts: Map[String, u64], work: u64, wall: u64, local: bool) -> Result[(), String] {
+    if work == 0 || work > wall {
+        return Error("reported GPU work outside save interval")
+    }
+    let mut left = work
+    for (name, ns) in parts {
+        match name {
+            "gpu_capture" | "gpu_cache" | "gpu_output" => {},
+            "gpu_backend" if local && ns == 0 => {},
+            "gpu_decode"
+                | "gpu_check"
+                | "gpu_lower"
+                | "gpu_emit"
+                | "gpu_publish"
+                | "gpu_process" if local => {},
+            _ => return Error("unexpected GPU stage \(name)"),
+        }
+        if ns > left {
+            return Error("GPU stage times exceed compiler work")
+        }
+        left -= ns
+    }
+    if left != 0
+        || !map.contains(parts, "gpu_capture")
+        || !map.contains(parts, "gpu_cache")
+        || !map.contains(parts, "gpu_output")
+        || map.contains(parts, "gpu_process") != local
+        || map.contains(parts, "gpu_publish") != local {
+        return Error("incomplete GPU stage accounting")
+    }
+    Ok(())
+}
+
+fn publication(
+    raw: String,
+    ns: u64,
+    size: u64,
+    product: String,
+    origin: String,
+) -> Result[Observation, String] {
+    let fmt: std.json.Format[DevEvent] = std.json.interop(IgnoreUnknown) ?=> |_| "dev schema"
+    let event = std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid GPU dev event: \(raw)"
+    let p = view event.payload
+    if event.v != 2
+        || event.kind != "event"
+        || event.subject.kind != "dev"
+        || event.subject.member != "."
+        || event.subject.gpu != "plan.json"
+        || p.state != "published"
+        || p.artifact != "shader.bin"
+        || p.sources != ["helper.hirsel", "entry.hirsel"] {
+        return Error("unexpected GPU publication")
+    }
+    let gpu = GpuOrigin(
+        compiler: clone(p.compiler),
+        edition: clone(p.edition),
+        origin: clone(p.origin),
+        remote_cache: None,
+        product: clone(product),
+    )
+    verify_origin(gpu, origin, product)?
+    accounting(p.phases_ns, p.elapsed_ns, ns, origin == "local")?
+    Ok(Observation(
+        result: GpuResult(sha256: clone(p.sha256), bytes: size, gpu: take gpu),
+        wall_ns: ns,
+        work_ns: p.elapsed_ns,
+        phases_ns: clone(p.phases_ns),
+    ))
+}
+
+fn checked(
+    raw: String,
+    ns: u64,
+    product: String,
+    origin: String,
+    plan: String,
+    source: String,
+) -> Result[Observation, String] {
+    let fmt: std.json.Format[CheckAnswer] = std.json.interop(IgnoreUnknown) ?=> |_| "check schema"
+    let response = std.json.from_string_in_scope(fmt, raw)
+        ?=> |_| "invalid GPU check report: \(raw)"
+    let t = view response.target
+    let r = view response.result
+    if response.v != 2
+        || response.command != "check"
+        || response.contract != "read"
+        || response.exit != 0
+        || !r.accepted
+        || t.gpu != "plan.json"
+        || t.member != "."
+        || t.plan_sha256 != plan
+        || t.compiler != r.gpu.compiler
+        || t.inputs
+            != [
+                ("helper.hirsel", "factor", clone(source)),
+                ("entry.hirsel", "scene", std.sha256.hex(string.as_bytes(ENTRY))),
+            ] {
+        return Error("GPU check used unexpected inputs")
+    }
+    verify_origin(r.gpu, origin, product)?
+    let local = origin == "local"
+    let mut parts: Map[String, u64] = map.new()
+    for s in r.stages {
+        if map.contains(parts, s.name) {
+            return Error("duplicate GPU check stage \(s.name)")
+        }
+        map.insert(mut parts, clone(s.name), s.self_ns)
+    }
+    let mut work = 0u64
+    let mut seen: List[String] = []
+    for p in r.phases {
+        if list.contains(seen, p.name)
+            || p.ns > ns - work
+            || (p.name != "gpu_backend" && option.copied(map.get(parts, p.name)) != Some(p.ns)) {
+            return Error("inconsistent GPU check phase \(p.name)")
+        }
+        list.push(mut seen, clone(p.name))
+        work += p.ns
+    }
+    let expected: List[String] = if local {
+        ["gpu_capture", "gpu_cache", "gpu_backend", "gpu_publish", "gpu_output"]
+    } else {
+        ["gpu_capture", "gpu_cache", "gpu_output"]
+    }
+    if seen != expected {
+        return Error("unexpected GPU check phases")
+    }
+    accounting(parts, work, ns, local)?
+    Ok(Observation(
+        result: GpuResult(sha256: clone(r.sha256), bytes: r.bytes, gpu: clone(r.gpu)),
+        wall_ns: ns,
+        work_ns: work,
+        phases_ns: take parts,
+    ))
+}
+
+type Session {
+    child: Proc,
+    stream: ReadHalf
+}
+
+type Watch {
+    cwd: String,
+    dir: Dir,
+    arguments: List[String],
+    session: Option[Session]
+}
+
+fn save(h: Host, path: String, mut w: Watch, source: String) -> Result[(String, u64), String] {
+    std.file.write(w.dir, "saving", string.as_bytes(source)) ?=> |_| "cannot stage helper"
+    let start = core.host.mono_ns(h.clock)
+    core.host.rename(w.dir, "saving", "helper.hirsel") ?=> |_| "cannot save helper"
+    if option.is_none(view w.session) {
+        let mut cmd = command(w.arguments, w.cwd, [])
+        cmd.stderr = Null
+        let Spawned(
+            take child,
+            _,
+            Some(take stream),
+            _,
+        ) = exec.host_path(h.exec, path, cmd) ?=> |_| "cannot launch \(w.arguments[0])" else {
+            return Error("missing watch stdout")
+        }
+        w.session = Some(Session(child: take child, stream: take stream))
+    }
+    if let Some(mut session) = w.session {
+        return watch_line(h.clock, start, mut session.stream)
+    }
+    Error("no watch session")
+}
+
+fn watch_line(clock: Clock, start: u64, mut stream: ReadHalf) -> Result[(String, u64), String] {
+    let until = At(clock, std.clock.deadline_after_ms(start, 15000))
+    let mut line: Bytes = []
+    loop {
+        list.reserve(mut line, 4096)
+        let n = core.host.recv_bounded(mut stream, mut line, 4096, until)
+            ?=> |_| "watch read failed or timed out"
+        if n == 0 || list.len(line) > 65536 {
+            return Error("watch stopped early or exceeded 64 KiB")
+        }
+        if list.ends_with(line, b"\n") {
+            let ns = core.host.mono_ns(clock) - start
+            let text = string.from_utf8(take line) ?=> |_| "invalid watch UTF-8"
+            return Ok((take text, ns))
+        }
+    }
+}
+
+fn stop(clock: Clock, take w: Watch) -> Result[(), String] {
+    let Watch(session: Some(take mut session), ..) = take w else {
+        return Ok(())
+    }
+    exec.signal(mut session.child, SigInt) ?=> |_| "cannot interrupt GPU watcher"
+    let until = At(clock, std.clock.deadline_after_ms(core.host.mono_ns(clock), 5000))
+    let Ok(Exited(130)) = exec.wait(mut session.child, until) else {
+        return Error("GPU watcher did not exit 130 within five seconds")
+    }
+    let mut tail: Bytes = list.with_capacity(1)
+    let Ok(0) = core.host.recv_bounded(mut session.stream, mut tail, 1, until) else {
+        return Error("extra watch response or unclosed stdout")
+    }
+    Ok(())
+}
+
+fn no_artifact(dir: Dir) -> Result[(), String] {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(dir, mut entries, None) ?=> |_| "cannot inspect check workspace"
+    let expected: List[String] = ["entry.hirsel", "helper.hirsel", "plan.json"]
+    if list.len(entries) != list.len(expected) {
+        return Error("GPU check changed the workspace")
+    }
+    for i in 0u64 .. list.len(expected) {
+        if let File = entries[i].kind && entries[i].name == expected[i] {
+            continue
+        }
+        return Error("unexpected check workspace entry \(entries[i].name)")
+    }
+    Ok(())
+}
+
+type SaveTimes: codec + readable {
+    save_to_response: Series,
+    compiler_work: Series,
+    outside_compiler: Series,
+    phases_ns: List[Map[String, u64]]
+}
+
+type WatchRuns: codec + readable {
+    arguments: List[String],
+    changed: SaveTimes,
+    repeat: SaveTimes
+}
+
+type SaveReceipt: codec + readable {
+    program: String,
+    product: String,
+    nonce: u64,
+    pause_before_ns: List[u64],
+    history: History,
+    helper_sha256: List[String],
+    local_first: List[String],
+    dev: WatchRuns,
+    check: WatchRuns
+}
+
+fn watch_runs(w: Watch) -> WatchRuns {
+    let row = SaveTimes(
+        save_to_response: series(w.cwd),
+        compiler_work: series(w.cwd),
+        outside_compiler: series(w.cwd),
+        phases_ns: [],
+    )
+    WatchRuns(arguments: clone(w.arguments), changed: clone(row), repeat: take row)
+}
+
+fn observe(mut row: SaveTimes, round: u64, sample: Observation) {
+    record_time(mut row.save_to_response, round, sample.wall_ns)
+    record_time(mut row.compiler_work, round, sample.work_ns)
+    record_time(mut row.outside_compiler, round, sample.wall_ns - sample.work_ns)
+    list.push(mut row.phases_ns, clone(sample.phases_ns))
+}
+
+fn summary(mut row: SaveTimes) {
+    summarize(mut row.save_to_response)
+    summarize(mut row.compiler_work)
+    summarize(mut row.outside_compiler)
+}
+
+fn exchange(
+    h: Host,
+    mut dev: Watch,
+    mut check: Watch,
+    plan: String,
+    mut receipt: SaveReceipt,
+    step: u64,
+) -> Result[(), String] {
+    let round = if step == 0 {
+        0u64
+    } else {
+        (step - 1) / 2
+    }
+    let dev_first = step == 0 || (step - 1) % 2 == round % 2
+    let code = helper(receipt.nonce, step + 2)
+    let hash = std.sha256.hex(string.as_bytes(code))
+    let path = view receipt.program
+    let ((dev_line, dev_ns), (check_line, check_ns)) = if dev_first {
+        let a = save(h, path, mut dev, code)?
+        let b = save(h, path, mut check, code)?
+        (take a, take b)
+    } else {
+        let b = save(h, path, mut check, code)?
+        let a = save(h, path, mut dev, code)?
+        (take a, take b)
+    }
+    let artifact = read_shader(h.root, dev.cwd)?
+    no_artifact(check.dir)?
+    let (a, b) = if dev_first {
+        ("local", "cache")
+    } else {
+        ("cache", "local")
+    }
+    let published = publication(dev_line, dev_ns, list.len(artifact), receipt.product, a)?
+    let accepted = checked(check_line, check_ns, receipt.product, b, plan, hash)?
+    same_job(published.result.gpu, accepted.result.gpu)?
+    verify_artifact(published.result, artifact)?
+    verify_artifact(accepted.result, artifact)?
+    remember(mut receipt.history, accepted.result.gpu, artifact)?
+    list.push(mut receipt.helper_sha256, take hash)
+    list.push(
+        mut receipt.local_first,
+        if dev_first {
+            "dev"
+        } else {
+            "check"
+        },
+    )
+    if step != 0 {
+        if dev_first {
+            observe(mut receipt.dev.changed, round, published)
+            observe(mut receipt.check.repeat, round, accepted)
+        } else {
+            observe(mut receipt.dev.repeat, round, published)
+            observe(mut receipt.check.changed, round, accepted)
+        }
+    }
+    Ok(())
+}
+
+// Let both watchers leave the short polling window. Vary the interval to
+// avoid repeatedly landing on the same phase of the ordinary 10 ms tick.
+fn pause_ns(spaced: bool, step: u64) -> u64 {
+    if !spaced || step == 0 {
+        return 0
+    }
+    (100 + (step % 11 * 7) % 11) * 1000000
+}
+
+fn saves(
+    h: Host,
+    path: String,
+    product: String,
+    cwd: String,
+    rounds: u64,
+    spaced: bool,
+) -> Result[String, String] {
+    let setup = scoped fn(name: String, flags: List[String]) -> Result[Watch, String] {
+        let home = "\(cwd)/\(name)"
+        let dir = std.dir.create_dir_all(h.root, home) ?=> |_| "cannot create \(home)"
+        let mut args: List[String] = [clone(name), ".", "--gpu", "plan.json", "--json"]
+        for flag in flags {
+            list.push(mut args, clone(flag))
+        }
+        Ok(Watch(cwd: take home, dir, arguments: take args, session: None))
+    }
+    let mut dev = setup("dev", ["-o", "shader.bin"])?
+    let mut check = setup("check", ["--watch", "--report-phases"])?
+    let plan = fixture(h.root, dev.cwd, product)?
+    let _ = fixture(h.root, check.cwd, product)?
+    let mut receipt = SaveReceipt(
+        program: clone(path),
+        product: clone(product),
+        nonce: core.host.mono_ns(h.clock),
+        pause_before_ns: [],
+        history: history(),
+        helper_sha256: [],
+        local_first: [],
+        dev: watch_runs(dev),
+        check: watch_runs(check),
+    )
+    let mut result: Result[(), String] = Ok(())
+    for step in 0u64 .. (2 * rounds + 3) {
+        let delay = pause_ns(spaced, step)
+        let mut elapsed = 0u64
+        if delay != 0 {
+            let start = core.host.mono_ns(h.clock)
+            std.clock.sleep_ns(h.clock, delay)
+            elapsed = core.host.mono_ns(h.clock) - start
+            if elapsed < delay {
+                result = Error("GPU benchmark pause ended early")
+                break
+            }
+        }
+        list.push(mut receipt.pause_before_ns, elapsed)
+        if let Error(why) = exchange(h, mut dev, mut check, plan, mut receipt, step) {
+            result = Error("GPU save \(step): \(why)")
+            break
+        }
+    }
+    let stopped_dev = stop(h.clock, take dev)
+    let stopped_check = stop(h.clock, take check)
+    result?
+    stopped_dev?
+    stopped_check?
+    summary(mut receipt.dev.changed)
+    summary(mut receipt.dev.repeat)
+    summary(mut receipt.check.changed)
+    summary(mut receipt.check.repeat)
+    encode(receipt)
+}

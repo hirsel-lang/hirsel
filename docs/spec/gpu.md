@@ -115,6 +115,8 @@ The build response includes `result.artifact`, `sha256`, `bytes` and `result.gpu
 
 Use `hirsel prof builds` on the saved metrics to compare local, remote and cached builds. Time dispatch, completion and readback separately on the device.
 
+To include the delay between saving a file and receiving an answer, use the [save benchmark](../../tools/hirsel-gpu/bench/README.md#saving-into-two-running-gpu-watchers). Run `save` for `dev` and `check --watch` and `edit` for a new build process per change. The two watchers also check that either command can reuse the other's exact result.
+
 ### Editing and replay
 
 ```sh
@@ -128,6 +130,8 @@ A failed shader check, specialization, link or target validation with a known so
 Each v2 JSON event identifies the member and plan under `subject`. Its `payload` has `state` (`published` or `failed`), `edition`, `artifact`, `sha256`, `origin`, `error`, `elapsed_ns`, `compiler` and `phases_ns`. After capture, `payload.sources` lists the member-relative source paths in plan order, even when compilation fails. Clear the previous selection when a plan or input failure prevents capture. The compiler is the SHA-256 pin of the GPU executable. Each successful event gives non-overlapping durations in nanoseconds using the build profiler's phase names. The local backend is expanded into its child phases. Their durations plus capture, lookup, any cache write and output sum to `elapsed_ns`. A cache hit skips the backend. A failure reports null phases. A located failure also carries `payload.diagnostics` in the build schema and `payload.inputs` in the linked web product format. Compare the digest of each document with its input row before highlighting it. Drop the old diagnostics after a newer publication. File watcher latency, event delivery and device pipeline creation fall outside this interval.
 
 A failed capture can lack an edition. On success, compare the bytes you read to the reported digest and a linked product to the reported edition. The file may already have changed again. Prepare the replacement off the frame path. Swap a compatible pair only at a frame boundary. Keep the old pipeline until the last referencing submission retires. If the interface changed, rebuild the corresponding host layout and resources first. Consumers own frame policy.
+
+Set `KIT` to the toolchain directory containing `libexec/hirsel` for the compiler that captured the job.
 
 ```sh
 hirsel build . --gpu triple.gpu.json --emit job -o triple.job
@@ -243,7 +247,13 @@ pub fn prefix(i: u32, data: gpu.Read, sums: gpu.Write, count: u32) {
 }
 ```
 
-The wrapping subtraction makes a missing predecessor read zero. All exchanges reuse one shared word per invocation. Each exchange synchronizes this shared storage. Other buffers still require their own ordering, and workgroups cannot exchange values within a dispatch. To scan the full input, combine the group totals in subsequent dispatches.
+Save the entry in `prefix.hirsel` and use this `prefix.gpu.json` plan.
+
+```json
+{"stage":"compute","entry":"prefix","workgroup":[64,1,1],"product":"web","sources":["prefix.hirsel"]}
+```
+
+Dispatch one workgroup per 64 input words, rounding up. The wrapping subtraction makes a missing predecessor read zero. All exchanges reuse one shared word per invocation. Each exchange synchronizes this shared storage. Other buffers still require their own ordering, and workgroups cannot exchange values within a dispatch. To scan the full input, combine the group totals in subsequent dispatches.
 
 ### Packed half precision
 
@@ -299,6 +309,8 @@ Scalar word `i` keeps byte offset `4 * i`. The reported `push_bytes` includes th
 #### WebGPU
 
 Each browser stage includes WGSL `source` and a source map.
+
+Use `web` for storage-backed parameters. To use `web-immediate` with the example below, first check `navigator.gpu.wgslLanguageFeatures?.has('immediate_address_space')` and the adapter's `limits.maxImmediateSize`. Request a device with `requiredLimits.maxImmediateSize` of at least `compute.push_bytes` (12 here). If either capability is missing, load the `web` product. The two profiles have different layouts and interface digests.
 
 The Gfx WebGPU backend takes the parsed product directly. For the map above, pass a read-only table and a separate output buffer. Provide at least four bytes per active lane in each. Gfx checks the output capacity and device limits. The application establishes the input extent.
 
