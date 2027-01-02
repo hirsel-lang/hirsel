@@ -59,6 +59,7 @@ type AssemblyInput {
     events: List[CaptureEvent],
     kallsyms_file: String,
     runtime_samples: bool,
+    branches: bool,
     seed_mappings: bool,
     mem_mode: String,
     mem_live: bool,
@@ -100,6 +101,7 @@ fn assembly_input(
         events: [],
         kallsyms_file: "",
         runtime_samples: false,
+        branches: false,
         seed_mappings: false,
         mem_mode: "",
         mem_live: false,
@@ -464,60 +466,106 @@ type KernelRecord {
     event: u64,
     // Where the stack is in the bytes that the record was read from.
     stack: (u64, u64),
+    branches: (u64, u64),
     // Whether a loss is of the records that say what is mapped and which threads run.
     lifetime: bool,
 }
 
-// Where a sample keeps its copy of the stack, and the length of that copy.
-fn saved_stack(payload: Bytes, arch: object.Arch) -> Option[(u64, u64)] {
-    let chain = int.checked_mul(object.word_at(payload, 40, U64Le)?, 8)?
-    let registers = int.checked_add(chain, 48)?
-    let width = match (object.word_at(payload, registers, U64Le)?, arch) {
-        (0, object.X86_64 | object.Aarch64 | object.Other) => 8u64,
-        (_, object.Aarch64) => 48,
-        _ => 40,
-    }
-    let at = int.checked_add(registers, width)?
-    Some((at + 8, object.word_at(payload, at, U64Le)?))
-}
-
-// Decodes a sample without its stack, which can be 32 KiB, and says where that is.
 fn decode_sample(
     misc: u64,
     payload: Bytes,
     arch: object.Arch,
-) -> Result[(record.Record, (u64, u64)), String] {
+    branches: bool,
+) -> Result[(record.Record, (u64, u64), (u64, u64)), String] {
     let nameless = record.Event(name: "", unit: "", kind: 0, config: 0)
-    let (at, saved) = option.unwrap_or(saved_stack(payload, arch), (0, 0))
+    let short = "short kernel perf record"
+    let Some(chain) = object.word_at(payload, 40, U64Le) else {
+        return Error(short)
+    }
+    let n = list.len(payload)
+    if chain > (n - 48) / 8 {
+        return Error(short)
+    }
+    let after_chain = 48 + 8 * chain
+    let mut regs = after_chain
+    if branches {
+        let Some(count) = object.word_at(payload, regs, U64Le) else {
+            return Error("missing perf branch stack")
+        }
+        regs += 8
+        if count > (n - regs) / 24 {
+            return Error("truncated perf branch stack")
+        }
+        regs += count * 24
+    }
+    let Some(abi) = object.word_at(payload, regs, U64Le) else {
+        return Error(short)
+    }
+    let at = regs
+        + match (abi, arch) {
+            (0, object.X86_64 | object.Aarch64 | object.Other) => 8u64,
+            (_, object.Aarch64) => 48,
+            _ => 40,
+        }
+    let Some(saved) = object.word_at(payload, at, U64Le) else {
+        return Error(short)
+    }
     let mut stack = (0u64, 0u64)
-    let decoded = if saved == 0 {
+    let decoded = if saved == 0 && !branches {
         perf_policy.decode_perf_record(9, misc, payload, nameless, arch)?
     } else {
-        let short = "short kernel perf record"
-        let Some(after) = int.checked_add(at, saved) else {
+        let start = at + 8
+        if saved > n - start {
             return Error(short)
         }
-        let Some(used) = object.word_at(payload, after, U64Le) else {
-            return Error(short)
+        let after = start + saved
+        if saved != 0 {
+            let Some(used) = object.word_at(payload, after, U64Le) else {
+                return Error(short)
+            }
+            if used > saved {
+                return Error("invalid perf stack capture size")
+            }
+            stack = (start, start + used)
         }
-        if used > saved {
-            return Error("invalid perf stack capture size")
-        }
-        if after + 8 != list.len(payload) {
+        if after
+            + (
+                if saved == 0 {
+                    0
+                } else {
+                    8
+                }
+            )
+            != n {
             return Error("trailing bytes in kernel perf record")
         }
-        stack = (at, at + used)
-        let mut head = clone(list.slice(payload, 0, at - 8))
+        let mut head = clone(list.slice(
+            payload,
+            0,
+            if branches {
+                after_chain
+            } else {
+                at
+            },
+        ))
+        if branches {
+            list.append(mut head, list.slice(payload, regs, at))
+        }
         list.put_word_le(mut head, 0)
         perf_policy.decode_perf_record(9, misc, head, nameless, arch)?
     }
     let Some(take rec) = decoded else {
         return Error("perf sample did not decode")
     }
-    Ok((take rec, stack))
+    Ok((take rec, stack, (after_chain, regs)))
 }
 
-fn decode_perf_frame(frame: Bytes, events: u64, arch: object.Arch) -> Result[KernelRecord, String] {
+fn decode_perf_frame(
+    frame: Bytes,
+    events: u64,
+    arch: object.Arch,
+    branches: bool,
+) -> Result[KernelRecord, String] {
     let mut c = std.cursor.new(frame)
     let time = cap_u64(mut c)?
     let pid: u64 = int.widen(cap_u32(mut c)?)
@@ -533,7 +581,8 @@ fn decode_perf_frame(frame: Bytes, events: u64, arch: object.Arch) -> Result[Ker
         let (
             take rec,
             (lo, hi),
-        ) = decode_sample(misc, list.slice(frame, at, list.len(frame)), arch)?
+            (first, last),
+        ) = decode_sample(misc, list.slice(frame, at, list.len(frame)), arch, branches)?
         if rec.time != time || rec.pid != pid || rec.tid != tid {
             return Error("perf sample disagrees with its frame")
         }
@@ -541,6 +590,7 @@ fn decode_perf_frame(frame: Bytes, events: u64, arch: object.Arch) -> Result[Ker
             rec: take rec,
             event: event,
             stack: (at + lo, at + hi),
+            branches: (at + first, at + last),
             lifetime: false,
         ))
     } else if tag == 1 {
@@ -573,6 +623,7 @@ fn decode_perf_frame(frame: Bytes, events: u64, arch: object.Arch) -> Result[Ker
         rec: record.Record(time: time, pid: pid, tid: tid, kind: take kind),
         event: 0,
         stack: (0, 0),
+        branches: (0, 0),
         lifetime: false,
     ))
 }
@@ -737,6 +788,7 @@ type PerfScope {
 
 type PerfImport {
     periods: PeriodTotals,
+    branches: Option[BranchImport],
     lifetime_lost: u64,
     // Lost samples that no record reports, taken at any time since the last record.
     unreported: List[(Option[u32], u64)],
@@ -854,6 +906,17 @@ fn capture_record(
         record.SampleKind(samp) => {
             let thread = open_or_update_thread(mut b, mut tr, tid, "", time)
             add_period(mut st.periods.kept, r.event, samp.period)?
+            if let Some(mut state) = st.branches {
+                capture_branches(
+                    d,
+                    mut b,
+                    mut tr,
+                    mut notes,
+                    mut imgs,
+                    mut state,
+                    list.slice(raw, r.branches.0, r.branches.1),
+                )?
+            }
             push_perf_sample(
                 d,
                 mut b,
@@ -915,7 +978,12 @@ fn import_perf(
             while next_perf_batch(mut f, mut reader, mut batch)? {
                 for (chunk, lo, hi) in batch.frames {
                     let raw = list.slice(batch.chunks[chunk], lo, hi)
-                    let r = decode_perf_frame(raw, list.len(events), arch)?
+                    let r = decode_perf_frame(
+                        raw,
+                        list.len(events),
+                        arch,
+                        option.is_some(st.branches),
+                    )?
                     capture_record(
                         d,
                         mut b,
@@ -965,8 +1033,14 @@ fn decode_rolling_record(
     arch: object.Arch,
 ) -> Result[Option[KernelRecord], String] {
     if place.kind == 9 {
-        let (take rec, stack) = decode_sample(place.misc, raw, arch)?
-        return Ok(Some(KernelRecord(rec: take rec, event: 0, stack: stack, lifetime: false)))
+        let (take rec, stack, branches) = decode_sample(place.misc, raw, arch, false)?
+        return Ok(Some(KernelRecord(
+            rec: take rec,
+            event: 0,
+            stack: stack,
+            branches: branches,
+            lifetime: false,
+        )))
     }
     let nameless = record.Event(name: "", unit: "", kind: 0, config: 0)
     let Some(
@@ -974,7 +1048,13 @@ fn decode_rolling_record(
     ) = perf_policy.decode_perf_record(place.kind, place.misc, raw, nameless, arch)? else {
         return Ok(None)
     }
-    Ok(Some(KernelRecord(rec: take rec, event: 0, stack: (0, 0), lifetime: place.lifetime)))
+    Ok(Some(KernelRecord(
+        rec: take rec,
+        event: 0,
+        stack: (0, 0),
+        branches: (0, 0),
+        lifetime: place.lifetime,
+    )))
 }
 
 // Import::walked: a stack the runtime walked by frame pointers, the
@@ -2285,6 +2365,11 @@ fn assemble_with_rows(
 
     let mut st = PerfImport(
         periods: new_period_totals(list.len(input.events)),
+        branches: if input.branches {
+            Some(new_branch_import())
+        } else {
+            None
+        },
         lifetime_lost: 0,
         unreported: clone(input.samples_unreported),
         astride: false,
@@ -2304,6 +2389,10 @@ fn assemble_with_rows(
             source,
             input.mode == "attach",
         )?
+    }
+    if let Some(state) = st.branches {
+        hprof_format.meta_set(mut b.hprof.meta, "branch_runs_lost", "\(state.runs_lost)", true)
+        hprof_format.meta_set(mut b.hprof.meta, "branch_jumps_lost", "\(state.jumps_lost)", true)
     }
     open_snapshot(mut b, mut tr, imgs, mut st.snapshot, int.U64_MAX)?
     if let Some((path, at)) = input.loaded {

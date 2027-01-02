@@ -1,0 +1,208 @@
+type BranchRow {
+    jump: hprof_format.BranchJump,
+    source: (u64, u64),
+    target: (u64, u64),
+    function: String,
+    file: Option[String],
+    line: Option[u32],
+    fell_through: u64,
+    hot_forward: bool,
+}
+
+type BranchReport {
+    taken: u64,
+    missed: u64,
+    kinds: List[u64],
+    rows: List[BranchRow],
+    matched: u64,
+}
+
+fn branch_name(kind: u8) -> String noalloc {
+    match kind {
+        1 => "conditional_forward",
+        2 => "conditional_backward",
+        3 => "jump",
+        4 => "call",
+        5 => "return",
+        6 => "indirect",
+        _ => "unknown",
+    }
+}
+
+fn fall_throughs(p: hprof_format.Hprof) -> Result[Map[u64, u64], String] {
+    let mut points: List[((u64, u64), u8, u64)] = []
+    for r in p.runs {
+        let start = hprof_format.branch_place(p, r.start_frame)?
+        let end = hprof_format.branch_place(p, r.end_frame)?
+        list.push(mut points, (start, 0, r.count))
+        list.push(mut points, (end, 1, r.count))
+    }
+    for j in p.jumps {
+        if j.kind == 1 || j.kind == 2 {
+            list.push(mut points, (hprof_format.branch_place(p, j.from_frame)?, 2, j.from_frame))
+        }
+    }
+    std.list.sort_stable(
+        mut points,
+        scoped fn(a: ((u64, u64), u8, u64), b: ((u64, u64), u8, u64)) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut totals: Map[u64, u64] = map.new()
+    let mut active = 0u64
+    for (_, kind, value) in points {
+        if kind == 2 {
+            map.insert(mut totals, value, active)
+        } else {
+            let Some(n) = (
+                if kind == 0 {
+                    int.checked_add(active, value)
+                } else {
+                    int.checked_sub(active, value)
+                }
+            ) else {
+                return Error("inconsistent branch run counts")
+            }
+            active = n
+        }
+    }
+    Ok(take totals)
+}
+
+fn branch_report(
+    p: hprof_format.Hprof,
+    spec: supervisor.QuerySpec,
+) -> Result[BranchReport, String] {
+    if list.is_empty(p.jumps) {
+        return Error(
+            "this profile has no taken branches. Record with hirsel prof run, exec or attach --branches",
+        )
+    }
+    let falls = fall_throughs(p)?
+    let mut report = BranchReport(
+        taken: 0,
+        missed: 0,
+        kinds: list.filled(7, 0u64),
+        rows: [],
+        matched: 0,
+    )
+    for j in p.jumps {
+        report.taken += j.taken
+        report.missed += j.missed
+        report.kinds[int.widen(j.kind)] += j.taken
+        let source = hprof_format.branch_place(p, j.from_frame)?
+        let target = hprof_format.branch_place(p, j.to_frame)?
+        let f = view p.frames[j.from_frame - 1]
+        let (take label, name, path) = prof_export.frame_label(p, f, false)
+        let function = option.unwrap_or(take label, "[unknown]")
+        if !matches_total(spec.filter, function, name, path) {
+            continue
+        }
+        let fell_through = option.unwrap_or(option.copied(map.get(falls, j.from_frame)), 0)
+        let hot_forward = j.kind == 1 && j.taken >= 10 && j.taken / 9 >= fell_through
+        list.push(
+            mut report.rows,
+            BranchRow(
+                jump: clone(j),
+                source,
+                target,
+                function: take function,
+                file: clone(f.file),
+                line: f.line,
+                fell_through,
+                hot_forward,
+            ),
+        )
+    }
+    let by_misses = spec.order == supervisor.ByMissed
+    std.list.sort_stable(
+        mut report.rows,
+        scoped fn(a: BranchRow, b: BranchRow) -> Order {
+            let by_taken = order.compare(b.jump.taken, a.jump.taken)
+            if by_misses {
+                std.order.then(order.compare(b.jump.missed, a.jump.missed), by_taken)
+            } else {
+                by_taken
+            }
+        },
+    )
+    report.matched = list.len(report.rows)
+    if report.matched > spec.limit {
+        list.truncate(mut report.rows, spec.limit)
+    }
+    Ok(take report)
+}
+
+fn branches_text(report: BranchReport) -> String {
+    let mut out = "\(report.taken) taken, \(report.missed) mispredicted\n"
+    for i in 1u64 .. 8 {
+        let kind = i % 7
+        let n = report.kinds[kind]
+        if kind != 0 || n > 0 {
+            string.push(mut out, "\(branch_name(int.truncate(kind))) \(n)  ")
+        }
+    }
+    string.push(
+        mut out,
+        "\nShare  Taken  Missed  Miss rate  Fell through  Kind  Function  Source  From -> To (mapping+offset)\n",
+    )
+    for r in report.rows {
+        let j = view r.jump
+        let at = if let (Some(file), Some(line)) = (r.file, r.line) {
+            "\(file):\(line)"
+        } else {
+            "-"
+        }
+        let mark = if r.hot_forward {
+            " *"
+        } else {
+            ""
+        }
+        string.push(
+            mut out, "\(share_text(j.taken, report.taken))  \(j.taken)  \(j.missed)  \(share_text(j.missed, j.taken))  \(r.fell_through)  \(branch_name(j.kind))  \(r.function)  \(at)  \(r.source.0)+0x\(std.hex.encode_u64_padded(r.source.1, 0)) -> \(r.target.0)+0x\(std.hex.encode_u64_padded(r.target.1, 0))\(mark)\n",
+        )
+    }
+    string.push(
+        mut out,
+        "* Forward conditional taken at least 10 times and at least 9 times per observed fall-through.\n",
+    )
+    take out
+}
+
+fn write_branches(mut b: std.json.Builder, report: BranchReport) {
+    std.json.begin_object(mut b)
+    write_count_field(mut b, "taken", report.taken)
+    write_count_field(mut b, "missed", report.missed)
+    std.json.builder_field_object(mut b, "taken_by_kind")
+    for i in 0u64 .. 7 {
+        write_count_field(mut b, branch_name(int.truncate(i)), report.kinds[i])
+    }
+    std.json.end_object(mut b)
+    write_count_field(mut b, "matched", report.matched)
+    std.json.builder_field_array(mut b, "rows")
+    for r in report.rows {
+        let j = view r.jump
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "function", r.function)
+        std.json.builder_key(mut b, "file")
+        std.json.builder_opt_str(mut b, r.file)
+        std.json.builder_key(mut b, "line")
+        write_optional_line(mut b, r.line)
+        std.json.builder_field_str(mut b, "kind", branch_name(j.kind))
+        write_count_field(mut b, "from_mapping", r.source.0)
+        write_count_field(mut b, "from_offset", r.source.1)
+        write_count_field(mut b, "to_mapping", r.target.0)
+        write_count_field(mut b, "to_offset", r.target.1)
+        write_count_field(mut b, "taken", j.taken)
+        write_count_field(mut b, "missed", j.missed)
+        write_count_field(mut b, "fell_through", r.fell_through)
+        std.json.builder_key(mut b, "share")
+        prof_export.write_ratio(mut b, j.taken, report.taken, 1.0)
+        std.json.builder_key(mut b, "miss_rate")
+        prof_export.write_ratio(mut b, j.missed, j.taken, 1.0)
+        std.json.builder_field_bool(mut b, "hot_forward", r.hot_forward)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+}

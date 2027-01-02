@@ -1,0 +1,137 @@
+type BranchPoint: key {
+    frame: u64,
+    mapping: u64,
+    offset: u64,
+    bounds: Option[(u64, u64)],
+}
+
+type BranchImport {
+    points: Map[(u64, u64), BranchPoint],
+    jumps: Map[(u64, u64), u64],
+    runs: Map[(u64, u64), u64],
+    runs_lost: u64,
+    jumps_lost: u64,
+}
+
+fn new_branch_import() -> BranchImport {
+    BranchImport(points: map.new(), jumps: map.new(), runs: map.new(), runs_lost: 0, jumps_lost: 0)
+}
+
+fn branch_point(
+    d: Dir,
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    mut imgs: ImageSet,
+    mut state: BranchImport,
+    pc: u64,
+) -> Result[Option[BranchPoint], String] {
+    let place = locate(d, mut b, mut tr, mut imgs, pc)
+    let (Some(mapping), Some(offset)) = (place.mapping_id, place.rel_pc) else {
+        return Ok(None)
+    }
+    let key = (mapping, offset)
+    if let Some(point) = map.get(state.points, key) {
+        return Ok(Some(clone(point)))
+    }
+    let mut frames: List[SampleFrame] = []
+    let mut bounds: Option[(u64, u64)] = None
+    if let Some(img) = image_in(imgs, place.slot) {
+        push_symbols(mut frames, mut tr, img, place)?
+        bounds = image.bounds_at(img, mut tr.frame_caches[place.slot - 1], place.address)
+    } else {
+        list.push(mut frames, bare_frame(place))
+    }
+    let frame = sample_frame_id(mut b, mut notes, frames[0])
+    let point = BranchPoint(frame, mapping, offset, bounds)
+    map.insert(mut state.points, key, clone(point))
+    Ok(Some(point))
+}
+
+fn branch_kind(flags: u64, source: u64, target: u64) -> u8 noalloc {
+    match (flags >> 20) & 15 {
+        1 if target > source => 1,
+        1 => 2,
+        2 => 3,
+        4 | 9 => 4,
+        6 | 10 => 5,
+        3 | 5 => 6,
+        _ => 0,
+    }
+}
+
+fn capture_branches(
+    d: Dir,
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    mut imgs: ImageSet,
+    mut state: BranchImport,
+    raw: Bytes,
+) -> Result[(), String] {
+    let mut c = std.cursor.new(raw)
+    let n = cap_u64(mut c)?
+    let mut newer_source: Option[BranchPoint] = None
+    for i in 0u64 .. n {
+        let source = cap_u64(mut c)?
+        let target = cap_u64(mut c)?
+        let flags = cap_u64(mut c)?
+        let from = branch_point(d, mut b, mut tr, mut notes, mut imgs, mut state, source)?
+        let to = branch_point(d, mut b, mut tr, mut notes, mut imgs, mut state, target)?
+        if let (Some(a), Some(z)) = (from, to) {
+            let pair = (a.frame, z.frame)
+            let idx = option.unwrap_or(
+                option.copied(map.get(state.jumps, pair)),
+                list.len(b.hprof.jumps),
+            )
+            if idx == list.len(b.hprof.jumps) {
+                map.insert(mut state.jumps, pair, idx)
+                list.push(
+                    mut b.hprof.jumps,
+                    hprof_format.BranchJump(
+                        from_frame: a.frame,
+                        to_frame: z.frame,
+                        taken: 0,
+                        missed: 0,
+                        kind: branch_kind(flags, source, target),
+                    ),
+                )
+            }
+            b.hprof.jumps[idx].taken += 1
+            b.hprof.jumps[idx].missed += flags & 1
+        } else {
+            state.jumps_lost += 1
+        }
+        if i != 0 {
+            if let (
+                Some(start),
+                Some(end),
+            ) = (
+                to,
+                newer_source,
+            ) && start.mapping == end.mapping
+                && start.offset <= end.offset
+                && option.is_some(start.bounds)
+                && start.bounds == end.bounds {
+                let pair = (start.frame, end.frame)
+                if let Some(idx) = map.get(state.runs, pair) {
+                    b.hprof.runs[idx].count += 1
+                } else {
+                    map.insert(mut state.runs, pair, list.len(b.hprof.runs))
+                    list.push(
+                        mut b.hprof.runs,
+                        hprof_format.BranchRun(
+                            start_frame: start.frame,
+                            end_frame: end.frame,
+                            count: 1,
+                        ),
+                    )
+                }
+            } else {
+                state.runs_lost += 1
+            }
+        }
+        newer_source = take from
+    }
+    Ok(())
+}

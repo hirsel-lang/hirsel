@@ -966,6 +966,15 @@ fn staged_files(t: Syn, shape: Shape, take heap: Bytes) -> List[(String, Bytes)]
     } else {
         perf_stream(t, shape)
     }
+    staged_stream(t, shape, take heap, take perf)
+}
+
+fn staged_stream(
+    t: Syn,
+    shape: Shape,
+    take heap: Bytes,
+    take perf: Bytes,
+) -> List[(String, Bytes)] {
     let ran = t.end - SYN_START
     let mut heap = take heap
     if !list.is_empty(heap) {
@@ -1092,7 +1101,8 @@ fn read_back(
     if form == "rolling" {
         return hprof_format.decode(prof_rolling.build_rolling_hprof(d, "bundle", "obs")?)
     }
-    if form == "staged" {
+    if form == "staged" || form == "branches" {
+        cpu.branches = form == "branches"
         cpu.event = ""
         string.join(mut cpu.event, events, ",")
         request.cpu = CpuEnabled(take cpu)
@@ -2672,4 +2682,162 @@ fn exec_and_attach_report_missing_compiler_remarks_for_hirsel_programs(tasks: Ta
             assert(!text_has_line_starting(report, "hirsel: compiler_remarks=missing"), report)
         }
     }
+}
+
+fn stack_profile(
+    tasks: Tasks,
+    stacks: List[List[(u64, u64, u64)]],
+) -> Result[hprof_format.Hprof, String] {
+    let mut t = empty_syn(0, 1, ["cycles"])
+    let shape = shape_of("staged")
+    let mut perf = perf_stream(t, shape)
+    for i in 0u64 .. list.len(stacks) {
+        let s = SynSample(
+            ts: SYN_START + 100 + i,
+            worker: 0,
+            event: 0,
+            period: 73,
+            stack: [1, 3],
+            leaf: 12,
+            copied: 64,
+            chained: false,
+            task: None,
+        )
+        let raw = raw_sample(s, 0)
+        let mut body: Bytes = []
+        put_le(mut body, 0, 4)
+        put_le(mut body, 2, 2)
+        list.append(mut body, list.slice(raw, 0, 64))
+        put_le(mut body, list.len(stacks[i]), 8)
+        for (src, dst, flags) in stacks[i] {
+            put_all(mut body, 8, [src, dst, flags])
+        }
+        list.append(mut body, list.slice(raw, 64, list.len(raw)))
+        put_perf_frame(mut perf, s.ts, SYN_PID, 0, body)
+        list.push(mut t.samples, take s)
+    }
+    let p = imported(tasks, staged_stream(t, shape, [], take perf), "branches", t.events)?
+    let saved = hprof_format.encode(p)
+    let read = hprof_format.decode_sections(saved, main.saved_sections("branches", false))?
+    prof_rolling.validate_sections(read, main.saved_sections("branches", false))?
+    Ok(take read)
+}
+
+fn branch_json(p: hprof_format.Hprof, args: List[String]) -> String {
+    let spec = result.unwrap(supervisor.parse_query_spec("branches", "p.hprof", args, true))
+    answer_text(result.unwrap(prof_query.query_json(p, spec)))
+}
+
+@test
+fn branch_stacks_keep_cross_image_calls_and_lose_only_invalid_runs(tasks: Tasks) {
+    let a = syn_address(3)
+    let b = syn_address(9)
+    let stack: List[
+        (u64, u64, u64),
+    ] = [
+        (a + 40, b + 8, 0x400001),
+        (a + 4, a + 20, 0x100000),
+        (a + 30, a + 10, 0x100000),
+        (b + 32, b + 8, 0x100000),
+        (b + 10, b + 24, 0x100000),
+        (a + 40, b + 8, 0x400002),
+        (a + 1, syn_address(2), 0x200000),
+    ]
+    let p = result.unwrap(stack_profile(tasks, [stack]))
+    assert(list.len(p.cpu_samples) == 1 && p.cpu_samples[0].period == 73)
+    assert(list.len(p.jumps) == 6)
+    let call = view p.jumps[0]
+    assert(call.taken == 2 && call.missed == 1 && call.kind == 4)
+    assert(hprof_format.branch_place(p, call.from_frame) == Ok((1, 3 * SYN_FN + 40)))
+    assert(hprof_format.branch_place(p, call.to_frame) == Ok((2, SYN_FN + 8)))
+    let mut runs: List[(u64, u64, u64, u64)] = []
+    for r in p.runs {
+        let (mapping, lo) = result.unwrap(hprof_format.branch_place(p, r.start_frame))
+        let (_, hi) = result.unwrap(hprof_format.branch_place(p, r.end_frame))
+        list.push(mut runs, (mapping, lo, hi, r.count))
+    }
+    assert(runs == [(1, 788, 808, 1), (2, 280, 288, 1), (2, 264, 266, 1)])
+    let ledger = result.unwrap(prof_query_joins.derive_loss_ledger(p))
+    assert(list.len(ledger) == 1)
+    assert(
+        ledger[0].source == "branches" && ledger[0].cause == "invalid_run" && ledger[0].count == 3,
+    )
+    let json = branch_json(p, ["--by", "missed", "--limit", "1"])
+    assert(json_number_at(json, "/quality/branch_runs_lost", 3.0))
+    assert(json_number_at(json, "/quality/branch_jumps_lost", 0.0))
+    assert(json_number_at(json, "/result/taken", 7.0))
+    assert(json_number_at(json, "/result/taken_by_kind/conditional_backward", 2.0))
+    assert(json_number_at(json, "/result/rows/0/miss_rate", 0.5))
+    assert(json_array_len_at(json, "/result/rows", 1))
+}
+
+@test
+fn branch_counts_recover_the_edges_and_blocks_of_a_ten_trip_loop(tasks: Tasks) {
+    let entry = syn_address(3)
+    let caller = syn_address(1)
+    let mut trace: List[(u64, u64, u64)] = [(caller, entry, 0x400000)]
+    for i in 0u64 .. 10 {
+        if i != 3 {
+            list.push(mut trace, (entry + 8, entry + 24, 0x100000))
+        }
+        if i != 9 {
+            list.push(mut trace, (entry + 32, entry, 0x100000))
+        }
+    }
+    list.push(mut trace, (entry + 40, caller + 5, 0x600000))
+    list.reverse(mut trace)
+    let p = result.unwrap(stack_profile(tasks, [clone(trace), take trace]))
+    assert(hprof_format.meta_u64(p, "branch_runs_lost") == Ok(Some(0)))
+    let mut visits: List[u64] = []
+    for offset in [0u64, 10u64, 24u64, 34u64] {
+        let mut count = 0u64
+        for r in p.runs {
+            let (_, lo) = result.unwrap(hprof_format.branch_place(p, r.start_frame))
+            let (_, hi) = result.unwrap(hprof_format.branch_place(p, r.end_frame))
+            let pc = 3 * SYN_FN + offset
+            if lo <= pc && pc <= hi {
+                count += r.count
+            }
+        }
+        list.push(mut visits, count)
+    }
+    assert(visits == [20, 2, 20, 2])
+    let json = branch_json(p, ["--by", "taken", "--filter", "*lib_3*"])
+    assert(json_number_at(json, "/quality/branch_runs_lost", 0.0))
+    assert(json_number_at(json, "/result/taken", 40.0), json)
+    assert(json_number_at(json, "/result/taken_by_kind/conditional_forward", 18.0))
+    assert(json_number_at(json, "/result/taken_by_kind/conditional_backward", 18.0))
+    assert(json_number_at(json, "/result/matched", 3.0))
+    for i in 0u64 .. 2 {
+        assert(json_number_at(json, "/result/rows/\(i)/fell_through", 2.0))
+        assert(json_number_at(json, "/result/rows/\(i)/share", 0.45))
+        assert(json_bool_at(json, "/result/rows/\(i)/hot_forward", i == 0))
+    }
+    let Error(reason) = stack_profile(tasks, []) else {
+        fail("an empty branch recording was published")
+    }
+    assert(string.contains(reason, "locked-memory"), reason)
+}
+
+@test
+fn branch_sampling_needs_hardware_and_preserves_ordinary_plans() {
+    let inputs: List[
+        List[String],
+    ] = [["run", "pkg"], ["exec", "app", "--out", "a.hprof"], ["attach", "7"]]
+    for words in inputs {
+        let plain = result.unwrap(sampling_plan(words))
+        let mut request = clone(words)
+        list.push(mut request, "--branches")
+        let with_branches = result.unwrap(sampling_plan(request))
+        assert(object.word_at(plain, 56, U64Le) == Some(0))
+        assert(object.word_at(with_branches, 56, U64Le) == Some(256))
+        assert(list.slice(plain, 0, 56) == list.slice(with_branches, 0, 56))
+        assert(
+            list.slice(plain, 64, list.len(plain))
+                == list.slice(with_branches, 64, list.len(with_branches)),
+        )
+    }
+    assert(result.is_err(sampling_plan(["run", "pkg", "--no-cpu", "--branches"])))
+    assert(result.is_err(sampling_plan(["attach", "7", "--branches", "--pmu", "cpu-clock"])))
+    assert(result.is_err(supervisor.parse_query_spec("branches", "a", ["--by", "self"], false)))
 }

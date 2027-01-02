@@ -97,7 +97,7 @@ packed dependencies and std. Conflicting build digests always leave the file sta
 Unavailable or stale sources leave the logical site in the profile. The profile
 counts distinct missing lines as `source_sites_missing`.
 
-`core/hosts/prof_image/hprof_format.hirsel` defines the 14 typed sections and their
+`core/hosts/prof_image/hprof_format.hirsel` defines the typed sections and their
 record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 `frame` (5), `callsite` (6), `cpu_sample` (7), `source_snippet` (8),
 `fn_cpu_summary` and `line_cpu_summary` (9), `codegen_remark` (10),
@@ -105,7 +105,8 @@ record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 (11), `task`, `task_slice`, `causal_edge`, `host_stack_interval` and `io_op`
 (12), and `stage_interval`, `entity_link`, `unit_state_slice`, `unit_time`,
 `runtime_counter`, `runtime_gap`, `runtime_loss_footer` and `producer_event`
-(13), and the machine code of sampled functions (14).
+(13), the machine code of sampled functions (14) and, with [`--branches`](#branches),
+`branch_jump` and `branch_run` (15).
 `host_stack_interval` records when a task ran host code, so a
 host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
@@ -147,7 +148,7 @@ membership rule. Line summaries attribute self totals only.
 
 Reports check a file before they use it and refuse one that fails:
 
-- Each of the 14 sections is there once. A macOS snapshot, which states no `target`, has only
+- Each of sections 1 through 14 occurs once. Section 15 is optional and occurs at most once. A macOS snapshot, which states no `target`, has only
   sections 1 and 3 to 7, and of its sample counts only `samples_total` is compared.
 - Rows are numbered from 1 in order, and each row that another names is there.
 - The stated sample counts, writer totals and CPU summaries are those of the rows. So
@@ -202,7 +203,7 @@ and each `--grant KIND` to `hirsel build`. With `--frozen`, the build requires
 a current lock, leaves it unchanged and fetches no packages.
 The build passes `--no-remote-cache`: it reuses the disk caches but never waits
 for a [remote cache](cli.md#remote-cache) before the program starts.
-The native profiler accepts capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
+The native profiler accepts capture options (`--out`, `--tasks`, `--mem`, `--pmu`, `--branches`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes`, `host.prof.mem_rate`, `host.prof.recorder_bytes` and
 `host.prof.snapshot_after_ns`). The last two belong to a [rolling capture](#rolling-capture).
@@ -319,7 +320,7 @@ of the window. When there is loss, `perf_loss_advice`
 suggests a lower sampling rate and names any recorded limit on ring size.
 Full-sized rings alone cannot tell why records were lost.
 
-The default event is `cycles`. The profiler uses `cpu-clock` if the PMU lacks
+The default event is `cycles`. Without `--branches`, the profiler uses `cpu-clock` if the PMU lacks
 hardware cycles and records the reason in `fallback_reason`. Each `--pmu`
 event contributes its own samples. Each `cpu_sample` row stores one
 event and one exact unsigned 64-bit (`u64`) period. CPU rollups and pprof
@@ -544,7 +545,7 @@ hirsel prof exec ./APP --tasks --debug APP.debug --set host.prof.recorder_bytes=
 
 `host.prof.recorder_bytes` selects rolling capture and must be at least 1048576. It needs
 `--tasks`, so `prof exec` needs a program built with `--runtime @prof-tasks`. Rolling capture
-refuses `--mem`, `--pmu`, `--kernel`, `--count`, `--delay`, `--duration` and `prof attach`.
+refuses `--mem`, `--pmu`, `--branches`, `--kernel`, `--count`, `--delay`, `--duration` and `prof attach`.
 `--debug` names functions as in any other capture, so a stripped program keeps its names.
 
 Without `--set host.prof.cpu_hz=HZ` a rolling capture takes no CPU samples, and it refuses
@@ -1770,6 +1771,45 @@ because callsite IDs are local to a capture. It is null when either has no memor
 Rows are sorted by absolute byte delta. A matched site is left out when none of its bytes, count
 and freed count changed by at least `--min-delta-pct` of the base. A changed lifetime alone adds
 no row, because lifetimes vary between runs of the same program.
+
+### Branches
+
+```sh
+hirsel prof run . --branches --out jumps.hprof
+hirsel prof branches jumps.hprof --limit 10
+hirsel prof branches jumps.hprof --by missed --filter '*parse*' --json
+```
+
+On Linux, `prof run`, `exec` and `attach` accept `--branches` with hardware
+events. Each sample includes the processor's recent taken branches in user
+space, even with `--kernel`. Linux must support `PERF_SAMPLE_BRANCH_STACK`
+with user, any-branch and type recording. There is no software-clock fallback.
+On hybrid x86 processors use a performance core from
+`/sys/bus/event_source/devices/cpu_core/cpus`. If a recording gets no samples,
+check that the program ran long enough on those cores and that other recordings
+by the same user have left enough locked memory for the perf buffers.
+
+The report counts observations, one per branch stack entry, without weighting
+by the CPU sample period. It totals forward and backward conditionals, direct
+jumps and calls, returns, indirect jumps and calls together, and unknown types.
+The rows rank individual source and target pairs by times taken (default
+`--by taken`) or mispredicted (`--by missed`). `--filter` matches the source
+function as in `prof top`. Filtering and `--limit` leave the totals and each
+jump's share of all recorded jumps unchanged. The miss rate divides
+mispredictions by times taken. A star (`hot_forward` in JSON) marks a forward
+conditional taken at least ten times with at least nine takes per observed
+fall-through. Inspect the skipped code with `prof annotate --code`.
+
+Section 15 stores one `branch_jump` per pair of frame IDs with `taken`, `missed`
+and `kind`. Endpoints use the same mapping and relative PC as CPU samples.
+A `branch_run` counts the straight stretch from the older jump's target to
+the next jump's source, both inclusive. For block visits sum counts of runs
+covering the block's first instruction. A conditional at PC `x` fell through
+once for each run with `start <= x < end`. The oldest and newest entries
+leave the stretches outside their stack unknown. Never join separate samples.
+The loss ledger records unmapped jumps and drops runs whose endpoints are
+unmapped, go backward, cross mappings or lack a common physical function.
+These losses are separate from lost CPU samples.
 
 ### Instructions
 

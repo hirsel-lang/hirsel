@@ -1231,6 +1231,9 @@ iterations. Check the warnings before comparing small differences. When shown,
 rows name a definition or an inlined source location and rank by `self_total`,
 the sampled event periods.
 
+On supported Linux processors, add `--branches` to the capture and run
+`hirsel prof branches cpu.hprof` to find forward jumps that usually skip code.
+
 To inspect the loop or compare a second capture of the same workload, run
 
 ```sh

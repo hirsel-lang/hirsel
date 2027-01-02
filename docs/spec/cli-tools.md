@@ -1853,9 +1853,9 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--entry DEFINITION] [--grant KIND]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
-hirsel prof exec BINARY [--library-path DIR]... [--vulkan-icd FILE]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
-hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--out FILE.hprof]
+hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--entry DEFINITION] [--grant KIND]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--branches] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
+hirsel prof exec BINARY [--library-path DIR]... [--vulkan-icd FILE]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--branches] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--json] [-- args...]
+hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--branches] [--kernel] [--debug PATH] [--source-root DIR|BUNDLE] [--out FILE.hprof]
 hirsel prof budget <FILE.hprof|BINARY> [--budget RULE]... [--budget-file FILE] [--json]
 hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--set KEY=VALUE]... [--json]
 hirsel prof snapshot <FILE.hprof>
@@ -1867,6 +1867,7 @@ hirsel prof summary <FILE.hprof> [--limit N] [--json]
 hirsel prof tail <FILE.hprof> [--limit N] [--json]
 hirsel prof schema <FILE.hprof> [--json]
 hirsel prof top <FILE.hprof> [--by self|inclusive] [--event NAME] [--group def_path|instance] [--filter GLOB] [--limit N] [--json]
+hirsel prof branches <FILE.hprof> [--by taken|missed] [--filter GLOB] [--limit N] [--json]
 hirsel prof instructions <FILE.hprof> [--debug PATH] [--limit N] [--json]
 hirsel prof annotate <FILE.hprof> <DEF_PATH|FILE:LINE> [--start-ns NS] [--end-ns NS] [--code [--debug PATH]] [--limit N] [--json]
 hirsel prof peak-mem <FILE.hprof> [--limit N] [--json]
@@ -1880,6 +1881,10 @@ hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_pa
 hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 ```
 
+[`prof branches`](profiling.md#branches) ranks sampled jumps by times taken or
+mispredicted and shows observed fall-throughs. Record with `--branches` on
+Linux hardware that supports user-space branch stacks.
+
 [`prof instructions`](profiling.md#instructions) breaks down sampled instruction
 periods by source line and purpose. Record with `--pmu instructions`.
 
@@ -1889,7 +1894,7 @@ and allocation totals require the whole capture.
 
 `prof run` passes `--entry DEFINITION`, `--package-store DIR`,
 `--frozen` and each `--grant KIND` to `hirsel build`. It applies capture options
-(`--out`, `--tasks`, `--mem`, `--budget`, `--budget-file`, `--pmu`,
+(`--out`, `--tasks`, `--mem`, `--budget`, `--budget-file`, `--pmu`, `--branches`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes`, `host.prof.mem_rate`, `host.prof.recorder_bytes` and
 `host.prof.snapshot_after_ns`), and forwards arguments after

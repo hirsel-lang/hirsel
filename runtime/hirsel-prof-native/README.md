@@ -48,8 +48,8 @@ Discard the stage after any error.
   and retains the source request trailer in scratch.
 * `open(ring,tid,cpu,pages,event,kind,config,precise,freq,stack,options)`
   opens one disabled ring. Pages are a power of two through 1024. Event
-  is the index in the bundle. Options bits 0, 1 and 2 enable kernel samples,
-  sideband events and enable-on-exec. Use kind 1, config 9 and zero Hz for
+  is the index in the bundle. Options bits 0 through 3 enable kernel samples,
+  sideband events, enable-on-exec and user-space branch stacks. Use kind 1, config 9 and zero Hz for
   tracking. Otherwise stack is 8 through 65408 in multiples of eight.
   Use `header(fd,buf)` once per perf file, `control(ring,1)` to start,
   `drain(ring,fd)` per wake, `control(ring,0)` to stop, then drain and
