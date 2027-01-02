@@ -1,14 +1,14 @@
-# Release compile memory (implementation)
+# Release compile memory (historical Rust/LLVM notes)
 
-This is an implementation document, not part of the language specification. It states how an
-optimised LLVM build keeps its peak memory bounded. The build's two steps, publication of a
-release recipe and assembly from it, are specified in
-[launch](../spec/launch.md#release-recipe-and-host-assembly). The 2 GiB measured-process
-reservation and the `HIRSEL_MEMORY_LIMIT` data limit ([compiler limits](compiler-limits.md)) are
-fixed. The compiler fits under them; nothing raises them, and no work moves out of the measured
-process to fit.
+> **Historical note:** This document records the peak-memory design and slice history for the
+> retired Rust/LLVM compiler pipeline prior to the self-hosted Hirsel compiler cutover. The
+> current self-hosted compiler uses a single direct native backend with no LLVM module stage.
+> The release-recipe and host-assembly boundary remain specified in
+> [launch](../spec/launch.md#release-recipe-and-host-assembly), and the 2 GiB measured-process
+> reservation and `HIRSEL_MEMORY_LIMIT` data limit ([compiler limits](compiler-limits.md))
+> continue to apply.
 
-## End state
+## Original Rust/LLVM end state
 
 A release build passes through three phases. Each phase frees the previous phase's state before
 it allocates its own:

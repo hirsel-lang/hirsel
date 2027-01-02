@@ -2,7 +2,7 @@
 
 Store (`store@1`) is Hirsel's pure-Hirsel embedded database. It combines packed 4 KiB copy-on-write B+tree pages, a checksummed write-ahead journal, typed collections and indexes, MVCC snapshots, Tiered cold paging, incremental projectors, and direct local-disk or S3-compatible storage.
 
-New to Places? Start with [Places](/docs/places/) to build a notes app, or read [Runner and Store](/blog/runner-and-store/) for the architecture overview. Store uses explicit writer and reader byte shares. Transaction bodies run under byte and step bounds, and Store takes storage and timer capabilities that can be supplied by `std.sim` for deterministic crash tests.
+New to Places? Start with [Places](PLACES.md) to build a notes app, or read [Runner and Store](https://hirsel.ai/blog/runner-and-store/) for the architecture overview. Store uses explicit writer and reader byte shares. Transaction bodies run under byte and step bounds, and Store takes storage and timer capabilities that can be supplied by `std.sim` for deterministic crash tests.
 
 ## Storage backends and opening
 
@@ -146,7 +146,7 @@ Runner queries run inside `store.look` and return `runner.Answer[R]` with up to 
 
 Use `runner.cover_window(tx, mut covers, name, table, lo, hi, direction, k)` when the query promises a page. The result is a `Result[runner.WindowPage[K], store.Error]` for table key type `K`. A successful call adds one cover. With a successor the cover stops at the last visible key, otherwise it spans the requested interval, even when empty. An error leaves existing covers intact. An ordinary `runner.cover` still selects its entire interval.
 
-This example uses the [Places](/docs/places/) starter's `notes` table. Suppose editors may read every note with ID 1 through 128, including its owner, and may know whether another note exists. The product allows at most four notes per page.
+This example uses the [Places](PLACES.md) starter's `notes` table. Suppose editors may read every note with ID 1 through 128, including its owner, and may know whether another note exists. The product allows at most four notes per page.
 
 ```hirsel
 type Browse: codec {
@@ -273,7 +273,7 @@ Step 5 is safe even if the store now holds more than the normal limit. A store a
 
 ---
 
-*The two sections below extend the `notes` starter from [Places](/docs/places/).*
+*The two sections below extend the `notes` starter from [Places](PLACES.md).*
 
 ## Add a recovered transaction
 
@@ -341,19 +341,19 @@ runner.transact_recovered(
 )?
 ```
 
-In `web/dist/app.js`, change `session.api.call.modules.main.entries.write_note` to `session.api.call.modules.main.entries.save_note`. Stop `hirsel dev` if running, run `hirsel check`, and start `hirsel dev` to regenerate the browser SDK. Open the public HTTP address in two tabs. Sign in to both with a token from `hirsel dev token` and save a note in one. Then the other tab's `notes` subscription updates once the commit is durable.
+In `web/app.js`, change `place.call.modules.main.entries.write_note` to `place.call.modules.main.entries.save_note`. Stop `hirsel dev` if running, run `hirsel check`, and start `hirsel dev` to regenerate the browser SDK. Open the public HTTP address in two tabs. Sign in to both with a token from `hirsel dev token` and save a note in one. Then the other tab's `notes` subscription updates once the commit is durable.
 
 Note that the starter caps `Edit.text` at 16,384 bytes, above `store.INLINE_VALUE_MAX` (1,022 bytes), so longer notes spill transparently to out-of-line `BLOB` frames without any schema change.
 
 ## Serve a static file from the Place
 
-Create `web/dist/version.txt`:
+Create `web/version.txt`:
 
 ```sh
-printf '%s\n' 'notes v1' > web/dist/version.txt
+printf '%s\n' 'notes v1' > web/version.txt
 ```
 
-In `main.hirsel`, add this branch at the start of `asset`, the route selector for the starter's `web/dist` directory:
+In `main.hirsel`, add this branch at the start of `asset`, the route selector for the starter's `web` directory:
 
 ```hirsel
 fn asset(path: Bytes) -> Option[assets.SiteAsset] {

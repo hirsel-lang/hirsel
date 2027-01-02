@@ -1,7 +1,5 @@
 # Deploy a Place
 
-In this version, run the commands below on the host itself. The command line cannot connect from another machine yet.
-
 Start with the `notes` project you ran locally in [Places](PLACES.md). You need a target host with enough memory to assemble and run the Place, an HTTPS hostname routed to it, a pinned operator context, and matching toolchain and host launch contracts.
 
 For a single host, run `sudo hirsel up` on a Linux systemd host with cgroup v2. For multiple hosts, select an enrolled host in a Fleet founded on an external bucket from the start — a single-host install cannot add hosts later. See [Bare-box Fleet](fleet-and-scaling.md#bare-box-fleet-found-enroll-place-and-drain), [Starting the host](spec/launch.md#starting-the-host) and [Operator reads and pairing](spec/cli.md#operator-reads).
@@ -48,7 +46,7 @@ sudo -u hirsel env HOME=/var/lib/hirsel-cli hirsel login /var/lib/hirsel --local
 
 Login prints the host's catalog ID, saves the context as `local` and makes it the active one. With the same `HOME`, `hirsel op get host/CATALOG/REQUEST` reads one operation from the host. Add `--wait` to read it until it ends; Ctrl-C stops the wait and leaves the operation unchanged. `hirsel ps` lists the host's groups, `hirsel status --group NAME --ready` checks that one is serving, and `hirsel host show` reads the host's node ledger. All three only read.
 
-This version can't connect as an operator from another machine yet. Signing in with `hirsel login HOST:PORT --invitation FILE` comes in a follow-up.
+To connect from another machine instead, mint an invitation on the host and sign in remotely with `hirsel login HOST:PORT --invitation FILE`.
 
 ## Review and apply the plan
 

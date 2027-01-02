@@ -17,7 +17,7 @@ To test a full Place (transactions, live query diffs, wire codecs, and relative 
 
 ## Property testing (`@rule`, `@prove`, `std.prop`)
 
-Write a property as a function marked `@rule` or `@prove`. Its parameters are the inputs, and it holds by returning `true`, `()` or `Ok(())`. `hirsel test` runs it on generated inputs and reuses a pass as it does for a pure `@test`. `@prove` also promises a proof. [PROG-4](spec/programs.md) has the exact form.
+Write a property as a function marked `@rule` or `@prove`. Its parameters are the inputs, and it holds by returning `true`, `()` or `Ok(())`. `hirsel test` runs it on generated inputs and reuses a pass as it does for a pure `@test`. `@prove` also promises a proof, checked with `hirsel prove [DIR] [--exact NAME | --filter TEXT] [--write OUT] [--json]`. [PROG-4](spec/programs.md) has the exact form.
 
 ```hirsel
 @rule
@@ -75,9 +75,16 @@ A property test that rejects every input or a model check whose `Bounds` truncat
 
 A closed model search fails if a required `sometimes` witness never fires. See the [law table](laws.md) for the exact per-family verdict ordering and tripwire reach reported by `hirsel test --all --laws`.
 
-## Deterministic simulation (`hirsel test --all --sim`, `std.sim`)
+## Deterministic simulation (`hirsel sim`, `hirsel test --all --sim`, `std.sim`)
 
 Because capabilities are plain parameters, swapping host `Dir`, `Net`, `Clock`, `Random`, and `Telemetry` for virtual implementations runs the same production code under a deterministic, seeded fault injector across both single-Unit and multi-Unit programs.
+
+Mark simulation entries with `@sim` and run them with the top-level `hirsel sim` command (defaulting to 16 seeds, `pct3` scheduling strategy, bounded clock skew, and `--sim-fail-on-starvation`), or run any `@test` under the simulator with `hirsel test --all --sim`:
+
+```sh
+hirsel sim
+hirsel sim --all --seeds 64
+```
 
 ### Cross-Unit DST (`hirsel test --all --sim`)
 

@@ -3,10 +3,10 @@
 ## Which release do I install?
 
 <!-- bootstrap -->
-Install [`v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2` CPU baseline) or ARM64 with glibc 2.28 or later (musl is unsupported; the host supplies standard runtime libraries such as `libc`, `libstdc++`, and `libz`). Host-built Linux prereleases carry the release signature and no GitHub attestation; the installer verifies the release signature (`--verify signature`). The Apple Silicon asset is still in qualification; on macOS 26 or later, install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
+Install [`v0.7.1-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.7.1-pre) on Linux x86-64 (`x86-64-v2` CPU baseline) or ARM64 with glibc 2.28 or later (musl is unsupported; the host supplies standard runtime libraries such as `libc`, `libstdc++`, and `libz`). Host-built Linux prereleases carry the release signature and no GitHub attestation; the installer verifies the release signature (`--verify signature`). The Apple Silicon asset is still in qualification; on macOS 26 or later, install [`v0.4.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow.
 
 ```sh
-curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.7.1-pre/install.sh | env HIRSEL_VERSION=v0.7.1-pre sh
 ```
 
 Open a new terminal to pick up the installer’s changes.
@@ -16,11 +16,11 @@ Check your installation with `hirsel version`. For another machine, use the
 
 On Linux, check your architecture with `uname -m` (`x86_64` or `aarch64`) and glibc with `getconf GNU_LIBC_VERSION`. On macOS, check the OS version with `sw_vers -productVersion`.
 
-For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day`.
+For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). The compiler, runtime, and installer are self-hosted in Hirsel with a single optimized native build mode (no Rust or C toolchain is required, and removed codegen, C-compiler, sysroot, emulator, and `--release` <!-- doc-ref: historical --> flags exit 2). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day`.
 
 ## Ubuntu on WSL2
 
-Windows 11 with Ubuntu on WSL2 is pending a desktop smoke test. Try the Linux toolchain in the guest, checking that the release ships an asset for your guest architecture.
+Windows 11 with Ubuntu on WSL2 is pending a desktop smoke test. Try the Linux toolchain in the guest, checking that the release ships an asset for your guest architecture. For native Windows PE32+ cross-compilation status, see [Pre-1.0 status](STATUS.md).
 
 If you need to install WSL, run the following in an administrator PowerShell window. Restart if prompted. Open the distribution to set up your Linux account.
 
@@ -46,7 +46,7 @@ cd ~/src
 
 <!-- bootstrap -->
 ```sh
-curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.7.1-pre/install.sh | env HIRSEL_VERSION=v0.7.1-pre sh
 ```
 <!-- /bootstrap -->
 

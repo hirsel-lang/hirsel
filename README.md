@@ -2,7 +2,7 @@
   <a href="https://hirsel.ai"><img src="docs/assets/banner.png" alt="Hirsel" width="720"></a>
 </p>
 
-Hirsel compiles to native code with no garbage collector, no lifetime annotations, and no ambient authority: every file, socket, and clock enters as an explicit parameter. Each service — a Place — keeps its typed ACID tables and live queries in one binary that runs locally or across a self-hosted Fleet.
+Hirsel compiles to native code with no garbage collector, no lifetime annotations, and no ambient authority: every file, socket, and clock enters as an explicit parameter. Each service (a Place) keeps its typed ACID tables and live queries in one binary that runs locally or on a self-hosted Linux machine.
 
 [Install](#install) · [Why Hirsel](docs/WHY.md) · [Status](docs/STATUS.md) · [Primer](docs/PRIMER.md) · [Cookbook](docs/COOKBOOK.md) · [Docs](docs/index.md) · [Spec](docs/spec/index.md)
 
@@ -10,10 +10,10 @@ Hirsel compiles to native code with no garbage collector, no lifetime annotation
 
 <!-- bootstrap -->
 ```sh
-curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.7.1-pre/install.sh | env HIRSEL_VERSION=v0.7.1-pre sh
 ```
 
-Hirsel is in pre-release. `v0.5.2-pre` targets Linux x86-64 (`x86-64-v2` baseline) and ARM64 with glibc 2.28 or later; musl is unsupported, and the installer verifies the release signature by default. On Apple Silicon with macOS 26 or later, use the [`v0.4.2-pre` installer](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow; on Windows 11, see [Ubuntu on WSL2](docs/FAQ.md#ubuntu-on-wsl2).
+Hirsel is in pre-release. `v0.7.1-pre` targets Linux x86-64 (`x86-64-v2` baseline) and ARM64 with glibc 2.28 or later; musl is unsupported, and the installer verifies the release signature by default. On Apple Silicon with macOS 26 or later, use the [`v0.4.2-pre` installer](https://github.com/hirsel-lang/hirsel/releases/tag/v0.4.2-pre) for the standalone workflow; on Windows 11, see [Ubuntu on WSL2](docs/FAQ.md#ubuntu-on-wsl2).
 
 Open a new terminal to pick up the installer’s changes.
 <!-- /bootstrap -->
@@ -33,16 +33,16 @@ hirsel dev
 
 Open the printed address over HTTP. In another terminal in `notes`, run `hirsel dev token` and paste the result into the sign-in form.
 
-Create a library with `hirsel new example.com/mylib --lib`. Follow [First day with Hirsel](docs/FIRST-DAY.md) to add a library, develop a Place, and deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)). On `main`, multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`, and package encoding 7 requires `min_hirsel: "0.6.0"`.
+Create a library with `hirsel new example.com/mylib --lib`. Follow [First day with Hirsel](docs/FIRST-DAY.md) to add a library, develop a Place, and deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)). The compiler, runtime, and installer are self-hosted in Hirsel with a single optimized native build mode. On `main`, single-host App composition (`compose()`) and deployment policy live in `app.hirsel` rather than `hirsel.hdata`. Package encoding 7 has a reader floor of `min_hirsel: "0.6.0"` (`"0.7.1"` for registry publication on `v0.7.1-pre`), and encoding 8 adds driver and provider header declarations.
 
-- **Native and deterministic.** The compiler emits native code and always applies its optimizations; compute kits can also target Wasm32. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
-- **Explicit authority and budgets.** Capabilities enter through parameters and grants, byte and step budgets bound execution, and `hirsel audit` reports what each dependency can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli-tools.md#auditing-dependencies)
-- **Simulation and proofs.** Test crash recovery under deterministic simulation. Lean 4 proves properties of the CoreIR ownership model, and TLA+ models check Store, Runner, and Fleet protocol invariants. [Replay](docs/recording.md) · [Proofs and models](proofs/)
+- **Native and deterministic.** The compiler emits native code and always applies its optimizations; compute kits can also target Wasm32, and shader modules compile to SPIR-V, MSL, and WGSL with `hirsel build --gpu` and `hirsel dev --gpu` ([GPU shaders](docs/spec/gpu.md)). Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
+- **Explicit authority and budgets.** Capabilities and `Secret[T]` values enter through parameters and grants, byte and step budgets bound execution, and `hirsel audit` reports what each dependency can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli-tools.md#auditing-dependencies)
+- **Simulation and proofs.** Test crash recovery under deterministic simulation (`@sim`, `hirsel sim`) and check properties or formal obligations (`@rule`, `@prove`, `hirsel prove`). Lean 4 proves properties of the CoreIR ownership model, and TLA+ models check Store, Runner, and Fleet protocol invariants. [Replay](docs/recording.md) · [Proofs and models](proofs/)
 - **Built for humans and agents.** Complete signatures let both read a function on its own. Read the language primer offline with `hirsel docs show guide/primer`. [Signatures](docs/spec/language.md#lang-8-signatures) · [Agent tools](#for-agents)
 
-## From one binary to a Fleet
+## From a standalone CLI to a Place
 
-A Place is a durable service written in ordinary Hirsel: typed tables, transactions, and live queries kept in a local directory by one native process. Build and test it locally, then run it on any Linux host you control or across a Fleet with no separate database or managed cloud service.
+A Place is a durable service written in ordinary Hirsel: typed tables, transactions, and live queries kept in a local directory by one native process. Hirsel owns the language, compiler, runtime, and single-host App primitives (`app.hirsel`); multi-host topologies, sharding, worker pools, and cross-host orchestration live in userspace. Build and test a Place locally, then run it on any Linux host you control with no separate database or managed cloud service.
 
 ### Standalone CLI
 
@@ -242,18 +242,19 @@ The editor starts `hirsel lsp` over standard input and output. See the [editor s
 - [std](core/std/API-INDEX.md) provides files, HTTP, JSON, codecs, crypto, simulation, and property testing.
 - [Store](core/programs/store/STORE-SPEC.md) provides an embedded B+tree database with typed tables, secondary and spatial indexes, TTLs, snapshots, S3-backed archival, and point-in-time restore.
 - [Runner](core/programs/runner/RUNNER-SPEC.md) serves durable calls, live query diffs, Rooms, and scheduled jobs.
-- [Platform](core/programs/platform/) hosts Places and manages cutovers and recovery.
-- [Fleet](docs/spec/fleet.md) deploys Places across hosts and cuts over to new builds. [Compute](core/programs/compute/) dispatches tasks to remote workers.
+- [Platform](core/programs/platform/) hosts single-host Apps and Places and manages cutovers and recovery.
+- [Fleet](docs/spec/fleet.md) and [Compute](core/programs/compute/) provide optional control and worker primitives for userspace multi-host topologies, sharding, and orchestration.
 
 Generate self-contained TypeScript and Swift client SDKs ([SDK spec](docs/spec/sdk.md)), or pair the generated SDK with [React](https://github.com/hirsel-lang/react) or [Svelte](https://github.com/hirsel-lang/svelte). Places can also serve [HTML](https://github.com/hirsel-lang/html) with [Datastar](https://github.com/hirsel-lang/datastar) SSE.
 
 Libraries at [github.com/hirsel-lang](https://github.com/hirsel-lang) include:
 
 - Networking and media. [h2](https://github.com/hirsel-lang/h2), [h3](https://github.com/hirsel-lang/h3), [QUIC](https://github.com/hirsel-lang/quic), [gRPC](https://github.com/hirsel-lang/grpc), [codecs](https://github.com/hirsel-lang/codecs), [real-time protocols](https://github.com/hirsel-lang/realtime), and [ACME](https://github.com/hirsel-lang/certs).
+- UI and graphics. [UI](https://github.com/hirsel-lang/ui), [UI Showcase](https://github.com/hirsel-lang/ui-showcase), and [gfx](https://github.com/hirsel-lang/gfx) (Metal 3 and Vulkan 1.3 GPU, windowing, and input bridge).
 - Data and storage. [PostgreSQL](https://github.com/hirsel-lang/postgres), [SQLite](https://github.com/hirsel-lang/sqlite), [formats](https://github.com/hirsel-lang/formats), [search](https://github.com/hirsel-lang/search) (BM25), [vectors](https://github.com/hirsel-lang/vector), [documents](https://github.com/hirsel-lang/doc), [durable effects](https://github.com/hirsel-lang/durable), and [blob upload and download](https://github.com/hirsel-lang/blob).
 - Tools and text. [LLM clients](https://github.com/hirsel-lang/llm), [MCP clients and servers](https://github.com/hirsel-lang/mcp), [math](https://github.com/hirsel-lang/math), [regex](https://github.com/hirsel-lang/regex), [Markdown](https://github.com/hirsel-lang/markdown), and [CLI tools](https://github.com/hirsel-lang/cli).
 
-Apps written in Hirsel include [Lash](https://github.com/hirsel-lang/lash), [One Million Checkboxes](https://github.com/hirsel-lang/checkboxes), and [Brownout](https://github.com/hirsel-lang/brownout).
+Apps written in Hirsel include [Keld](https://github.com/hirsel-lang/keld), [Lash](https://github.com/hirsel-lang/lash), [One Million Checkboxes](https://github.com/hirsel-lang/checkboxes), and [Brownout](https://github.com/hirsel-lang/brownout).
 
 The toolchain ships a pinned Global route for the unwitnessed preview registry at [pkg.hirsel.ai](https://pkg.hirsel.ai). Run `hirsel add <scope>/<pkg>@1` to add a package (passing `--allow KIND,...` after reviewing the consent card if the package reaches any capability kind), then `hirsel audit` to inspect its authority.
 
@@ -282,7 +283,7 @@ Each export creates a new directory.
 
 ## Benchmarks
 
-The benchmark suites live in the separate `hirsel-benchmarks` repository (not yet public). On `bench/multicore` (`independent256`: 256 independent seeds of 64,000 rounds each, 21 December 2026), Hirsel took 41.1 ms serially and 9.5 ms on eight workers against Go 1.27.4 at 25.7 ms and 4.7 ms — medians of three matched pairs on the efficiency cores of an i9-13900 without exclusive host access.
+The benchmark suites live in [hirsel-lang/benchmarks](https://github.com/hirsel-lang/benchmarks). On `bench/multicore` (`independent256`: 256 independent seeds of 64,000 rounds each, 21 December 2026), Hirsel took 41.1 ms serially and 9.5 ms on eight workers against Go 1.27.4 at 25.7 ms and 4.7 ms (medians of three matched pairs on the efficiency cores of an i9-13900 without exclusive host access).
 
 ## License
 

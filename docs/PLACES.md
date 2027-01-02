@@ -38,12 +38,12 @@ fn schema(mut declaration: store.Declare) -> Result[Tables, store.Error] {
 }
 ```
 
-Read `main.hirsel` and `web/dist/` in the generated project:
+Read `main.hirsel` and `web/` in the generated project:
 
-- `respond_site` uses `assets.Site(dir, path: "dist", find: asset, sdk: true)` to serve `index.html`, `app.css`, `app.js`, `session.js`, and every module listed in `web/dist/sdk/<package>/modules.json` under `/sdk/<package>/<module>` with proper MIME types.
+- `respond_site` uses `assets.Site(dir, path: string.from(path), find: asset, sdk: true)` to serve `index.html`, `app.css`, `app.js`, `session.js`, and every module listed in `web/dist/sdk/<package>/modules.json` under `/sdk/<package>/<module>` with proper MIME types.
 - `write_note` checks the caller through `put_note`, writes the row, and emits an edit event in the same transaction. The `notes` query exposes the table through a named slot.
-- `web/dist/session.js` opens `/hirsel` with `openPlace` from `./sdk/main/place.js`, passing the credential callback (or `'anonymous'` for public Places) and `{profile: 'dev'}` on loopback HTTP.
-- `web/dist/app.js` subscribes with `place.subscribeDecoded.modules.main.entries.notes(undefined, onChange)` and mutates with `await place.call.modules.main.entries.write_note({id, text})`. Runner sends initial rows and pushes diffs to every subscribed tab whenever committed writes change the view; `place.observeState` tracks live connection state and automatic reconnect, and `place.reconnect()` retries on demand. The `note_edits` feed is a separate event subscription under `place.subscribeDecoded`, and presence rooms live under `place.room`. See [Store](../core/programs/store/README.md), [Runner](../core/programs/runner/README.md), and [SDK spec](spec/sdk.md).
+- `web/session.js` opens `/hirsel` with `openPlace` from `./dist/sdk/main/place.js`, passing the credential callback (or `'anonymous'` for public Places) and `{profile: 'dev'}` on loopback HTTP.
+- `web/app.js` subscribes with `place.subscribeDecoded.modules.main.entries.notes(undefined, onChange)` and mutates with `await place.call.modules.main.entries.write_note({id, text})`. Runner sends initial rows and pushes diffs to every subscribed tab whenever committed writes change the view; `place.observeState` tracks live connection state and automatic reconnect, and `place.reconnect()` retries on demand. The `note_edits` feed is a separate event subscription under `place.subscribeDecoded`, and presence rooms live under `place.room`. See [Store](../core/programs/store/README.md), [Runner](../core/programs/runner/README.md), and [SDK spec](spec/sdk.md).
 
 ## Change a table or query
 

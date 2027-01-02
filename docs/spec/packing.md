@@ -69,7 +69,7 @@ two modules share.
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `HIRMOD` `00` `04` |
 | 8 | 4 | `target` | index of the target in the toolchain's target list |
-| 12 | 1 | `backend` | `0` Cranelift, `1` LLVM, `2` direct |
+| 12 | 1 | `backend` | `2` direct (`0` and `1` are retired historical values) |
 | 13 | 1 | `density` | `0` edit, `1` packed: how the linker sized cell tables and section capacities |
 | 14 | 2 | zero | |
 | 16 | 8 | `policy` | policy bits, below |
@@ -88,9 +88,9 @@ length other than the one it gives refuse the module.
 **Policy bits.** Bit 0: the code carries tape recording instrumentation. Every other bit is zero. A pool
 installs a module only when its policy bits equal the pool's.
 
-**Backend.** The compiler writes `2`. The format reader accepts `1` and `2` at packed
-density only, and `0` at either density. The pack host does not install a module whose
-backend is `0`.
+**Backend.** The compiler writes `2` (direct). Historical backend values `0` and `1` are
+retired; the format reader accepts `1` and `2` at packed density only, and `0` at either density,
+and the pack host does not install a module whose backend is `0`.
 
 **Density.** Installed and exported modules use packed density.
 Only a development link that retains its layout for in-place edits uses edit density.
@@ -102,8 +102,8 @@ and size classes retain their addresses. Data cells and metadata still have room
 
 **Module key.** `key = SHA-256("hirsel.mod-key.v2", target, [backend, density], policy,
 abi, compiler, coreir)`. Two modules with one key are the same code. The backend and the
-density are part of the key, so an LLVM image and a direct image of one release are
-different generations, and moving a Place between them is an explicit `activate` (PACK-6).
+density are part of the key, so modules built with different backends or densities for one
+release are different generations, and moving a Place between them is an explicit `activate` (PACK-6).
 
 **Module digest.** `SHA-256("hirsel.mod.v2", head and geometry, merkle_root(block table))`,
 where `merkle_root` hashes the block table's 32-byte digests in a binary Merkle tree: an
@@ -1228,10 +1228,10 @@ is not fused with the scopes outside it. The paths that leave after a refusal or
 make one call per scope.
 
 **Engine limits.** An engine never fuses a row it lowers without a runtime call (a byte
-bound with an empty body). The LLVM engine tests once that the current step bound covers
-every step of some loops and regions, and then takes those steps without a check; inside
-such a loop or region it starts no fused group at a byte bound's row, so each step is taken
-from the step bound the test read.
+bound with an empty body). A native engine that tests once that the current step bound covers
+every step of a loop or region, and then takes those steps without a check, starts no fused
+group at a byte bound's row inside that loop or region, so each step is taken from the step
+bound the test read.
 
 **Runtime rows.** `hirsel_core_contain_enter(context, bound, order, bytes, steps, site)` returns
 the number of enters made (0, 1 or 2) and the byte bound's `available` result; `order` 0 is
@@ -1244,7 +1244,7 @@ table (PACK-2).
 (`hirsel_core_step_enter_at(context, bound, steps, site) -> bool`,
 `hirsel_core_step_enter_clamped(context, bound, maximum) -> u64`, and the fused
 `hirsel_core_contain_enter` above) one slot of its own frame, `bound`, of
-`hirsel_core_layout::steps::BOUND_SLOT_BYTES` (48) bytes aligned to `BOUND_SLOT_ALIGN` (8).
+48 bytes aligned to 8 bytes.
 The runtime keeps the bound's record there, linked on the task's context, until the scope's
 `hirsel_core_step_leave(context)` or `hirsel_core_step_catch(context)` unlinks it; those rows
 close the innermost bound and take no slot. The slot is frame storage, reserved before the
@@ -2215,10 +2215,9 @@ The freestanding compute product binds its SEM-10 value schemas, storage
 fingerprints, code revisions, state type and entry roles in the `hirsel.compute.v2` custom section.
 The artifact digest and the descriptor digest bind the generated SDK to its
 module ([compute bindings](sdk.md#freestanding-compute-bindings)).
-The installed compiler compiles the reached bodies and runtime bitcode with
-LLVM's Oz preset, whole-program LTO, internalization and section garbage
-collection. The module contains the compute ABI exports and its descriptor.
-Debug, name and producers sections are omitted.
+The installed compiler lowers the reached bodies and Wasm runtime directly into
+a compact WebAssembly module with dead-code elimination. The module contains the
+compute ABI exports and its descriptor. Debug, name and producers sections are omitted.
 
 The product key covers the canonical roots, reached code and codec revisions,
 target layout, feature policy, code generation preset, memory profile, state

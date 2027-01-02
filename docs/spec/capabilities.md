@@ -294,8 +294,8 @@ not used again.
 
 #### Host phases of a driver
 
-A driver release with a host protocol has no `main` to grant. Its typed inventory
-(`hirsel_core_layout::driver_abi::inventory`) carries one grant binding plan: CAP-4
+A driver release with a host protocol has no `main` to grant. Its typed driver ABI inventory
+carries one grant binding plan: CAP-4
 applied once to the primary Host export's own inputs followed by its producer's
 inputs, excluding the moved value. The installed provider selects one admitted Host
 export by private transport before any program code runs, and acquires only that

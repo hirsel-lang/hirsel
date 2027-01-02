@@ -2,34 +2,16 @@
 
 `hirsel test --all --laws` reports law strength and tripwire reach.
 
-Version note (2026-11-24, verify-phase-spec-2034): first text. This document specifies the
-2026-11-22 ratified item 3 (the verdict table that never rounds up) as amended by the
-2026-11-24 shortlist:
-
-- **VP3.** The engine supplies the verdict strength and the runner reports it beside
-  pass and fail.
-- **VP4.** `sometimes` witnesses are explicit, and the runner flags vacuous runs.
-- **`--locked`.** Its meaning is unchanged.
-- **`/// bug:`** stays prose.
-
-These are out of scope:
-
-- the `grounded` flag;
-- any checkable `/// bug:` form or mutation strength column (VM2);
-- an expected-red registry.
-
-Version note (2026-11-30, tigerstyle-reach-5118): "Automatic reach counters at each
-assertion" was out of scope. The observer now counts every tripwire a test evaluates
-("Tripwire reach").
-
-Version note (2026-12-07, content-addressed-verification): `Exhaustive`, `Proved`,
-and `RefutedExpected` verdicts and shared signed verdict receipts were previously out
-of scope. Cached `Exhaustive`, `Proved`, and `RefutedExpected` verdicts (stored as
-signed `VerdictRecord` receipts under `host:` and `tool:` domains and read or
-published via `hirsel test` and `hirsel cache verdict get/put`) are now recognized as
-verification-gate inputs. Under R28, cached verdicts and receipts remain strictly tool
-evidence: they have no effect on language acceptance, lowering, replay, or `PROG-10`
-identity.
+- The engine supplies the verdict strength and the runner reports it beside pass and fail.
+- `sometimes` witnesses are explicit, and the runner flags vacuous runs.
+- The observer counts every tripwire a test evaluates ("Tripwire reach").
+- Cached `Exhaustive`, `Proved`, and `RefutedExpected` verdicts (stored as signed
+  `VerdictRecord` receipts under `host:` and `tool:` domains and read or published via
+  `hirsel test` and `hirsel cache verdict get/put`) are recognized as verification-gate
+  inputs. Under R28, cached verdicts and receipts remain strictly tool evidence: they have
+  no effect on language acceptance, lowering, replay, or `PROG-10` identity.
+- `hirsel test --all --locked` keeps its meaning: it requires a current workspace lock.
+- `/// bug:` comments remain prose.
 
 This document, like [recording](recording.md), is a tool contract and not part of the
 language. Under R28 ([reserved](spec/reserved.md)), no row or reach count is an
@@ -42,9 +24,9 @@ and rows and comparisons are runner output, never failures.
 
 | check | what it runs | cost | where its red goes |
 |---|---|---|---|
-| **Verdict strength and reach** (`hirsel test --all --laws`) | the tests, in the law build | the tests' own cost; nothing outside a law build | the lane's one test for the laws it touched, and the nightly board for the rest; a red is routed to an owner and is not a pre-push gate |
+| **Verdict strength and reach** (`hirsel test --all --laws`) | the tests, in the law build | the tests' own cost; nothing outside a law build | the test suite for touched laws, and the nightly law board for the rest |
 
-The VOPR nightly receipt and its Evidence (R28) column report Store depth-64
+The nightly Store simulation receipt and its Evidence (R28) column report Store depth-64
 coverage by property call site. The numerator counts passing random cases that
 reached depth 64 at least once. The denominator counts all passing random cases
 at that site. With a fixed case cap, a 95% Wilson interval entirely at or above
@@ -119,9 +101,8 @@ return or, for a failing check, immediately before the engine raises its own fai
 - for `sometimes`, the label and whether `cond` was true;
 - for a tripwire, that it was evaluated and whether it held ("Tripwire reach").
 
-Version note (2026-11-24, verify-observer-2037): specifies where a check that
-raises a failure yields its typed outcome to the observer. The outcome is attributed
-to the outermost check call.
+When a check raises a failure, it yields its typed outcome to the observer, attributed to
+the outermost check call.
 
 **The observer changes nothing in the program.** The observer obeys CAP-9's rules for a
 recording:
@@ -261,7 +242,7 @@ engine call has no row at that site.
 that stopped it and the field it came from: `cases=512`, `max_choices`, `gen_steps`,
 `depth=6` or `states=10000`.
 
-**Bounds that differ per build (MEM-30 Q1).** A row whose class was caused by a step or
+**Bounds that differ per build.** A row whose class was caused by a step or
 byte bound is a fact about one build. It is printed with `(per build)` and its numbers are
 never compared across builds. These rows are per build:
 
@@ -329,9 +310,6 @@ other packages' runs.
 - `reached_outside`: the keys of tripwires in other packages given as source that this
   run reached;
 - `unobserved`: the reason, when the package's reach is `unobserved`.
-
-Version note (2026-11-24, verify-observer-2037): implements call-site rows, JSON output
-and pass reuse with recorded observations.
 
 ## Comparing nights
 

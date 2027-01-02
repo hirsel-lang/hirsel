@@ -6,11 +6,12 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 
 | Area | Status | Owning guide |
 | --- | --- | --- |
-| Language, compiler, and CLI | Linux x86-64 and ARM64; macOS on `v0.4.2-pre` | [Install](https://hirsel.ai/docs/install/) · [Primer](PRIMER.md) |
-| Places: Store, Runner, and SDKs | Linux qualified; macOS in qualification | [Place Store](https://hirsel.ai/docs/place-store/) · [Places](PLACES.md) |
-| Testing, simulation, and formal verification | Working; new runtime surfaces lag on tape recording | [Testing and simulation](https://hirsel.ai/docs/testing-and-simulation/) · [Verification](https://hirsel.ai/docs/verification/) |
-| Fleet | Self-hosted on one or more hosts | [Fleet and scaling](https://hirsel.ai/docs/fleet-and-scaling/) |
-| Public registry | Single operator, witness quorum 0 | [Packages](https://hirsel.ai/docs/packages/) |
+| Self-hosted compiler, runtime, and CLI | Self-hosted in Hirsel with a single native build mode; Linux x86-64 and ARM64 (`v0.7.1-pre`), macOS Apple Silicon (`v0.4.2-pre` published; Darwin runtime and `direct-darwin` linker on `main`) | [Install](https://hirsel.ai/docs/install/) · [Primer](PRIMER.md) |
+| Single-host Apps and Places (Store, Runner, SDKs) | `app.hirsel` (`compose()`) single-host App primitives; Linux qualified, macOS in qualification | [Place Store](place-store.md) · [Places](PLACES.md) |
+| Testing, simulation, and formal verification | `@test`, `@sim`, `@rule`, `@prove`, `hirsel sim`, `hirsel prove`, Lean 4 CoreIR proofs, TLA+ models, and tape recording (`none`/`sealed`/`plaintext` for `Secret[T]`); new runtime surfaces lag on tape recording | [Testing and simulation](testing-and-simulation.md) · [Recording](recording.md) |
+| GPU shaders | `SPIR-V`, `MSL`, and `WGSL` emission via `hirsel build --gpu` and `hirsel dev --gpu` | [GPU shaders](spec/gpu.md) |
+| Multi-host topologies and Fleet | Userspace concern: Hirsel owns core language, compiler, runtime, and single-host App primitives; optional `fleet@1` control primitives support userspace multi-host topologies, sharding, and orchestration | [Fleet and scaling](fleet-and-scaling.md) |
+| Public registry | Single operator, witness quorum 0 | [Packages](packages.md) |
 | Native compute library for C and Swift | Experimental, no target qualified | [Native compute library](spec/sdk.md#native-compute-library) |
 | Native Windows (`x86_64-pc-windows-msvc`), WSL2, and iOS embed | Native Windows PE32+ cross-compile and `windows-latest` smoke tests shipped; WSL2 and iOS embed preview / early | [Install](https://hirsel.ai/docs/install/) · [Embed](spec/embed.md) |
 
@@ -18,5 +19,5 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 
 - Freeze the Store disk format, Runner wire protocol, and CLI JSON envelope with tested upgrade paths.
 - Complete macOS Apple Silicon qualification for Places alongside Linux x86-64 and ARM64.
-- Qualify multi-host Fleet placement for 1.0 and add independent witnesses to the public package registry.
+- Add independent witnesses to the public package registry.
 - Extend native compute libraries from stateless scalar exports to the full compute export contract and Swift bindings.

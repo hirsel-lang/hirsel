@@ -1155,18 +1155,32 @@ fn simd_and_step_budget() -> Result[(), ()] {
 
 ### Compile the same function for a GPU
 
-A CPU helper such as `fn triple(i: u32) -> u32 { int.wrapping_mul(i, 3u32) }`
-can also implement one element of a compute map. Save it in `triple.hirsel`
-and put this plan beside it in `map.json`.
+A CPU helper such as `fn triple(i: u32) -> u32 { i *% 3u32 }` (using wrapping
+multiplication `*%`; `+%`, `-%`, `*%` wrap on overflow instead of failing, and
+`e ?? d` supplies a lazy default for `Option` and `Result`) can also implement
+one element of a compute map. Save it in `triple.hirsel` and put this plan
+beside it in `map.json`.
 
 ```json
 {"product":"spirv","stage":"map","entry":"triple","workgroup":[8,1,1],"sources":["triple.hirsel"]}
 ```
 
-Run `hirsel build . --gpu map.json -o triple.spv --report-phases`.
-The generated shader skips lanes outside the requested count. Select
+Run `hirsel build . --gpu map.json -o triple.spv --report-phases` for a one-shot
+build, or `hirsel dev . --gpu map.json -o triple.spv` to watch and reload exact
+shader edits live. Captured shader modules can be linked into native and web
+products; the generated shader skips lanes outside the requested count. Select
 `bindings` to generate the [host packer and dispatch guard](spec/gpu.md).
 A normal CPU build needs no GPU configuration.
+
+For dense FIFO/ring queues, use `Deque[T]` (`deque.new`, `deque.push_back`,
+`deque.pop_front`, `deque.iter`), which stores elements densely and borrows the
+live ring ranges as contiguous slices. When targeting Wasm32 compute modules
+with half-precision (`f16` / IEEE 754 binary16) data, exchange 16-bit bit
+patterns via `float.to_bits16` and `float.from_bits16` (see
+[Foreign calls](spec/foreign.md)). In `hirsel.hdata`, `sources` and
+`tests.sources` also accept deterministic globs such as
+`("src/**/*.hirsel", "")` that honor `.gitignore` and pin matched files via
+`LockedSource` SHA-256 entries in `hirsel.lock` ([Packages](packages.md)).
 
 ### Find the hot spot
 

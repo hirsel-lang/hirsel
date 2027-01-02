@@ -413,7 +413,7 @@ the sampled register. The return address still comes from CFI. Expression
 rules for the return address or frame pointer and CFA rules that require
 uncaptured registers produce `eval_error` with a `failed` root.
 Rules for other registers do not affect the walk, except that AArch64's
-`RA_SIGN_STATE` must be the literal zero Cranelift emits (an unsigned return
+`RA_SIGN_STATE` must be the literal zero the native backend emits (an unsigned return
 address).
 
 Linux also records the user frame-pointer callchain at the sample interrupt.
@@ -1813,8 +1813,8 @@ has the name of the function in `function` and no `line`.
 `annotate` returns one row per source line with saved source text and separate
 `cpu`, `remarks` and `allocations` arrays. It sums CPU periods and sample counts
 across the selected functions by source line and event. It aggregates
-compiler remarks by source line, kind, outcome and evidence level. LLVM
-remarks also group by pass details and compiled function instance. It
+compiler remarks by source line, kind, outcome and evidence level. Historical
+LLVM remarks also group by pass details and compiled function instance. It
 aggregates backing allocation totals by source line and allocation kind.
 The join reports each CPU sample period once even when the line has several
 remarks or kinds of allocation. Lines with no CPU observations have an empty
@@ -2897,7 +2897,8 @@ For frame-pointer sampling with an external profiler, build with
 `hirsel build PACKAGE --prof-markers -o app`. The diagnostic
 build keeps a frame while `move_bytes` runs on x86-64 Linux and AArch64,
 and while `fill_bytes` runs on x86-64 Linux. The next frame identifies
-the calling function. Ordinary builds keep these helpers frameless.
+the calling function. Ordinary builds keep frames for Hirsel functions
+while leaving these low-level memory helpers frameless.
 For an existing Linux binary, use `hirsel prof exec` and
 `hirsel prof callers FILE.hprof move_bytes` to inspect the call sites.
 

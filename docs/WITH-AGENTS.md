@@ -24,9 +24,11 @@ Run the new test by its full name. Report what actually ran and any gaps.
 ```
 
 The test belongs in `tests/tests.hirsel`. It calls `main.append` because
-`hirsel.hdata` assigns the implementation and test to different modules.
-Check the returned boolean **and** the final bytes. A test that checks only
-the boolean would miss a partial write.
+`hirsel.hdata` assigns the implementation and test to different modules (newly
+scaffolded manifests use `("src/**/*.hirsel", "")` and `("tests/**/*.hirsel", "")`
+globs pinned via `LockedSource` entries in `hirsel.lock`). Check the returned
+boolean **and** the final bytes. A test that checks only the boolean would miss
+a partial write.
 
 ## Look up the installed answer
 
@@ -104,17 +106,21 @@ The editor can suggest a placeholder for the missing arm. The default plan skips
 Run `hirsel fmt --check .` and `hirsel test --list`. Copy the new test's full
 name into `hirsel test --exact NAME --json`. Check the definition, status and
 source in `result.tests`. A cached result records an earlier execution.
-For a simulated failure, keep the printed repro command and seed. See
+For simulation and proof checks, run `hirsel sim` (`@sim`) and `hirsel prove`
+(`@prove`), keeping the printed repro command and seed on any simulated failure.
+Use `hirsel merge` for syntax-aware three-way merges, and `hirsel build --gpu`
+or `hirsel dev --gpu` when working on shader modules. See
 [Testing](COOKBOOK.md#9-testing) and [Reading a simulation failure](testing-and-simulation.md#reading-a-simulation-failure).
 
 For changes to public functions or dependencies, compare against the
 pre-edit Git revision with `hirsel audit --since BASE`. Review the affected
-callers, tests and capability paths. Check the directory and host scopes
-in launch grants too. They can change while the capability kind stays the same.
+callers, tests and capability paths, including `Secret[T]` grants (`HIRSEL_RECORD_MODE=sealed`
+when recording). Check the directory and host scopes in launch grants too. They
+can change while the capability kind stays the same.
 
 ## Try a Place
 
-Create a separate project for one of these tasks.
+Create a separate project for one of these tasks (`compose()` in `app.hirsel` declares the single-host App).
 
 ```sh
 hirsel new notes --place

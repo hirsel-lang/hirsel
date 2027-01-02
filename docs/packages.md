@@ -22,7 +22,7 @@ app/                        app/
 
 Both layouts are fully supported, and a flat package never needs to change. `hirsel new mylib --lib` adds `src/lib.hirsel`, or `lib.hirsel` with `--flat`.
 
-`hirsel.hdata` lists every source file with its module. Hirsel never finds sources by directory, so add a row when you add a file:
+`hirsel.hdata` lists your source files or deterministic glob patterns with their modules. New projects use `sources: [("src/**/*.hirsel", "")]` (and `tests.sources: [("tests/**/*.hirsel", "")]`), respecting `.gitignore` and pinning matched source digests in `hirsel.lock` (`LockedSource`). You can also list explicit file-to-module pairs:
 
 ```hdata
 sources: [("src/main.hirsel", "main"), ("src/parser.hirsel", "parser")],
@@ -139,10 +139,10 @@ hirsel inspect ../bytesize.hpkg --interface
 hirsel prepare-closure ../bytesize.hpkg --output ../bytesize.closure --max-bytes 10000000 --max-packages 10
 ```
 
-For existing libraries, set `min_hirsel` to `"0.6.0"` or later in `hirsel.hdata` (`hirsel new` writes `"0.6.0"` on `0.6.0+`); package encoding 7 requires Hirsel 0.6.0+:
+For existing libraries, package encoding 7 requires `min_hirsel: "0.6.0"` or later (drivers and packages declaring provider inputs, operations, or a protocol use encoding 8). When publishing to `pkg.hirsel.ai` with the `0.7.1-pre` compiler, set `min_hirsel: "0.7.1"` so the minimum-version check selects that signed prerelease:
 
 ```hdata
-min_hirsel: "0.6.0",
+min_hirsel: "0.7.1",
 ```
 
 `hirsel check` validates your source, `hirsel test --all` runs the manifest's suites under their configured grants and limits, and `hirsel pack` bundles the library and its exact dependency closure from local inputs. Run `hirsel inspect . --interface` to preview declarations before packing, and keep the `.hpkg` extension so `hirsel inspect` recognizes the archive and prints its public API.

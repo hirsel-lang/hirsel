@@ -61,9 +61,9 @@ or `tools/pick-box --release BOX`. Its image is `/usr/bin/bash`, and its `data` 
 `bin/hirsel-perf "$POLICY" score-kit` pins the live universe once and compares
 it with the `parent_universe_id` in its `manifest.json`. Each host must match
 both pinned paths, source revisions and compiler digests from `hirsel --version`.
-Use `--curr KIT` or `--prev KIT` to replace either arm with a binary, directory
+Use `--curr KIT`<!-- doc-ref: external --> or `--prev KIT`<!-- doc-ref: external --> to replace either arm with a binary, directory
 or unique kit prefix. Explicit kits need a sibling `revision`. If supplied,
-`--head` must match the current kit revision.
+`--head` <!-- doc-ref: external --> must match the current kit revision.
 
 ### Open veins and recurring opportunities
 
@@ -101,10 +101,10 @@ $HIRSEL build tools/perf/discovery/differential --frozen --package-store core/ve
 ```
 
 Each run starts at the first seed no earlier run compared. `--count N` stops after
-N seeds and `--budget-seconds N` after N seconds; without either, a run takes 20
-minutes. `--seed-start N` starts elsewhere and never moves the cursor back.
-`--jobs N` sets the programs compared at once, 4 by default. `--kit`, `--driver`,
-`--rustc` and `--out` name other tools or another snapshot directory.
+N seeds and `--budget-seconds N` <!-- doc-ref: external --> after N seconds; without either, a run takes 20
+minutes. `--seed-start N` <!-- doc-ref: external --> starts elsewhere and never moves the cursor back.
+`--jobs N`<!-- doc-ref: external --> sets the programs compared at once, 4 by default. `--kit`<!-- doc-ref: external -->, `--driver`,
+`--rustc` <!-- doc-ref: external --> and `--out` name other tools or another snapshot directory.
 
 | File in the snapshot directory | Contents |
 | --- | --- |

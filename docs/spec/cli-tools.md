@@ -416,7 +416,7 @@ the directory with `..`, is refused with exit 2 before any file is written.
 | `hirsel tape replay FILE [--candidate DIR] [--entry NAME] [--outputs DIR] [--json]` | Runs the retained image of a `hirsel run --record` or `hirsel test --record` tape with its recorded observations and no program grants ([desk replay](../recording.md#desk-replay)). `--candidate` builds the package in `DIR` and replays the tape of a `hirsel run --record` in it. `--outputs` writes what it printed to a new directory ([export](../recording.md#export-replayed-output)). |
 | `hirsel tape verify TAPE [--key-file FILE] [--json]` | Verifies block, `BLOB_STREAM` SHA-256, and cross-unit history consistency (`C1`–`C7`) offline on raw or sealed (`.htseal`) recordings without executing guest code or printing payload bytes ([offline verification](../recording.md#offline-verification)). Exits `0` when Consistent, `1` when Violated (intact evidence of a contradiction) or Incomplete (truncated, unreadable, opaque or pruned history leaves checks unproven) with minimal redacted witnesses and gaps, and `2` on refusal (missing file, unreadable header, unsupported version or unknown frame). |
 
-## Debug commands
+## Tape debugging commands
 
 `hirsel debug show`, `step` and `find` move through a recorded run one recorded event at a time
 ([Debugging a tape](../recording.md#debugging-a-tape)). `TAPE` is an unsealed `hirsel run --record`

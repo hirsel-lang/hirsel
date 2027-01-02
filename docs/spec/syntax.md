@@ -279,7 +279,10 @@ item        = { attribute }, ( [ visibility ], [ "cold" ], function
             | [ visibility, [ "opaque" ] ], type-def | [ visibility ], const-def | [ visibility ], bound-alias
             | "const", "_", ":", type, "=", expression )
             | "clone", fn-header, block ;
-attribute   = "@", ( "test" | "codec_value" | "private_kernel" | "compact", "(", ( "u16" | "u32" | "u64" ), ")" ) ;
+attribute   = "@", ( "test" | "sim" | "codec_value" | "private_kernel"
+            | ( "rule" | "prove" ), [ "(", expr, [ ",", expr ], ")" ]
+            | "validate", "(", name, ")"
+            | "compact", "(", ( "u16" | "u32" | "u64" ), ")" ) ;
 visibility  = "pub" | "pkg" ;
 const-def   = "const", name, [ generics ], ":", type, "=", expression ;
 function    = "fn", name, fn-header, block ;
@@ -296,7 +299,7 @@ bound-alias = "bound", name, "=", bound-name, { "+", bound-name } ;
 bounds      = bound-term, { "+", bound-term } ;
 bound-term  = bound-name | type-path ;
 bound-name  = "plain" | "shareable" | "send" | "cross" | "key" | "ordered" | "integer" | "float"
-            | "byte_array" | "packed" | "streamable" | "codec" | "inert" | "noalloc_drop" ;
+            | "byte_array" | "packed" | "streamable" | "readable" | "buildable" | "codec" | "inert" | "noalloc_drop" ;
 outlives    = "where", place, ":", place, { ",", place, ":", place } ;
 type-def    = [ "resource" | "scoped" ], "type", name, [ generics ],
               ( ":", bounds, { former }, [ via ] | { former } ), [ "grant", "bytes", integer ],
@@ -461,7 +464,7 @@ or `match` subject cannot end in an unparenthesized block. The rule covers the s
 a guard after `&&`, which may end in a block. `for` patterns, `let` patterns
 without `else`, and `let`-condition patterns are checked for refutability after parsing
 ([LANG-17](language.md#lang-17-match)). An attribute applies only to its own target:
-`@test`, `@rule`, `@rule(gen)`, `@rule(gen, config)`, `@prove`, `@prove(gen)`, `@prove(gen, config)`, `@codec_value`, and `@private_kernel` to a function, `@compact` to a `type` that is neither `resource` nor `scoped`; a repeated
+`@test`, `@sim`, `@rule`, `@rule(gen)`, `@rule(gen, config)`, `@prove`, `@prove(gen)`, `@prove(gen, config)`, `@codec_value`, and `@private_kernel` to a function, `@validate(hook)` and `@compact` to a `type` (`@compact` only on a type that is neither `resource` nor `scoped`); a repeated
 attribute is refused by [LANG-7](language.md#lang-7-names), and an attribute on another item, a representation keyword on an alias,
 and `drop` on a declaration that is not `resource` are refused. In `bytes size: u64`, the mark
 declares `size` to be a byte count and the caller writes `bytes e`. In `bytes: u64`, LANG-2

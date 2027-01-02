@@ -1,6 +1,6 @@
 # Building and running Hirsel programs
 
-The compiler always applies its optimizations and keeps frame pointers even in leaf functions.
+The compiler always applies its optimizations and keeps frame pointers even in leaf functions. Because there is one native build mode, `--release` was removed and is rejected if passed.
 See the [language specification](spec/index.md) for language and capability rules.
 
 ## The installation
@@ -37,7 +37,7 @@ one `Exec` helper. Nothing starts it for you. See
 [how to install and run it](../runtime/hirsel-confine/README.md#where-it-is-installed).
 macOS archives do not carry it.
 
-The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`, listed in [`core/programs/toolchain-packages.hdata`](../core/programs/toolchain-packages.hdata): `store@1`, `runner@1`, `platform@1`, `claim_rule@1`, `reservation@1`, `fleet_kernel@1`, `runner_driver@1`, `lease_directory@1`, `registry_policy@1`, `replay@1`, `telemetry@1`, `source@1`, `hcompiler@1`, and `workspace_analysis@1`.
+The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`, listed in [`core/programs/toolchain-packages.hdata`](../core/programs/toolchain-packages.hdata): `claim_rule@1`, `reservation@1`, `fleet_resources@1`, `fleet_kernel@1`, `completion_cost@1`, `compute@1`, `store@1`, `runner@1`, `runner_driver@1`, `lease_directory@1`, `registry_policy@1`, `replay@1`, `platform@1`, `telemetry@1`, `source@1`, `unicode_text@1`, `hcompiler@1`, and `workspace_analysis@1`.
 
 Bind a bundled library by major version in `hirsel.hdata`, for example
 `("runner", Toolchain(package: "runner", major: 1, authority: []))` in `dependencies`.
@@ -311,25 +311,20 @@ observe law outcomes without a tape.
 
 ## Symbolize a runtime panic
 
-The shipping native runtime prints a raw backtrace when `RUST_BACKTRACE=1` or
-`RUST_BACKTRACE=full`. Save the panic output and keep the exact executable that
-produced it, including its ELF build ID or Mach-O UUID.
+When you have a raw crash or panic log containing the image identity, load bias,
+and return PCs, keep the exact executable that produced it (including its ELF
+build ID or Mach-O UUID) and symbolize it offline:
 
 ```sh
-RUST_BACKTRACE=full ./program 2>panic.txt
 hirsel prof symbolize panic.txt ./program
 ```
 
-This works offline. Hirsel checks the image identity, adjusts the return PCs,
-and prints functions and source locations, including inline calls when DWARF
-records them. It leaves PCs outside the executable unresolved. The native
-unwind can stop at the first generated Hirsel frame.
+Hirsel checks the image identity, adjusts the return PCs, and prints functions
+and source locations, including inline calls when DWARF records them. It leaves
+PCs outside the executable unresolved.
 
-On Linux, startup saves the main executable's load bias and up to 64 bytes
-of GNU build ID. If the ID is absent or larger, the panic log contains
-only the bias and raw PCs. This includes images without an ID.
-`prof symbolize` refuses these logs and any executable with a missing or
-mismatched ID.
+`prof symbolize` refuses logs without an image identity or executables with a
+missing or mismatched ELF build ID or Mach-O UUID.
 
 For binaries with detached symbols, keep the matching DWARF alongside the
 executable (`.build-id/` on Linux, `.dSYM` on macOS).

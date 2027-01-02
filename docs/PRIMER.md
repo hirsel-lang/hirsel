@@ -56,11 +56,11 @@ fn f(x: u64) -> u64 { let x = x + 1; x }                  // f(4) is 5
 fn f(x: u64, x: u64) -> u64 { x }                         // refused: LANG-7, x twice
 ```
 
-- Generic bounds are fixed: `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `codec`,
-  `inert`, `packed`, `streamable`, `integer`, `float`, `byte_array` and `noalloc_drop`. No traits or operator
-  overloading.
+- Generic bounds are fixed (16): `plain`, `shareable`, `send`, `cross`, `key`, `ordered`,
+  `codec`, `inert`, `packed`, `streamable`, `readable`, `buildable`, `integer`, `float`,
+  `byte_array`, and `noalloc_drop`. No traits or operator overloading.
 - Numbers never convert implicitly. `int.widen`, `int.narrow` and `int.try_narrow` change
-  widths, and `x + y` needs one type.
+  widths, `x + y` needs one type, and `+%`, `-%`, `*%` wrap on overflow instead of failing.
 - The expected type resolves variants like `Some(x)`. `type SplitError = NoParts()`
   declares one nullary variant; without `()`, it aliases a type. Construct it as
   `NoParts()`.
@@ -258,7 +258,7 @@ fn width(s: String) -> u64 {
 `@compact(W) type` declares region data: one contiguous blob with `W`-wide offsets, built in
 place through `build_in`'s `Dest` or `build_stream_in`'s `Writer`, and immutable once
 published. Its fields are scalars, `Text`, spans (`FixedSpan`, `SeqSpan`, `IndexedSpan`, `SeqIndex`,
-read via `span.*`, `seq.*`, `indexed.*`), links, and other compact types — never own values:
+read via `span.*`, `seq.*`, `indexed.*`), links, and other compact types (never own values):
 
 ```hirsel
 @compact(u32) type Entry { id: u64, name: Text, scores: FixedSpan[u32] }
@@ -284,13 +284,10 @@ Fixed-size values and deterministic budgets avoid heap traffic on hot paths:
 
 ## 8. Capabilities, suspension, and units
 
-Access files, clocks, network and other effects through explicit
-[capabilities](spec/capabilities.md). Pass `host.read_only(d)` to give a helper
-read access while keeping your writable `Dir`. Grant `main`'s parameters
-with `--grant` and `--dir` at launch or list them in
-[`Program.grants`](spec/hdata.md#program) in `hirsel.hdata`, for example
-`program: Some(Program(grants: Some([Clock])))`.
-`Args` comes from arguments after `--` and needs no grant flag.
+Access files, clocks, `Secret[T]` values, and network through explicit
+[capabilities](spec/capabilities.md) (`HIRSEL_RECORD_MODE=sealed` seals secrets during recording).
+Pass `host.read_only(d)` to narrow a `Dir`. Grant `main`'s parameters with `--grant`/`--dir`
+or [`Program.grants`](spec/hdata.md#program) in `hirsel.hdata`. `Args` needs no grant flag.
 
 ```hirsel
 fn stamp(c: Clock) -> u64 nowait { host.mono_ns(c) }
@@ -299,9 +296,9 @@ fn stamp(c: Clock) -> u64 nowait { host.mono_ns(c) }
 fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, missing Clock argument
 ```
 
-The compiler infers suspension. A callback of type `fn() -> u64` may wait.
-Require `fn() -> u64 nowait` to forbid it. Allocation is separate. Even a
-`nowait` call can grow a list. For `noalloc`, [reserve first and handle a full list](COOKBOOK.md#append-without-allocating).
+The compiler infers suspension. Require `fn() -> u64 nowait` to forbid waiting,
+`nofail` to forbid runtime failures, and `noalloc` to forbid allocation
+([reserve first and handle a full list](COOKBOOK.md#append-without-allocating)).
 
 Waits may observe cancellation. `task.spawn` runs a worker with `send`
 inputs, and `task.cancel_join` cancels and joins it. Use `task.spawn_unit` with
@@ -358,9 +355,7 @@ pkg_v1.Package(
 )
 ```
 
-`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, SHA-256 roots in `hirsel.lock`, and per-dependency `authority` ceilings checked by `hirsel audit`. Each `sources` entry maps a file to a namespace; tests call `pub` items by path (`main.twice(21)`).
-
-List dependent-misuse cases in `tests.refusals` (e.g. `refusals: Some(["refusals/private-read.hirsel"])`). `hirsel test` checks each as a dependent package seeing only `pub` items and matching `// expect: refuse RULE at LINE:COL` ([PROG-4](spec/programs.md#refusal-cases)).
+`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, `min_hirsel` (`"0.6.0"` encoding-7 floor, `"0.7.1"` for `v0.7.1-pre` registry publish; encoding 8 for drivers/providers), `LockedSource` SHA-256 roots in `hirsel.lock` (including `("src/**/*.hirsel", "")` globs), and `authority` ceilings checked by `hirsel audit`. Tests use `@test`, `@sim` (`hirsel sim`), `@rule`, and `@prove` (`hirsel prove`), plus `tests.refusals` ([PROG-4](spec/programs.md#refusal-cases)).
 
 ## 10. The loop
 
@@ -368,31 +363,24 @@ List dependent-misuse cases in `tests.refusals` (e.g. `refusals: Some(["refusals
 hirsel new app && cd app # scaffold
 hirsel check --json # diagnostics
 hirsel explain OWN-7 # rule help
-hirsel fix # safe fixes
-hirsel fmt . # format
+hirsel fix && hirsel fmt . # safe fixes and format
 hirsel test --list
 hirsel test --exact local/app@1/tests/test_twice
+hirsel sim && hirsel prove # simulation and proof obligations
 hirsel run # prints Hello, Hirsel!
-hirsel build --set build.root_limit=1048576 -o program # native binary
+hirsel build --set build.root_limit=1048576 -o program # native binary (or --gpu)
 ```
 
-Read rule IDs in the v2 envelope's top-level `diagnostics`. Use `hirsel help <command> --json`
-for options and `hirsel eval <expr>` for a pure expression. [CLI reference](spec/cli.md).
+Read rule IDs in top-level `diagnostics`. Use `hirsel help <command> --json`, `hirsel eval <expr>`, and `hirsel merge` for syntax-aware three-way merges ([CLI reference](spec/cli.md)).
 
 ### Find an existing operation
 
-Search locally with `hirsel search json --local` and read the signature with
-`hirsel inspect --std --module json --interface --filter "fn parse("`.
-See `hirsel explain index` for packages and the [capability map](../core/std/CAPABILITIES.md).
+Search locally with `hirsel search json --local`, read signatures with
+`hirsel inspect --std --module json --interface --filter "fn parse("`, and check
+`hirsel explain index` or [capabilities](../core/std/CAPABILITIES.md).
 
 ### Places
 
-`hirsel new notes --place` creates a Place with durable Store state and typed
-calls. Run `hirsel dev` in `notes/` to serve it and refresh the browser SDK.
-
-### Web UIs and live updates
-
-Subscribe over `/hirsel` for live queries, feeds and rooms.
-See [live recipes](COOKBOOK.md#live-updates-from-store) for raw HTTP alternatives.
+`hirsel new notes --place` creates a Place (`compose()` in `app.hirsel`) with Store state and typed calls. Run `hirsel dev` (or `hirsel dev --gpu` for shaders) to serve it and refresh the browser SDK. Subscribe over `/hirsel` for live queries, feeds, and rooms ([live recipes](COOKBOOK.md#live-updates-from-store)).
 
 [Places](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

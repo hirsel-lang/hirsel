@@ -7,10 +7,10 @@ works offline after installation. See `hirsel explain index` for the [task map](
 ## Install
 
 <!-- bootstrap -->
-Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28 or later. Musl is unsupported. On macOS or Windows 11 WSL2, follow [Which release do I install?](FAQ.md#which-release-do-i-install).
+Install [Hirsel `v0.7.1-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.7.1-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28 or later. Musl is unsupported. On macOS or Windows 11 WSL2, follow [Which release do I install?](FAQ.md#which-release-do-i-install).
 
 ```sh
-curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
+curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.7.1-pre/install.sh | env HIRSEL_VERSION=v0.7.1-pre sh
 ```
 
 Open a new terminal and run `hirsel version`. Follow the guide shipped with
@@ -35,8 +35,11 @@ hirsel run
 
 The test in `tests/tests.hirsel` passes and the program prints `Hello, Hirsel!`.
 Copy test names from `--list`. Here `local/app` is the package in `hirsel.hdata`
-and `hello` is the directory. Inspect `main.twice` with
-`hirsel inspect --module main --interface`. See [Package layout](packages.md#package-layout).
+and `hello` is the directory. Newly scaffolded manifests use deterministic source
+globs (`sources: [("src/**/*.hirsel", "")]` and `tests.sources: [("tests/**/*.hirsel", "")]`)
+that honor `.gitignore` and pin matched files via `LockedSource` SHA-256 digests in
+`hirsel.lock`. Inspect `main.twice` with `hirsel inspect --module main --interface`.
+See [Package layout](packages.md#package-layout).
 
 ## Read a file
 
@@ -128,8 +131,8 @@ Open the public address printed by `hirsel dev` over HTTP. In another terminal i
 
 Deploying requires a running Hirsel host and a saved host context name in `HIRSEL_CONTEXT` (context file paths are not supported by `op decide` yet). Follow [Deploy a Place](DEPLOY.md) to pair a host, package the web assets, and set the HTTPS route.
 
-`app.hirsel` declares a single-host App release and its members. Inspect the
-App and review the plan before deploying.
+`app.hirsel` declares a single-host App release and its members through `compose()`.
+Inspect the App and review the plan before deploying.
 
 ```sh
 hirsel inspect app.hirsel --json
@@ -156,7 +159,9 @@ cd mylib
 hirsel test --all
 ```
 
-For package encoding 7, packing and publishing require `min_hirsel: "0.6.0"` or later.
+For package encoding 7, the reader floor is `min_hirsel: "0.6.0"`, while publishing to
+the registry with `v0.7.1-pre` requires `min_hirsel: "0.7.1"`. Package encoding 8 is
+used by drivers and packages declaring provider inputs, operations, or a protocol.
 
 Enroll a new scope once and follow any domain proof prompt. For existing public owner keys, use `--owner`.
 

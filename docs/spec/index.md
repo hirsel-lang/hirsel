@@ -2,13 +2,13 @@
 
 **Good fences make fast systems.**
 
-Hirsel unifies the language, database, actor runtime, deterministic simulator, and deployment fleet under one compiler and one capability model.
+Hirsel unifies the language, embedded Store, actor runtime, deterministic simulator, and single-host App model under one compiler and one capability system. Multi-host topologies, sharding, and orchestration build in userspace on top of optional Fleet and Compute primitives.
 
 - Rust-class speed with memory and concurrency safety. Across 30 matched Structures cases on Zen 5, the median Hirsel/Rust ratios were 0.95× for retired user instructions and 0.94× for operation time. Checked Hirsel has no undefined behaviour and no data races, provided any native foreign code honours its contract. Hirsel needs no garbage collector or lifetime annotations. The compiler emits native code through its own backend and Wasm32 modules for compute. [Benchmark context](../../README.md#benchmarks) · [Foreign code](foreign.md)
 - Capabilities enter through parameters and grants. Byte and step budgets bound execution. Run `hirsel audit` to see which authority your dependencies can reach. [Capabilities](capabilities.md) · [Budgets](budgets.md) · [Audit](cli.md#auditing-dependencies)
 - A Place pairs an actor with an embedded B+tree database. Store has typed tables with secondary indexes, including spatial keys defined by the application. Search and Vector add BM25 and vector indexes. Store supports S3-backed archival and point-in-time restore. Runner serves live query diffs, Rooms and scheduled jobs. [Store](../../core/programs/store/STORE-SPEC.md) · [Search](https://github.com/hirsel-lang/search) · [Vector](https://github.com/hirsel-lang/vector) · [Runner](../../core/programs/runner/RUNNER-SPEC.md)
 - Test under deterministic simulation and replay recorded runs. Lean 4 proves properties of the CoreIR ownership model. TLA+ models check Store, Runner and Fleet protocol invariants. [Replay](../recording.md) · [Proofs and models](../../proofs/)
-- Deploy Places across hosts and cut over to new builds with Fleet. Generate self-contained TypeScript and Swift SDKs for clients. Find versioned packages at [pkg.hirsel.ai](https://pkg.hirsel.ai). [Fleet](fleet.md) · [SDKs](sdk.md)
+- Build single-host Apps with `app.hirsel`, or compose multi-host topologies in userspace using optional Fleet primitives. Generate self-contained TypeScript and Swift SDKs for clients. Find versioned packages at [pkg.hirsel.ai](https://pkg.hirsel.ai). [App](app.md) · [Fleet](fleet.md) · [SDKs](sdk.md)
 - Hirsel is for humans and coding agents. Complete signatures let both read a function on its own. Run `hirsel docs show guide/primer` for your installed compiler's language rules and `hirsel search QUERY` to find libraries and public symbols. [Signatures](language.md#lang-8-signatures) · [Agent tools](../../README.md#for-agents)
 
 Hirsel is a systems-level, general-purpose language.
@@ -97,6 +97,7 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [Certs](certs.md) | CERT-1 to CERT-7 |
 | [Tenants](tenants.md) | TEN-1 to TEN-5, TEN-7, TEN-8 |
 | [Compute](compute.md) | COMP-1 to COMP-10 |
+| [GPU shaders](gpu.md) | |
 | [Embedding](embed.md) | EMB-1 to EMB-9 |
 | [Core library](core.md) | |
 | [Core cryptography](core-crypto.md) | |

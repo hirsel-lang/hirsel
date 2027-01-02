@@ -1645,8 +1645,8 @@ the host kept after splitting the records it took from the kernel and filtering 
 member it lists each datagram the
 intake wrote into the member's queue. The ingress filter, a full queue, a dropped member and
 a cut record discard before that point, so they never appear in the trace. The harness is a
-socket-transfer law over the reactor; its Rust form is at tag `archive/rust-reference` and it is
-not built in Hirsel. Its oracle is that trace, not the sender's sequence: a loopback kernel may drop on a full queue, and only
+socket-transfer law over the reactor (historically implemented in the archived Rust reference
+tree at tag `archive/rust-reference`<!-- doc-ref: historical -->). Its oracle is that trace, not the sender's sequence: a loopback kernel may drop on a full queue, and only
 the trace tells that drop from a transfer error.
 
 **Replay.** The grant snapshot holds each UDP rule's direction, prefix and ports. An issue

@@ -2226,6 +2226,7 @@ every target whose shell the toolchain has and needs no handler.
 | `x86_64-unknown-linux-gnu` | `direct` |
 | `aarch64-unknown-linux-gnu` | `direct` |
 | `aarch64-apple-darwin` | `direct-darwin` |
+| `x86_64-pc-windows-msvc` | `direct` (native PE32+ standalone emission) |
 
 `--runtime` selects a compatible shell for an executable build, recipe
 assembly or `test --entry`. It cannot add recording support. Recipe assembly takes the
@@ -3950,7 +3951,8 @@ See the [command reference](cli-tools.md) for the following topics.
 - <a id="workloads"></a>[Workloads](cli-tools.md#workloads)
 - <a id="debug-commands"></a>[Debug commands](cli-tools.md#debug-commands)
 - <a id="tape-commands"></a>[Tape commands](cli-tools.md#tape-commands)
-- <a id="debug-commands-1"></a>[Interactive debugging (planned)](cli-tools.md#debug-commands-1)
+- <a id="debug-commands-1"></a><a id="tape-debugging-commands"></a>[Tape debugging commands](cli-tools.md#tape-debugging-commands)
+- <a id="sim-and-verify"></a>Simulation (`hirsel sim` runs discovered `@sim` functions under a deterministic virtual world with 16 seeds, `pct3`, bounded skew, and `--sim-fail-on-starvation` by default; see [Testing and simulation](../testing-and-simulation.md)) and checked-IR verification (`hirsel verify`; see [Checked IR verification](../checked-ir-verification.md))
 - <a id="store-commands"></a>[Store commands](cli-tools.md#store-commands)
 - <a id="coverage"></a>[Coverage](cli-tools.md#coverage)
 - <a id="test-rounds-and-explanation"></a>[Test rounds and explanation](cli-tools.md#test-rounds-and-explanation)

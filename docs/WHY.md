@@ -14,7 +14,7 @@ A library can define a careful API. Its guarantees end at the API boundary if ca
 
 1. **Explicit capabilities.** `CAP-1` gives Hirsel code zero ambient authority. A function needs a capability to open a socket, read a file, look up a secret, or read the clock. Capabilities enter at launch and flow through function parameters. The compiler checks dependency authority ceilings, and `hirsel audit --since origin/main` reports new capability kinds reached by workspace exports, with a call path. [Capabilities](https://hirsel.ai/docs/spec/capabilities/)
 2. **Hard in-process limits.** Ownership reclaims memory without a garbage collector. `bound bytes` caps charged allocations and `bound steps` caps execution steps. `isolate` lets a caller handle exhaustion as a value, so a runaway Hirsel plugin can stop while its host keeps serving. [Memory](https://hirsel.ai/docs/spec/memory/) and [Brownout](https://hirsel.ai/blog/brownout/)
-3. **Local complete signatures.** Under `LANG-8`, the checker needs a function's body and the signatures and type summaries it names. Ownership modes, capabilities, waiting, and a `noalloc` promise are visible where a reviewer checks the call. The `Clock` parameter below is how the function gets permission to read the monotonic clock. [Language signatures](https://hirsel.ai/docs/spec/language/#lang-8-signatures)
+3. **Local complete signatures.** Under `LANG-8`, the checker needs a function's body and the signatures and type summaries it names. Ownership modes, capabilities, `nowait`, `noalloc`, and `nofail` promises are visible where a reviewer checks the call. The `Clock` parameter below is how the function gets permission to read the monotonic clock. [Language signatures](https://hirsel.ai/docs/spec/language/#lang-8-signatures)
 
    ```hirsel
    fn stamp(clock: Clock) -> u64 {
@@ -32,7 +32,7 @@ Good fences make fast systems.
 
 For example, give each team its own board in a separate Place. Moving a card between columns and saving the request receipt can happen in one transaction. Subscribers see the change once it is durable. Moving a card to another team's board crosses a Place boundary. Strict serializability stops there, so the two Places need an [explicit protocol](https://hirsel.ai/docs/fleet-and-scaling/#why-hirsel-has-no-cross-place-2pc).
 
-Run a Place locally, on a Linux host you operate, or as part of a Fleet. Hirsel also compiles standalone native programs and Wasm modules. [Your first Place](https://hirsel.ai/docs/places/) and [Deploying Hirsel](https://hirsel.ai/docs/deploy/)
+Run a Place locally or on a Linux host you operate; multi-host topologies, sharding, and orchestration live in userspace. Hirsel also compiles standalone native programs, Wasm32 compute modules, and GPU shaders (`SPIR-V`, `MSL`, `WGSL`). [Your first Place](https://hirsel.ai/docs/places/) and [Deploying Hirsel](https://hirsel.ai/docs/deploy/)
 
 ## Honest comparisons
 
@@ -50,4 +50,4 @@ Run a Place locally, on a Linux host you operate, or as part of a Fleet. Hirsel 
 - You need arbitrary cross-tenant SQL, ad-hoc joins, or BI connectors. Use a relational or analytical database. For atomic writes across arbitrary shards, use a database that offers distributed transactions. [Place Store](https://hirsel.ai/docs/place-store/)
 - You need a managed production service on day one. The documented Place deployment expects you to operate a Linux host with systemd and cgroup v2, and configure HTTPS and a production issuer. [Deploying Hirsel](https://hirsel.ai/docs/deploy/)
 - Your application depends on deep Python, JVM, or C ecosystems, such as ML training libraries or a large existing SDK. Keep that stack if the cost of wrapping it outweighs the Place boundary. [Foreign code](https://hirsel.ai/docs/foreign/)
-- You need native Windows binaries or production macOS Place hosting. Consult the current platform matrix before building around a target. [Install](https://hirsel.ai/docs/install/) and [Pre-1.0 status](https://hirsel.ai/docs/status/)
+- You need production Windows or macOS Place hosting. Native Windows (`x86_64-pc-windows-msvc`) PE32+ cross-compilation and smoke tests are shipped for standalone programs, while hosted Places require Linux. Consult the current platform matrix before building around a target. [Install](https://hirsel.ai/docs/install/) and [Pre-1.0 status](https://hirsel.ai/docs/status/)

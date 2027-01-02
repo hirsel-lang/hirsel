@@ -5,9 +5,9 @@ build. It runs the same code revision, and each of its bodies keeps what a debug
 read a suspended task: where the body is, and the values it still needs. The tape debugger
 replays a recorded tape against a capture build to reach a point in the run.
 
-Version note (2026-12-01, tape-debugger-ff-a-6301): first text. Key tag `hirsel.capture.v1`.
-This text defines the build and the code its bodies hold. The capture runtime, the anchors it
-writes and the command that makes a capture build are not defined yet.
+Key tag `hirsel.capture.v1`. This text defines the build and the code its bodies hold.
+The capture runtime, the anchors it writes and the command that makes a capture build are not
+defined yet.
 
 ## It never reaches serving
 
@@ -31,7 +31,7 @@ writes and the command that makes a capture build are not defined yet.
   one revision.
 - **Pass order.** The capture pass is the last pass over the program and the last over its
   std. It reads the bodies as every other pass left them, with no returnable variants.
-- **Shape.** A capture build is an optimized LLVM build. The switch is refused on any other.
+- **Shape.** A capture build is a native build with the capture switch enabled. The switch is refused on any other build mode.
 
 ## Sites
 
@@ -62,9 +62,9 @@ to 8 bytes, and its size is a multiple of 8.
   for the whole activation. Any other slot stays outside the frame.
 
 The layout is a function of the module the capture pass is given, and of nothing else:
-`hirsel_core_ir::capture::layout`. The capture
-pass and every reader of a frame call that one function. Liveness has one definition,
-`hirsel_core_ir::liveness`, which the returnable pass shares.
+the compiler's Core IR capture layout helper. The capture
+pass and every reader of a frame call that one function. Liveness has one definition
+in Core IR, which the returnable pass shares.
 
 ## What the pass adds
 

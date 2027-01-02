@@ -4,7 +4,7 @@ A single Place is strictly serializable: one fenced writer processes commits in 
 
 ## Where one Place's ceiling sits
 
-Every Place owns one Store writer, one commit history, and explicit resource bounds documented in [Place Store](/docs/place-store/#hard-limits-and-thresholds):
+Every Place owns one Store writer, one commit history, and explicit resource bounds documented in [Place Store](place-store.md#hard-limits-and-thresholds):
 
 | Boundary | Default or hard ceiling | What happens when you hit it |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ When one table outgrows RAM, switch that collection to `Tiered` residency on `Di
 
 ## Multi-tenant partitioning: Place Classes and `tenants@1`
 
-A [Place class](/docs/spec/launch/#place-classes) is a configuration approved for
+A [Place class](spec/launch.md#place-classes) is a configuration approved for
 an App installation. Its holders share a namespace, a budget and the Places
 registered under it. A hosted program can hold `Places` without running a
 Place itself. The operator approves the code or publication limit, grants,
@@ -36,7 +36,7 @@ class room, resources and optional wildcard site.
   On a Bucket seat with `retire: Delete`, Store installs a permanent
   `PlaceTombstone` before sweeping objects.
 
-The [`hirsel.ai/tenants@1`](/docs/spec/tenants/) package layers a complete multi-tenant control plane on top of Place Classes:
+The [`hirsel.ai/tenants@1`](spec/tenants.md) package layers a complete multi-tenant control plane on top of Place Classes:
 
 - `TEN-1` and `TEN-2` map application tenant keys and epochs to `Reach` records in an application directory.
 - `TEN-3` tracks lifecycle states (`Creating`, `Active`, `Suspended`, `Removed`). Suspending a tenant withholds its `Reach` while keeping its Store intact.
@@ -44,7 +44,7 @@ The [`hirsel.ai/tenants@1`](/docs/spec/tenants/) package layers a complete multi
 - `TEN-7` checks `Active` membership in that directory before routing or handling calls from a tenant Place.
 - `TEN-8` rolls a new template across tenant Places in bounded pages (`Upgrade(template, fates)`), recording per-tenant refusals without halting the rest of the rollout.
 
-For a bucket-backed Place, use an operator-approved Published class to admit `places.publish` and `places.upgrade` for user-authored code. See the [Fleet specification](/docs/spec/fleet/#flt-10-a-host-runs-a-bucket-backed-place) and [Launch specification](/docs/spec/launch/).
+For a bucket-backed Place, use an operator-approved Published class to admit `places.publish` and `places.upgrade` for user-authored code. See the [Fleet specification](spec/fleet.md#flt-10-a-host-runs-a-bucket-backed-place) and [Launch specification](spec/launch.md).
 
 ## Cross-Place calls, Rooms, pools, and why not 2PC
 
@@ -56,7 +56,7 @@ One Place calls an entry of another through a `places.Ref[A, R]` and `places.cal
 
 Alongside durable Store tables, `runner.room` provides ephemeral pub/sub presence and messaging channels scoped by a `query_as` admission view (`GrantSet`) and funded out of session memory. Rooms carry live presence, cursors, or signaling without writing transient churn to the Store journal.
 
-Places under the same approved pool policy can share a pack host process (`ScopedPool` and pooled class partition bounds via `PoolId`), cutting per-Place overhead to ~777 KiB PSS and ~9.4 FDs in the `3f5e5e9c` measurement (see [Benchmarks](/docs/benchmarks/#memory-per-place-and-wake-latency)). Different customers still run in separate OS processes so memory and timing side channels stay isolated.
+Places under the same approved pool policy can share a pack host process (`ScopedPool` and pooled class partition bounds via `PoolId`), cutting per-Place overhead dramatically (see [Benchmarks](https://hirsel.ai/docs/benchmarks/) and [hirsel-lang/benchmarks](https://github.com/hirsel-lang/benchmarks)). Different customers still run in separate OS processes so memory and timing side channels stay isolated.
 
 ### Why Hirsel has no cross-Place 2PC
 
@@ -65,27 +65,27 @@ Places under the same approved pool policy can share a pack host process (`Scope
 Instead, multi-Place workflows compose atomic single-Place commits with two patterns:
 
 1. **Durable outbox.** A transaction writes its domain state and an outbox row (or trigger) in one atomic commit. After `store.durable`, a granted worker dispatches the cross-Place call with an idempotency key derived from `(run, step)` and deletes the outbox row once the target acknowledges.
-2. **Reservations and compensation.** Multi-party operations such as marketplace splits reserve funds or inventory on each participant Place, commit a coordinator decision, and settle or release legs idempotently. You can break this live in your browser by killing hosts mid-split and dropping phase replies while checking money conservation in the [Payment Ledger](/gallery/payment-ledger/) and [Workflow Engine](/gallery/workflow-engine/) Wasm simulators.
+2. **Reservations and compensation.** Multi-party operations such as marketplace splits reserve funds or inventory on each participant Place, commit a coordinator decision, and settle or release legs idempotently. You can break this live in your browser by killing hosts mid-split and dropping phase replies while checking money conservation in the [Payment Ledger](https://hirsel.ai/gallery/payment-ledger/) and [Workflow Engine](https://hirsel.ai/gallery/workflow-engine/) Wasm simulators.
 
 ## Exact-version forks
 
 Label a source commit with `store.mark_version(mut tx, labels, key)`. From a read snapshot, call
 `runner.fork_at(p, source_key, expected_source, request_id, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
 Provision the destination with `places.ensure_from(p, destination_key, seed, source_key, expected_source, Cut(cut), intent)`.
-`Cut(cut)` selects `ForkAt::Cut`. See [Place Store](/docs/place-store/#cross-place-exact-version-forks) for the return values and selectors.
+`Cut(cut)` selects `ForkAt::Cut`. See [Place Store](place-store.md#cross-place-exact-version-forks) for the return values and selectors.
 
 The destination receives a separately resealed copy of the selected data with its own Store identity and commit history. Inherited intents stay inert, so a fork cannot send on or fence its origin's call streams.
 
 ## Bare-box Fleet: found, enroll, place and drain
 
-Fleet is self-hosted. Start on one host or run Places across several hosts you control. The [deployment guide](/docs/deploy/) covers host requirements and setup.
+Fleet is self-hosted. Start on one host or run Places across several hosts you control. The [deployment guide](DEPLOY.md) covers host requirements and setup.
 
 ### Choose the bucket before founding
 
 The first start decides where the Fleet's Places live, and nothing converts it later.
 
 - **One host.** `sudo hirsel up` with no Fleet settings starts `hirsel-state.service`, a loopback bucket (`hirsel-fleet-bucket.service`) under `STATE/bucket` with `fsync` enabled, a controller (`hirsel-fleet-control.service`) on `127.0.0.1:7443`, and `hirsel.service`, then founds node 1 on them. Pass `--recovery-recipient HEX` to seal the host vault to an off-box X25519 public key, or let `up` create `/etc/hirsel/recovery.key` (`root:root`, `0400`) on first install and copy that file off the machine. Bucket and controller credentials (`fleet_bucket`, `fleet_control_write`) are generated once and stored sealed in `STATE/sealed`. An invitation minted on this host carries loopback coordinates, which no other host can reach. This Fleet stays on one host.
-- **Several hosts.** Found on an external S3 bucket that every host can reach. Before the first start, configure the bucket's versioning and lifecycle rule ([`fleet.bucket.recover_days`](operator-settings.md#fleet-bucket-recover-days)). Install the `fleet_bucket` and `fleet_control_write` credentials in the host's sealed vault and set the four `HIRSEL_FLEET_BUCKET_*` variables with `systemctl set-environment` (the generated `hirsel-fleet-control.service` unit forwards only those four variables via `PassEnvironment=`; pass any other controller environment overrides via a systemd drop-in). Then run `sudo hirsel up --fleet-listen IP:PORT` with an address the other hosts can route to. The founding start writes the coordinates to `STATE/store`; later starts read them from there. See [Fleet: external bucket](/docs/spec/fleet/#flt-3-control-place-fleet1-and-controller-takeover).
+- **Several hosts.** Found on an external S3 bucket that every host can reach. Before the first start, configure the bucket's versioning and lifecycle rule ([`fleet.bucket.recover_days`](operator-settings.md#fleet-bucket-recover-days)). Install the `fleet_bucket` and `fleet_control_write` credentials in the host's sealed vault and set the four `HIRSEL_FLEET_BUCKET_*` variables with `systemctl set-environment` (the generated `hirsel-fleet-control.service` unit forwards only those four variables via `PassEnvironment=`; pass any other controller environment overrides via a systemd drop-in). Then run `sudo hirsel up --fleet-listen IP:PORT` with an address the other hosts can route to. The founding start writes the coordinates to `STATE/store`; later starts read them from there. See [Fleet: external bucket](spec/fleet.md#flt-3-control-place-fleet1-and-controller-takeover).
 
 There is no Directory-to-bucket or loopback-to-external conversion command. To grow a one-host install, found a new Fleet on an external bucket and deploy your Apps to it.
 
@@ -95,7 +95,7 @@ On the controller host, `hirsel fleet invite --state DIR [--failure-domain LABEL
 
 ### Admission, placement and readiness are separate
 
-1. **App admission.** `hirsel op decide` approves the plan in [Deploy](/docs/deploy/), and the catalog admits the App's root groups. Admission does not place a Place on a host.
+1. **App admission.** `hirsel op decide` approves the plan in [Deploy](DEPLOY.md), and the catalog admits the App's root groups. Admission does not place a Place on a host.
 2. **Placement.** If `hirsel op get` reports the effect `awaiting_store`, the root group is admitted and waits for an operator Placement. A fresh root on a Fleet Bucket host is first held at the `registration` stage: `hirsel fleet review --group NAME --registration OP --place P --node N` records the reviewed seat, `hirsel op decide` approves the registration, and `hirsel fleet place --request-id ID` asks the controller to assign it. `PlacementAccepted` names the chosen node and incarnation. It is a committed verdict, not proof that the group serves. All members of an App live on one node, so the review refuses a node other than the App's. If the release creates Places, approve them for the App next with `hirsel fleet places-approve`, and again when an update changes who creates them or how many. After a `busy` answer or a lost connection, resend the same `hirsel fleet place --request-id ID`.
 3. **Readiness.** `hirsel status --group NAME --ready` exits 0 for fresh serving evidence, 1 for a known unready state and 75 when evidence is missing or indeterminate. This is the readiness check.
 
@@ -105,9 +105,9 @@ A durable commit acknowledgement says a write is durable in the Place's Store. I
 
 `hirsel fleet drain NODE --state DIR --wait` closes admission to NODE and prints a receipt. The controller then moves each Place the node holds to an eligible destination: a serving, recently heard host with a free slot. The drain is `completed` only when the node holds no Place, no open permit targets it, and no App name that the controller publishes still leads to it. You can then stop the host. A Place with no eligible destination stays on the node, and the drain stays incomplete. A host that has no release of the App refuses the Place, the Place stays where it is, and `hirsel fleet status` and the drain name the host and the reason. When no other host can take it, `--wait` exits 1 with that reason. After you fix the cause, run the drain again. When a strict majority of a failure domain is suspect, the correlated-disruption breaker freezes drain permits. With `--wait` the command exits 75 when the receipt goes stale or the controller stops answering. Run the same drain again to reread it.
 
-`hirsel fleet drain NODE --end --state DIR` ends a drain. NODE takes Apps again. Moves already permitted finish, and Places that have not moved stay. The controller's own host takes part like any other host: Places can move onto it and off it. See [FLT-4](/docs/spec/fleet/#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
+`hirsel fleet drain NODE --end --state DIR` ends a drain. NODE takes Apps again. Moves already permitted finish, and Places that have not moved stay. The controller's own host takes part like any other host: Places can move onto it and off it. See [FLT-4](spec/fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
 
-An App's address moves with it. With `STATE/identity/dns.hdata` the controller points one name per App at its host, and changes it only when the new host serves the App with a usable certificate for that name. Make every other name of the App, and a wildcard for each published suffix, a CNAME of that name once. Without the file nothing is published: `hirsel fleet status` lists each web name with the host it must point at and what its certificate waits for. The controller changes only addresses it wrote. If you have a shared record that listed the hosts of the Fleet, it keeps its last addresses, including those of hosts that are gone, until you delete it. Remove the field `record_name` from an older `dns.hdata`. See [App names](/docs/spec/fleet/#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
+An App's address moves with it. With `STATE/identity/dns.hdata` the controller points one name per App at its host, and changes it only when the new host serves the App with a usable certificate for that name. Make every other name of the App, and a wildcard for each published suffix, a CNAME of that name once. Without the file nothing is published: `hirsel fleet status` lists each web name with the host it must point at and what its certificate waits for. The controller changes only addresses it wrote. If you have a shared record that listed the hosts of the Fleet, it keeps its last addresses, including those of hosts that are gone, until you delete it. Remove the field `record_name` from an older `dns.hdata`. See [App names](spec/fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain).
 
 A move resets the Place's `PlaceSessionStream` sessions, so clients reconnect. When a host is silent for [`host.fleet.host_lost_ms`](launch-settings.md#host-fleet-host-lost-ms), 6 seconds by default, the controller moves its Apps and their Places to other hosts without being asked. A drain needs nothing from the drained node, so draining a dead host gives the same result. A host that comes back later finds its old claims refused. Fleet makes no recovery-time promise. How long a lost host's Places take to serve elsewhere depends on detection windows, destination capacity and the bucket.
 

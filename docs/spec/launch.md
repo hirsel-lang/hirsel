@@ -28,8 +28,8 @@ record the allowance of the described launch.
 `revision` is the 32-byte `code.revision` of the
 program's entry ([PROG-9](programs.md#prog-9-code-descriptors)), the value a recording's admission
 already compares ([recording](../recording.md#what-a-recording-holds)), or unavailable for a
-program assembled without revisions. It names the code, not the bytes: the same program built by
-Cranelift or LLVM, at another optimisation level, or as a recording build has one revision and
+program assembled without revisions. It names the code, not the bytes: the same program built with
+another backend, compiler version, or as a recording build has one revision and
 different digests. The **release identity** is `revision`, `n_place`, the exported list, the HTTP route
 bindings and the per-export slot schemas (RUNNER-SPEC §6 "One identity"), and it, not the digest, binds a store, matches a host record and
 stamps a granted trigger. Welcome, `Status`, refusals and the release rows report
@@ -42,7 +42,6 @@ and is not launch metadata: v2.51's `assembly` field and its launch option are d
 given, and the runtime records that it was given; otherwise the place runs at its own
 `Closed.n_place` (or `PlaceConfig.n_place` for local `operate`; RUNNER-SPEC §6 "One n_place"). The platform host and launcher always
 give it. A const-parameter mechanism was
-consideredA const-parameter mechanism was
 considered and left out: it is a separate language feature and is unnecessary
 for launch configuration. There is no compiler rule naming `runner@1/runner` to
 require or extract a constant argument.
@@ -51,7 +50,7 @@ require or extract a constant argument.
   mapping of it and keeps only the digest. The link names the inode that the
   process runs, so replacement, rename or deletion of the file after launch
   leaves the digest stable. If the link cannot be opened or mapped, the digest
-  is unavailable. Both native backends use the same runtime launch boundary. A
+  is unavailable. The native backend uses the runtime launch boundary. A
   closed executable with no digest reader does not hash its image on a run that
   is not recorded.
 - Darwin has no name for the running image itself, only the path it was started
@@ -593,7 +592,7 @@ version and these parts:
   Admission reads it from the installation and checks its length and hash. Only bodies verified
   without app-bound constant slots can reuse the recorded Core check. Before publishing the
   recipe the host copies every imported body into its durable store;
-- the launch inputs: the backend (Cranelift or LLVM release), the target, the root limit,
+- the launch inputs: the backend (`direct`), the target, the root limit,
   `n_place`, three one-byte booleans (`unit`, `exit_status` and `accepts_place_links`),
   and the **grant bindings**. A unit entry cannot carry an exit status.
 
@@ -983,7 +982,7 @@ objects it lacks.
    submits"). A matching pass from step 5 establishes that the same verifier accepted each body
    with its constants bound. The attempt charges the lookup and digest checks and checks its
    own deadline before it succeeds. Native object and release-image emission verify every
-   final CoreIR module before handing it to Cranelift or LLVM.
+   final CoreIR module before code generation.
 
    A release is admitted again, by the rules of the assembler in use then, when it is deployed
    or redeployed, rolled back to, captured, registered on another host, or named by a class
@@ -2105,8 +2104,8 @@ location without source text or paths. An install refusal reports its typed reas
 | `SERVER` has no server entry | the build's refusal |
 | an option dev does not take | `unsupported dev option` |
 
-**Laws** (the dev/add design's slices S1-S5; cases in the package-directory harness of
-`archive/rust-reference:crates/hirsel-driver-tests/tests/native_laws/test_run_native.rs`<!-- doc-ref: historical --> unless named):
+**Laws** (the dev/add design's slices S1-S5; originally verified in the archived Rust reference
+harness, `archive/rust-reference`<!-- doc-ref: historical -->, and carried forward into the self-hosted CLI laws):
 
 - data written in one session is read in the next (the store is not recreated);
 - changed code installs and unchanged code reopens, by the typed replies (`PlaceInstalled(v)`
@@ -4938,7 +4937,7 @@ retirement bytes at Stage under the pool's
 [retired-code budget](packing.md#pack-3-the-compiler-service).
 If the reservation fails, the serving head stays active.
 
-**Cold-wake budget.** The packed Cranelift recovery fixture has a 1,000 ms budget for the first
+**Cold-wake budget.** The packed native recovery fixture has a 1,000 ms budget for the first
 `GET /hirsel/status` after the group reports `Cold`. The timer starts before the client
 connects and ends when it has read the complete `200 ready` response. It includes the
 wait in the listener backlog, the host's start order, Place execution startup, native

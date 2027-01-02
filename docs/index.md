@@ -29,7 +29,7 @@ Run `hirsel explain index` for this map. Open any ID below offline, for example
 
 ## Capabilities, grants and permissions (abilities)
 
-- Why is a grant needed? `hirsel inspect --why-grant Stdout`. Pass capabilities as parameters. Narrow with `host.read_only(d)` or `net.narrow(n, rules)`. See `guide/capabilities`, `spec/capabilities#cap-4-entry-grants`.
+- Why is a grant needed? `hirsel inspect --why-grant Stdout`. Pass capabilities as parameters. Narrow with `host.read_only(d)` or `net.narrow(n, rules)`. Protect credentials with `Secret[T]` and `HIRSEL_RECORD_MODE=sealed`. See `guide/capabilities`, `spec/capabilities#cap-4-entry-grants`, `spec/secret`.
 - A test lacks a grant? Check `tests.grants` and per-test overrides separately from program grants. See `guide/first-day#read-a-file`.
 - Dependency authority changed? `hirsel audit --since BASE` and `guide/packages#auditing-package-authority`.
 
@@ -55,7 +55,9 @@ Run `hirsel explain index` for this map. Open any ID below offline, for example
 ## Testing and simulation
 
 - Run one test? Copy a full name from `hirsel test --list` into `hirsel test --exact NAME`. See `guide/cookbook#9-testing`.
-- Reproduce a simulated failure? Copy its repro command or use `hirsel test --exact NAME --sim --seed 7`. For properties, schedules and fault injection see `guide/testing-and-simulation`, `guide/laws`.
+- Run `@sim` simulations or `@rule` / `@prove` verification? Use `hirsel sim` (or `hirsel test --exact NAME --sim --seed 7`) and `hirsel prove`. For properties, schedules and fault injection see `guide/testing-and-simulation`, `guide/laws`.
+- Build or hot-reload GPU shaders? Use `hirsel build MEMBER --gpu PLAN` and `hirsel dev --gpu PATH -o PATH`. See `spec/gpu`.
+- Merge Hirsel files structurally? Use `hirsel merge BASE LEFT RIGHT`. See `guide/editors`.
 
 ## Hot reload, debugging and profiling
 
@@ -72,5 +74,5 @@ Run `hirsel explain index` for this map. Open any ID below offline, for example
 ## Reference
 
 - Language and CLI — `spec/index`, `spec/cli`, `guide/why`. Documentation style — `guide/style`.
-- Build from source — `guide/building`. For contributor conventions in a checkout, see [Way of working](agents/way-of-working.md) and [Concurrent lanes](hot-files.md).
+- Build from source: `guide/building`.
 - Recover a local Store — `guide/store-recovery`. Check the on-disk layout in `guide/store-format`.

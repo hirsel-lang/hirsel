@@ -35,26 +35,12 @@ normalised receipt shape is
  "n":4096,"rounds":64,"ops":256,"checksum":536739840,"total_ns":12345}
 ```
 
-The opt-in runner lives outside the Hirsel repository so this benchmark does not
-add Python or shell tooling to the language tree. Run it with a Vx checkout at the
-pinned revision:
-
-```sh
-/workspace/code/hirsel-briefs/vx-async-head-to-head/run.sh /tmp/vx-async-receipt
-```
-
-It builds the Hirsel fixture, builds Vx from `VX_ROOT`, and writes raw output and
-normalised receipts under the supplied directory. To compare already-normalised
-receipts directly, use the same external harness:
-
-```sh
-python3 /workspace/code/hirsel-briefs/vx-async-head-to-head/compare.py \
-  hirsel.json vx.json --out comparison.json
-```
-
-`comparison.json` records both inputs, the exact contract, and `vx_over_hirsel`
-for the supplied wall-clock measurements. It does not claim that a run is
-portable across CPUs or allocators.
+An external runner can build the Hirsel fixture, build Vx from `VX_ROOT`, and write
+raw output and normalised receipts under a supplied output directory without adding
+Python or shell tooling to this repository. Any comparison script should verify that
+both receipts share the same `case`, `n`, `rounds`, `ops`, and `checksum` before
+computing `vx_over_hirsel` from `total_ns`. It does not claim that a run is portable
+across CPUs or allocators.
 
 The Vx source is intentionally kept here as a benchmark fixture. It is not a
 vendored compiler or runtime and it is not part of Hirsel's build graph.
