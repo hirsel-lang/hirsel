@@ -372,10 +372,26 @@ fn clock_generation(ctx: u64) -> u64 noalloc {
     root_counters(rt.borrow(DirectContext, ctx).root) + rt.offset_of(RootCounters, generation)
 }
 
+// A nested join can follow its dependency down and back up while its
+// ancestors sleep. Each handoff spends the normal wake budget. Leave
+// existing wake and compute tiers in place for take_turn.
+@private_kernel
+fn prefer_join(q: u64, ctx: u64, t: u64) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let state = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+    if ctx != cx.unit_root
+        && (state.front | state.compute_head) == 0
+        && rt.borrow(TaskQueue, q).head != t {
+        unlink_child(q, t)
+        splice_after(q, 0, t)
+        state.front = t
+        state.spent = state.spent + 32
+    }
+}
+
 // A local join has exactly one waiter, installed by suspend_wait until its
-// next turn. Completion is already published. An unparked waiter is still in
-// its original queue position, so mark it ready without parking it just to
-// undo that park on its next turn. Keep cross-thread notice ordering intact.
+// next turn. Completion is already published. A waiter still on the ready
+// list needs no park/unpark. Keep cross-thread notice ordering intact.
 @private_kernel
 fn post_join(q: u64, ctx: u64, current: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
@@ -388,11 +404,13 @@ fn post_join(q: u64, ctx: u64, current: u64) noalloc {
         let gen = notice + rt.offset_of(TaskQueue, return_sp)
         if rt.atomic_load64(gen, Relaxed) == 0 {
             tv.wait_deadline = 0
+            prefer_join(q, ctx, t)
         } else if local_join_notice(ctx)
             && rt.load64(notice + rt.offset_of(TaskQueue, tail)) == 0 {
             rt.atomic_store64(gen, 0, Release)
             finish_unpark(q, t)
             requeue_runnable(q, t)
+            prefer_join(q, ctx, t)
         } else {
             make_runnable(q, t)
         }
@@ -1177,6 +1195,18 @@ fn consume(ctx: u64, t: u64, dest: u64, drop_result: bool) -> Join noalloc {
 pub fn hirsel_core_join(ctx: u64, t: u64, dest: u64, site: u64) -> Join noalloc {
     while rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0
         && hirsel_core_cancel_visible(ctx) == 0u8 {
+        let tv = rt.borrow(DirectTask, t)
+        let q = queue(ctx)
+        // Preserve the order of a run of new siblings. Only its first
+        // member, after a suspended task, can move forward.
+        if indexed_queue(ctx)
+            && queue(tv.child) == q
+            && tv.sp == 0
+            && tv.prev != q
+            && tv.prev != 0
+            && rt.borrow(DirectTask, tv.prev).sp != 0 {
+            prefer_join(q, ctx, t)
+        }
         suspend_wait(ctx, 0xffffffffffffffff, t)
     }
     if hirsel_core_poll_cancel(ctx, site) != 0u8 {

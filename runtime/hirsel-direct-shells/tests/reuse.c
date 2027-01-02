@@ -811,6 +811,7 @@ static uint8_t ring(Context *ctx, void *result, void *input) {
 
 // Woken fibers run before a ready sibling, in the order they woke.
 static void wake_order(Context *ctx) {
+    ran = 0;
     HirselCoreValueLayout word = {8, 8, 8, NULL};
     HirselCoreTask *waiting[Bells];
     for (unsigned i = 0; i < Bells; ++i) {
@@ -826,7 +827,34 @@ static void wake_order(Context *ctx) {
         hirsel_core_sender_drop(bell[i].sender);
         assert(!hirsel_core_receiver_drop(ctx, bell[i].receiver));
     }
+    assert(ran == Bells + 1);
     for (unsigned i = 0; i <= Bells; ++i) assert(order[i] == i);
+}
+
+static unsigned joined_before_peer;
+
+static uint8_t join_peer(Context *ctx, void *result, void *input) {
+    assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = *(Word *)input + joined_before_peer;
+    return 0;
+}
+
+static uint8_t join_leaf(Context *ctx, void *result, void *input) {
+    (void)ctx;
+    *(Word *)result = *(Word *)input + 1;
+    return 0;
+}
+
+static uint8_t nested_joins(Context *ctx, void *result, void *input) {
+    wake_order(ctx);
+    Word seed = *(Word *)input;
+    HirselCoreTask *peer = spawn_limited(ctx, join_peer, seed, 4096);
+    for (unsigned i = 0; i < 2048; ++i) {
+        assert(join(ctx, spawn_limited(ctx, join_leaf, i, 4096)) == i + 1);
+        ++joined_before_peer;
+    }
+    *(Word *)result = join(ctx, peer);
+    return 0;
 }
 
 enum { ChainTurns = 4096, ChainBound = 1024 };
@@ -1480,6 +1508,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     waiter_sweep(ctx);
     busy_siblings(ctx);
     wake_order(ctx);
+    assert(join(ctx, spawn(ctx, nested_joins, 7)) < 7 + ChainBound);
     chain_gives_way(ctx);
     staggered_timers(ctx);
     busy_descriptors(ctx);
