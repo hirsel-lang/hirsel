@@ -19,7 +19,7 @@ fn admitted_recording(os: u64) -> bool noalloc {
     let rows = rt.load64(os + 56)
     let descriptor = rt.load64(os + 312)
     let mut valid = count > 0
-        && count <= 6
+        && count <= 8
         && rows != 0
         && rt.load64(os + 16) == 0
         && rt.load64(os + 32) <= 1
@@ -45,7 +45,7 @@ fn admitted_recording(os: u64) -> bool noalloc {
             secrets = secrets + 1
         } else {
             valid = (kind == 0 || kind == 8 || kind == 2 || kind == 4 || kind == 9
-                || kind == 12 || kind == 23) && (mask & (1 << kind)) == 0
+                || kind == 10 || kind == 12 || kind == 23) && (mask & (1 << kind)) == 0
             mask = mask | (1 << kind)
         }
         i = i + 1
@@ -173,11 +173,18 @@ fn accept_change(state: u64, p: u64, raw: u64, n: u64) noalloc {
     rt.store64(pos, revision + 53)
     let count = tape_number(pos, end)
     let settings = rt.load64(pos)
+    let mut arguments = tape_number(pos, end)
+    while arguments != 0 {
+        let length = tape_number(pos, end)
+        rt.store64(pos, rt.load64(pos) + length)
+        arguments = arguments - 1
+    }
+    let image = rt.load64(pos) + 2
     if !equal(revision, revision + from, 32) {
         t.change = 2
     }
     rt.copy(revision, revision + from, 32)
-    rt.copy(settings + 3, settings + 3 + from, 32)
+    rt.copy(image, image + from, 32)
     rt.copy(settings + count - 32, settings + count - 32 + from, 32)
     let same = tape_block(p, end, false)
 }
@@ -187,8 +194,8 @@ fn enter_recording(state: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noal
     let t = rt.borrow_mut(TapeRun, state)
     let os = t.input
     let cfg = rt.stack_alloc(bytes[LiveConfig], 8)
-    let grants = rt.stack_alloc(48, 8)
-    rt.zero(grants, 48)
+    let grants = rt.stack_alloc(64, 8)
+    rt.zero(grants, 64)
     let settings = rt.stack_alloc(bytes[LaunchSettings], 8)
     rt.zero(cfg, bytes[LiveConfig])
     rt.zero(settings, bytes[LaunchSettings])
@@ -326,6 +333,10 @@ fn execute_recording(state: u64, path: u64, entry: fn(u64, u64, u64) -> u8 nowai
                 t.format_version = 37
             }
             ready = rt.load16(raw + 20) == t.format_version
+                && (
+                    !takes_arguments(t.input)
+                        || recorded_arguments(t.input, raw + 39, raw + rt.load64(size))
+                )
         }
     } else if ready {
         ready = rt.syscall(318, p, 16, 1) == 16
@@ -367,9 +378,10 @@ fn execute_recording(state: u64, path: u64, entry: fn(u64, u64, u64) -> u8 nowai
 }
 
 // The compiled entry of a recording build leaves this check to its shell. The views are
-// mapped, so that no allocation precedes the run.
+// mapped, so that no allocation precedes the run. They stay for a program that takes its
+// arguments, whose recording holds them.
 @private_kernel
-fn readable_arguments(stack: u64) -> bool noalloc {
+fn readable_arguments(os: u64, stack: u64) -> bool noalloc {
     let first = stack + 16
     let mut argc = 0
     while rt.load64(first + 8 * argc) != 0 {
@@ -392,8 +404,80 @@ fn readable_arguments(stack: u64) -> bool noalloc {
         diagnostic(0, rt.global(check_record_args), 40)
     }
     let readable = views != 0 && hirsel_core_launch_arguments(0, views, argc)
-    release(views, size)
+    if readable && takes_arguments(os) {
+        rt.store64(os + 8, views)
+        rt.store64(os + 16, argc)
+    } else {
+        release(views, size)
+    }
     readable
+}
+
+@private_kernel
+fn takes_arguments(os: u64) -> bool noalloc {
+    (rt.load64(os + 40) & (1 << 10)) != 0
+}
+
+// A replay gives the program the recorded arguments, never those of its own process. `at` is
+// the recorded entry identity, which the launch record follows. The block that replaces the
+// start's stack holds the count, the program name, each argument and a zero, as the kernel's
+// does, and then the views and the text. It lasts as long as the process.
+@private_kernel
+fn recorded_arguments(os: u64, at: u64, end: u64) -> bool noalloc {
+    let pos = rt.stack_alloc(8, 8)
+    rt.store64(pos, at)
+    let identity = tape_number(pos, end)
+    let mut ok = rt.load64(pos) <= end && identity <= end - rt.load64(pos)
+        && end - rt.load64(pos) - identity >= 53
+    let mut argc = 0
+    let mut last = 0
+    if ok {
+        rt.store64(pos, rt.load64(pos) + identity + 53)
+        let size = tape_number(pos, end)
+        ok = rt.load64(pos) <= end && size <= end - rt.load64(pos)
+        last = rt.load64(pos) + size
+    }
+    if ok {
+        argc = tape_number(pos, last)
+        ok = rt.load64(pos) <= last && argc <= last - rt.load64(pos)
+    }
+    let mut block = 0
+    if ok {
+        block = core_pages(24 * argc + 24 + last - rt.load64(pos))
+        ok = block != 0
+    }
+    if ok {
+        let held = rt.load64(rt.load64(os + 312) + 8)
+        let views = block + 8 * (argc + 3)
+        let mut text = views + 16 * argc
+        rt.store64(block, argc + 1)
+        rt.store64(block + 8, rt.load64(rt.load64(held) + 8))
+        let mut i = 0
+        while i < argc && ok {
+            let n = tape_number(pos, last)
+            let from = rt.load64(pos)
+            ok = from <= last && n <= last - from
+            if ok {
+                let mut j = 0
+                while j < n && rt.load8(from + j) != 0 {
+                    rt.store8(text + j, rt.load8(from + j))
+                    j = j + 1
+                }
+                ok = j == n
+                rt.store64(block + 16 + 8 * i, text)
+                rt.store64(views + 16 * i, text)
+                rt.store64(views + 16 * i + 8, n)
+                rt.store64(pos, from + n)
+                text = text + n + 1
+            }
+            i = i + 1
+        }
+        ok = ok && hirsel_core_launch_arguments(0, views, argc)
+        rt.store64(os + 8, views)
+        rt.store64(os + 16, argc)
+        rt.store64(held, block)
+    }
+    ok
 }
 
 @private_kernel
@@ -418,16 +502,21 @@ fn memory_report_refused() -> bool noalloc {
 @private_kernel
 pub fn hirsel_core_tape_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8 nowait) -> u8 noalloc {
     let mut status = 103u8
+    // The launch is constant. The arguments of this run join its copy.
+    let os = rt.stack_alloc(320, 8)
+    if input != 0 {
+        rt.copy(os, input, 320)
+    }
     if input == 0 || !admitted_recording(input) {
         diagnostic(0, rt.global(check_record_input), 40)
     } else if !memory_report_refused()
         && c.hirsel_core_no_resolver()
-        && readable_arguments(rt.load64(rt.load64(rt.load64(input + 312) + 8))) {
+        && readable_arguments(os, rt.load64(rt.load64(rt.load64(input + 312) + 8))) {
         let path = rt.stack_alloc(4168, 8)
         let state = rt.stack_alloc(bytes[TapeRun], 8)
         rt.zero(state, bytes[TapeRun])
         let t = rt.borrow_mut(TapeRun, state)
-        t.input = input
+        t.input = os
         t.names = names
         t.mode = recording_path(rt.load64(input + 312), path, state)
         let configured = configure_tape_secret(state, t.mode == 2)

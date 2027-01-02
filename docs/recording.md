@@ -25,7 +25,7 @@ to select the recording shell with capture initially off.
 
 The Linux x86-64 standalone entry accepts raw tapes from the same recording
 build. The program must use the scoped runtime. The launcher accepts
-`Clock`, `Tasks`, `Stdout`, `Secret` and `Cores=N` (an unsigned 32-bit count).
+`Clock`, `Tasks`, `Stdout`, `Args`, `Secret` and `Cores=N` (an unsigned 32-bit count).
 The compiler checks the linked operations before starting the program. Unsupported
 grants are refused before opening their sources or touching a recording. Secret
 bindings follow the explicit source-free, sealed or plaintext policy described below.
@@ -57,6 +57,11 @@ bindings follow the explicit source-free, sealed or plaintext policy described b
 - A program without helper units can return part of its memory limit with `task.give_back`. A
   replay charges the same memory, so the call gives the same answer.
 - An entry may take `Tasks` alone, without `Clock`.
+- An entry that takes `Args` records every argument after the program name, in the clear, as
+  in `hirsel run app --grant Args --record run.tape -- one two`. A replay gives the program
+  exactly those arguments and never its own process's. They must fit one 1 MiB block with the
+  rest of the header; a run given more keeps no recording. `args.executable` is refused, because it
+  reads the host outside the replay point. An entry that does not take `Args` records none.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
   the program caught is caught again. With helper units, `isolate` is refused.
@@ -113,7 +118,7 @@ bindings follow the explicit source-free, sealed or plaintext policy described b
   returned on consumption. Replay starts no pool or dedicated thread.
 - The standalone entry excludes mixed local and helper spawns, helper step
   bounds, other handle transfers, native foreign code,
-  program arguments, custom runtimes and other host
+  custom runtimes and other host
   effects. Independent selection of a helper, a candidate for a run with
   helper units and partial
   replay of pruned or opaque streams are outside this entry. Its first
@@ -822,7 +827,8 @@ their commands run.
 
 A recording holds what servers sent to the run, exactly as received, so a recording of a
 run that used a `Net` grant for a TLS session, sent through a `Secret[Bytes]`, or received minted
-tokens, `Authorization` headers, `Random` bytes or environment values holds credentials. Every recording is
+tokens, `Authorization` headers, `Random` bytes or environment values holds credentials. So does one of a
+program that was given a credential as an argument. Every recording is
 treated as **credential-bearing**:
 
 - its file is created readable only by its owner, at a path that does not exist yet;
@@ -834,7 +840,8 @@ treated as **credential-bearing**:
   with the same `--key-file`, and `prune` writes its result unsealed.
 - `hirsel tape inspect PATH` prints the program identity, revision, sizes, every unit with its
   frame counts by kind, and the kind and size of every blob. It never prints recorded bytes or
-  their digests, and it always says that the recording is credential-bearing.
+  their digests, and it always says that the recording is credential-bearing. For a program that
+  was given arguments it also says how many the recording holds, and that they are in the clear.
   `--include-credentials --out FILE` writes the argument, grants, blob digests and every frame
   with its bytes to a new owner-only file. Frame positions start at one in the root stream and
   at zero, its `ENTRY`, in a helper stream. A `REPEAT` occupies the positions of its expanded
@@ -864,6 +871,7 @@ Where cleartext can be in a recording:
 | bytes | in the recording? | why |
 |---|---|---|
 | bytes supplied by a `Secret` grant | not in a source-free grant; encrypted in a sealed grant; cleartext only in an explicitly plaintext grant | The standalone runtime restores material only from a Format 37 envelope, never from the original source. |
+| a program argument | always, exactly as given, when the entry takes `Args` | Replay gives the program the same arguments. |
 | a sealed secret | only where the bytes were already there, as the received plaintext they were computed from | Replay recomputes the same bytes from those deliveries, so the seal adds nothing. |
 | received plaintext (response bodies, cookies, minted tokens; a child's stdout and stderr; received datagrams) | always, exactly as received | Replay delivers these bytes to the program, so it needs them exactly. |
 | a credential fetch ([credential grants](spec/tls.md#tls-7-credential-grants)) | the access key id and session token, as received plaintext; never the secret key | The key is sealed by the provider. Replay makes a designation with no bytes, as for a grant. |
