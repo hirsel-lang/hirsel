@@ -46,11 +46,21 @@ hirsel build . --gpu triple.gpu.json -o copy.spv --metrics second.json
 hirsel prof builds first.json second.json
 ```
 
-Change `product` to `native` for a single Hirsel file with host argument records and target code or `wgsl` for WebGPU. A graphics pair uses a fragment entry instead of a workgroup.
+The plan names a default product. Pass `--emit native` for a single Hirsel file with host argument records and target code or `--emit wgsl` for a WebGPU compute module. The plan stays unchanged. A graphics pair uses a fragment entry instead of a workgroup.
 
 ```json
 {"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel",["geometry.hirsel","geometry"]]}
 ```
+
+Save this as `post.gpu.json`. Build both hosts from the same graphics pair, then watch the native output.
+
+```sh
+hirsel build . --gpu post.gpu.json -o post.json
+hirsel build . --gpu post.gpu.json --emit native -o post_gpu.hirsel
+hirsel dev . --gpu post.gpu.json --emit native -o post_gpu.hirsel --json
+```
+
+Both the default and the selected product must be valid for the stage. A graphics pair accepts `web` and `web-immediate`. A single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. Either accepts `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
 
 ### Source, cache and profiling
 
