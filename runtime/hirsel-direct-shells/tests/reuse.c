@@ -782,7 +782,8 @@ static uint8_t ring(Context *ctx, void *result, void *input) {
     return 0;
 }
 
-// Fibers that a sibling wakes first in a chain run behind a ready sibling, in the order they woke.
+// Ready fibers run first come, first served: a sibling that was ready before the
+// wakes runs before the woken fibers, and those run in the order they woke.
 static void wake_order(Context *ctx) {
     ran = 0;
     HirselCoreValueLayout word = {8, 8, 8, NULL};
@@ -792,17 +793,18 @@ static void wake_order(Context *ctx) {
         assert(bell[i].sender && !bell[i].status);
         waiting[i] = spawn_limited(ctx, wait_bell, i, 4096);
     }
+    assert(hirsel_core_direct_yield(ctx));
     HirselCoreTask *ringer = spawn_limited(ctx, ring, 0, 4096);
     HirselCoreTask *sibling = spawn_limited(ctx, wait_bell, Bells, 4096);
+    for (unsigned i = 0; i < 2; ++i) assert(hirsel_core_direct_yield(ctx));
+    assert(ran == Bells + 1 && order[0] == Bells);
+    for (unsigned i = 0; i < Bells; ++i) assert(order[i + 1] == i);
     assert(!join(ctx, ringer) && !join(ctx, sibling));
     for (unsigned i = 0; i < Bells; ++i) {
         assert(join(ctx, waiting[i]) == i);
         hirsel_core_sender_drop(bell[i].sender);
         assert(!hirsel_core_receiver_drop(ctx, bell[i].receiver));
     }
-    assert(ran == Bells + 1);
-    assert(order[0] == Bells);
-    for (unsigned i = 0; i < Bells; ++i) assert(order[i + 1] == i);
 }
 
 static unsigned joined_before_peer;

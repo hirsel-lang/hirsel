@@ -729,6 +729,8 @@ static uint8_t held(Word ctx, Word *result, Word *input) {
 static uint8_t fresh_values(Word ctx, Word *result, Word *input) {
     Word n = input[0], grant = input[1];
     assert(budget(ctx) == grant);
+    Grant outer = hirsel_core_byte_grant(ctx, 0);
+    assert(outer.kind == 1 && outer.limit == grant);
     for (Word j = 0; j < n; ++j) {
         assert(result[j] == 0);
         result[j] = grant + j;
