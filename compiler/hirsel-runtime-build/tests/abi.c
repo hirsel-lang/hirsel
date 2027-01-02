@@ -35,6 +35,7 @@ extern Triple hirsel_core_crowded(Receiver *, Context *, Crowded,
     word, double, word, double, word, double, word, double, word, double,
     word, double, word, double, word, double, word, double, word, double);
 extern Pair hirsel_core_words(Words, word, word, word, word, word, word, word, word, word, word);
+extern Pair hirsel_core_held(Pair (*)(word, word), word, word);
 extern Four hirsel_core_reals(Reals, double, double, double, double, double,
                               double, double, double, double, double);
 extern Five hirsel_core_five(Five (*)(Five), Five);
@@ -52,6 +53,10 @@ extern Triple hirsel_core_exhaust(Exhausted, word, word, word, word, word, word,
     struct { volatile word before; type value; volatile word after; } name = \
         { .before = BEFORE, .after = AFTER }
 #define CHECK(name) assert((name).before == BEFORE && (name).after == AFTER)
+
+static Pair held(word a, word b) {
+    return (Pair){a, b};
+}
 
 static Triple crowded(Receiver *self, Context *ctx, Reply reply,
                       word a, double f0, word b, double f1, word c, double f2,
@@ -478,6 +483,9 @@ static void matrix(void) {
     assert(r.value.second == BEFORE && r.value.third == ((word)&self.value ^ AFTER));
     GUARDED(Pair, pair);
     pair.value = hirsel_core_words(words, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    CHECK(pair);
+    assert(pair.value.first == AFTER && pair.value.second == BEFORE);
+    pair.value = hirsel_core_held(held, BEFORE, AFTER);
     CHECK(pair);
     assert(pair.value.first == AFTER && pair.value.second == BEFORE);
     GUARDED(Four, q);
