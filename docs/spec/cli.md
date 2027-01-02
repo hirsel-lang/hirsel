@@ -2266,6 +2266,11 @@ every target whose shell the toolchain has and needs no handler.
 | `aarch64-apple-darwin` | `direct-darwin` |
 | `x86_64-pc-windows-msvc` | `direct` (native PE32+ standalone emission) |
 
+A Windows program is a console program, so Windows opens a console for one that starts without.
+`hirsel build --no-console` makes a program that never gets one, for an application with windows
+of its own. Its standard streams are those that its parent gives it. The option needs the target
+`x86_64-pc-windows-msvc`.
+
 `--runtime` selects a compatible shell for an executable build, recipe
 assembly or `test --entry`. It cannot add recording support. Recipe assembly takes the
 shells a source build for the recipe's target takes: one that the installed toolchain pins,
