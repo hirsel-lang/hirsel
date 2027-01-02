@@ -67,8 +67,12 @@ and `__hirsel_default_embed`. A bare `const` gives a named, addressable
 object in writable ELF or Mach-O data. Initialize a `u8` or `u64` with an unsigned
 literal, or an `Inline[u64,N]` with N words or function names. The latter
 use absolute 64-bit data relocations. Use `rt.global(name)` for the
-object address and `rt.ptr(callback)` for a function pointer. These forms
-are specific to trusted runtime sources. Their owners must synchronize writes.
+object address and `rt.ptr(callback)` for a function pointer.
+`rt.global_size(name)` gives the object's size in bytes at compile time,
+excluding alignment padding. For a word table, divide by 8 for the entry
+count. Weak objects have no fixed size because the linker can replace them.
+These forms are specific to trusted runtime sources. Their owners must
+synchronize writes.
 
 Prefix `pub const` or `pub fn` with `@weak` to allow a strong definition
 in another object to win at link time. A function still needs
