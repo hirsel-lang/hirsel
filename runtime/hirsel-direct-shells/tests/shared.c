@@ -233,13 +233,14 @@ static int peer(Word ctx, Outcome *halves, int *fd) {
     close(listener);
     // Finding the program's end by address lets the probe set Linux options
     // without introducing a shell import for configuring a test fixture.
-    struct sockaddr_in near;
-    assert(!getpeername(other, (void *)&addr, &len));
+    struct sockaddr_in near, far, here;
+    assert(!getpeername(other, (void *)&addr, &len) && !getsockname(other, (void *)&here, &len));
     for (*fd = 3;; ++*fd) {
         assert(*fd < 1024);
-        len = sizeof near;
-        if (!getsockname(*fd, (void *)&near, &len) && near.sin_family == AF_INET
-            && near.sin_port == addr.sin_port) break;
+        socklen_t a = sizeof near, b = sizeof far;
+        if (!getsockname(*fd, (void *)&near, &a) && near.sin_family == AF_INET
+            && near.sin_port == addr.sin_port && !getpeername(*fd, (void *)&far, &b)
+            && far.sin_port == here.sin_port) break;
     }
     *halves = hirsel_core_net_split(ctx, sock, 0);
     assert(ok(*halves) && halves->written);
