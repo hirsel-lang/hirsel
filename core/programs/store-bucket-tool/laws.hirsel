@@ -1,0 +1,422 @@
+const TOOL_LAW_OP_MS: u64 = 30000
+
+const TOOL_LAW_LANES: s3.LaneConfig = s3.LaneConfig(requested_lanes: 2, lane_bytes: 2097152)
+
+fn tool_law_s3_client(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    seed: u64,
+    prefix: String,
+) -> s3.Client {
+    let sample = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let root = result.unwrap(secret.seal(take sample, "kdf"))
+    let credentials = std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take root, "")
+    let opts = s3.Bucket(
+        endpoint: "http://s3.test:8080",
+        aws_region: "us-east-1",
+        bucket: "bucket",
+        prefix: clone(prefix),
+        style: Virtual,
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(sim.time), TOOL_LAW_OP_MS)
+    result
+        .unwrap(s3.start_simulated(
+        sim.endpoint,
+        tasks,
+        take opts,
+        take credentials,
+        sim.time,
+        provide.random(seed),
+        TOOL_LAW_LANES,
+        deadline,
+    ))
+}
+
+fn tool_law_push_dec20(mut out: String, n: u64) {
+    let mut divisor = 10000000000000000000u64
+    for _ in 0u64 .. 20 {
+        let digit = n / divisor % 10
+        string.push(mut out, "\(digit)")
+        divisor /= 10
+    }
+}
+
+fn tool_law_history_key(lead: String, seq: u64, epoch: u64, digest: u64) -> String {
+    let mut key = string.from(lead)
+    tool_law_push_dec20(mut key, seq)
+    string.push(mut key, "-")
+    tool_law_push_dec20(mut key, epoch)
+    string.push(mut key, "-\(digest:016x)")
+    take key
+}
+
+fn tool_law_put(mut client: s3.Client, key: String, text: String) {
+    let deadline = s3.deadline_after_ms(client, TOOL_LAW_OP_MS)
+    let body = string.into_bytes(string.from(text))
+    let (res, _) = s3.store_if(mut client, key, Absent, take body, deadline)
+    if let Ok(Applied(_)) = res {
+
+    } else {
+        fail("tool_law_put failed for \(key)")
+    }
+}
+
+fn tool_law_object_present(mut client: s3.Client, key: String) -> bool {
+    let deadline = s3.deadline_after_ms(client, TOOL_LAW_OP_MS)
+    let (res, _) = s3.fetch(mut client, key, list.with_capacity(64), deadline)
+    if let Ok(_) = res {
+        true
+    } else if let Error(NotFound) = res {
+        false
+    } else {
+        fail("tool_law_object_present unexpected error for \(key)")
+    }
+}
+
+fn tool_law_list_keys(mut client: s3.Client) -> List[String] {
+    let deadline = s3.deadline_after_ms(client, TOOL_LAW_OP_MS)
+    let mut objects: List[s3.Entry] = list.new()
+    let page = result.unwrap(s3.list(mut client, mut objects, "", "", s3.LIST_PAGE_MAX, deadline))
+    if page.truncated {
+        fail("tool_law_list_keys unexpectedly truncated")
+    }
+    let mut names: List[String] = list.new()
+    for item in objects {
+        let mut name = string.new()
+        s3.push_key(mut name, item.key)
+        list.push(mut names, take name)
+    }
+    take names
+}
+
+fn tool_law_count_item(
+    items: List[store.ReclaimItem],
+    kind: store.ReclaimKind,
+    key: String,
+) -> u64 {
+    let mut found = 0u64
+    for item in items {
+        if item.kind == kind && item.key == key {
+            found += 1u64
+        }
+    }
+    found
+}
+
+fn tool_law_seed_bucket(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    prefix: String,
+) -> Result[(store.StoreId, store.Claim), store.Error] {
+    let client = tool_law_s3_client(sim, tasks, 10, clone(prefix))
+    let authority = store.object_authority(take client, "bucket", TOOL_LAW_OP_MS)
+    let mut settings = store.default_settings()
+    settings.create = Some(true)
+    settings.group_bytes = Some(65536)
+    settings.group_commits = Some(1)
+    settings.head_poll_ms = Some(10000)
+    settings.retained_checkpoints = Some(1u8)
+    let opening = store.writer_opening(Bucket(Lanes(TOOL_LAW_LANES)), 2147483648u64, settings)
+    let mut db = store.open_authority(tasks, take authority, sim.time, r, opening)
+        ?=> |Refusal(error: take problem, ..)| take problem
+    let mut schema = store.declare(db, Migrate)?
+    let created = store.declare_table_with(
+        mut schema,
+        "kept",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let kept = store.finish(mut schema, take created)?
+    let _ = store.seal(mut db, take schema)?
+    let committed = store.run(
+        mut db,
+        None,
+        kept,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            store.put(mut tx, t, 1u64, 42u64)
+        },
+    )?
+    let Committed(take receipt) = take committed else {
+        fail("seed bucket write did not commit")
+    }
+    store.durable(mut db, receipt.ticket)?
+    let _ = store.checkpoint(mut db)?
+    let claim = store.claim_of(db)?
+    let id = store.identity(db)
+    store.close(take db)?
+    Ok((id, claim))
+}
+
+@test
+fn bucket_tool_reclaim_preview_and_purge(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(41001))
+    {
+        let prefix = string.from("gc-reclaim/")
+        let (store_id, _) = tool_law_seed_bucket(sim, tasks, r, clone(prefix))?
+
+        let mut witness = tool_law_s3_client(sim, tasks, 11, clone(prefix))
+        let dead_sweep = tool_law_history_key("e-", 1, 1, 0xaaaa)
+        let dead_manifest = tool_law_history_key("m-", 1, 1, 0xbbbb)
+        let dead_pack = tool_law_history_key("p-", 50, 1, 0xcccc)
+        let dead_upload = tool_law_history_key("p-", 60, 1, 60)
+        tool_law_put(mut witness, clone(dead_sweep), string.from("sweep"))
+        tool_law_put(mut witness, clone(dead_manifest), string.from("manifest!"))
+        tool_law_put(mut witness, clone(dead_pack), string.from("pack-dead-123"))
+        let upload_deadline = s3.deadline_after_ms(witness, TOOL_LAW_OP_MS)
+        let _ = s3.upload(mut witness, clone(dead_upload), NoClobber, upload_deadline)
+            ?=> |e| store.Remote(e)
+
+        let preview_client = tool_law_s3_client(sim, tasks, 12, clone(prefix))
+        let plan = platform.store_tool.reclaim_preview_client(
+            tasks,
+            take preview_client,
+            TOOL_LAW_LANES,
+            sim.time,
+            r,
+            string.from("bucket"),
+            1000u64,
+            TOOL_LAW_OP_MS,
+        )?
+        if plan.tool_version != store.RECLAIM_TOOL_VERSION
+            || plan.format_version != store.RECLAIM_FORMAT_VERSION
+            || plan.store != store_id
+            || plan.status != Complete {
+            fail("bucket tool reclaim preview metadata mismatch")
+        }
+        if tool_law_count_item(plan.items, SweepEntry, dead_sweep) != 1u64
+            || tool_law_count_item(plan.items, ManifestObject, dead_manifest) != 1u64
+            || tool_law_count_item(plan.items, PackObject, dead_pack) != 1u64
+            || tool_law_count_item(plan.items, PendingUpload, dead_upload) != 1u64 {
+            fail("bucket tool reclaim preview missed expected dead items")
+        }
+        if !tool_law_object_present(mut witness, clone(dead_sweep))
+            || !tool_law_object_present(mut witness, clone(dead_manifest))
+            || !tool_law_object_present(mut witness, clone(dead_pack)) {
+            fail("bucket tool reclaim preview deleted dead objects")
+        }
+
+        let codec: std.codec.Codec[store.ReclaimList] = std.codec.of()
+        let mut wire: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut wire, plan))
+        let decoded = result.unwrap(std.codec.decode(codec, wire))
+
+        let mut bad_tool = clone(decoded)
+        bad_tool.tool_version = store.RECLAIM_TOOL_VERSION + 1u64
+        let bad_tool_client = tool_law_s3_client(sim, tasks, 13, clone(prefix))
+        match platform.store_tool.reclaim_purge_client(
+            tasks,
+            take bad_tool_client,
+            TOOL_LAW_LANES,
+            sim.time,
+            r,
+            string.from("bucket"),
+            bad_tool,
+            TOOL_LAW_OP_MS,
+        ) {
+            Error(ToolVersionMismatch(..)) => (),
+            Ok(..)
+                | Error(
+                    store.FormatVersionMismatch(..) | store.StoreMismatch | store.Store(..),
+                ) => fail("bucket tool reclaim purge did not refuse tool version mismatch"),
+        }
+
+        let mut bad_format = clone(decoded)
+        bad_format.format_version = store.RECLAIM_FORMAT_VERSION + 1u64
+        let bad_format_client = tool_law_s3_client(sim, tasks, 14, clone(prefix))
+        match platform.store_tool.reclaim_purge_client(
+            tasks,
+            take bad_format_client,
+            TOOL_LAW_LANES,
+            sim.time,
+            r,
+            string.from("bucket"),
+            bad_format,
+            TOOL_LAW_OP_MS,
+        ) {
+            Error(FormatVersionMismatch(..)) => (),
+            Ok(..)
+                | Error(
+                    store.ToolVersionMismatch(..) | store.StoreMismatch | store.Store(..),
+                ) => fail("bucket tool reclaim purge did not refuse format version mismatch"),
+        }
+
+        let mut bad_store = clone(decoded)
+        bad_store.store = store.StoreId(hi: store_id.hi + 1u64, lo: store_id.lo)
+        let bad_store_client = tool_law_s3_client(sim, tasks, 15, clone(prefix))
+        match platform.store_tool.reclaim_purge_client(
+            tasks,
+            take bad_store_client,
+            TOOL_LAW_LANES,
+            sim.time,
+            r,
+            string.from("bucket"),
+            bad_store,
+            TOOL_LAW_OP_MS,
+        ) {
+            Error(StoreMismatch) => (),
+            Ok(..)
+                | Error(
+                    store.ToolVersionMismatch(..)
+                        | store.FormatVersionMismatch(..)
+                        | store.Store(..),
+                ) => fail("bucket tool reclaim purge did not refuse store mismatch"),
+        }
+
+        let purge_client = tool_law_s3_client(sim, tasks, 16, clone(prefix))
+        let report = match platform.store_tool.reclaim_purge_client(
+            tasks,
+            take purge_client,
+            TOOL_LAW_LANES,
+            sim.time,
+            r,
+            string.from("bucket"),
+            decoded,
+            TOOL_LAW_OP_MS,
+        ) {
+            Ok(take done) => take done,
+            Error(Store(e)) => return Error(e),
+            Error(
+                store.ToolVersionMismatch(..)
+                    | store.FormatVersionMismatch(..)
+                    | store.StoreMismatch,
+            ) => fail("bucket tool reclaim purge failed unexpectedly"),
+        }
+        if report.deleted < 3u64 || report.aborted != 1u64 || report.freed_bytes < 27u64 {
+            fail("bucket tool reclaim purge report disagreed with planted dead objects")
+        }
+        if tool_law_object_present(mut witness, clone(dead_sweep))
+            || tool_law_object_present(mut witness, clone(dead_manifest))
+            || tool_law_object_present(mut witness, clone(dead_pack)) {
+            fail("bucket tool reclaim purge left dead objects behind")
+        }
+
+        let verify_client = tool_law_s3_client(sim, tasks, 17, clone(prefix))
+        let verify_auth = store.object_authority(take verify_client, "bucket", TOOL_LAW_OP_MS)
+        let mut verify_settings = store.default_settings()
+        verify_settings.create = Some(false)
+        let mut verify_open = store.writer_opening(
+            Bucket(Lanes(TOOL_LAW_LANES)),
+            2147483648u64,
+            verify_settings,
+        )
+        verify_open.claim_auth = Some(
+            store.ClaimAuth(attempt: store.AttemptId(lo: 99, hi: 1), mode: Adopt(None)),
+        )
+        let mut reopened = store.open_authority(tasks, take verify_auth, sim.time, r, verify_open)
+            ?=> |Refusal(error: take problem, ..)| take problem
+        let kept = store.table(mut reopened, "kept", std.codec.key_u64(), std.codec.of_u64())?
+        let rd = store.reader(reopened)?
+        let snap = store.snapshot(reopened)
+        if store.get(rd, snap, kept, 1u64)? != Some(42u64) {
+            fail("bucket tool reclaim purge corrupted live data")
+        }
+        store.close(take reopened)?
+    }
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}
+
+@test
+fn bucket_tool_tombstone_sweep_and_erase(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(41002))
+    {
+        let prefix = string.from("gc-tombstone/")
+        let (store_id, claim) = tool_law_seed_bucket(sim, tasks, r, clone(prefix))?
+
+        let installer = tool_law_s3_client(sim, tasks, 21, clone(prefix))
+        let permit = store.ClaimAuth(
+            attempt: store.AttemptId(lo: 0x51, hi: 0x52),
+            mode: Permit(claim, None),
+        )
+        let removal = store.TerminalRemoval(
+            place: s3.bucket_config(installer),
+            authority_kind: 1u8,
+            id: Some(store_id),
+            permit,
+            pinned: None,
+            retirement: None,
+            pool: None,
+        )
+        let TerminalInstalled(
+            pinned,
+        ) = store.prepare_place_tombstone(
+            take installer,
+            r,
+            removal,
+            [string.from("bucket")],
+            TOOL_LAW_OP_MS,
+        )? else {
+            fail("expected TerminalInstalled")
+        }
+
+        let mut witness = tool_law_s3_client(sim, tasks, 22, clone(prefix))
+        tool_law_put(mut witness, string.from("orphan-debris"), string.from("junk"))
+
+        let wire_input = platform.store_tool.BucketRemovalInput(
+            authority_kind: 1u8,
+            id: Some(store_id),
+            permit,
+            pinned: Some(pinned),
+            retirement: None,
+            pool: None,
+        )
+        let codec: std.codec.Codec[platform.store_tool.BucketRemovalInput] = std.codec.of()
+        let mut encoded: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut encoded, wire_input))
+        let decoded_first = result.unwrap(std.codec.decode(codec, encoded))
+        let decoded_second = clone(decoded_first)
+
+        let mut sweeper = tool_law_s3_client(sim, tasks, 23, clone(prefix))
+        let first = platform.store_tool.sweep_tombstone_client(
+            mut sweeper,
+            take decoded_first,
+            TOOL_LAW_OP_MS,
+        )?
+        let first_is_debris = if let Debris = first.probe {
+            true
+        } else {
+            false
+        }
+        if !first_is_debris || first.lists == 0u64 || !first.swept {
+            fail("first tombstone sweep did not observe debris and sweep it")
+        }
+        let after_sweep = tool_law_list_keys(mut witness)
+        if list.len(after_sweep) != 1u64 || after_sweep[0u64] != "head" {
+            fail("tombstone sweep did not leave head as the sole remaining object")
+        }
+
+        let second = platform.store_tool.sweep_tombstone_client(
+            mut sweeper,
+            take decoded_second,
+            TOOL_LAW_OP_MS,
+        )?
+        let second_is_clean = if let Clean = second.probe {
+            true
+        } else {
+            false
+        }
+        if !second_is_clean || second.lists == 0u64 || second.swept {
+            fail("second tombstone sweep was not clean")
+        }
+
+        let erased = platform.store_tool.erase_store_client(mut sweeper, None, TOOL_LAW_OP_MS)?
+        if !erased {
+            fail("erase_store_client did not report erased")
+        }
+        let after_erase = tool_law_list_keys(mut witness)
+        if list.len(after_erase) != 0u64 {
+            fail("erase_store_client left objects behind")
+        }
+    }
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}

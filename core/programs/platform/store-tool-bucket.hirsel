@@ -1,5 +1,11 @@
 const ARCHIVE_OP_MS: u64 = 30000
 
+const TOOL_BUCKET_LANES: s3.LaneConfig = s3.LaneConfig(requested_lanes: 2, lane_bytes: 83886080)
+
+const BUCKET_GC_SHARE: u64 = 2147483648u64
+
+const DEFAULT_RECLAIM_PREVIEW_MAX: u64 = 10000u64
+
 fn archive_busy(err: Stderr) -> Result[(), Exit] {
     let _ = stderr.write(err, "archive observation unavailable\n")
     Error(Exit(status: 75u8))
@@ -101,7 +107,7 @@ fn open_tool_bucket(
         take trust,
         c,
         r,
-        s3.LaneConfig(requested_lanes: 2, lane_bytes: 83886080),
+        TOOL_BUCKET_LANES,
         due,
     ) else {
         let _ = archive_busy(err)
@@ -400,6 +406,305 @@ pub fn horizon_bucket_command(
         let _ = stderr.write(err, line)
     }
     store_desk.horizon_render(report, print, complain)
+}
+
+pub type BucketRemovalInput: codec + send {
+    authority_kind: u8,
+    id: Option[store.StoreId],
+    permit: store.ClaimAuth,
+    pinned: Option[store.Claim],
+    retirement: Option[store.horizon.SignedRetirement],
+    pool: Option[String]
+}
+
+pub type BucketFinishEraseInput: codec + send {
+    removal: BucketRemovalInput,
+    designation: store.FinishEraseDesignation
+}
+
+pub type BucketTombstoneSweepResult: shareable + send {
+    probe: store.TombstoneProbe,
+    lists: u64,
+    swept: bool
+}
+
+fn bucket_gc_claim_auth(r: Random) -> store.ClaimAuth {
+    let mut raw: Bytes = list.with_capacity(16)
+    host.random(r, mut raw)
+    let mut at = 0u64
+    let lo_raw = match std.codec.take_u64(raw, mut at) {
+        Ok(n) => n,
+        Error(_) => 1u64,
+    }
+    let hi = match std.codec.take_u64(raw, mut at) {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+    let lo = if lo_raw == 0u64 && hi == 0u64 {
+        1u64
+    } else {
+        lo_raw
+    }
+    store.ClaimAuth(attempt: store.AttemptId(lo, hi), mode: Adopt(None))
+}
+
+fn open_bucket_gc_writer(
+    tasks: Tasks,
+    take client: s3.Client,
+    lanes: s3.LaneConfig,
+    c: Clock,
+    r: Random,
+    level_name: String,
+    op_ms: u64,
+) -> Result[store.Db, store.Error] {
+    let authority = store.object_authority(take client, level_name, op_ms)
+    let mut settings = store.default_settings()
+    settings.create = Some(false)
+    let mut opening = store.writer_opening(Bucket(Lanes(lanes)), BUCKET_GC_SHARE, settings)
+    opening.claim_auth = Some(bucket_gc_claim_auth(r))
+    match store.open_authority(tasks, take authority, c, r, opening) {
+        Ok(take db) => Ok(take db),
+        Error(Refusal(error: take problem, ..)) => Error(take problem),
+    }
+}
+
+fn terminal_removal_for(
+    client: s3.Client,
+    take input: BucketRemovalInput,
+) -> store.TerminalRemoval {
+    let BucketRemovalInput(
+        authority_kind,
+        id,
+        permit,
+        pinned,
+        retirement: take retirement,
+        pool: take pool,
+    ) = take input
+    store.TerminalRemoval(
+        place: s3.bucket_config(client),
+        authority_kind,
+        id,
+        permit,
+        pinned,
+        retirement: take retirement,
+        pool: take pool,
+    )
+}
+
+pub fn reclaim_preview_client(
+    tasks: Tasks,
+    take client: s3.Client,
+    lanes: s3.LaneConfig,
+    c: Clock,
+    r: Random,
+    level_name: String,
+    max_items: u64,
+    op_ms: u64,
+) -> Result[store.ReclaimList, store.Error] {
+    let mut db = open_bucket_gc_writer(tasks, take client, lanes, c, r, level_name, op_ms)?
+    let preview = store.reclaim_preview(mut db, max_items)
+    let closed = store.close(take db)
+    let plan = preview?
+    closed?
+    Ok(take plan)
+}
+
+pub fn reclaim_purge_client(
+    tasks: Tasks,
+    take client: s3.Client,
+    lanes: s3.LaneConfig,
+    c: Clock,
+    r: Random,
+    level_name: String,
+    plan: store.ReclaimList,
+    op_ms: u64,
+) -> Result[store.PurgeReport, store.ReclaimError] {
+    if plan.tool_version != store.RECLAIM_TOOL_VERSION {
+        return Error(ToolVersionMismatch(store.RECLAIM_TOOL_VERSION, plan.tool_version))
+    }
+    if plan.format_version != store.RECLAIM_FORMAT_VERSION {
+        return Error(FormatVersionMismatch(store.RECLAIM_FORMAT_VERSION, plan.format_version))
+    }
+    let mut db = open_bucket_gc_writer(tasks, take client, lanes, c, r, level_name, op_ms)
+        ?=> Store
+    let outcome = store.reclaim_purge(mut db, plan)
+    let closed = store.close(take db)
+    let report = outcome?
+    closed ?=> Store
+    Ok(take report)
+}
+
+pub fn sweep_tombstone_client(
+    mut client: s3.Client,
+    take input: BucketRemovalInput,
+    op_ms: u64,
+) -> Result[BucketTombstoneSweepResult, store.Error] {
+    let input_copy = clone(input)
+    let probe_removal = terminal_removal_for(client, take input)
+    let (lists, probed) = store.probe_place_tombstone(mut client, probe_removal, op_ms)
+    let probe = probed?
+    match probe {
+        Clean => Ok(BucketTombstoneSweepResult(probe: Clean, lists, swept: false)),
+        Debris => {
+            let sweep_removal = terminal_removal_for(client, take input_copy)
+            let swept = store.sweep_place_tombstone(mut client, sweep_removal, op_ms)?
+            Ok(BucketTombstoneSweepResult(probe: Debris, lists, swept))
+        },
+    }
+}
+
+pub fn erase_store_client(
+    mut client: s3.Client,
+    take finish: Option[BucketFinishEraseInput],
+    op_ms: u64,
+) -> Result[bool, store.Error] {
+    match take finish {
+        None => {
+            store.store_erase(mut client, op_ms)?
+            Ok(true)
+        },
+        Some(BucketFinishEraseInput(removal: take input, designation: take designation)) => {
+            let removal = terminal_removal_for(client, take input)
+            store.finish_place_erase(mut client, removal, designation, op_ms)
+        },
+    }
+}
+
+pub fn reclaim_preview_command(
+    net: Net,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    out: Stdout,
+    err: Stderr,
+    take target: BucketAccess,
+    level_name: String,
+    argv: Args,
+) -> Result[(), Exit] {
+    let max_items = match args.get(argv, 1) {
+        Some(_) => count_arg(argv, 1)?,
+        None => DEFAULT_RECLAIM_PREVIEW_MAX,
+    }
+    if option.is_some(args.get(argv, 2)) {
+        return Error(usage())
+    }
+    let BucketAccess(location: take location, credentials: take creds) = take target
+    let client = open_tool_bucket(net, tasks, c, r, take location, take creds, err)?
+    let plan = match reclaim_preview_client(
+        tasks,
+        take client,
+        TOOL_BUCKET_LANES,
+        c,
+        r,
+        level_name,
+        max_items,
+        ARCHIVE_OP_MS,
+    ) {
+        Ok(take found) => take found,
+        Error(e) => return archive_failure(err, e),
+    }
+    let enc: std.codec.Codec[store.ReclaimList] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.encode(enc, mut raw, plan) ?=> |_| Exit(status: 74u8)
+    stdout.write_bytes(out, raw) ?=> |_| Exit(status: 74u8)
+    Ok(())
+}
+
+pub fn reclaim_purge_command(
+    net: Net,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    take target: BucketAccess,
+    level_name: String,
+) -> Result[(), Exit] {
+    let raw = horizon_bucket_read_stdin(input)?
+    let dec: std.codec.Codec[store.ReclaimList] = std.codec.of()
+    let plan = std.codec.decode(dec, raw) ?=> |_| usage()
+    let BucketAccess(location: take location, credentials: take creds) = take target
+    let client = open_tool_bucket(net, tasks, c, r, take location, take creds, err)?
+    let report = match reclaim_purge_client(
+        tasks,
+        take client,
+        TOOL_BUCKET_LANES,
+        c,
+        r,
+        level_name,
+        plan,
+        ARCHIVE_OP_MS,
+    ) {
+        Ok(take done) => take done,
+        Error(
+            ToolVersionMismatch(expected, got),
+        ) => return refused(err, "ToolVersionMismatch(expected: \(expected), got: \(got))"),
+        Error(
+            FormatVersionMismatch(expected, got),
+        ) => return refused(err, "FormatVersionMismatch(expected: \(expected), got: \(got))"),
+        Error(StoreMismatch) => return refused(err, "StoreMismatch"),
+        Error(Store(inner)) => return archive_failure(err, inner),
+    }
+    say(
+        out,
+        "deleted=\(report.deleted) aborted=\(report.aborted) skipped=\(report.skipped) freed_bytes=\(report.freed_bytes)",
+    )
+}
+
+pub fn sweep_tombstone_command(
+    net: Net,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    take target: BucketAccess,
+) -> Result[(), Exit] {
+    let raw = horizon_bucket_read_stdin(input)?
+    let dec: std.codec.Codec[BucketRemovalInput] = std.codec.of()
+    let removal = std.codec.decode(dec, raw) ?=> |_| usage()
+    let BucketAccess(location: take location, credentials: take creds) = take target
+    let mut client = open_tool_bucket(net, tasks, c, r, take location, take creds, err)?
+    let res = match sweep_tombstone_client(mut client, take removal, ARCHIVE_OP_MS) {
+        Ok(found) => found,
+        Error(e) => return archive_failure(err, e),
+    }
+    match res.probe {
+        Clean => say(out, "clean lists=\(res.lists)"),
+        Debris => say(out, "swept=\(res.swept) lists=\(res.lists)"),
+    }
+}
+
+pub fn erase_store_command(
+    net: Net,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    take target: BucketAccess,
+) -> Result[(), Exit] {
+    let raw = horizon_bucket_read_stdin(input)?
+    let finish = if list.len(raw) == 0u64 {
+        None
+    } else {
+        let dec: std.codec.Codec[BucketFinishEraseInput] = std.codec.of()
+        Some(std.codec.decode(dec, raw) ?=> |_| usage())
+    }
+    let BucketAccess(location: take location, credentials: take creds) = take target
+    let mut client = open_tool_bucket(net, tasks, c, r, take location, take creds, err)?
+    let erased = match erase_store_client(mut client, take finish, ARCHIVE_OP_MS) {
+        Ok(changed) => changed,
+        Error(e) => return archive_failure(err, e),
+    }
+    if erased {
+        say(out, "erased")
+    } else {
+        say(out, "unchanged")
+    }
 }
 
 pub fn bucket_command(
