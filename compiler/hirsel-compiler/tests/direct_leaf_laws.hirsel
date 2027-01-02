@@ -74,7 +74,7 @@ fn lf_is_leaf(b: ir.Body) -> bool {
     let insns = result.unwrap(direct_check.decode(list.slice(m.bytes, 0, m.sections[0].len)))
     let mut opens = 0u64
     for i in insns {
-        if i.opcode == 0x55 || i.opcode == 0xC9 {
+        if i.opcode == 0x55 || i.opcode == 0xC9 || i.opcode == 0x5D {
             opens += 1
         }
     }
@@ -89,9 +89,24 @@ fn lf_is_leaf(b: ir.Body) -> bool {
             pairs += 1
         }
     }
-    assert(p.frame == m.exec.frame && p.frame != 0 && opens >= 2)
-    assert(q.frame == n.exec.frame && q.frame != 0 && pairs >= 2)
-    if !leaf {
+    assert(p.frame == m.exec.frame && (p.frame == 0) == leaf && opens >= 2)
+    assert(q.frame == n.exec.frame && (q.frame == 0) == leaf && pairs >= 2)
+    if leaf {
+        // A return that leaves the saved pair on the stack is refused.
+        let mut left = 0u64
+        for i in 0u64 .. list.len(q.blocks) {
+            let k = list.len(q.blocks[i].ops)
+            let back = direct_aarch64.Do(aarch64.Return(rn: aarch64.LR))
+            if k > 1 && q.blocks[i].ops[k - 1] == back {
+                let _ = list.remove(mut q.blocks[i].ops, k - 2)
+                left += 1
+            }
+        }
+        assert(left != 0 && result.is_err(direct_check.arm_plan(b, q)))
+        // So is a body that never saves the caller's frame pointer.
+        p.blocks[0].ops[0] = machine.Term
+        assert(result.is_err(direct_check.native_plan(b, p)))
+    } else {
         // A frame taken away regardless is refused.
         p.frame = 0
         p.status = 0
@@ -139,6 +154,38 @@ fn both_targets_keep_frames_and_agree_on_leaf_classification() {
     assert(!lf_is_leaf(lf_body(tasks, 0)))
 }
 
+// How an instruction of a leaf moves between the caller's frame, 0, the saved pair, 1, and the
+// pair with the frame pointer set to it, 2. A return ends in 0 and the code after it is in 2.
+fn lf_stage(code: Bytes, at: u64, arm: bool, stage: u64) -> u64 {
+    if arm {
+        let w = list.word_le::[u32](code, at)
+        // Nothing takes stack below the pair.
+        assert(w & 0xFF8003FF != 0xD10003FF)
+        return match w {
+            0xA9BF7BFD => 1,
+            0x910003FD => 2,
+            0xA8C17BFD => 0,
+            0xD65F03C0 => 2,
+            _ => stage,
+        }
+    }
+    if at + 3 <= list.len(code) {
+        let three = list.slice(code, at, at + 3)
+        assert(three != b"\x48\x81\xec" && three != b"\x48\x83\xec")
+        if three == b"\x48\x89\xe5" {
+            return 2
+        }
+    }
+    match code[at] {
+        0x55 => 1,
+        0x5D => 0,
+        0xC3 => 2,
+        _ => stage,
+    }
+}
+
+// Besides their standard opening, a leaf that reserves no stack leads back to its caller from
+// every instruction.
 @test
 fn leaves_keep_the_standard_frame_on_both_targets() -> Result[(), ()] {
     let source = "\(LF_SOURCE)\(lf_crowd())\(LF_MAIN)"
@@ -154,9 +201,45 @@ fn leaves_keep_the_standard_frame_on_both_targets() -> Result[(), ()] {
         let mut seen = 0u64
         for f in d.functions {
             if list.contains(["/guest/leaf", "/guest/checked", "/guest/crowd"], f.name) {
-                let (code, _, _) = sd_frame(image, f.start, f.len, unit)?
+                let (code, (ci, ce, align), (fi, fe)) = sd_frame(image, f.start, f.len, unit)?
                 assert(list.slice(image, code, code + list.len(opening)) == opening)
                 seen += 1
+                if f.name != "/guest/leaf" {
+                    continue
+                }
+                let arm = unit == 4
+                let (stack, frame, entry) = if arm {
+                    (31u64, 29u64, 0i64)
+                } else {
+                    (7u64, 6u64, 8i64)
+                }
+                let first = sd_cfa_run(image, ci, ce, unit, align, sd_no_rule(), 0xFFFFFFFF)
+                let raw = list.slice(image, code, code + f.len)
+                let mut starts: List[u64] = []
+                if arm {
+                    for k in 0u64 .. f.len / 4 {
+                        list.push(mut starts, 4 * k)
+                    }
+                } else {
+                    for i in result.unwrap(direct_check.decode(raw)) {
+                        list.push(mut starts, i.at)
+                    }
+                }
+                let mut stage = 0u64
+                let mut closed = 0u64
+                for at in starts {
+                    let r = sd_cfa_run(image, fi, fe, unit, align, first, at)
+                    if stage == 0 {
+                        assert(r.reg == stack && r.off == entry && r.words[frame] == 0)
+                        closed += 1
+                    } else {
+                        assert(r.reg == stack || stage == 2 && r.reg == frame)
+                        assert(r.off == 16 && r.words[frame] == -16)
+                        assert(!arm || r.words[30] == -8)
+                    }
+                    stage = lf_stage(raw, at, arm, stage)
+                }
+                assert(closed >= 2)
             }
         }
         assert(seen == 3)

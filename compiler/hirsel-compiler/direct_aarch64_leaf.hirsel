@@ -1,26 +1,55 @@
-// The operations that open and close the frame of `p`.
+// The operations that open and close the frame of `p`. One that reserves no stack holds only
+// the saved pair, and sp never leaves it.
 fn frame_ops(p: Plan) -> (List[Op], List[Op]) {
     let mut open: List[Op] = ir.empty_list()
     prologue(mut open, p.frame)
-    access(mut open, aarch64.Store, aarch64.ZR, sp_offset(p.frame, p.status))
     let mut close: List[Op] = ir.empty_list()
     epilogue(mut close)
+    if p.frame == 0 {
+        return (take open, ir.dup(ir.slice_list(close, 1, list.len(close))))
+    }
+    access(mut open, aarch64.Store, aarch64.ZR, sp_offset(p.frame, p.status))
     (take open, take close)
 }
 
-/// Whether `p`, which opens a frame, is a leaf that needs none.
+/// Whether the body has no calls, reachable failure paths or stack operands.
 pkg fn is_leaf(p: Plan) -> bool {
-    let n = list.len(p.blocks)
-    if n < 2 || p.blocks[n - 1].kind != machine.Exit {
-        return false
+    if p.frame == 0 {
+        return !list.is_empty(p.blocks) && stackless_blocks(p, list.len(p.blocks))
     }
+    // Every plan that reserves stack has a failure exit. This one must be unreachable.
+    let n = list.len(p.blocks)
+    n >= 2 && p.blocks[n - 1].kind == machine.Exit && stackless_blocks(p, n - 1)
+}
+
+/// Keep only the saved pair of `p`, which is a leaf: nothing reads the space below it.
+pkg fn drop_storage(mut p: Plan) {
+    let n = list.len(p.blocks) - 1
+    let (open, close) = frame_ops(p)
+    p.frame = 0
+    p.status = 0
+    let (take kept, shut) = frame_ops(p)
+    list.truncate(mut p.blocks, n)
+    for i in 0u64 .. n {
+        let held = closing(p.blocks[i].ops, close)
+        if held != 0 {
+            let end = list.len(p.blocks[i].ops) - held
+            list.truncate(mut p.blocks[i].ops, end)
+            ir.extend(mut p.blocks[i].ops, shut)
+        }
+    }
+    let first = replace(mut p.blocks[0].ops, take kept)
+    ir.extend(mut p.blocks[0].ops, ir.slice_list(first, list.len(open), list.len(first)))
+}
+
+// Whether the blocks of `p` before `limit` use no stack but to open and close the frame.
+fn stackless_blocks(p: Plan, limit: u64) -> bool {
     let (open, close) = frame_ops(p)
     let held = list.len(open)
     if list.len(p.blocks[0].ops) < held || ir.slice_list(p.blocks[0].ops, 0, held) != open {
         return false
     }
-    // Every plan has a failure exit. This one must be unreachable.
-    for i in 0u64 .. n - 1 {
+    for i in 0u64 .. limit {
         let ops = view p.blocks[i].ops
         let from = if i == 0 {
             held
@@ -28,18 +57,7 @@ pkg fn is_leaf(p: Plan) -> bool {
             0
         }
         let to = list.len(ops) - closing(ops, close)
-        if !frameless_block(p.blocks[i].kind, ops, from, to, n - 1) {
-            return false
-        }
-    }
-    true
-}
-
-/// Whether `p`, which opens no frame, runs without one.
-pkg fn needs_no_frame(p: Plan) -> bool {
-    let n = list.len(p.blocks)
-    for blk in view p.blocks {
-        if !frameless_block(blk.kind, blk.ops, 0, list.len(blk.ops), n) {
+        if !stackless_block(p.blocks[i].kind, ops, from, to, limit) {
             return false
         }
     }
@@ -57,22 +75,22 @@ fn closing(ops: List[Op], close: List[Op]) -> u64 {
     }
 }
 
-// Whether ops `from .. to` of a block need no frame and branch only to blocks before `limit`.
-fn frameless_block(kind: machine.Kind, ops: List[Op], from: u64, to: u64, limit: u64) -> bool {
+// Whether ops `from .. to` of a block use no stack and branch only to blocks before `limit`.
+fn stackless_block(kind: machine.Kind, ops: List[Op], from: u64, to: u64, limit: u64) -> bool {
     if let machine.Fail(..) | machine.Exit = kind {
         return false
     }
     for j in from .. to {
-        if !frameless(ops[j], limit) {
+        if !stackless(ops[j], limit) {
             return false
         }
     }
     true
 }
 
-fn frameless(o: Op, limit: u64) -> bool {
+fn stackless(o: Op, limit: u64) -> bool {
     match o {
-        Do(insn) => frameless_insn(insn),
+        Do(insn) => stackless_insn(insn),
         Count(index: index, ..) => index < 2,
         Popcnt(rd: rd, rn: rn) => rd < aarch64.FP && rn < aarch64.FP,
         CanonFloat(rd: rd, rn: rn, ..) => rd < aarch64.FP && rn < 32,
@@ -102,7 +120,7 @@ fn frameless(o: Op, limit: u64) -> bool {
 }
 
 // The plan check already refuses a write to sp, x29 or x30 outside the frame's own forms.
-fn frameless_insn(insn: aarch64.Insn) -> bool {
+fn stackless_insn(insn: aarch64.Insn) -> bool {
     match insn {
         // Register 31 is sp here, except as the result of a comparison.
         aarch64.ArithImm(op: op, rd: rd, rn: rn, ..) => {

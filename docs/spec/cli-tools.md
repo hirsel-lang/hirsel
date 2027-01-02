@@ -870,8 +870,6 @@ because it first refuses the parameters it cannot simulate.
 
 ### Test engines
 
-Native tests keep every frame pointer.
-
 Use `--laws` to observe settled law outcomes without a tape. Use
 `--replay` to record and replay a qualified scoped test, or
 `--replay --tape FILE` to replay it without live grants.
