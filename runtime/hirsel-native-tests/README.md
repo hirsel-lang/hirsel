@@ -9,34 +9,54 @@ Test diagnostics go to stderr. A failure leaves the work directory for inspectio
 
 ## Build
 
-If you already have `rt-build` and the Linux x86-64 archive, put them in
-`target/runtime-laws` and skip the compiler and archive builds.
+Run the common setup once, then choose [Direct sanitizers](#direct-sanitizers)
+or [runtime archives](#runtime-archives) in the same shell. Use the absolute
+path to a working Hirsel compiler for `HIRSEL`. The [runtime Makefile](../tests/Makefile)
+builds the host and the driver that prepares the test inputs.
 
 ```sh
 set -eu
 export LC_ALL=C
-H=$HOME/.cache/hirsel/self-host/hirsel
+H=${HIRSEL:-$HOME/.cache/hirsel/self-host/hirsel}
 CLI=$HOME/.hirsel/bin/hirsel
 d=target/runtime-laws
+tools=target/runtime-tools
 mkdir -p "$d"
 out=$PWD/$d
-(cd compiler && "$H" build hirsel-runtime-build -o rt-build && mv rt-build "$out/")
+"$H" build compiler/hirsel-runtime-build --frozen --package-store core/vendor -o "$d/rt-build"
 make -sf runtime/tests/Makefile HIRSEL="$H" RT_BUILD="$out/rt-build"
-target/runtime-tools/host target/runtime-tools/driver build runtime "$out/rt-build" "$out" linux-x86_64
-target/runtime-tools/host target/runtime-tools/driver build runtime "$out/rt-build" "$out/ordinary" --slot observed-recording-runtime linux-x86_64
-```
-
-The first archive holds every runtime unit, including the embedding, which takes blocks from
-the host's `calloc` and `free`. The one in `$d/ordinary` leaves the embedding out and maps
-its blocks. Only `archives` needs it.
-
-Build both parts of the test runner with the self-hosted toolchain.
-
-```sh
-cat runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/posix.hirsel runtime/tests/native/linux.hirsel > "$d/launcher.hirsel"
-"$d/rt-build" --runtime-build --emit=obj < "$d/launcher.hirsel" > "$d/launcher.o"
+"$d/rt-build" --runtime-build --target=linux-x86_64 --emit=obj \
+  runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/posix.hirsel \
+  runtime/tests/native/linux.hirsel > "$d/launcher.o"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o "$d/launch"
 "$H" build runtime/hirsel-native-tests --frozen -o "$d/driver"
+```
+
+### Direct sanitizers
+
+Use `direct` to prepare [Linux Direct](../hirsel-direct-shells/README.md#linux)
+in a separate directory. ThreadSanitizer recompiles the five generated
+Hirsel sources with instrumentation. The archive build alone omits those sources.
+Keep the directory argument to the test driver relative to the checkout.
+
+```sh
+shells=$d/direct
+"$tools/host" "$tools/driver" direct runtime "$out/rt-build" "$shells" "$H" x86_64
+"$d/launch" "$d/driver" "$shells" direct-sanitizers x86_64 thread
+```
+
+Replace `thread` with `address` to run AddressSanitizer and UBSan, or omit
+the last argument to run both groups. The thread probes use `setarch -R`.
+
+### Runtime archives
+
+The first archive includes the embedding, which uses the host's `calloc`
+and `free`. Only `archives` needs the second build in `$d/ordinary`, which
+maps its own blocks. Skip either build if you already have the matching archive.
+
+```sh
+"$tools/host" "$tools/driver" build runtime "$out/rt-build" "$out" linux-x86_64
+"$tools/host" "$tools/driver" build runtime "$out/rt-build" "$out/ordinary" --slot observed-recording-runtime linux-x86_64
 ```
 
 For `native-archive`, omit the final `linux-x86_64` argument from the archive
@@ -69,7 +89,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [archives](inventory.hirsel) | Pass `x86_64` or `aarch64`, with that Linux archive in `$d` and `$d/ordinary`. Run the allocation laws on the second, and for `x86_64` on both. Link static hooks, check slots, observers and worker timing, check symbols as `symbols` does and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). On another host, `aarch64` runs under `qemu-aarch64-static` or the emulator passed after it. QEMU does not enforce `RLIMIT_AS`, so the refused first mapping is then reported as `NOT CHECKED`. On a native host it must run. |
 | [programs](programs.hirsel) | Link bare and native object probes, then build and run each program. Check exit status, diagnostics and output. [wasm](../hirsel-rt-kernel/tests/programs/wasm.hirsel) takes guest memory faults while Hirsel code overflows its stack, then runs under an address-space limit below one instance's reservation. [chain](../hirsel-rt-kernel/tests/programs/chain.hirsel) releases a long chain of resources without `Tasks`, and each failed finalizer must leave its cause. [ended](../hirsel-rt-kernel/tests/programs/ended.hirsel) lets a chain's failures end the program, after the whole chain is released. [points](../hirsel-rt-kernel/tests/programs/points.hirsel) writes memory points without `Tasks`, whose free blocks must match the blocks it freed. [native_points](../hirsel-direct-shells/tests/native_points.c) calls the same routine from a second thread, which must write nothing. |
 | [direct-crypto](direct.hirsel) | Check P-256, Ed25519 and ML-DSA-65 signing, key agreement and HMAC against published vectors. Pass `x86_64`. |
-| [direct-sanitizers](direct.hirsel) | Pass `x86_64` with the Linux Direct objects and archives in `$d`. Run C probes under AddressSanitizer with UBSan, then concurrency probes under ThreadSanitizer. Append `address` or `thread` to run just that group. |
+| [direct-sanitizers](direct.hirsel) | Pass the [Direct build directory](#direct-sanitizers) as the tools directory. It contains the generated sources, objects, archives and `rt-build`. |
 | [direct-interleavings](direct.hirsel) | Pass the CLI path with the Linux x86-64 runtime archive in `$d`. Force a signal during reactor timer handling and a pin during code pool retirement. |
 | [rsa-fuzz, rsa-fault](direct_rsa.hirsel) | [Compare the RSA signer with OpenSSL 3.5.5](../hirsel-direct-shells/README.md#rsa-signer-checks) and inject faults into it. |
 | [failed-bounds](failed_bounds.hirsel) | Make each operation that can fail do so in the block of each nesting of `bound steps`, `bound bytes`, `runtime.measured_steps` and `isolate`, with owners and without, twice in a row. Each must report its own cause and line, release its owners once and leave the enclosing bounds their steps and bytes. Every failing pair is listed. `programs` runs it too. Pass the CLI. |
