@@ -2091,10 +2091,12 @@ and needs no plan, shader source or graphics device.
 ```console
 $ hirsel inspect --gpu --filter vec2
 gpu@1/gpu/vec2	pub fn vec2(x: f32, y: f32) -> F2
+  /// Build an F2 with x and y in order, for example a texture coordinate.
 ```
 
-In the v2 JSON reply, `result.modules[0].items` holds the matching signatures
-and `result.compiler` gives the same SHA-256 digest as `result.gpu.compiler`
+In the v2 JSON reply, `result.modules[0].items` holds each matching
+declaration with its `signature` and `doc`. The `--filter` option also searches
+the documentation. The field `result.compiler` gives the same SHA-256 digest as `result.gpu.compiler`
 on a GPU build. A filter with no matches yields an empty `result.modules` array.
 GPU inspection refuses `--source`, `--libraries` and other inspection targets.
 

@@ -113,10 +113,11 @@ A job is a version-specific replay of the exact plan and sources, including thei
 
 ### Looking up the device API
 
-Run `hirsel inspect --gpu` to see the checked types and functions available in a shader. Narrow the result with `--filter` or read signatures and the compiler digest with `--json`.
+Run `hirsel inspect --gpu` to see the checked types and functions available in a shader. Each declaration includes usage notes. Search them with `--filter` to find stage, bounds or numerical constraints. Use `--json` to read signatures, documentation and the compiler digest.
 
 ```sh
 hirsel inspect --gpu --filter vec2
+hirsel inspect --gpu --filter disjoint
 hirsel inspect --gpu --json
 ```
 
@@ -145,7 +146,7 @@ Use `gpu.position()` for fragment position. The compiler declares this input onc
 
 The source profile accepts unlabeled `while`, `break` and `continue`. Ensure progress and bound actual work in the source. It rejects trapping loop limits, result-bearing breaks and direct returns from a loop body. An inlined helper may return within its own invocation. Uniformity rules still apply across loop exits.
 
-The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. Request raw SPIR-V or WGSL per stage. A single-target request only generates the requested target. For a `gpu.compact8` kernel, pass the generated `compact_ENTRY()` descriptor and packed push words to the Gfx command encoder with the actual zero-based output and indirect capacities. Check the returned handle before recording dependent draws. Reset, dispatch or a possible storage write invalidates an earlier handle. Use the Gfx graph to validate device ownership, usage and input ranges.
+The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The Gfx WebGPU adapter accepts the linked product directly in `createDirectPipeline`. Explicit WGSL modules require their own binding layout. Select storage or immediate data before compilation. Request raw SPIR-V or WGSL per stage. A single-target request only generates the requested target. For a `gpu.compact8` kernel, pass the generated `compact_ENTRY()` descriptor and packed push words to the Gfx command encoder with the actual zero-based output and indirect capacities. Check the returned handle before recording dependent draws. Reset, dispatch or a possible storage write invalidates an earlier handle. Use the Gfx graph to validate device ownership, usage and input ranges.
 
 ### Writing a compute entry
 
