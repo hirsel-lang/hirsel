@@ -1308,7 +1308,7 @@ crosses to another unit, in an item, an entry or a helper's result. The rules, a
   the socket's snapshot. When the socket leaves, its object in the sender's stream no longer
   reaches a source. No other frame is needed, because the operation is already at the
   position the departure happens. A socket that comes back without a take (a send refused
-  `Full`, `Closed` or `Bounds`, a waiting send withdrawn or settled `Closed`) keeps the
+  `Full`, `Closed`, `TooLarge` or `Capacity`, a waiting send withdrawn or settled `Closed`) keeps the
   sender's own ordinal, which again reaches the socket's reactor key in that unit. That is
   why a `Closed` settlement's value names the sender's ordinals. A socket dropped in transit
   closes with no frame, as a TCP socket's drop has none.
@@ -1447,7 +1447,7 @@ what the receiving unit can observe of it without a host operation:
 
 | handle | snapshot |
 |---|---|
-| `Client[T]` | the connection's identity as the inbox unit names it (that unit's stream number and its connection ordinal), its `cap` and room `b`, so a replay recomputes a send's `Bounds` failure, and its item's logical size, flat bytes and owner rows, so a replay rebuilds a connection of its layout |
+| `Client[T]` | the connection's identity as the inbox unit names it (that unit's stream number and its connection ordinal), its `cap` and room `b`, so a replay recomputes an oversized send's `Capacity` failure, and its item's logical size, flat bytes and owner rows, so a replay rebuilds a connection of its layout |
 | `Shared[T]` | its home unit's stream number and node ordinal, the 32-byte SHA-256 digest of its self-describing `SharedPayload` blob in `BLOB_STREAM`, and (in arriving snapshots) receiver ordinals for any nested handles in canonical pre-order |
 | `Publisher[T]` | the register's `(home_stream, home_reg_ord)`, its `current_version` (`>= 1`), and `T`'s `flat_bytes` and `owners` rows so replay initializes a stand-in publisher at `current_version` without the home stream |
 | `Reader[T]` | the register's `(home_stream, home_reg_ord)` and `T`'s `flat_bytes` and `owners` rows so replay binds a stand-in reader independently of the home stream |

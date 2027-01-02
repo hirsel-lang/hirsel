@@ -230,7 +230,9 @@ static void compact(Word ctx) {
     t = hirsel_core_conn_send(ctx, narrow.sender, buf, 42, true);
     assert(t.status == 1 && !hirsel_core_channel_depth(narrow.receiver));
     Word cause = hirsel_core_causes_take(ctx);
-    assert(cause && ((Word *)cause)[2] == (1UL << 63) + 1 && ((Word *)cause)[3] == 42);
+    assert(cause && ((Word *)cause)[2] == (1UL << 63) + 6 && ((Word *)cause)[3] == 42);
+    assert(((Word *)cause)[0] == 16 && ((Word *)cause)[1] == 15);
+    assert(!((Word *)cause)[4] && !((Word *)cause)[5]);
     hirsel_core_causes_drop(cause);
     close_pair(ctx, narrow);
     post(ctx, fit, buf);

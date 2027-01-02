@@ -893,9 +893,12 @@ as `requested` and 0 as `available`. The connection holds at most `cap` items, a
 ([CONC-15](#conc-15-units)). `conn.client(c)` returns another client of the same connection
 and admits nothing.
 
-`conn.send(c, take x) -> Result[(), Closed[T]]` fails with cause `Bounds` when `x`'s
-content charge exceeds `b`. It answers `Closed(x)` once the inbox has been cleaned. The
-connection accepts `x` only while fewer than `cap` items are queued and the room's free bytes
+`conn.send(c, take x) -> Result[(), Closed[T]]` answers `Closed(x)` once the inbox has
+been cleaned. On an open connection, if the content charge of `x` exceeds `b`, the send
+fails with cause `Capacity(c)`. Here `c.requested` is the item's content charge and
+`c.available` is the connection's full room `b`, even when other items occupy some of it.
+For example, sending nine bytes needs 16 bytes of room ([CONC-15](#conc-15-units)).
+The connection accepts `x` only while fewer than `cap` items are queued and the room's free bytes
 hold `x`'s content charge; acceptance moves `x` into the connection and refunds its old
 storage where it was charged. Until then the send waits. Its entry and its wait are
 cancellation points ([CONC-7](#conc-7-cancellation-points)), and a send cancelled there is
@@ -908,7 +911,7 @@ send has, and only a send of the unit that reserved it takes that place.
 `conn.try_send(c, take x) -> Result[(), ConnSendError[T]] nofail`, where `ConnSendError[T] =
 Full(T) | Closed(T) | TooLarge(T)`, decides as `send` does, but never waits, never fails and
 is not a cancellation point: it returns `Full(x)` where `send` would wait and `TooLarge(x)`
-where `send` would fail with `Bounds`. An item returned as `TooLarge` fits no later room of
+where `send` would fail with `Capacity`. An item returned as `TooLarge` fits no later room of
 that connection, so sending it again cannot succeed. A refused item keeps its charge where
 it was charged and leaves nothing charged to the connection.
 

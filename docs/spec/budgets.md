@@ -137,7 +137,9 @@ admission carries it, in its failure's cause `Capacity(c)` (MEM-21) or in its `E
 computed in exact arithmetic; one that exceeds `2^64 − 1` is refused with `requested`
 `2^64 − 1`. Constructing, copying and returning a `Capacity` admits nothing. Two runs of the
 same build with the same inputs and limits produce the same `Capacity` values at the
-same points ([SEM-8](semantics.md#sem-8-determinism)). Both fields are diagnostic: a build that
+same points ([SEM-8](semantics.md#sem-8-determinism)). For a `conn.send` that cannot
+fit even in an empty connection, the limit is its configured room
+([CONC-17](tasks.md#conc-17-connections)). Both fields are diagnostic: a build that
 charges less than the logical charge (MEM-28) reports what it charged, so another build can
 report other values or refuse at another point.
 
