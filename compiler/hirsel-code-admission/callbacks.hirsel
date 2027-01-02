@@ -142,7 +142,12 @@ fn callback_matches(table: Imports, ordinal: u64, signature: Option[Callback]) -
         }
     }
     let item = view table.rows[ordinal]
-    sig.state == table.state
+    let expect_word = match view table.state {
+        Some(name) => is_scalar_name(name),
+        None => false,
+    }
+    sig.word_state == expect_word
+        && sig.state == table.state
         && sig.params == item.params
         && sig.result == item.result
         && sig.requesting == item.requesting
@@ -164,7 +169,12 @@ fn forbidden_call(raw: Bytes, m: Module) -> bool {
         }
         for call in body.calls {
             let at = call.row.start
-            if raw[at] == 1 || raw[at] == 3 || (raw[at] == 2 && !callback_runtime(raw[at + 1])) {
+            let forbidden = match raw[at] {
+                0 => false,
+                2 => !callback_runtime(raw[at + 1]),
+                _ => true,
+            }
+            if forbidden {
                 return true
             }
         }
@@ -232,20 +242,21 @@ fn passes_code(
     Ok(false)
 }
 
-// Whether `refs` names a function whose body `m` holds.
-fn names_body(m: Module, refs: List[Reference]) -> bool {
+// Whether `refs` names any function, local or imported.
+fn names_function(refs: List[Reference]) -> bool {
     for r in refs {
-        if r.kind == FunctionRef && option.is_some(m.functions[int.widen(r.id)].body) {
+        if r.kind == FunctionRef {
             return true
         }
     }
     false
 }
 
-// Whether a body of `m` can call itself or another one without a slot that says so.
-fn calls_within(m: Module) -> bool {
+// Whether a body of `m` references a function outside a direct call target, or (when
+// `reject_local_direct` is set) directly calls a function whose body `m` holds.
+fn has_unslotted_function_ref(raw: Bytes, m: Module, reject_local_direct: bool) -> bool {
     for data in m.statics {
-        if names_body(m, data.wire.refs) {
+        if names_function(data.wire.refs) {
             return true
         }
     }
@@ -254,22 +265,49 @@ fn calls_within(m: Module) -> bool {
             continue
         }
         for inst in body.instructions {
-            if names_body(m, inst.operands.refs) {
+            if names_function(inst.operands.refs) {
                 return true
             }
         }
         for call in body.calls {
-            if names_body(m, call.row.refs) {
+            let refs = view call.row.refs
+            if raw[call.row.start] == 0 {
+                if reject_local_direct
+                    && !list.is_empty(refs)
+                    && refs[0].kind == FunctionRef
+                    && option.is_some(m.functions[int.widen(refs[0].id)].body) {
+                    return true
+                }
+                if list.len(refs) > 1 && names_function(list.slice(refs, 1, list.len(refs))) {
+                    return true
+                }
+            } else if names_function(refs) {
                 return true
             }
         }
         for address in body.addresses {
-            if names_body(m, address.refs) {
+            if names_function(address.refs) {
+                return true
+            }
+        }
+        for block in body.blocks {
+            if names_function(block.term.row.refs) {
+                return true
+            }
+        }
+        for edge in body.edges {
+            if names_function(edge.refs) {
                 return true
             }
         }
     }
     false
+}
+
+// Whether a body of `m` can call itself or another one without a slot that says so, or
+// reference any function outside a direct external call target.
+fn calls_within(raw: Bytes, m: Module) -> bool {
+    has_unslotted_function_ref(raw, m, true)
 }
 
 // A scope apart gets no function from its caller. Every function it can call through a value
@@ -291,22 +329,30 @@ fn opens_apart(raw: Bytes, m: Module, mut d: Debit) -> Result[bool, AdmissionErr
             }
         }
     }
-    if opens && calls_within(m) {
+    if opens && calls_within(raw, m) {
         return Error(InvalidCoreIr("a step scope apart calls a body beside it"))
     }
     Ok(opens)
 }
 
 // A release that can fail can run a hook or wait for a task.
+// Any dynamic/unknown call tag (fn-ptr, builtin, closure), code-bearing signature, or
+// non-direct function reference is also loud and refused inside a step scope apart.
 fn loud_body(raw: Bytes, m: Module, mut d: Debit) -> Result[bool, AdmissionError] {
+    if has_unslotted_function_ref(raw, m, false) {
+        return Ok(true)
+    }
     for f in m.functions {
         let Some(body) = view f.body else {
             continue
         }
+        if passes_code(raw, m, m.tables.signatures[int.widen(f.signature)], mut d)? {
+            return Ok(true)
+        }
         for call in body.calls {
             let at = call.row.start
             let quiet = match raw[at] {
-                0 | 1 | 4 => true,
+                0 => true,
                 2 => quiet_runtime(raw[at + 1]),
                 _ => false,
             }

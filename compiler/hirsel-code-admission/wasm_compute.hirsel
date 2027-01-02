@@ -17,8 +17,21 @@ type WasmComputeOutcome =
     | ComputeNull
     | ComputeTrap(WasmTrap)
 
+const WASM_COMPUTE_TABLE_MAX: u64 = 65536
+
+const WASM_COMPUTE_ADMIT_BUDGET: u64 = 65536
+
+const WASM_COMPUTE_CONTROL_FUEL: u64 = 16777216
+
+const WASM_COMPUTE_RUN_FUEL_MIN: u64 = 1048576
+
+const WASM_COMPUTE_RUN_FUEL_PER_STEP: u64 = 4096
+
+const WASM_COMPUTE_RUN_FUEL_MAX: u64 = 268435456
+
 type WasmComputeGuest {
     machine: WasmMachine,
+    room: u64,
     retired: bool,
     base: u64,
     begin: u64,
@@ -28,9 +41,23 @@ type WasmComputeGuest {
     close: u64,
 }
 
-fn wasm_compute_exec(mut w: WasmMachine, func: u64, args: List[u64]) -> Result[List[u64], String] {
-    // Compute modules meter steps inside the guest (sdk.md); grant unbounded Wasm fuel.
-    wasm_set_fuel(mut w, 0xffffffffffffffff)
+fn wasm_compute_run_fuel(steps: u64) -> u64 {
+    order.min(
+        int.saturating_add(
+            WASM_COMPUTE_RUN_FUEL_MIN,
+            int.saturating_mul(steps, WASM_COMPUTE_RUN_FUEL_PER_STEP),
+        ),
+        WASM_COMPUTE_RUN_FUEL_MAX,
+    )
+}
+
+fn wasm_compute_exec(
+    mut w: WasmMachine,
+    mut room: u64,
+    func: u64,
+    args: List[u64],
+) -> Result[List[u64], String] {
+    wasm_set_fuel(mut w, WASM_COMPUTE_CONTROL_FUEL)
     let mut ev = wasm_call(mut w, func, args)
     loop {
         match ev {
@@ -38,8 +65,12 @@ fn wasm_compute_exec(mut w: WasmMachine, func: u64, args: List[u64]) -> Result[L
             WasmCheckpoint(left) => {
                 ev = wasm_grant(mut w, left)
             },
-            WasmAdmit(_) => {
-                ev = wasm_admit(mut w, true)
+            WasmAdmit(n) => {
+                let allow = n <= room
+                if allow {
+                    room -= n
+                }
+                ev = wasm_admit(mut w, allow)
             },
             WasmHostMemory => return Error("host memory"),
             WasmCalled(_, _) => return Error("compute module called unexpected import"),
@@ -63,8 +94,13 @@ fn wasm_compute_trap_code(t: WasmTrap) -> u8 {
     }
 }
 
-fn wasm_compute_u32(mut w: WasmMachine, func: u64, args: List[u64]) -> Result[u64, String] {
-    let vs = wasm_compute_exec(mut w, func, args)?
+fn wasm_compute_u32(
+    mut w: WasmMachine,
+    mut room: u64,
+    func: u64,
+    args: List[u64],
+) -> Result[u64, String] {
+    let vs = wasm_compute_exec(mut w, mut room, func, args)?
     if list.is_empty(vs) {
         return Error("expected u32 result")
     }
@@ -107,6 +143,16 @@ fn wasm_compute_new(raw: Bytes, mut d: Debit) -> Result[WasmComputeGuest, String
     if limits.initial != limits.maximum || wasm_export_get(m, "memory") != Some((ExportMemory, 0)) {
         return Error("expected fixed exported memory")
     }
+    let mut table_entries = 0u64
+    for table in m.tables {
+        if table.0 > WASM_COMPUTE_TABLE_MAX {
+            return Error("compute table exceeds limit")
+        }
+        table_entries = int.saturating_add(table_entries, table.0)
+        if table_entries > WASM_COMPUTE_TABLE_MAX {
+            return Error("compute table exceeds limit")
+        }
+    }
     let control_fn = wasm_compute_export(m, "hc_control", b"")?
     let begin = wasm_compute_export(m, "hc_begin", b"\x7f\x7f\x7e\x7e\x7e\x7e")?
     let run = wasm_compute_export(m, "hc_run", b"")?
@@ -117,9 +163,16 @@ fn wasm_compute_new(raw: Bytes, mut d: Debit) -> Result[WasmComputeGuest, String
         Ok(w) => w,
         Error(_) => return Error("compute module instantiate failed")
     }
-    let base = wasm_compute_u32(mut w, control_fn, list.new())?
+    for i in 0u64 .. list.len(w.limits) {
+        if w.limits[i] > WASM_COMPUTE_TABLE_MAX {
+            w.limits[i] = WASM_COMPUTE_TABLE_MAX
+        }
+    }
+    let mut room = WASM_COMPUTE_ADMIT_BUDGET
+    let base = wasm_compute_u32(mut w, mut room, control_fn, list.new())?
     let guest = WasmComputeGuest(
         machine: take w,
+        room: room,
         retired: false,
         base: base,
         begin: begin,
@@ -188,7 +241,7 @@ fn wasm_compute_close(mut g: WasmComputeGuest) -> Result[(), String] {
     if phase != 5 {
         return Error("compute machine is not held")
     }
-    if let Ok(0) = wasm_compute_u32(mut g.machine, g.close, list.new()) {
+    if let Ok(0) = wasm_compute_u32(mut g.machine, mut g.room, g.close, list.new()) {
         if let Ok((0, 0)) = wasm_compute_rest(g) {
             return Ok(())
         }
@@ -208,7 +261,7 @@ fn wasm_compute_causes(
 ) -> Result[List[WasmComputeCause], String] {
     let mut out: List[WasmComputeCause] = list.new()
     loop {
-        let status = wasm_compute_u32(mut g.machine, g.detail, [list.len(out)])?
+        let status = wasm_compute_u32(mut g.machine, mut g.room, g.detail, [list.len(out)])?
         if status == 6 {
             return Ok(take out)
         }
@@ -275,6 +328,7 @@ fn wasm_compute_run_once(
     let rhi: u32 = int.truncate(held >> 32)
     let begun = wasm_compute_u32(
         mut g.machine,
+        mut g.room,
         g.begin,
         [int.widen(id), list.len(data), limit, steps, klo, khi],
     )?
@@ -313,7 +367,7 @@ fn wasm_compute_run_once(
     if !list.is_empty(data) {
         list.copy_from_slice(mut g.machine.memory, off, data)
     }
-    wasm_set_fuel(mut g.machine, 0xffffffffffffffff)
+    wasm_set_fuel(mut g.machine, wasm_compute_run_fuel(steps))
     let mut ev = wasm_call(mut g.machine, g.run, list.new())
     let status = loop {
         match ev {
@@ -321,8 +375,12 @@ fn wasm_compute_run_once(
             WasmCheckpoint(left) => {
                 ev = wasm_grant(mut g.machine, left)
             },
-            WasmAdmit(_) => {
-                ev = wasm_admit(mut g.machine, true)
+            WasmAdmit(n) => {
+                let allow = n <= g.room
+                if allow {
+                    g.room -= n
+                }
+                ev = wasm_admit(mut g.machine, allow)
             },
             WasmHostMemory => return Error("host memory"),
             WasmCalled(_, _) => return Error("compute module called unexpected import"),
@@ -361,7 +419,7 @@ fn wasm_compute_run_once(
     } else {
         return Error("unexpected call status \(status)")
     }
-    if wasm_compute_u32(mut g.machine, g.release, list.new())? != 0 {
+    if wasm_compute_u32(mut g.machine, mut g.room, g.release, list.new())? != 0 {
         return Error("compute invocation did not release")
     }
     let _ = wasm_compute_rest(g)?

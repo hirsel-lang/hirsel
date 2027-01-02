@@ -337,9 +337,18 @@ fn partial_slots(
 // The places a body must write before it reads them: those of its slots, which
 // `Places` names, and after them those named here, of the result it builds in place and
 // of what it reaches through a pointer to one of its own places.
+// The type structure of a place in `Unwritten`, for naming its fields or elements.
+type PlaceShape: plain + key =
+    ShapeLeaf
+    | ShapeRecord(u32)
+    // An Inline[T, N] encoded in `raw[start..end]`: element type is `raw[start+1..end-8]`,
+    // length is `word_le(raw, end - 8)`.
+    | ShapeArray(start: u64, end: u64)
+
 // A place's bit says that all of it is written that no place below it names, so a
 // place is written once every bit in its `below` is set. A record whose every field
-// has its own name holds nothing else, and is `ready`.
+// has its own name, or an inline array whose every element has its own name, holds
+// nothing else, and is `ready`.
 type Unwritten {
     slots: u64,
     first: u64,
@@ -349,9 +358,11 @@ type Unwritten {
     onward: Map[SlotNode, u64],
     // What each address names of these, or nothing where the body has none.
     addresses: List[SlotPath],
-    // The pointers that count as writing all of their slot.
+    // The pointers that count as writing all of their place.
     loose: Bytes,
-    shapes: List[u32],
+    // Constant u64 values of SSA values defined by `const` (opcode 0), or empty if unused.
+    consts: List[Option[u64]],
+    shapes: List[PlaceShape],
     // A place with none below it has an empty row.
     below: List[List[PathBits]],
     ready: List[u64],
@@ -394,8 +405,56 @@ fn node_root(p: Places, u: Unwritten, k: u64) -> u64 {
     p.roots[at]
 }
 
+fn body_consts(
+    raw: Bytes,
+    b: LocalBody,
+    mut d: Debit,
+) -> Result[List[Option[u64]], AdmissionError] {
+    let n = list.len(b.values)
+    charge(mut d, 16 * n)?
+    let mut out: List[Option[u64]] = list.with_capacity(n)
+    list.fill(mut out, n, None)
+    for inst in b.instructions {
+        if inst.opcode == 0 {
+            let v = inst.operands.refs[0].id
+            if value_type(b, v) == Word(9) {
+                out[int.widen(v)] = Some(const_bits(raw, inst))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn const_index(consts: List[Option[u64]], v: u32) -> Option[u64] {
+    let id: u64 = int.widen(v)
+    if id < list.len(consts) {
+        consts[id]
+    } else {
+        None
+    }
+}
+
+// The outermost array container above `node` if `node` sits at or below a
+// constant-indexed element step; otherwise `node` itself.
+fn array_container(u: Unwritten, node: u64) -> u64 {
+    let mut at = node
+    let mut container = node
+    while at >= u.first {
+        let SlotAt(parent: up, step: step) = u.paths[at - u.first] else {
+            break
+        }
+        if let StepElement(_) = step {
+            container = up
+        }
+        at = up
+    }
+    container
+}
+
 // The place below `parent` that a step leads to.
 fn named_step(
+    raw: Bytes,
+    m: Module,
     p: Places,
     mut u: Unwritten,
     parent: u64,
@@ -418,40 +477,122 @@ fn named_step(
         }
         map.insert(mut u.onward, next, k)
     }
-    charge(mut d, 64)?
+    let (inside, _, _) = step_node_shape(raw, m, p, u.shapes[parent], step)?
+    charge(mut d, 88)?
     list.push(mut u.paths, next)
+    list.push(mut u.shapes, inside)
     Ok(k)
 }
 
-// Names the places that this body addresses in its result, whose pointer is `to`, and
-// through the pointers to its own places that are not loose.
+// How many single-field own/scoped records wrap an inline array starting at `start`,
+// and that array's element count.
+fn array_unwrap_depth(
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    start: PlaceShape,
+) -> Result[Option[(u64, u64)], AdmissionError] {
+    let mut cur = start
+    let mut depth = 0u64
+    let bound = list.len(m.tables.types) + 1
+    while depth < bound {
+        match cur {
+            ShapeArray(end: end, ..) => return Ok(Some((depth, list.word_le(raw, end - 8)))),
+            ShapeRecord(t) => {
+                let row = view m.tables.types[int.widen(t)]
+                let r = row_repr(raw, row)?
+                let fields = fields_of(m.tables, row)
+                if row.is_variant || (r != 0 && r != 4) || list.len(fields) != 1 {
+                    return Ok(None)
+                }
+                let (next, _) = field_node_shape(raw, p, fields[0])?
+                cur = next
+                depth += 1
+            },
+            ShapeLeaf => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+// Resolves a constant-index step into an Inline[T, N] array to its canonical
+// `StepElement(idx)` node, unwrapping single-field wrappers for `StepIndex`.
+fn constant_element_step(
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    mut u: Unwritten,
+    parent: u64,
+    v: u32,
+    unwrap: bool,
+    mut d: Debit,
+) -> Result[Option[u64], AdmissionError] {
+    let Some(idx) = const_index(u.consts, v) else {
+        return Ok(None)
+    }
+    if idx > 0xffffffffu64 {
+        return Ok(None)
+    }
+    let mut array_node = parent
+    let len = if unwrap {
+        let Some((depth, n)) = array_unwrap_depth(raw, m, p, u.shapes[parent])? else {
+            return Ok(None)
+        }
+        if idx >= n {
+            return Ok(None)
+        }
+        for _ in 0u64 .. depth {
+            array_node = named_step(raw, m, p, mut u, array_node, StepField(0), mut d)?
+        }
+        n
+    } else {
+        let ShapeArray(end: end, ..) = u.shapes[parent] else {
+            return Ok(None)
+        }
+        list.word_le::[u64](raw, end - 8)
+    }
+    if idx >= len {
+        return Ok(None)
+    }
+    Ok(Some(named_step(raw, m, p, mut u, array_node, StepElement(int.truncate(idx)), mut d)?))
+}
+
+// Names the places that this body addresses in its slots (including constant-indexed
+// inline array elements), in its result whose pointer is `to`, and through pointers
+// to its own places that are not loose.
 fn reached_places(
     raw: Bytes,
+    m: Module,
     b: LocalBody,
+    sig: SignatureRow,
     p: Places,
     to: Option[u32],
+    from: List[u32],
     mut u: Unwritten,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    charge(mut d, 40 * list.len(b.addresses) + 40)?
-    if option.is_some(to) {
+    charge(mut d, 40 * list.len(b.addresses) + 64)?
+    if let Some(dest_t) = sig_dest(sig) {
         list.push(mut u.paths, SlotRoot(u.first))
+        list.push(mut u.shapes, ShapeRecord(dest_t))
     }
-    let from = pointed_places(b)
     for i in 0u64 .. list.len(b.addresses) {
         let base = view b.addresses[i].refs[0]
         let mut node: Option[u64] = None
         let mut deref: Option[u64] = None
         let mut indexed = false
-        if base.kind == ValueRef {
+        if base.kind == SlotRef {
+            node = Some(int.widen(base.id))
+        } else if base.kind == ValueRef {
             let v: u64 = int.widen(base.id)
             if to == Some(base.id) {
                 node = Some(u.first)
             } else if !list.is_empty(from) && from[v] != 0 && u.loose[v] == 0 {
-                let prior = place_named(p, u, int.widen(from[v]) - 1)
+                let prior = view u.addresses[int.widen(from[v]) - 1]
                 if let Some(target) = prior.target {
                     node = Some(target.node)
                 }
+                indexed = prior.indexed
             }
         } else if base.kind == AddressRef {
             let prior = view u.addresses[int.widen(base.id)]
@@ -472,28 +613,63 @@ fn reached_places(
                         }
                         node = None
                     },
-                    StepIndex(_) | StepElement(_) | StepByteOffset(_) => {
+                    StepByteOffset(_) => {
                         indexed = true
                     },
-                    StepField(_) | StepCase(_, _) | StepSeqWord(_) => {
+                    StepIndex(v) | StepElement(v) => {
                         let Some(parent) = node else {
                             continue
                         }
                         if indexed {
                             continue
                         }
-                        node = Some(named_step(p, mut u, parent, step, mut d)?)
+                        let is_index = if let StepIndex(_) = step {
+                            true
+                        } else {
+                            false
+                        }
+                        if let Some(
+                            elem,
+                        ) = constant_element_step(raw, m, p, mut u, parent, v, is_index, mut d)? {
+                            node = Some(elem)
+                        } else {
+                            indexed = true
+                        }
+                    },
+                    StepField(x) => {
+                        let Some(parent) = node else {
+                            continue
+                        }
+                        if indexed {
+                            continue
+                        }
+                        if let ShapeArray(..) = u.shapes[parent] && x == 0 {
+                            // Unwrapping a 1-field Declared wrapper around an embedded Inline[T, N]
+                            // stays on the same array node.
+                            continue
+                        }
+                        node = Some(named_step(raw, m, p, mut u, parent, step, mut d)?)
+                    },
+                    StepCase(_, _) | StepSeqWord(_) => {
+                        let Some(parent) = node else {
+                            continue
+                        }
+                        if indexed {
+                            continue
+                        }
+                        node = Some(named_step(raw, m, p, mut u, parent, step, mut d)?)
                     },
                 }
             }
         }
-        let empty = if let Declared(t) = storage_type(raw, b.addresses[i].place_at)? {
-            p.empty[int.widen(t)] != 0
-        } else {
-            false
-        }
+        let declared = storage_type(raw, b.addresses[i].place_at)?
         let target = if let Some(k) = node {
-            Some(SlotTarget(node: k, empty: empty, flag: false))
+            let empty = if let Declared(t) = declared {
+                p.empty[int.widen(t)] != 0
+            } else {
+                false
+            }
+            Some(SlotTarget(node: k, empty: empty, flag: k < u.slots && declared == Word(0)))
         } else {
             None
         }
@@ -513,8 +689,12 @@ fn part_fields(m: Module, t: u32, case: Option[u32]) -> View[List[Span]] in m {
     list.slice(fields_of(m.tables, row), cases[c].start, cases[c].end)
 }
 
-// The record a field keeps in place, plus one, and whether the field is empty.
-fn field_shape(raw: Bytes, p: Places, field: Span) -> Result[(u32, bool), AdmissionError] {
+// The shape a field keeps in place, and whether the field is empty.
+fn field_node_shape(
+    raw: Bytes,
+    p: Places,
+    field: Span,
+) -> Result[(PlaceShape, bool), AdmissionError] {
     let mut at = field.start
     if raw[at] == 11 || raw[at] == 30 {
         at += 1
@@ -522,21 +702,79 @@ fn field_shape(raw: Bytes, p: Places, field: Span) -> Result[(u32, bool), Admiss
     if raw[at] == 1 {
         at += 1
         let t = index(raw, mut at)?
-        return Ok((t + 1, p.empty[int.widen(t)] != 0))
+        return Ok((ShapeRecord(t), p.empty[int.widen(t)] != 0))
     }
-    let mut end = field.end
-    while raw[at] == 7 {
-        end -= 8
-        if list.word_le::[u64](raw, end) == 0 {
-            return Ok((0, true))
+    if raw[at] == 7 {
+        let shape = ShapeArray(start: at, end: field.end)
+        let mut scan = at
+        let mut end = field.end
+        while raw[scan] == 7 {
+            end -= 8
+            if list.word_le::[u64](raw, end) == 0 {
+                return Ok((shape, true))
+            }
+            scan += 1
+            if raw[scan] == 11 || raw[scan] == 30 {
+                scan += 1
+            }
         }
-        at += 1
+        if raw[scan] == 1 {
+            scan += 1
+            return Ok((shape, p.empty[int.widen(index(raw, mut scan)?)] != 0))
+        }
+        return Ok((shape, false))
     }
-    if raw[at] == 1 {
-        at += 1
-        return Ok((0, p.empty[int.widen(index(raw, mut at)?)] != 0))
+    Ok((ShapeLeaf, false))
+}
+
+// Shape and emptiness of the child reached from `parent_shape` by `step`,
+// plus whether a non-empty child counts toward making its parent `ready`.
+fn step_node_shape(
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    parent_shape: PlaceShape,
+    step: PathStep,
+) -> Result[(PlaceShape, bool, bool), AdmissionError] {
+    match parent_shape {
+        ShapeRecord(t) => {
+            let (case, field): (Option[u32], u32) = match step {
+                StepField(x) => (None, x),
+                StepCase(c, x) => (Some(c), x),
+                StepDeref
+                    | StepIndex(_)
+                    | StepElement(_)
+                    | StepByteOffset(_)
+                    | StepSeqWord(_) => return Ok((ShapeLeaf, false, false)),
+            }
+            let fields = part_fields(m, t, case)
+            if int.widen(field) < list.len(fields) {
+                let (inside, none) = field_node_shape(raw, p, fields[int.widen(field)])?
+                return Ok((inside, none, !none && option.is_none(case)))
+            }
+            Ok((ShapeLeaf, false, false))
+        },
+        ShapeArray(start: start, end: end) => {
+            let StepElement(idx) = step else {
+                return Ok((ShapeLeaf, false, false))
+            }
+            let len: u64 = list.word_le(raw, end - 8)
+            if int.widen::[u32, u64](idx) >= len {
+                return Ok((ShapeLeaf, false, false))
+            }
+            let (inside, none) = field_node_shape(raw, p, Span(start: start + 1, end: end - 8))?
+            Ok((inside, none, !none))
+        },
+        ShapeLeaf => {
+            // A record stated over a plain word has it as its only field.
+            let counts = if let StepField(_) = step {
+                true
+            } else {
+                false
+            }
+            Ok((ShapeLeaf, false, counts))
+        },
     }
-    Ok((0, false))
 }
 
 fn full_fields(
@@ -548,7 +786,7 @@ fn full_fields(
 ) -> Result[u32, AdmissionError] {
     let mut full = 0u32
     for field in part_fields(m, t, case) {
-        let (_, empty) = field_shape(raw, p, field)?
+        let (_, empty) = field_node_shape(raw, p, field)?
         if !empty {
             full += 1
         }
@@ -573,92 +811,110 @@ fn unwritten_places(
         onward: map.new(),
         addresses: list.new(),
         loose: list.new(),
-        shapes: list.new(),
+        consts: list.new(),
+        shapes: list.with_capacity(first),
         below: list.new(),
         ready: list.new(),
     )
-    charge(mut d, 6 * list.len(b.values) + list.len(b.slots) + 12 * list.len(b.addresses))?
-    u.loose = loose_pointers(raw, m, b)?
+    charge(
+        mut d,
+        6 * list.len(b.values) + list.len(b.slots) + 12 * list.len(b.addresses) + first * 24,
+    )?
+    for k in 0u64 .. first {
+        let shape = match p.paths[k] {
+            SlotRoot(s) => if let Declared(t) = storage_type(raw, b.slots[s].place_at)? {
+                ShapeRecord(t)
+            } else {
+                ShapeLeaf
+            },
+            SlotAt(parent: parent, step: step) => {
+                let (inside, _, _) = step_node_shape(raw, m, p, u.shapes[parent], step)?
+                inside
+            },
+        }
+        list.push(mut u.shapes, shape)
+    }
+    let from = pointed_places(b)
     let to = if option.is_some(sig_dest(sig)) {
         Some(b.blocks[0].params.refs[0].id)
     } else {
         None
     }
-    if option.is_some(to) || !list.is_empty(u.loose) {
-        reached_places(raw, b, p, to, mut u, mut d)?
+    let mut has_indexed = false
+    for a in p.addresses {
+        if a.slot.indexed {
+            has_indexed = true
+            break
+        }
+    }
+    if option.is_some(to) || !list.is_empty(from) || has_indexed {
+        u.consts = body_consts(raw, b, mut d)?
+        if !list.is_empty(from) {
+            u.loose = loose_pointers_with(raw, m, b, from, u.consts)?
+        }
+        reached_places(raw, m, b, sig, p, to, from, mut u, mut d)?
     }
     let count = first + list.len(u.paths)
     charge(mut d, count * 32 + count / 8 + 8)?
-    u.shapes = list.with_capacity(count)
     u.below = list.with_capacity(count)
     u.ready = zeros((count + 63) / 64)
     let mut named: List[u32] = list.with_capacity(count)
     list.fill(mut named, count, 0u32)
     for k in 0u64 .. count {
         list.push(mut u.below, list.new())
-        let mut shape = 0u32
         let mut empty = false
         match node_at(p, u, k) {
-            SlotRoot(s) => {
-                let declared = if s < u.slots {
-                    if let Declared(t) = storage_type(raw, b.slots[s].place_at)? {
-                        Some(t)
-                    } else {
-                        None
-                    }
-                } else {
-                    sig_dest(sig)
-                }
-                if let Some(t) = declared {
-                    shape = t + 1
+            SlotRoot(_) => {
+                if let ShapeRecord(t) = u.shapes[k] {
                     empty = p.empty[int.widen(t)] != 0
                 }
             },
             SlotAt(parent: parent, step: step) => {
-                let (case, field): (Option[u32], u32) = match step {
-                    StepField(x) => (None, x),
-                    StepCase(c, x) => (Some(c), x),
-                    StepDeref
-                        | StepIndex(_)
-                        | StepElement(_)
-                        | StepByteOffset(_)
-                        | StepSeqWord(_) => (None, 0xffffffffu32),
-                }
-                if u.shapes[parent] != 0 {
-                    let fields = part_fields(m, u.shapes[parent] - 1, case)
-                    if int.widen(field) < list.len(fields) {
-                        let (inside, none) = field_shape(raw, p, fields[int.widen(field)])?
-                        shape = inside
-                        empty = none
-                        if !none && option.is_none(case) {
-                            named[parent] += 1
+                if let ShapeArray(
+                    ..,
+                ) = u.shapes[
+                    parent
+                ] && !list.is_empty(u.addresses) && k < u.first && step == StepField(0) {
+                    // `reached_places` maps a 1-field wrapper step on an embedded array back to
+                    // `parent`, so this `p.paths` node is never targeted when `u.addresses` is used.
+                    empty = true
+                } else {
+                    let (_, none, counts) = step_node_shape(raw, m, p, u.shapes[parent], step)?
+                    empty = none
+                    if counts {
+                        named[parent] += 1
+                    }
+                    let mut up = parent
+                    loop {
+                        if list.is_empty(u.below[up]) {
+                            add_bit(mut u.below[up], up, mut d)?
                         }
+                        add_bit(mut u.below[up], k, mut d)?
+                        let SlotAt(parent: next, ..) = node_at(p, u, up) else {
+                            break
+                        }
+                        up = next
                     }
-                } else if option.is_none(case) && field != 0xffffffff {
-                    // A record stated over a plain word has it as its only field.
-                    named[parent] += 1
-                }
-                let mut up = parent
-                loop {
-                    if list.is_empty(u.below[up]) {
-                        add_bit(mut u.below[up], up, mut d)?
-                    }
-                    add_bit(mut u.below[up], k, mut d)?
-                    let SlotAt(parent: next, ..) = node_at(p, u, up) else {
-                        break
-                    }
-                    up = next
                 }
             },
         }
-        list.push(mut u.shapes, shape)
         if empty {
             u.ready[k / 64] = u.ready[k / 64] | (1u64 << (k % 64))
         }
     }
     for k in 0u64 .. count {
-        if named[k] != 0
-            && (u.shapes[k] == 0 || named[k] == full_fields(raw, m, p, u.shapes[k] - 1, None)?) {
+        if named[k] == 0 {
+            continue
+        }
+        let complete = match u.shapes[k] {
+            ShapeLeaf => true,
+            ShapeRecord(t) => named[k] == full_fields(raw, m, p, t, None)?,
+            ShapeArray(
+                end: end,
+                ..,
+            ) => int.widen::[u32, u64](named[k]) == list.word_le::[u64](raw, end - 8),
+        }
+        if complete {
             u.ready[k / 64] = u.ready[k / 64] | (1u64 << (k % 64))
         }
     }
@@ -676,15 +932,14 @@ fn case_fields(
     mut d: Debit,
 ) -> Result[List[PathBits], AdmissionError] {
     let mut open: List[PathBits] = list.new()
-    let full = if u.shapes[node] != 0 {
-        full_fields(raw, m, p, u.shapes[node] - 1, Some(case))?
-    } else {
-        0u32
+    let ShapeRecord(t) = u.shapes[node] else {
+        return Ok(take open)
     }
+    let full = full_fields(raw, m, p, t, Some(case))?
     if full == 0 {
         return Ok(take open)
     }
-    let fields = part_fields(m, u.shapes[node] - 1, Some(case))
+    let fields = part_fields(m, t, Some(case))
     let mut named = 0u32
     for part in u.below[node] {
         for i in 0u64 .. 64 {
@@ -702,7 +957,7 @@ fn case_fields(
                         add_bit(mut open, k, mut d)?
                         // A record is `ready` when its own fields have names, and still counts.
                         if at == k && int.widen(x) < list.len(fields) {
-                            let (_, empty) = field_shape(raw, p, fields[int.widen(x)])?
+                            let (_, empty) = field_node_shape(raw, p, fields[int.widen(x)])?
                             if !empty {
                                 named += 1
                             }
@@ -750,11 +1005,10 @@ type Touch {
 }
 
 fn place_named(p: Places, u: Unwritten, address: u64) -> SlotPath {
-    let a = p.addresses[address].slot
-    if option.is_none(a.target) && option.is_none(a.deref) && !list.is_empty(u.addresses) {
+    if !list.is_empty(u.addresses) {
         return u.addresses[address]
     }
-    a
+    p.addresses[address].slot
 }
 
 fn touch_place(
@@ -779,7 +1033,7 @@ fn touch_place(
         charge(mut d, 32)?
         list.push(mut t.reads, target.node)
     }
-    if write {
+    if write && !a.indexed {
         charge(mut d, 32)?
         list.push(
             mut t.writes,
@@ -789,6 +1043,38 @@ fn touch_place(
                 target.node
             },
         )
+    }
+    Ok(())
+}
+
+// Multi-element or byte-run copy/move: reading at an element node may span
+// sibling elements so it requires the enclosing array, and writing never marks
+// an element node definitely initialized (the run count may be zero or partial).
+fn touch_run(
+    p: Places,
+    u: Unwritten,
+    r: Reference,
+    mut t: Touched,
+    read: bool,
+    write: bool,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let a = place_named(p, u, int.widen(r.id))
+    if let Some(node) = a.deref {
+        charge(mut d, 32)?
+        list.push(mut t.reads, node)
+    }
+    let Some(target) = a.target else {
+        return Ok(())
+    }
+    let container = array_container(u, target.node)
+    if read && !target.empty {
+        charge(mut d, 32)?
+        list.push(mut t.reads, container)
+    }
+    if write && !a.indexed && container == target.node {
+        charge(mut d, 32)?
+        list.push(mut t.writes, target.node)
     }
     Ok(())
 }
@@ -835,7 +1121,8 @@ fn touches(
     match op {
         11 => touch_place(p, u, r[0], mut t, false, false, false, mut d)?,
         12 | 24 => touch_place(p, u, r[1], mut t, true, false, false, mut d)?,
-        13 | 25 | 42 | 54 => touch_place(p, u, r[0], mut t, false, true, false, mut d)?,
+        13 | 25 | 54 => touch_place(p, u, r[0], mut t, false, true, false, mut d)?,
+        42 => touch_run(p, u, r[0], mut t, false, true, mut d)?,
         14 | 15 => {
             charge(mut d, 8)?
             reset = Some(int.widen(r[0].id))
@@ -901,11 +1188,18 @@ fn touches(
             // What is reached through a pointer has names of its own, unless it is loose.
             // Then it counts as writing all of its place, which it need not.
             let loose = u.loose[int.widen(r[0].id)] != 0
-            touch_place(p, u, r[1], mut t, false, loose, loose, mut d)?
+            touch_place(p, u, r[1], mut t, false, loose, false, mut d)?
         },
         22 | 44 => {
-            touch_place(p, u, r[1], mut t, true, false, false, mut d)?
-            touch_place(p, u, r[0], mut t, false, true, false, mut d)?
+            let extent = raw[r[1].end]
+            let single = extent == 0 || (extent == 1 && const_index(u.consts, r[2].id) == Some(1))
+            if single {
+                touch_place(p, u, r[1], mut t, true, false, false, mut d)?
+                touch_place(p, u, r[0], mut t, false, true, false, mut d)?
+            } else {
+                touch_run(p, u, r[1], mut t, true, false, mut d)?
+                touch_run(p, u, r[0], mut t, false, true, mut d)?
+            }
         },
         23 => touch_place(p, u, r[2], mut t, true, true, false, mut d)?,
         31 => touch_place(p, u, r[0], mut t, true, false, false, mut d)?,
@@ -986,7 +1280,21 @@ fn written_on_zero(raw: Bytes, c: Call) -> Option[bool] {
     }
     match runtime_tag(raw, c) {
         8 | 100 => Some(false),
-        1 | 9 | 54 | 55 | 84 | 106 | 130 | 185 | 190 | 207 | 208 | 209 | 220 | 221 | 222 => Some(true),
+        1
+            | 9
+            | 54
+            | 55
+            | 84
+            | 106
+            | 130
+            | 185
+            | 190
+            | 207
+            | 208
+            | 209
+            | 220
+            | 221
+            | 222 => Some(true),
         _ => None,
     }
 }
@@ -1061,11 +1369,20 @@ pub fn pointed_places(b: LocalBody) -> List[u32] {
 // is known as if its place were named.
 pub fn loose_pointers(raw: Bytes, m: Module, b: LocalBody) -> Result[Bytes, AdmissionError] {
     let from = pointed_places(b)
-    let mut loose: Bytes = list.new()
     if list.is_empty(from) {
-        return Ok(take loose)
+        return Ok(list.new())
     }
-    loose = filled(list.len(b.values), 0)
+    loose_pointers_with(raw, m, b, from, list.new())
+}
+
+fn loose_pointers_with(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    from: List[u32],
+    consts: List[Option[u64]],
+) -> Result[Bytes, AdmissionError] {
+    let mut loose = filled(list.len(b.values), 0)
     for inst in b.instructions {
         mark_used(
             list.slice(inst.operands.refs, inst.results, list.len(inst.operands.refs)),
@@ -1114,7 +1431,11 @@ pub fn loose_pointers(raw: Bytes, m: Module, b: LocalBody) -> Result[Bytes, Admi
                     through = 0
                     root = 0
                 },
-                StepIndex(_) | StepElement(_) | StepByteOffset(_) => if root != 0 {
+                StepIndex(v)
+                    | StepElement(v) => if root != 0 && option.is_none(const_index(consts, v)) {
+                    indexed[root - 1] = 1
+                },
+                StepByteOffset(_) => if root != 0 {
                     indexed[root - 1] = 1
                 },
                 StepField(_) | StepCase(_, _) | StepSeqWord(_) => {},

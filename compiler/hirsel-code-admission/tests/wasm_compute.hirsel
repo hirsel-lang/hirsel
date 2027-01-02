@@ -121,3 +121,104 @@ fn compute_v2_checks_exports_before_publishing_an_instance() {
     assert(compute_wasm(mut session, mut frame, b"echo", mut out) == STATUS_OK)
     assert(frame.out == 0 && out == b"echo")
 }
+
+// Helper for building a compute v2 module with an optional table section and custom `hc_run` body.
+fn wasm_compute_custom(table_section: Option[Bytes], run_body: Bytes) -> Bytes {
+    let names: List[
+        String,
+    ] = ["hc_control", "hc_begin", "hc_run", "hc_detail", "hc_release", "hc_close"]
+    let mut exports = b"\x07\x06memory\x02\x00"
+    for i in 0u64 .. list.len(names) {
+        wasm_leb(mut exports, string.byte_len(names[i]))
+        list.append(mut exports, string.as_bytes(names[i]))
+        list.push(mut exports, 0)
+        wasm_leb(mut exports, i)
+    }
+    let mut sections: List[
+        (u8, Bytes),
+    ] = [
+        (1, b"\x03\x60\x00\x01\x7f\x60\x06\x7f\x7f\x7e\x7e\x7e\x7e\x01\x7f\x60\x01\x7f\x01\x7f"),
+        (3, b"\x06\x00\x01\x00\x02\x00\x00"),
+    ]
+    if let Some(tbl) = table_section {
+        list.push(mut sections, (4, clone(tbl)))
+    }
+    list.push(mut sections, (5, b"\x01\x01\x01\x01"))
+    list.push(mut sections, (7, take exports))
+    list.push(
+        mut sections,
+        (
+            10,
+            engine_code([
+                b"\x00\x41\x08\x0b",
+                b"\x00\x41\x0c\x41\x01\x36\x02\x00\x41\x10\x41\xc0\x00\x36\x02\x00\x41\x14\x20\x01\x36\x02\x00\x41\x00\x0b",
+                clone(run_body),
+                b"\x00\x41\x06\x0b",
+                b"\x00\x41\x0c\x41\x00\x36\x02\x00\x41\x18\x41\x00\x36\x02\x00\x41\x1c\x41\x00\x36\x02\x00\x41\x00\x0b",
+                b"\x00\x41\x04\x0b",
+            ]),
+        ),
+    )
+    list.push(mut sections, (11, b"\x01\x00\x41\x08\x0b\x01\x02"))
+    engine_build(sections)
+}
+
+// P1-3: Compute guests must cap initial/grown table sizes, debit an explicit host admission
+// budget on table.grow (WasmAdmit), and run with bounded fuel so infinite loops trap cleanly.
+@test
+fn compute_v2_caps_table_growth_and_bounds_fuel() -> Result[(), String] {
+    // 1. Initial table size > WASM_COMPUTE_TABLE_MAX (65537) is rejected at instantiation.
+    let huge_init = wasm_compute_custom(Some(b"\x01\x70\x00\x81\x80\x04"), b"\x00\x41\x00\x0b")
+    let mut d = box_debit()
+    let Error(init_err) = wasm_compute_new(huge_init, mut d) else {
+        return Error("compute guest accepted oversized initial table")
+    }
+    assert(string.contains(init_err, "table exceeds limit"))
+
+    // 2. Unbounded table (initial=0, no max):
+    //    - grow(100000) exceeds WASM_COMPUTE_TABLE_MAX -> -1
+    //    - grow(9000) requests 72000 bytes > WASM_COMPUTE_ADMIT_BUDGET (65536) -> -1
+    //    - grow(10) requests 80 bytes <= budget -> 0 (old size), debits room by 80
+    // Store all three i32 results at offsets 64, 68, 72 and return 12 bytes.
+    let mut grow_body: Bytes = b"\x00"
+    // mem[64] = table.grow 0 (ref.null func, 100000)
+    list.append(mut grow_body, b"\x41\xc0\x00\xd0\x70\x41\xa0\x8d\x06\xfc\x0f\x00\x36\x02\x00")
+    // mem[68] = table.grow 0 (ref.null func, 9000)
+    list.append(mut grow_body, b"\x41\xc4\x00\xd0\x70\x41\xa8\xc6\x00\xfc\x0f\x00\x36\x02\x00")
+    // mem[72] = table.grow 0 (ref.null func, 10)
+    list.append(mut grow_body, b"\x41\xc8\x00\xd0\x70\x41\x0a\xfc\x0f\x00\x36\x02\x00")
+    // Set control record to returned (phase=2, out_off=64, out_len=12) and return 0.
+    list.append(
+        mut grow_body,
+        b"\x41\x0c\x41\x02\x36\x02\x00\x41\x10\x41\x00\x36\x02\x00\x41\x14\x41\x00\x36\x02\x00\x41\x18\x41\xc0\x00\x36\x02\x00\x41\x1c\x41\x0c\x36\x02\x00\x41\x00\x0b",
+    )
+    let grow_mod = wasm_compute_custom(Some(b"\x01\x70\x00\x00"), grow_body)
+    let mut g = wasm_compute_new(grow_mod, mut d)?
+    let got = match wasm_compute_invoke(mut g, 0, b"", 1024, 100, 0, 0)? {
+        ComputeReturned(take b) => take b,
+        ComputeTrap(t) => return Error("unexpected trap \(wasm_compute_trap_code(t))"),
+        ComputeRefused(_)
+            | ComputeFailed(_)
+            | ComputeWireLimit(_, _)
+            | ComputeHeld(_)
+            | ComputeHostMemory
+            | ComputeNull => return Error("unexpected non-returned outcome"),
+    }
+    assert(list.len(got) == 12)
+    let r0: u32 = list.word_le(got, 0)
+    let r1: u32 = list.word_le(got, 4)
+    let r2: u32 = list.word_le(got, 8)
+    assert(r0 == 0xffffffff)
+    assert(r1 == 0xffffffff)
+    assert(r2 == 0)
+    assert(g.room == WASM_COMPUTE_ADMIT_BUDGET - 80)
+
+    // 3. Infinite loop in hc_run traps with TrapFuel instead of hanging.
+    let spin_mod = wasm_compute_custom(None, b"\x00\x03\x40\x0c\x00\x0b\x41\x00\x0b")
+    let mut g_spin = wasm_compute_new(spin_mod, mut d)?
+    let Ok(ComputeTrap(TrapFuel)) = wasm_compute_invoke(mut g_spin, 0, b"", 1024, 10, 0, 0) else {
+        return Error("expected TrapFuel from infinite loop in compute guest")
+    }
+    assert(g_spin.retired)
+    Ok(())
+}
