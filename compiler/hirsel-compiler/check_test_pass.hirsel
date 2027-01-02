@@ -1,38 +1,62 @@
-// Per-test retained semantic input hashing for recorded test passes (PROG-4).
-// Each selected test is hashed strictly from its own entry ABI, limits, source sites,
-// constants, statics, types, and transitively reachable functions, so edits outside a
-// test's reaching cone (and full vs --exact selection) preserve its digest.
-// Any construct whose reachability or inputs cannot be proven sound fails closed.
+// The digests that recorded test passes are kept under (PROG-4). What a test reaches is a graph
+// of functions, records, sums and constants. Each is hashed alone, and then with everything it
+// reaches, once for all the tests. So an edit that a test cannot reach keeps its digest, whichever
+// tests are selected. What cannot be proven sound has no digest.
 
-// One function's own inputs, and the functions they name in first-use order. No test decides
-// either, so tests of one run share them.
-type PassFn {
+const PASS_FUNCTION: u64 = 0
+
+const PASS_RECORD: u64 = 1
+
+const PASS_SUM: u64 = 2
+
+const PASS_CONSTANT: u64 = 3
+
+type PassRow {
     digest: Digest,
-    // Where its failures are, and whether it can read such a place as a value.
-    site: String,
+    // Whether it can read a failure's place as a value.
     sited: bool,
-    refs: List[u32]
+    // What it names, in first-use order.
+    refs: List[u32],
+    refused: Option[String],
+    // The proof of the body it was read from.
+    proof: Digest
+}
+
+/// What the tests of a resident compiler reached last. A row stands for its body while the
+/// declarations and the copies are those of `outline`.
+pub opaque type PassRows {
+    outline: Option[Digest],
+    rows: List[Option[PassRow]]
+}
+
+pub fn no_pass_rows() -> PassRows {
+    PassRows(outline: None, rows: [])
+}
+
+type PassFinal {
+    digest: Digest,
+    sited: bool,
+    // What in reach has no digest, or `NONE`.
+    refused: u32
 }
 
 type PassHashState {
     buf: Bytes,
     owners: List[String],
     lines: List[FileLines],
+    // The first number of the functions, records, sums and constants, then the count of them all.
+    starts: Inline[u64, 5],
+    // What is named is written as its place in `refs`, which other edits do not move.
     refs: List[u32],
-    // A named function is written as its place in `refs`, which other edits do not move.
-    seen_fn: Map[u32, u32],
-    seen_rec: Map[u32, bool],
-    seen_sum: Map[u32, bool],
-    seen_const: Map[u32, bool],
+    seen: Map[u32, u32],
     seen_ty: Map[u32, u32],
     // The launch runs a scheduler or scope, so a test may only compute.
     live: bool,
     members: Map[String, String],
     decoder: List[u64],
-    site: String,
     sited: bool,
     ok: bool,
-    // What the first refused construct of a function is.
+    // What the first refused construct is.
     why: String
 }
 
@@ -119,7 +143,7 @@ fn pass_operation(m: source.syntax.Module, c: Checked, e: u32, mut s: PassHashSt
     if k == UNIQUE_NEW || k == ISOLATE || k == STEP_BOUND {
         return
     }
-    if !(only_computes(k) || member && pass_member(m, e, s))
+    if !(only_computes(k) || makes_document(k) || member && pass_member(m, e, s))
         || scheduler_handle_call(m, k, c.target[at], e)
         || clock_deadline(m, c.tys, k, c.target[at], c.types[at])
         || random_constructor(k, c.target[at], c.types[at])
@@ -156,14 +180,22 @@ fn pass_live_type(c: Checked, t: u32) -> bool {
     }
 }
 
-fn pass_fn_order(mut seen: Map[u32, u32], mut order: List[u32], id: u32) -> u32 {
-    if let Some(at) = map.get(seen, id) {
-        return at
+fn put_pass_ref(mut s: PassHashState, kind: u64, id: u32) {
+    let number = s.starts[kind] + int.widen(id)
+    if number >= s.starts[kind + 1] {
+        pass_fail(mut s, "its checked form is incomplete")
+        return
     }
-    let at: u32 = ir.narrow(list.len(order))
-    ir.map_insert(mut seen, id, at)
-    ir.push(mut order, id)
-    at
+    let node: u32 = ir.narrow(number)
+    put_u8(mut s.buf, ir.narrow(kind))
+    if let Some(at) = map.get(s.seen, node) {
+        put_u32(mut s.buf, at)
+        return
+    }
+    let at: u32 = ir.narrow(list.len(s.refs))
+    ir.map_insert(mut s.seen, node, at)
+    ir.push(mut s.refs, node)
+    put_u32(mut s.buf, at)
 }
 
 fn hash_static_slice(c: Checked, mut s: PassHashState, cursor: u64) {
@@ -225,10 +257,10 @@ fn hash_pass_compact(
     }
     if let Some(r) = record_in(m, u, n) {
         put_u8(mut s.buf, 1)
-        hash_pass_record(m, c, r, mut s)
+        put_pass_ref(mut s, PASS_RECORD, r)
     } else if let Some(x) = sum_in(m, u, n) {
         put_u8(mut s.buf, 2)
-        hash_pass_sum(m, c, x, mut s)
+        put_pass_ref(mut s, PASS_SUM, x)
     } else if option.is_some(alias_in(m, u, n)) {
         pass_fail(mut s, "a compact field of an unnamed type")
     } else {
@@ -243,16 +275,8 @@ fn hash_pass_compact(
 
 fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHashState) {
     let idx: u64 = int.widen(r)
-    if idx >= list.len(m.records) {
-        pass_fail(mut s, "its checked form is incomplete")
-        return
-    }
     let rec = m.records[idx]
     put_str(mut s.buf, qualified_name(m, s.owners, rec.unit, rec.name))
-    if option.is_some(map.get(s.seen_rec, r)) {
-        return
-    }
-    ir.map_insert(mut s.seen_rec, r, true)
     hash_pass_args(m, c, map.get(c.record_args, r), mut s)
     put_bool(mut s.buf, rec.is_resource)
     put_bool(mut s.buf, rec.sealed)
@@ -284,13 +308,13 @@ fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHash
     }
     if rec.validate != source.syntax.NO_TOKEN {
         match function_in(m, rec.unit, rec.validate) {
-            Some(hook) => hash_pass_fn_ref(c, hook, mut s),
+            Some(hook) => put_pass_ref(mut s, PASS_FUNCTION, hook),
             None => pass_fail(mut s, "its checked form is incomplete"),
         }
     }
     if let Some(check) = c.chosen.store_check && r == check.db {
-        hash_pass_fn_ref(c, check.hook, mut s)
-        hash_pass_fn_ref(c, check.verifier, mut s)
+        put_pass_ref(mut s, PASS_FUNCTION, check.hook)
+        put_pass_ref(mut s, PASS_FUNCTION, check.verifier)
     }
     if option.is_some(rec.finalizer) {
         // Custom resource finalizers are conservatively failed closed.
@@ -299,17 +323,8 @@ fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHash
 }
 
 fn hash_pass_sum(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
-    let idx: u64 = int.widen(id)
-    if idx >= list.len(m.sums) {
-        pass_fail(mut s, "its checked form is incomplete")
-        return
-    }
-    let sum = m.sums[idx]
+    let sum = m.sums[int.widen(id)]
     put_str(mut s.buf, qualified_name(m, s.owners, sum.unit, sum.name))
-    if option.is_some(map.get(s.seen_sum, id)) {
-        return
-    }
-    ir.map_insert(mut s.seen_sum, id, true)
     hash_pass_args(m, c, map.get(c.sum_args, id), mut s)
     put_bool(mut s.buf, sum.sealed)
     put_bool(mut s.buf, sum.is_scoped)
@@ -389,11 +404,11 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
         }
         types.RecordOf(r) => {
             put_u8(mut s.buf, 0x13)
-            hash_pass_record(m, c, r, mut s)
+            put_pass_ref(mut s, PASS_RECORD, r)
         }
         types.SumOf(x) => {
             put_u8(mut s.buf, 0x14)
-            hash_pass_sum(m, c, x, mut s)
+            put_pass_ref(mut s, PASS_SUM, x)
         }
         types.SecretOf(_) | types.CodeOf(_) => pass_fail(mut s, "a secret or code value"),
         types.ServedOf(e) => {
@@ -444,14 +459,14 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
             for r in 0u64 .. list.len(m.records) {
                 if m.records[r].name == name {
                     put_u8(mut s.buf, 1)
-                    hash_pass_record(m, c, ir.narrow(r), mut s)
+                    put_pass_ref(mut s, PASS_RECORD, ir.narrow(r))
                     return
                 }
             }
             for x in 0u64 .. list.len(m.sums) {
                 if m.sums[x].name == name {
                     put_u8(mut s.buf, 2)
-                    hash_pass_sum(m, c, ir.narrow(x), mut s)
+                    put_pass_ref(mut s, PASS_SUM, ir.narrow(x))
                     return
                 }
             }
@@ -584,16 +599,12 @@ fn hash_pass_signature(m: source.syntax.Module, c: Checked, sig: Signature, mut 
 
 fn hash_pass_constant(m: source.syntax.Module, c: Checked, cid: u32, mut s: PassHashState) {
     let idx: u64 = int.widen(cid)
-    if idx >= list.len(m.constants) || idx >= list.len(c.const_words) {
+    if idx >= list.len(c.const_words) {
         pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let d = m.constants[idx]
     put_str(mut s.buf, qualified_name(m, s.owners, d.unit, d.name))
-    if option.is_some(map.get(s.seen_const, cid)) {
-        return
-    }
-    ir.map_insert(mut s.seen_const, cid, true)
     if d.value.index == source.syntax.NO_BODY {
         pass_fail(mut s, "its checked form is incomplete")
         return
@@ -653,11 +664,11 @@ fn hash_pass_initializer(
         put_u8(mut s.buf, k)
         pass_operation(m, c, e, mut s)
         if k == FUNCTION || k == FUNCTION_VALUE {
-            hash_pass_callee(m, c, c.target[j], mut s)
+            hash_pass_callee(m, c.target[j], mut s)
         } else if k == CONSTANT {
-            hash_pass_constant(m, c, c.target[j], mut s)
+            put_pass_ref(mut s, PASS_CONSTANT, c.target[j])
         } else if k == RECORD {
-            hash_pass_record(m, c, c.target[j], mut s)
+            put_pass_ref(mut s, PASS_RECORD, c.target[j])
         } else if k == CALL_VALUE
             || k == CLOSURE
             || k == CODE_REVISION
@@ -734,19 +745,10 @@ fn hash_pass_initializer(
     }
 }
 
-fn hash_pass_fn_ref(c: Checked, id: u32, mut s: PassHashState) {
-    if int.widen(id) >= list.len(c.signatures) {
-        pass_fail(mut s, "its checked form is incomplete")
-        return
-    }
-    let order = pass_fn_order(mut s.seen_fn, mut s.refs, id)
-    put_u32(mut s.buf, order)
-}
-
 // No source expression names the glue a decode calls, and a witness carries its hooks with the
 // places a rejected value can report.
-fn hash_pass_callee(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
-    hash_pass_fn_ref(c, id, mut s)
+fn hash_pass_callee(m: source.syntax.Module, id: u32, mut s: PassHashState) {
+    put_pass_ref(mut s, PASS_FUNCTION, id)
     if data_operation(m, int.widen(id), "witness") {
         s.sited = true
     }
@@ -757,7 +759,7 @@ fn hash_pass_callee(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHas
             let mut i: u64 = 0
             while i < list.len(s.decoder) {
                 let glue = s.decoder[i]
-                hash_pass_fn_ref(c, ir.narrow(glue), mut s)
+                put_pass_ref(mut s, PASS_FUNCTION, ir.narrow(glue))
                 i += 1
             }
         }
@@ -766,7 +768,7 @@ fn hash_pass_callee(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHas
 
 fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
     let i: u64 = int.widen(id)
-    if i >= list.len(m.functions) || i >= list.len(c.signatures) || i >= list.len(c.local_base) {
+    if i >= list.len(c.signatures) || i >= list.len(c.local_base) {
         pass_fail(mut s, "its checked form is incomplete")
         return
     }
@@ -790,27 +792,12 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         hash_type_expr(mut s.buf, m, written)
     }
 
-    let mut nodes = if i < list.len(c.body_nodes) {
-        match view c.body_nodes[i] {
-            Some(found) => clone(found),
-            None => {
-                let mut rebuilt = checkpoint_nodes(m, i)
-                rebuilt.first_token = token_of(m, f.body)
-                take rebuilt
-            }
-        }
-    } else {
-        let mut rebuilt = checkpoint_nodes(m, i)
-        rebuilt.first_token = token_of(m, f.body)
-        take rebuilt
-    }
-    let first = source.syntax.token(m, nodes.first_token)
-    if source.lex.kind_of(first) != source.lex.LBRACE {
+    if option.is_none(braced_text(m, f)) {
         pass_fail(mut s, "its checked form is incomplete")
         return
     }
-    let own_site = source_site(m, mut s.lines, source.lex.span_of(first).start)
-    s.site = inline_sites(m, c, i, mut s.lines, take own_site)
+    let nodes = checkpoint_nodes(m, i)
+    hash_expr_structure(mut s.buf, m, f.body)
 
     let base: u64 = int.widen(c.local_base[i])
     let end = function_local_end(c, i)
@@ -818,14 +805,12 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         pass_fail(mut s, "its checked form is incomplete")
         return
     }
-    put_digest(mut s.buf, nodes.structure)
     put_u64(mut s.buf, end - base)
     for local in base .. end {
         hash_pass_type(m, c, c.local_ty[local], mut s)
         put_bool(mut s.buf, c.local_binding[local] != Immutable)
     }
 
-    let mut embedded: List[u64] = ir.empty_list()
     put_u64(mut s.buf, list.len(nodes.exprs))
     for e in nodes.exprs {
         if !s.ok {
@@ -856,23 +841,23 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         }
         if let Some(plan) = map.get(c.formats, e) {
             put_u8(mut s.buf, 1)
-            hash_pass_fn_ref(c, plan.init, mut s)
-            hash_pass_fn_ref(c, plan.guest_init, mut s)
+            put_pass_ref(mut s, PASS_FUNCTION, plan.init)
+            put_pass_ref(mut s, PASS_FUNCTION, plan.guest_init)
             for piece in plan.pieces {
                 if let FormatField(render: r, ..) = piece {
                     match r {
                         FormatInteger(field: fd, size: sz, byte: bt, ..)
                             | FormatFloat(field: fd, size: sz, byte: bt, ..) => {
-                            hash_pass_fn_ref(c, fd, mut s)
-                            hash_pass_fn_ref(c, sz, mut s)
-                            hash_pass_fn_ref(c, bt, mut s)
+                            put_pass_ref(mut s, PASS_FUNCTION, fd)
+                            put_pass_ref(mut s, PASS_FUNCTION, sz)
+                            put_pass_ref(mut s, PASS_FUNCTION, bt)
                         }
                         FormatChar(size: sz, byte: bt)
                             | FormatAligned(padding: sz, byte: bt, ..) => {
-                            hash_pass_fn_ref(c, sz, mut s)
-                            hash_pass_fn_ref(c, bt, mut s)
+                            put_pass_ref(mut s, PASS_FUNCTION, sz)
+                            put_pass_ref(mut s, PASS_FUNCTION, bt)
                         }
-                        FormatBool(fd) | FormatHex(fd) => hash_pass_fn_ref(c, fd, mut s),
+                        FormatBool(fd) | FormatHex(fd) => put_pass_ref(mut s, PASS_FUNCTION, fd),
                         FormatText | FormatSite => {}
                     }
                 }
@@ -880,13 +865,12 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         } else {
             put_u8(mut s.buf, 0)
         }
-        inline_callees(m, c, e, mut embedded)
         if k == FUNCTION || k == FUNCTION_VALUE {
-            hash_pass_callee(m, c, raw_t, mut s)
+            hash_pass_callee(m, raw_t, mut s)
         } else if k == CONSTANT {
-            hash_pass_constant(m, c, raw_t, mut s)
+            put_pass_ref(mut s, PASS_CONSTANT, raw_t)
         } else if k == RECORD {
-            hash_pass_record(m, c, raw_t, mut s)
+            put_pass_ref(mut s, PASS_RECORD, raw_t)
         } else if k == VARIANT {
             let vi: u64 = int.widen(raw_t)
             if vi >= list.len(m.variants) {
@@ -925,12 +909,8 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
                 put_u32(mut s.buf, off)
             }
         } else if k == CALL_VALUE {
+            // What reaches a value of this type names the function that the value is.
             hash_pass_type(m, c, raw_t, mut s)
-            for (callee_id, callee_ty) in c.called {
-                if types.fits_callable_runtime(c.tys, callee_ty, raw_t) {
-                    hash_pass_fn_ref(c, callee_id, mut s)
-                }
-            }
         } else if is_local_expr(m, e, k, raw_t) {
             let Some(off) = local_offset(raw_t, base, end) else {
                 pass_fail(mut s, "its checked form is incomplete")
@@ -939,15 +919,6 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             put_u32(mut s.buf, off)
         } else {
             put_u32(mut s.buf, raw_t)
-        }
-    }
-
-    let nf = list.len(m.functions)
-    for eid in embedded {
-        if eid < nf {
-            hash_pass_fn_ref(c, ir.narrow(eid), mut s)
-        } else if let Some(owner) = literal_owner(m, c, eid) {
-            hash_pass_fn_ref(c, ir.narrow(owner), mut s)
         }
     }
 
@@ -983,7 +954,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             }
             put_u32(mut s.buf, off)
         } else if pk == patterns.P_RECORD && pt != NONE {
-            hash_pass_record(m, c, pt, mut s)
+            put_pass_ref(mut s, PASS_RECORD, pt)
         } else {
             put_u32(mut s.buf, pt)
         }
@@ -1005,10 +976,17 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
     for a in nodes.args {
         put_u32(mut s.buf, c.arg_field[int.widen(a)])
     }
+}
 
+// A body from its opening brace to the brace that closes it.
+fn braced_text(m: source.syntax.Module, f: source.syntax.Function) -> Option[View[Bytes]] in m {
+    let start = token_of(m, f.body)
+    let first = source.syntax.token(m, start)
+    if source.lex.kind_of(first) != source.lex.LBRACE {
+        return None
+    }
     let mut depth = 1u64
-    let mut found_end = false
-    for k in int.widen::[u32, u64](nodes.first_token) + 1 .. list.len(m.tokens) {
+    for k in int.widen::[u32, u64](start) + 1 .. list.len(m.tokens) {
         let tok = m.tokens[k]
         if source.lex.kind_of(tok) == source.lex.LBRACE {
             depth += 1
@@ -1016,54 +994,293 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         if source.lex.kind_of(tok) == source.lex.RBRACE {
             depth -= 1
             if depth == 0 {
-                let slice = ir.slice_list(
+                return Some(ir.slice_list(
                     m.source,
                     int.widen(source.lex.span_of(first).start),
                     source.lex.end(source.lex.span_of(tok)),
-                )
-                put_u64(mut s.buf, list.len(slice))
-                ir.extend(mut s.buf, slice)
-                found_end = true
-                break
+                ))
             }
         }
     }
-    if !found_end {
-        pass_fail(mut s, "its checked form is incomplete")
-    }
+    None
 }
 
-fn pass_function(
-    m: source.syntax.Module,
-    c: Checked,
-    id: u32,
-    mut s: PassHashState,
-) -> Result[PassFn, String] {
+fn pass_row(m: source.syntax.Module, c: Checked, node: u64, mut s: PassHashState) -> PassRow {
     s.buf = ir.empty_list()
     s.refs = ir.empty_list()
-    s.seen_fn = map.new()
-    s.seen_rec = map.new()
-    s.seen_sum = map.new()
-    s.seen_const = map.new()
+    s.seen = map.new()
     s.seen_ty = map.new()
-    s.site = ir.empty_text()
     s.sited = false
     s.ok = true
-    hash_pass_function(m, c, id, mut s)
-    if !s.ok {
-        let name = if int.widen(id) < list.len(m.functions) {
-            def_path(m, int.widen(id))
-        } else {
-            ir.empty_text()
-        }
-        return Error(ir.cat3(s.why, " in ", name))
+    let mut kind = PASS_FUNCTION
+    while node >= s.starts[kind + 1] {
+        kind += 1
     }
-    Ok(PassFn(
+    let id: u32 = ir.narrow(node - s.starts[kind])
+    put_u8(mut s.buf, ir.narrow(kind))
+    if kind == PASS_FUNCTION {
+        hash_pass_function(m, c, id, mut s)
+    } else if kind == PASS_RECORD {
+        hash_pass_record(m, c, id, mut s)
+    } else if kind == PASS_SUM {
+        hash_pass_sum(m, c, id, mut s)
+    } else {
+        hash_pass_constant(m, c, id, mut s)
+    }
+    let at: u64 = int.widen(id)
+    let refused = if s.ok {
+        None
+    } else {
+        let name = if kind == PASS_FUNCTION {
+            def_path(m, at)
+        } else if kind == PASS_RECORD {
+            qualified_name(m, s.owners, m.records[at].unit, m.records[at].name)
+        } else if kind == PASS_SUM {
+            qualified_name(m, s.owners, m.sums[at].unit, m.sums[at].name)
+        } else {
+            qualified_name(m, s.owners, m.constants[at].unit, m.constants[at].name)
+        }
+        s.refs = ir.empty_list()
+        Some(ir.cat3(s.why, " in ", name))
+    }
+    PassRow(
         digest: digest_bytes(s.buf),
-        site: replace(mut s.site, ir.empty_text()),
         sited: s.sited,
         refs: replace(mut s.refs, ir.empty_list()),
-    ))
+        refused: take refused,
+        proof: if kind == PASS_FUNCTION && at < list.len(c.proofs) {
+            c.proofs[at]
+        } else {
+            [0; 8]
+        },
+    )
+}
+
+// Hashes what `roots` reach and no row holds. Answers the bodies it has to read for that.
+fn read_pass_rows(
+    m: source.syntax.Module,
+    c: Checked,
+    mut s: PassHashState,
+    roots: List[u32],
+    mut rows: List[Option[PassRow]],
+    mut current: List[bool],
+) -> List[bool] {
+    let nf = list.len(m.functions)
+    let mut wanted: List[bool] = []
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(rows), false)
+    let mut work = ir.dup(roots)
+    while let Some(node) = ir.pop(mut work) {
+        let i: u64 = int.widen(node)
+        if seen[i] {
+            continue
+        }
+        seen[i] = true
+        let held = match view rows[i] {
+            None => false,
+            Some(row) => current[i]
+                || if i < nf {
+                    i < list.len(c.proofs) && c.proofs[i] != [0; 8] && c.proofs[i] == row.proof
+                } else {
+                    // The value of a constant can change with a function's body.
+                    i < s.starts[PASS_CONSTANT]
+                },
+        }
+        if !held {
+            if i < nf && left_unread(m, c, i) {
+                mark_wanted_body(mut wanted, nf, i)
+                if let Some(calls) = unread_calls(c.unread, m.functions[i].body) {
+                    for to in calls {
+                        if int.widen(to) < nf {
+                            ir.push(mut work, to)
+                        }
+                    }
+                }
+                continue
+            }
+            rows[i] = Some(pass_row(m, c, i, mut s))
+            current[i] = true
+        }
+        if let Some(row) = view rows[i] {
+            ir.extend(mut work, row.refs)
+        }
+    }
+    take wanted
+}
+
+// Hashes each thing that `roots` reach with all it reaches, those it names first. Answers the
+// place in the list of each. Things that reach one another are hashed together, by what they say
+// and not by their numbers. With `placed`, a function's text and where it starts count too.
+fn pass_finals(
+    m: source.syntax.Module,
+    rows: List[Option[PassRow]],
+    roots: List[u32],
+    placed: bool,
+    mut lines: List[FileLines],
+) -> (List[u32], List[PassFinal]) {
+    let n = list.len(rows)
+    let mut at: List[u32] = []
+    ir.fill(mut at, n, NONE)
+    let mut finals: List[PassFinal] = []
+    let mut visited: List[u32] = []
+    ir.fill(mut visited, n, 0)
+    let mut low: List[u32] = []
+    ir.fill(mut low, n, 0)
+    let mut visits = 0u32
+    let mut open: List[u32] = []
+    let mut path: List[(u32, u64)] = []
+    for root in roots {
+        if visited[int.widen(root)] == 0 {
+            ir.push(mut path, (root, 0))
+        }
+        while !list.is_empty(path) {
+            let top = list.len(path) - 1
+            let (node, k) = path[top]
+            let i: u64 = int.widen(node)
+            if k == 0 {
+                visits += 1
+                visited[i] = visits
+                low[i] = visits
+                ir.push(mut open, node)
+            }
+            let Some(row) = view rows[i] else {
+                fail("a reached row was not hashed")
+            }
+            let mut next = k
+            while next < list.len(row.refs) {
+                let to: u64 = int.widen(row.refs[next])
+                if visited[to] == 0 {
+                    break
+                }
+                if at[to] == NONE {
+                    low[i] = order.min(low[i], visited[to])
+                }
+                next += 1
+            }
+            // A row with no refs is visited once, so `k` is 0 only on the way in.
+            path[top] = (node, next + 1)
+            if next < list.len(row.refs) {
+                ir.push(mut path, (row.refs[next], 0))
+                continue
+            }
+            let _ = ir.pop(mut path)
+            if top > 0 {
+                let above: u64 = int.widen(path[top - 1].0)
+                low[above] = order.min(low[above], low[i])
+            }
+            if low[i] == visited[i] {
+                let mut group: List[u32] = []
+                while let Some(member) = ir.pop(mut open) {
+                    ir.push(mut group, member)
+                    if member == node {
+                        break
+                    }
+                }
+                close_pass_group(m, rows, group, placed, mut at, mut low, mut finals, mut lines)
+            }
+        }
+    }
+    (take at, take finals)
+}
+
+fn close_pass_group(
+    m: source.syntax.Module,
+    rows: List[Option[PassRow]],
+    group: List[u32],
+    placed: bool,
+    mut at: List[u32],
+    mut slot: List[u32],
+    mut finals: List[PassFinal],
+    mut lines: List[FileLines],
+) {
+    let mut sited = false
+    let mut refused = NONE
+    let mut digests: List[Digest] = []
+    for k in 0u64 .. list.len(group) {
+        let i: u64 = int.widen(group[k])
+        slot[i] = ir.narrow(k)
+        let Some(row) = view rows[i] else {
+            fail("a reached row was not hashed")
+        }
+        let mut buf: Bytes = list.with_capacity(64 + 33 * list.len(row.refs))
+        put_digest(mut buf, row.digest)
+        if placed && i < list.len(m.functions) {
+            if let Some(text) = braced_text(m, m.functions[i]) {
+                let first = source.syntax.token(m, token_of(m, m.functions[i].body))
+                put_str(mut buf, source_site(m, mut lines, source.lex.span_of(first).start))
+                put_u64(mut buf, list.len(text))
+                ir.extend(mut buf, text)
+            }
+        }
+        sited = sited || row.sited
+        if option.is_some(view row.refused) {
+            refused = group[k]
+        }
+        for to in row.refs {
+            let place = at[int.widen(to)]
+            if place == NONE {
+                put_u8(mut buf, 0)
+            } else {
+                let made = view finals[int.widen(place)]
+                put_u8(mut buf, 1)
+                put_digest(mut buf, made.digest)
+                sited = sited || made.sited
+                if refused == NONE {
+                    refused = made.refused
+                }
+            }
+        }
+        ir.push(mut digests, digest_bytes(buf))
+    }
+    let all: Option[Digest] = if list.len(group) == 1 {
+        None
+    } else {
+        // Tell the members apart by what they name in the group until no more of them differ.
+        let mut kinds = 0u64
+        loop {
+            let mut next: List[Digest] = []
+            for k in 0u64 .. list.len(group) {
+                let mut buf: Bytes = []
+                put_digest(mut buf, digests[k])
+                if let Some(row) = view rows[int.widen(group[k])] {
+                    for to in row.refs {
+                        let i: u64 = int.widen(to)
+                        if at[i] == NONE {
+                            put_digest(mut buf, digests[int.widen(slot[i])])
+                        }
+                    }
+                }
+                ir.push(mut next, digest_bytes(buf))
+            }
+            digests = take next
+            let mut sorted = ir.dup(digests)
+            list.sort_ordered(mut sorted)
+            let mut buf: Bytes = []
+            let mut found = 0u64
+            for k in 0u64 .. list.len(sorted) {
+                if k == 0 || sorted[k] != sorted[k - 1] {
+                    found += 1
+                }
+                put_digest(mut buf, sorted[k])
+            }
+            if found == kinds {
+                break Some(digest_bytes(buf))
+            }
+            kinds = found
+        }
+    }
+    for k in 0u64 .. list.len(group) {
+        let digest = if let Some(shared) = all {
+            let mut buf: Bytes = []
+            put_digest(mut buf, digests[k])
+            put_digest(mut buf, shared)
+            digest_bytes(buf)
+        } else {
+            digests[k]
+        }
+        at[int.widen(group[k])] = ir.narrow(list.len(finals))
+        ir.push(mut finals, PassFinal(digest: digest, sited: sited, refused: refused))
+    }
 }
 
 // Dispatch uses the header ordinal at run time. Check that it names the same text as
@@ -1130,86 +1347,32 @@ fn test_pass_entries(
     Some(take entries)
 }
 
-fn single_test_pass_digest(
-    m: source.syntax.Module,
-    c: Checked,
-    mut s: PassHashState,
-    mut known: Map[u32, Result[PassFn, String]],
-    name: String,
-    root_row: u32,
-) -> Result[Bytes, String] {
-    for ty in view c.signatures[int.widen(root_row)].params {
-        if ty != types.STDOUT && ty != types.STDERR {
-            return Error("it takes an input parameter")
-        }
+// What a held row does not say of the program it was read from.
+fn pass_outline(saved: Checkpoint, live: bool) -> Option[Digest] {
+    if saved.schedule == [0; 8] || list.is_empty(saved.texts) {
+        return None
     }
-    let mut buf: Bytes = ir.empty_list()
-    put_str(mut buf, "hirsel.test.semantic.v7")
-    put_str(mut buf, name)
-    put_u64(mut buf, option.unwrap_or(c.root_limit, 67108864u64))
-    put_bool(mut buf, c.observe_laws)
-    put_bool(mut buf, c.prof_markers)
-    put_bool(mut buf, c.describe)
-    put_bool(mut buf, c.program_box)
-    put_bool(mut buf, s.live)
-    put_u64(mut buf, c.task_offset)
-    put_u64(mut buf, option.unwrap_or(c.worker_count, 0u64))
-    put_u64(mut buf, option.unwrap_or(c.n_place, 0u64))
-
-    // A reached function is named by when it was first reached, which no other test moves.
-    let mut reached: List[u32] = ir.empty_list()
-    let mut seen: Map[u32, u32] = map.new()
-    let _ = pass_fn_order(mut seen, mut reached, root_row)
-    // A run that passes prints no failure, so only a test that reads a failure's place as a
-    // value, or a launch that reports places, depends on where its functions are.
-    let mut sited = c.observe_laws
-        || c.prof_markers
-        || c.memory_profile
-        || c.describe
-        || map.len(c.coverage) != 0
-    let mut head = 0u64
-    while head < list.len(reached) {
-        let id = reached[head]
-        head += 1
-        if !ir.map_contains(known, id) {
-            ir.map_insert(mut known, id, pass_function(m, c, id, mut s))
-        }
-        let row = match map.get(known, id) {
-            Some(Ok(found)) => found,
-            Some(Error(why)) => return Error(ir.dup(why)),
-            None => return Error("its checked form is incomplete"),
-        }
-        put_digest(mut buf, row.digest)
-        sited = sited || row.sited
-        put_u64(mut buf, list.len(row.refs))
-        for f in row.refs {
-            put_u32(mut buf, pass_fn_order(mut seen, mut reached, f))
-        }
+    let build = saved.build?
+    let mut buf: Bytes = list.with_capacity(128 + 32 * list.len(saved.texts))
+    put_bool(mut buf, live)
+    put_digest(mut buf, build)
+    put_digest(mut buf, saved.frame)
+    put_digest(mut buf, saved.context)
+    put_digest(mut buf, saved.schedule)
+    for text in saved.texts {
+        put_digest(mut buf, text)
     }
-    put_bool(mut buf, sited)
-    if sited {
-        for id in reached {
-            let Some(Ok(row)) = map.get(known, id) else {
-                return Error("its checked form is incomplete")
-            }
-            put_str(mut buf, row.site)
-        }
-    }
-    let raw = std.sha256.hash(buf)
-    let mut digest: Bytes = ir.empty_list()
-    for b in raw {
-        ir.push(mut digest, b)
-    }
-    Ok(take digest)
+    Some(digest_bytes(buf))
 }
 
-/// Computes per-test retained semantic input digests for the selected tests.
-/// Any test whose reachability, ABI, sites, constants, statics, or purity
-/// cannot be proven sound is omitted (fail closed).
+/// Computes the digest of what each selected test reaches. A test with an input that cannot be
+/// proven sound has none. `saved` has the bodies that the check left unread.
 pub fn test_pass_digests(
     m: source.syntax.Module,
-    c: Checked,
+    mut c: Checked,
     names: List[String],
+    saved: Checkpoint,
+    mut held: PassRows,
     mut refused: Map[String, String],
 ) -> Map[String, Bytes] {
     let mut out: Map[String, Bytes] = map.new()
@@ -1233,15 +1396,31 @@ pub fn test_pass_digests(
     if live && !judged_by_reach(c) {
         return take out
     }
+    let mut picked: List[(String, u32)] = []
+    let mut roots: List[u32] = []
+    for (name, root) in entries {
+        let mut takes = false
+        for ty in view c.signatures[int.widen(root)].params {
+            takes = takes || ty != types.STDOUT && ty != types.STDERR
+        }
+        if takes {
+            ir.map_insert(mut refused, ir.dup(name), "it takes an input parameter")
+        } else {
+            ir.push(mut picked, (ir.dup(name), root))
+            ir.push(mut roots, root)
+        }
+    }
+    let records = list.len(m.functions)
+    let sums = records + list.len(m.records)
+    let constants = sums + list.len(m.sums)
+    let total = constants + list.len(m.constants)
     let mut s = PassHashState(
         buf: ir.empty_list(),
         owners: owner_prefixes(m),
         lines: ir.empty_list(),
+        starts: [0, records, sums, constants, total],
         refs: ir.empty_list(),
-        seen_fn: map.new(),
-        seen_rec: map.new(),
-        seen_sum: map.new(),
-        seen_const: map.new(),
+        seen: map.new(),
         seen_ty: map.new(),
         live: live,
         members: if live {
@@ -1250,17 +1429,75 @@ pub fn test_pass_digests(
             map.new()
         },
         decoder: data_decoder_fns(m),
-        site: ir.empty_text(),
         sited: false,
         ok: true,
         why: ir.empty_text(),
     )
-    let mut known: Map[u32, Result[PassFn, String]] = map.new()
-    for (name, row) in entries {
-        match single_test_pass_digest(m, c, mut s, mut known, name, row) {
-            Ok(take digest) => ir.map_insert(mut out, ir.dup(name), take digest),
-            Error(take why) => ir.map_insert(mut refused, ir.dup(name), take why),
+    let outline = pass_outline(saved, live)
+    if outline == None || held.outline != outline || list.len(held.rows) != total {
+        held.rows = []
+        for _ in 0u64 .. total {
+            ir.push(mut held.rows, None)
         }
+    }
+    held.outline = outline
+    let mut current: List[bool] = []
+    ir.fill(mut current, total, false)
+    loop {
+        let wanted = read_pass_rows(m, c, mut s, roots, mut held.rows, mut current)
+        if list.is_empty(wanted) {
+            break
+        }
+        if !load_columns(m, mut c, saved, wanted) {
+            return take out
+        }
+        for i in 0u64 .. list.len(wanted) {
+            if wanted[i] && left_unread(m, c, i) {
+                return take out
+            }
+        }
+    }
+    let (at, finals) = pass_finals(m, held.rows, roots, false, mut s.lines)
+    // A run that passes prints no failure, so only a test that reads a failure's place as a
+    // value, or a launch that reports places, depends on where its functions are.
+    let reports = c.observe_laws || c.prof_markers || c.describe
+    let mut sited: List[u32] = []
+    for root in roots {
+        if reports || finals[int.widen(at[int.widen(root)])].sited {
+            ir.push(mut sited, root)
+        }
+    }
+    let (place, places) = pass_finals(m, held.rows, sited, true, mut s.lines)
+    for (name, root) in picked {
+        let i: u64 = int.widen(root)
+        let made = view finals[int.widen(at[i])]
+        if made.refused != NONE {
+            if let Some(PassRow(refused: Some(why), ..)) = view held.rows[int.widen(made.refused)] {
+                ir.map_insert(mut refused, ir.dup(name), ir.dup(why))
+            }
+            continue
+        }
+        let mut buf: Bytes = ir.empty_list()
+        put_str(mut buf, "hirsel.test.semantic.v8")
+        put_str(mut buf, name)
+        put_u64(mut buf, option.unwrap_or(c.root_limit, 67108864u64))
+        put_bool(mut buf, c.observe_laws)
+        put_bool(mut buf, c.prof_markers)
+        put_bool(mut buf, c.describe)
+        put_bool(mut buf, c.program_box)
+        put_bool(mut buf, live)
+        put_u64(mut buf, c.task_offset)
+        put_u64(mut buf, option.unwrap_or(c.worker_count, 0u64))
+        put_u64(mut buf, option.unwrap_or(c.n_place, 0u64))
+        put_digest(mut buf, made.digest)
+        if place[i] != NONE {
+            put_digest(mut buf, places[int.widen(place[i])].digest)
+        }
+        let mut digest: Bytes = ir.empty_list()
+        for b in std.sha256.hash(buf) {
+            ir.push(mut digest, b)
+        }
+        ir.map_insert(mut out, ir.dup(name), take digest)
     }
     take out
 }
