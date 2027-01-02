@@ -69,6 +69,10 @@ rate of 1/16, epsilon 1 and decay 1/8, each ideal update is
 and 3/4. The check applies this independent recurrence for all 20 steps,
 including warmup, with absolute tolerance 0.000002 per FP32 weight.
 
+The GPU plan writes the new weights and both moments in one dispatch per
+update. A submission can contain multiple updates. The workload checks the
+dispatch layout separately from the numerical and transfer checks.
+
 Both GPU paths upload two correction words per timed update (128 bytes
 in total) and return 65,536 bytes once. Compare the submission counts to
 see how many waits the batch avoids on this device. Both CPU controls
