@@ -1965,9 +1965,9 @@ running either program. On Linux, save each build in its own output directory.
 
 ```sh
 mkdir -p before after
-hirsel build . --release --report-frames -o before/app
+hirsel build . --report-frames -o before/app
 # Edit the program, then rebuild with the same options.
-hirsel build . --release --report-frames -o after/app
+hirsel build . --report-frames -o after/app
 hirsel prof remarks after/.build-id/*/*.debug --since before/.build-id/*/*.debug
 ```
 
@@ -1979,9 +1979,11 @@ with no changes give `status: "compared"` and `count: 0`.
 
 The comparison matches a definition, source position, inline path, kind and
 decision ID (or pass and reason when the ID is absent). Copies with the
-same outcome count once. A loop can go from `loops.lane_work` to
-`loops.vector_prefix` at the same position. That pair describes one
-vectorization decision. A transition from missed to applied is a gain and
+same outcome count once. A miss (`loops.lane_work`) and a vectorized loop
+at the same loop head describe one decision. This includes ordinary vector
+prefixes, masked iterations (`loops.iteration_prefix`), appends, blocks
+and column folds. A wide-move refusal belongs to a store and stays separate.
+A transition from missed to applied is a gain and
 the reverse is a loss. Other changes include the size of a static copy,
 the compiler's reason and its pass facts. A site with conflicting outcomes
 can only match an equal outcome. Unmatched sites appear or disappear.
@@ -2892,7 +2894,7 @@ guard, wait, call `task`, or open a step bound. Without an else arm it cannot
 move a value. Its steps are not charged to the task's step account.
 
 For frame-pointer sampling with an external profiler, build with
-`hirsel build PACKAGE --release --prof-markers -o app`. The diagnostic
+`hirsel build PACKAGE --prof-markers -o app`. The diagnostic
 build keeps a frame while `move_bytes` runs on x86-64 Linux and AArch64,
 and while `fill_bytes` runs on x86-64 Linux. The next frame identifies
 the calling function. Ordinary builds keep these helpers frameless.
