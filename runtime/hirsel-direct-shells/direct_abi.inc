@@ -219,7 +219,8 @@ type LiveConfig {
     file_count: u64,
     free_file: u64,
     log: LogTarget,
-    live_launch: bool
+    live_launch: bool,
+    clock_granted: bool
 }
 
 // One terminal line. `data` has room for 1025 bytes. `terminal` 1 reads /dev/tty and 0 fd 0.

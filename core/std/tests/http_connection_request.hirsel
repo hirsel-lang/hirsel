@@ -2216,41 +2216,73 @@ fn unmeasured_route(
     req: std.http.Request,
     _scratch: Region,
     mut _body: std.http.Responder,
-    _state: (),
+    paused: Sender[Sender[bool]],
 ) -> Result[std.http.Outcome, std.http.HandlerError] {
     let broken = std.http.path(req) == b"/broken"
-    let write: std.http.BodyWriter = fn(
-        mut _buf: Bytes,
-        flush: scoped fn(Bytes) -> bool,
-    ) -> bool {
-        flush(b"hel") && !broken && flush(b"") && flush(b"lo")
+    let (go_on, gate): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let waits = std.http.path(req) == b"/waits"
+    if waits {
+        result.unwrap(channel.try_send(paused, take go_on))
+    }
+    let write: std.http.BodyWriter = fn(mut _buf: Bytes, flush: scoped fn(Bytes) -> bool) -> bool {
+        if !flush(b"hel") || broken {
+            return false
+        }
+        if waits && !result.unwrap_or(channel.receive(gate), false) {
+            return false
+        }
+        flush(b"") && flush(b"lo")
     }
     Ok(Reply(std.http.response_unmeasured(200, take write)?))
+}
+
+fn serve_unmeasured(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    take pause: Sender[Sender[bool]],
+) {
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let mut routes: std.router.Builder[Sender[Sender[bool]]] = std.router.builder()
+    for path in ["/u", "/broken", "/waits"] {
+        result.unwrap(std.router.add(mut routes, "GET", path, std.router.raw(unmeasured_route)))
+    }
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        c,
+        tasks,
+        discard_diagnostics(),
+        request_config(),
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> Sender[Sender[bool]] {
+            channel.sender(pause)
+        },
+        None,
+    ))
 }
 
 // RFC 9112 §6.3, §7.1: an unmeasured body is chunked to HTTP/1.1, keeping the connection, and
 // ends with the connection for HTTP/1.0. An empty flush is not the last chunk, and a writer
 // that gives up leaves the body without one. HEAD carries the GET framing and keeps the
-// connection either way.
+// connection either way. A block reaches the client while its writer waits to make the next one.
 fn http_unmeasured_reply_framing(tasks: Tasks) -> bool {
     coalesced_wire(
         tasks,
         fn(n: Net, c: Clock, group: Tasks) -> bool {
-            let mut routes: std.router.Builder[()] = std.router.builder()
-            for path in ["/u", "/broken"] {
-                result
-                    .unwrap(std.router.add(
-                    mut routes,
-                    "GET",
-                    path,
-                    std.router.raw(unmeasured_route),
-                ))
-            }
-            let cfg = request_config()
-            let (
-                _server,
-                addr,
-            ) = listen_requests(n, c, group, discard_diagnostics(), take cfg, take routes, ())
+            let (pause, pauses): (Sender[Sender[bool]], Receiver[Sender[bool]]) = channel.new(1)
+            let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+            let _server = task.spawn(
+                group,
+                bytes 524288,
+                take listener,
+                c,
+                group,
+                take pause,
+                serve_unmeasured,
+            )
             let date = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
             let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\(date)"
             let body = "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"
@@ -2276,7 +2308,31 @@ fn http_unmeasured_reply_framing(tasks: Tasks) -> bool {
                 b"GET /broken HTTP/1.1\r\nHost: a\r\n\r\n",
                 b"GET /u HTTP/1.1\r\nHost: a\r\n\r\n",
             )
-            eleven == string.as_bytes("\(chunked)\(body)\(chunked)\(closing)\(body)")
+            let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 100))
+            let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
+            let mut input = take r
+            let mut output = take w
+            result
+                .unwrap(std.net.send_all(
+                mut output,
+                b"GET /waits HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                b"",
+                until,
+            ))
+            let first = string.as_bytes("\(closing)3\r\nhel\r\n")
+            let mut early: Bytes = list.with_capacity(512)
+            while list.len(early) < list.len(first) {
+                match host.recv_bounded(mut input, mut early, 512, until) {
+                    Ok(0) | Error(_) => break,
+                    Ok(_) => {},
+                }
+            }
+            let prompt = early == first
+            result.unwrap(channel.send(result.unwrap(channel.receive(pauses)), true))
+            while result.unwrap_or(host.recv_bounded(mut input, mut early, 512, until), 0) != 0 {}
+            prompt
+                && early == string.as_bytes("\(closing)\(body)")
+                && eleven == string.as_bytes("\(chunked)\(body)\(chunked)\(closing)\(body)")
                 && ten
                     == string.as_bytes(
                         "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\(date)HTTP/1.0 200 OK\r\nConnection: close\r\n\(date)hello",

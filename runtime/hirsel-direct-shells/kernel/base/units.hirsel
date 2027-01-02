@@ -10,13 +10,17 @@ type Worker {
     last: u64,
     depth: u64,
     queued: u64,
-    alternate: u64,
+    alternate: u32,
+    handoff_claims: u32,
     pool: u64,
     index: u64,
     thread: u64,
     handoff_check: u64,
     ticket: u64,
-    read_padding: Inline[u64, 3],
+    handoff_since: u64,
+    handoff_seen: u32,
+    handoff_unused: u32,
+    read_padding: u64,
     handoffs: u64,
     handoff_tail: u64,
     handoff_depth: u32,
@@ -227,6 +231,11 @@ fn dedicated_main(t: u64) -> u64 noalloc {
 // State bits 16 ready, 17 running, 18 pending wake (timed if waiting), 19 waiting.
 
 // Only timers are heap indexed. Virtual clocks have no host deadline.
+type TimedUnit {
+    tail: PooledUnitTail,
+    order: u64
+}
+
 type TimerHeap {
     mutex: u64,
     heap: u64,
@@ -234,7 +243,8 @@ type TimerHeap {
     capacity: u64,
     covered: u64,
     keeper: u64,
-    heap_padding: Inline[u64, 2],
+    order: u64,
+    heap_padding: u64,
     first: u64,
     padding: Inline[u64, 7]
 }
@@ -500,7 +510,11 @@ fn watch_queue(w: u64, pool: u64) -> bool noalloc {
     let mut wake = false
     if rt.atomic_load64(check, Relaxed) == 0
         && rt.atomic_load64(w + rt.offset_of(Worker, running), Relaxed) != 0 {
-        rt.atomic_store64(check, host_nanos(1) + singleton_grace(), Release)
+        let a = rt.borrow_mut(Worker, w)
+        let now = host_nanos(1)
+        a.handoff_since = now
+        a.handoff_seen = a.handoff_claims
+        rt.atomic_store64(check, now + singleton_grace(), Release)
         let slot = pool + rt.offset_of(Pool, handoff_watch)
         wake = rt.atomic_fetch_add64(slot, 2, SeqCst) == 0
     }
@@ -588,12 +602,17 @@ fn set_timer(heap: u64, i: u64, t: u64) noalloc {
 }
 
 @private_kernel
+fn timer_before(left: u64, right: u64) -> bool noalloc {
+    let a = rt.borrow(TimedUnit, left + bytes[Task])
+    let b = rt.borrow(TimedUnit, right + bytes[Task])
+    a.tail.timer_deadline < b.tail.timer_deadline
+        || (a.tail.timer_deadline == b.tail.timer_deadline && a.order < b.order)
+}
+
+@private_kernel
 fn timer_up(heap: u64, index: u64, t: u64) noalloc {
     let mut i = index
-    let due = rt.borrow(PooledUnitTail, t + bytes[Task]).timer_deadline
-    while i > 1
-        && rt.borrow(PooledUnitTail, rt.load64(heap + (i >> 1) * 8) + bytes[Task]).timer_deadline
-            > due {
+    while i > 1 && timer_before(t, rt.load64(heap + (i >> 1) * 8)) {
         set_timer(heap, i, rt.load64(heap + (i >> 1) * 8))
         i = i >> 1
     }
@@ -625,8 +644,10 @@ fn grow_timers(timers: u64, size: u64) noalloc {
 @private_kernel
 fn add_timer(w: u64, t: u64, at: u64) noalloc {
     let a = rt.borrow_mut(TimerHeap, w)
-    let tv = rt.borrow_mut(PooledUnitTail, t + bytes[Task])
-    tv.timer_deadline = at
+    let tv = rt.borrow_mut(TimedUnit, t + bytes[Task])
+    tv.tail.timer_deadline = at
+    a.order = if a.timers == 0 { 0 } else { a.order + 1 }
+    tv.order = a.order
     a.timers = a.timers + 1
     timer_up(a.heap, a.timers, t)
     rt.atomic_store64(
@@ -643,7 +664,6 @@ fn remove_timer(w: u64, t: u64) noalloc {
     let mut i = tv.timer_index
     if i != 0 {
         let last = rt.load64(a.heap + a.timers * 8)
-        let last_due = rt.borrow(PooledUnitTail, last + bytes[Task]).timer_deadline
         a.timers = a.timers - 1
         tv.timer_index = 0
         if i <= a.timers {
@@ -651,14 +671,11 @@ fn remove_timer(w: u64, t: u64) noalloc {
             while down && i * 2 <= a.timers {
                 let mut child = i * 2
                 if child < a.timers
-                    && rt.borrow(PooledUnitTail, rt.load64(a.heap + (child + 1) * 8) + bytes[Task])
-                        .timer_deadline
-                        < rt.borrow(PooledUnitTail, rt.load64(a.heap + child * 8) + bytes[Task])
-                            .timer_deadline {
+                    && timer_before(rt.load64(a.heap + (child + 1) * 8), rt.load64(a.heap + child * 8)) {
                     child = child + 1
                 }
                 let next = rt.load64(a.heap + child * 8)
-                down = rt.borrow(PooledUnitTail, next + bytes[Task]).timer_deadline < last_due
+                down = timer_before(next, last)
                 if down {
                     set_timer(a.heap, i, next)
                     i = child
@@ -848,13 +865,21 @@ fn needs_handoff_check(pool: u64) -> bool noalloc {
     watch != 0 && (watch & 1) == 0
 }
 
+// Whether the units in this FIFO would wait longer than another interval at the
+// pace its owner has taken them since the last look. The caller holds its lock.
+@private_kernel
+fn handoffs_wait(w: u64, now: u64) -> bool noalloc {
+    let a = rt.borrow(Worker, w)
+    let taken = rt.u64(a.handoff_claims - a.handoff_seen)
+    rt.u64(a.handoff_depth) * (now - a.handoff_since) > taken * handoff_interval()
+}
+
 // A task can compute or block after a spawn or wake. Give the
 // owner a chance to take the head first. Once it does,
 // it sets handoff_check to 1 (progress) instead of reading the clock.
 // A sleeper checks again after a handoff interval. If the owner has
-// stopped taking handoffs, expose the whole FIFO to thieves. While more
-// than handoff_limit units wait, only every eighth turn is progress, so
-// a long burst of units that compute doesn't run on one worker.
+// stopped taking handoffs or takes them too slowly for the number that
+// wait, expose the whole FIFO to thieves.
 @private_kernel
 fn check_handoffs(pool: u64, watch: u64) noalloc {
     let now = host_nanos(1)
@@ -866,14 +891,19 @@ fn check_handoffs(pool: u64, watch: u64) noalloc {
         let peer = worker_at(pool, i)
         let check = peer + rt.offset_of(Worker, handoff_check)
         let due = rt.atomic_load64(check, Acquire)
-        if due == 1 {
-            let prior = rt.atomic_cas64(check, 1, at, AcqRel)
-        } else if due != 0 && due <= now {
+        if due != 0 && due <= now {
             spin_lock(peer)
             if rt.atomic_load64(check, Acquire) == due {
-                ready = ready + publish_handoffs(peer)
-                rt.atomic_store64(check, 0, Release)
-                let old = rt.atomic_fetch_sub64(watch, 2, SeqCst)
+                if due == 1 && !handoffs_wait(peer, now) {
+                    let a = rt.borrow_mut(Worker, peer)
+                    a.handoff_since = now
+                    a.handoff_seen = a.handoff_claims
+                    rt.atomic_store64(check, at, Release)
+                } else {
+                    ready = ready + publish_handoffs(peer)
+                    rt.atomic_store64(check, 0, Release)
+                    let old = rt.atomic_fetch_sub64(watch, 2, SeqCst)
+                }
             }
             spin_unlock(peer)
         }
@@ -1153,9 +1183,10 @@ fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
         if first <= now {
             let batch = rt.stack_alloc(128, 8)
             let mut n = 0
+            let count = rt.load64(pool + rt.offset_of(Pool, count))
             lock(timers)
             let heap = rt.borrow(TimerHeap, timers)
-            while (mine == 0 || n < 15) && heap.timers != 0 && first_timer(timers) <= now {
+            while (mine == 0 || (count > 1 && n < 15)) && heap.timers != 0 && first_timer(timers) <= now {
                 let ready = rt.load64(heap.heap + 8)
                 remove_timer(timers, ready)
                 let claim_slot = ready + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
@@ -1179,27 +1210,18 @@ fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
             }
             unlock(timers)
             if n != 0 {
-                let count = rt.load64(pool + rt.offset_of(Pool, count))
                 let a = rt.borrow_mut(Worker, w)
                 let mut i = 0
                 while i < n {
                     let ready = rt.load64(batch + i * 8)
-                    let target_idx = if count <= 1 {
-                        index
+                    let cur = a.spawn_cursor
+                    let next = cur + 1
+                    a.spawn_cursor = if next >= count {
+                        0
                     } else {
-                        let cur = a.spawn_cursor
-                        let next = cur + 1
-                        a.spawn_cursor = if next >= count {
-                            0
-                        } else {
-                            next
-                        }
-                        if cur >= count {
-                            0
-                        } else {
-                            cur
-                        }
+                        next
                     }
+                    let target_idx = if cur >= count { 0 } else { cur }
                     let target = worker_at(pool, target_idx)
                     spin_lock(target)
                     post_transit_unit(target, ready, true)
@@ -1252,8 +1274,10 @@ fn drop_spare_units(ctx: u64) noalloc {
         let tv = rt.borrow(DirectTask, t)
         cx.spare_units = tv.next
         unregister_task(tv.child)
-        let child = tv.child - bytes[BlockHeader]
-        recycle_slot(rt.borrow(BlockHeader, child).base, child)
+        if !shares_task_slot(t, tv.child) {
+            let child = tv.child - bytes[BlockHeader]
+            recycle_slot(rt.borrow(BlockHeader, child).base, child)
+        }
         let task = t - bytes[BlockHeader]
         recycle_slot(rt.borrow(BlockHeader, task).base, task)
     }
@@ -1497,10 +1521,11 @@ fn take_handoff(w: u64, shared: bool) -> u64 noalloc {
     }
     a.handoff_depth = a.handoff_depth - 1u32
     let check = w + rt.offset_of(Worker, handoff_check)
-    if shared
-        && (a.handoff_depth < handoff_limit() || a.handoff_budget & 7u32 == 0u32)
-        && rt.atomic_load64(check, Relaxed) > 1 {
-        rt.atomic_store64(check, 1, Release)
+    if shared {
+        a.handoff_claims = a.handoff_claims + 1u32
+        if rt.atomic_load64(check, Relaxed) > 1 {
+            rt.atomic_store64(check, 1, Release)
+        }
     }
     let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
     let claim = rt.atomic_load64(claim_slot, Relaxed)

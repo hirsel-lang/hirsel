@@ -520,6 +520,17 @@ direct handler whose step bound exceeds one turn (MEM-30) they go out at once. T
 before any read, any route claim, any reply that is not held, and close. The send has its own
 `write_ms`. A reply counts as sent only once that send succeeds.
 
+A handler's task that writes its own body (`response_measured`, `response_unmeasured`) gives
+each flushed block to the connection. The connection lays the head and the blocks in the same
+scratch, at most `I` bytes, and gives the handler one turn. It sends them when the handler has
+not flushed again by the end of that turn, when a block does not fit, and at the end of the
+body, whether or not the body is complete. Once a millisecond has passed since the body began or
+its last such send, it sends a new block before giving that turn. So one send can carry several
+blocks, a block leaves before the connection waits for the handler, and a handler that computes
+between blocks can delay only a block it flushed within a millisecond of the last send, until it
+flushes or waits. A reply with an authorization guard or a release gate sends each block by
+itself, as does one sent while body bytes wait in the scratch.
+
 At each ready request batch boundary the connection checks cancellation
 (CONC-10).
 

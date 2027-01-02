@@ -22,11 +22,21 @@ static int allowed[4];
 static unsigned sends;
 
 // Reports a send without issuing it, with the option the kernel would see.
-Word __wrap_hirsel_core_host_sendmmsg(Word fd, Word messages, Word count, Word flags) {
-    (void)messages; (void)flags;
+static void check_broadcast(Word fd) {
     socklen_t size = sizeof *allowed;
     assert(sends < 4 && !getsockopt((int)fd, SOL_SOCKET, SO_BROADCAST, &allowed[sends++], &size));
+}
+
+Word __wrap_hirsel_core_host_sendmmsg(Word fd, Word messages, Word count, Word flags) {
+    (void)messages; (void)flags;
+    check_broadcast(fd);
     return count;
+}
+
+Word __wrap_hirsel_core_host_sendto(Word fd, Word data, Word len, Word flags, Word addr, Word size) {
+    (void)data; (void)flags; (void)addr; (void)size;
+    check_broadcast(fd);
+    return len;
 }
 
 static Word ok(Outcome r) {
@@ -123,6 +133,7 @@ static void broadcast(Word ctx) {
     Buffer bytes = {"x",1,1}, all = {limited,1,1}, one = {directed,1,1};
     assert(ok(hirsel_core_host_udp_send(ctx, socket, &bytes, &one, 0, 0, 0, 0)) == 1);
     assert(ok(hirsel_core_host_udp_send(ctx, socket, &bytes, &all, 0, 0, 0, 0)) == 1);
+    directed[44] = 1;
     assert(ok(hirsel_core_host_udp_send(ctx, socket, &bytes, &one, 0, 0, 0, 0)) == 1);
     hirsel_core_socket_drop(ctx, socket);
     assert(sends == 3 && !allowed[0] && allowed[1] && !allowed[2]);

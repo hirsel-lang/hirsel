@@ -262,12 +262,16 @@ static void meet(void) {
 static Word retired[4][24];
 static Word live_blocks[4][10];
 
-// Dirty one distant byte without ever suspending in the deep frame.
+// Cross each warm boundary without suspending. The first page always lies
+// beyond the largest prefix a stack can retain.
 static __attribute__((noinline)) uint8_t sparse_frame(Word ctx, Word *result, Word *input) {
     (void)ctx;
-    volatile unsigned char frame[128 * 1024];
+    volatile unsigned char frame[(2 << 20) + 4096];
     __asm__ volatile("" : "=m"(frame));
     frame[0] = (unsigned char)(*input + 1);
+    Word top = ((Word)frame + sizeof frame + 4095) & ~4095UL;
+    for (Word distance = 4096; distance < sizeof frame; distance *= 2)
+        frame[top - distance - (Word)frame] = 0x5a;
     mark_held((void *)frame);
     *result = (Word)&frame[0];
     return 0;
@@ -739,11 +743,34 @@ static uint8_t fresh_values(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static uint8_t pass_charge(Word ctx, Word *result, Word *input) {
+    if (*input > 0) {
+        *result = collect(ctx, launch(ctx, pass_charge, *input - 1, budget(ctx) / 2));
+    } else {
+        Allocation a = hirsel_core_alloc(ctx, 0, 64, 8, 64, false, 0);
+        assert(a.ptr);
+        *result = a.ptr;
+    }
+    return 0;
+}
+
 // Units that follow one another leave workers of a wide pool without a thread.
 static uint8_t one_by_one(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     for (Word i = 0; i < 64; ++i) assert(collect(ctx, launch(ctx, echo, i, 4096)) == i);
     Word before = budget(ctx);
+    Word held[16];
+    for (Word i = 0; i < 16; ++i) {
+        held[i] = collect(ctx, launch(ctx, pass_charge, i % 4, 4096));
+        *(Word *)held[i] = i;
+        assert(budget(ctx) == before - (i + 1) * 64);
+    }
+    for (Word i = 16; i-- > 0;) {
+        assert(*(Word *)held[i] == i);
+        hirsel_core_free_value(ctx, held[i], 64);
+        hirsel_core_refunds_drain(ctx);
+        assert(budget(ctx) == before - i * 64);
+    }
     for (Word n = 1; n <= 9; ++n) {
         for (Word m = 2; m <= 9; ++m) {
             Word grant = 1024 + n * 10 + m, input[9] = {n, grant}, result[9] = {0};
@@ -1779,6 +1806,7 @@ enum { TIMER_BURST = 96 };
 static Word burst_deadline;
 static atomic_uint burst_done;
 static atomic_uint burst_hold_ready;
+static Word burst_order[TIMER_BURST];
 
 static uint8_t burst_hold(Word ctx, Word *result, Word *input) {
     (void)ctx;
@@ -1792,12 +1820,18 @@ static uint8_t burst_hold(Word ctx, Word *result, Word *input) {
 }
 
 static uint8_t burst_timer_unit(Word ctx, Word *result, Word *input) {
-    (void)input;
-    Outcome r = hirsel_core_host_io(ctx, 248, 3, burst_deadline, 0, 0);
+    Word deadline = burst_deadline + (width == 1 ? *input % 3 * 10000 : 0);
+    Outcome r = hirsel_core_host_io(ctx, 248, 3, deadline, 0, 0);
     Word now = monotonic();
     assert(!r.status && (!r.error || r.error == 7));
-    if (!r.error) assert(now >= burst_deadline);
-    atomic_fetch_add(&burst_done, 1);
+    if (!r.error) assert(now >= deadline);
+    if (width == 1 && !r.error) {
+        unsigned i = atomic_fetch_add(&burst_done, 1);
+        assert(i < TIMER_BURST);
+        burst_order[i] = *input;
+    } else if (width != 1) {
+        atomic_fetch_add(&burst_done, 1);
+    }
     *result = r.error;
     return 0;
 }
@@ -1810,10 +1844,34 @@ static uint8_t timer_burst_test(Word ctx, Word config, Word out) {
     atomic_store(&burst_done, 0);
     atomic_store(&burst_hold_ready, 0);
     burst_deadline = monotonic() + lead;
+    Word tasks[TIMER_BURST];
+    if (width == 1) {
+        bool parked = true;
+        for (Word i = 0; i < TIMER_BURST; ++i) {
+            tasks[i] = launch(ctx, burst_timer_unit, i, 4096);
+            parked = await_park(tasks[i], burst_deadline) && parked;
+        }
+        for (Word i = 0; i < TIMER_BURST; i += 4) hirsel_core_cancel(ctx, tasks[i]);
+        parked = parked && monotonic() < burst_deadline;
+        for (Word i = 0; i < TIMER_BURST; ++i) {
+            Word err = collect(ctx, tasks[i]);
+            if (parked) assert(err == (i % 4 == 0 ? 7 : 0));
+        }
+        if (parked) {
+            unsigned n = 0;
+            for (Word bucket = 0; bucket < 3; ++bucket) {
+                for (Word i = bucket; i < TIMER_BURST; i += 3) {
+                    if (i % 4) assert(burst_order[n++] == i);
+                }
+            }
+            assert(n == atomic_load(&burst_done));
+        }
+        atomic_store(&in_time, parked);
+        return 0;
+    }
     assert(width == 4);
     Word holders[] = {launch(ctx, burst_hold, 1, 4096), launch(ctx, burst_hold, 2, 4096)};
     while (atomic_load(&burst_hold_ready) < 2) sched_yield();
-    Word tasks[TIMER_BURST];
     for (Word i = 0; i < TIMER_BURST; ++i) {
         tasks[i] = launch(ctx, burst_timer_unit, i, 4096);
     }
@@ -2394,6 +2452,46 @@ static void fd_table_grow(void) {
     }
 }
 
+static pthread_t spread_owner;
+static atomic_uint spread_away;
+
+static uint8_t spread_compute(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    if (!pthread_equal(pthread_self(), spread_owner)) atomic_fetch_add(&spread_away, 1);
+    Word end = monotonic() + 20000;
+    while (monotonic() < end) {}
+    *result = *input;
+    return 0;
+}
+
+// A worker that takes its units one after another still keeps the rest from idle
+// workers while each computes. Too few wait here to fill the handoff budget, so
+// only a sleeper that weighs the pace against the queue can share them. Other
+// programs can hold every other CPU for a while, so one window is enough.
+static uint8_t spread_owner_unit(Word ctx, Word *result, Word *input) {
+    enum { UNITS = 16, ROUNDS = 64, WINDOWS = 128 };
+    for (unsigned window = 0, shared = 0; shared < ROUNDS / 2; ++window) {
+        assert(window < WINDOWS);
+        shared = 0;
+        for (unsigned r = 0; r < ROUNDS; ++r) {
+            Word units[UNITS];
+            spread_owner = pthread_self();
+            atomic_store(&spread_away, 0);
+            for (Word i = 0; i < UNITS; ++i) units[i] = launch(ctx, spread_compute, i, 4096);
+            for (Word i = 0; i < UNITS; ++i) assert(collect(ctx, units[i]) == i);
+            shared += atomic_load(&spread_away) >= UNITS / 3;
+        }
+    }
+    *result = *input;
+    return 0;
+}
+
+static uint8_t handoff_spread(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    assert(collect(ctx, launch(ctx, spread_owner_unit, 7, 262144)) == 7);
+    return 0;
+}
+
 int main(void) {
     initial_thread = pthread_self();
     fd_table_grow();
@@ -2428,15 +2526,14 @@ int main(void) {
     assert(!hirsel_core_os_run(input, 0, finalizers));
     assert(created && created == joined && !pthread_barrier_destroy(&ready));
     input[0] = 8388608;
-    width = input[35] = 4;
-    lead = 40000000;
-    for (in_time = 0; !in_time; lead *= 4) {
-        created = joined = 0;
-        assert(!hirsel_core_os_run(input, 0, timer_burst_test));
-        assert(created && created == joined);
-    }
     for (unsigned w = 1; w <= 4; w += 3) {
         width = input[35] = w;
+        lead = 40000000;
+        for (in_time = 0; !in_time; lead *= 4) {
+            created = joined = 0;
+            assert(!hirsel_core_os_run(input, 0, timer_burst_test));
+            assert(created && created == joined);
+        }
         created = joined = 0;
         assert(!hirsel_core_os_run(input, 0, handoff_test));
         assert(created && created == joined);
@@ -2444,6 +2541,9 @@ int main(void) {
         assert(!hirsel_core_os_run(input, 0, indexed_idle));
         assert(created && created == joined);
     }
+    created = joined = 0;
+    assert(!hirsel_core_os_run(input, 0, handoff_spread));
+    assert(created && created == joined);
     input[0] = 1048576;
     for (unsigned requested = 0; requested <= 4; ++requested) {
         width = requested ? requested : 2;

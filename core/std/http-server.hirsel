@@ -2132,6 +2132,117 @@ fn render_body(
     Ok(Rendered)
 }
 
+// A block waits for the next one only this long after the last send, so a handler that computes
+// between blocks has each one sent before it goes on.
+const GATHER_NS: u64 = 1000000
+
+// What a worker's reply has laid in the connection's scratch buffer and not sent. It goes out once
+// the handler waits for something else, when a block does not fit, and at the end.
+type Gathered: send {
+    wire: Bytes,
+    body_bytes: u64,
+    sent_ns: u64
+}
+
+fn commit_blocks(mut o: OutputState, status: u16, n: u64) noalloc {
+    if let Committed(written: mut written, ..) = o {
+        written += n
+    } else {
+        o = Committed(status, written: n)
+    }
+}
+
+// Sends what is gathered and `block` after it. The buffer is empty afterwards, sent or not.
+fn send_gathered(
+    mut b: WireBody,
+    mut held: Gathered,
+    block: Bytes,
+    block_bytes: u64,
+    status: u16,
+    deadline: u64,
+    mut started: bool,
+) -> bool {
+    if list.len(held.wire) == 0 && list.len(block) == 0 {
+        return true
+    }
+    let sent = write_succeeded(http_writer.write_guarded_progress(
+        mut b.writer,
+        held.wire,
+        block,
+        b.clock,
+        deadline,
+        b.stop,
+        None,
+        None,
+        mut started,
+    ))
+    if sent {
+        commit_blocks(mut b.exchange.output, status, held.body_bytes + block_bytes)
+    }
+    list.clear(mut held.wire)
+    held.body_bytes = 0
+    sent
+}
+
+fn gather_block(
+    mut b: WireBody,
+    mut held: Gathered,
+    mut block: Bytes,
+    status: u16,
+    chunked: bool,
+    deadline: u64,
+    mut started: bool,
+) -> bool {
+    let size = list.len(block)
+    if list.capacity(held.wire) - list.len(held.wire) < http_writer.CHUNK_PREFIX_BYTES {
+        if !send_gathered(mut b, mut held, b"", 0, status, deadline, mut started) {
+            return false
+        }
+    }
+    if chunked {
+        http_writer.append_chunk_prefix(mut held.wire, size)
+        list.append(mut block, b"\r\n")
+    }
+    if bytebuf.append_within(mut held.wire, block) {
+        held.body_bytes += size
+        return true
+    }
+    send_gathered(mut b, mut held, block, size, status, deadline, mut started)
+}
+
+fn end_gathered(
+    mut b: WireBody,
+    mut held: Gathered,
+    terminals: Bytes,
+    status: u16,
+    chunked: bool,
+    deadline: u64,
+    mut started: bool,
+) -> bool {
+    if chunked {
+        let size = list.len(terminals) + 5
+        if size > list.capacity(held.wire) - list.len(held.wire) {
+            if !send_gathered(mut b, mut held, b"", 0, status, deadline, mut started) {
+                return false
+            }
+        }
+        if size > list.capacity(held.wire) {
+            return write_succeeded(http_writer.write_trailer_block(
+                mut b.writer,
+                terminals,
+                b.clock,
+                deadline,
+                b.stop,
+                None,
+            ))
+        }
+        let _ = bytebuf.append_within(mut held.wire, b"0\r\n")
+            && bytebuf.append_within(mut held.wire, terminals)
+            && bytebuf.append_within(mut held.wire, b"\r\n")
+    }
+    send_gathered(mut b, mut held, b"", 0, status, deadline, mut started)
+}
+
 fn write_worker_body[S: send, E: send](
     pipe: WriterPipe[S, E],
     mut b: WireBody,
@@ -2143,34 +2254,98 @@ fn write_worker_body[S: send, E: send](
     release: Option[ReleaseGate],
     mut started: bool,
 ) -> bool {
-    if let Error(
-        _,
-    ) = http_writer.write_guarded_progress(
-        mut b.writer,
-        out,
-        b"",
-        b.clock,
+    // A check has to run right before each block leaves, and unread body bytes need the scratch.
+    let gathers = !stream_watch.guarded(check)
+        && option.is_none(release)
+        && !has_unread_stage(b.scratch)
+    let mut held = Gathered(
+        wire: if gathers {
+            take_stage_for_held(mut b.scratch, HELD_BYTES)
+        } else if chunked {
+            list.with_capacity(http_writer.CHUNK_PREFIX_BYTES)
+        } else {
+            list.new()
+        },
+        body_bytes: 0,
+        sent_ns: host.mono_ns(b.clock),
+    )
+    let finished = write_worker_blocks(
+        pipe,
+        mut b,
+        mut held,
+        gathers,
+        mut out,
+        status,
+        chunked,
         deadline,
-        b.stop,
         check,
         release,
         mut started,
-    ) {
-        return false
+    )
+    if gathers {
+        if !finished {
+            let _ = send_gathered(mut b, mut held, b"", 0, status, deadline, mut started)
+        }
+        b.scratch = BodyStage(buf: replace(mut held.wire, list.new()), at: 0)
     }
-    b.exchange.output = Committed(status, written: 0)
+    if !finished {
+        fail_committed(mut b.exchange.output)
+    }
+    finished
+}
+
+fn write_worker_blocks[S: send, E: send](
+    pipe: WriterPipe[S, E],
+    mut b: WireBody,
+    mut held: Gathered,
+    gathers: bool,
+    mut out: Bytes,
+    status: u16,
+    chunked: bool,
+    deadline: u64,
+    check: Option[stream_watch.Guard],
+    release: Option[ReleaseGate],
+    mut started: bool,
+) -> bool {
+    if !gathers || !bytebuf.append_within(mut held.wire, out) {
+        if let Error(
+            _,
+        ) = http_writer.write_guarded_progress(
+            mut b.writer,
+            out,
+            b"",
+            b.clock,
+            deadline,
+            b.stop,
+            check,
+            release,
+            mut started,
+        ) {
+            return false
+        }
+        b.exchange.output = Committed(status, written: 0)
+    }
     list.clear(mut out)
     if let Error(_) = channel.send(pipe.answers, RenderBuffer(replace(mut out, list.new()))) {
-        fail_committed(mut b.exchange.output)
         return false
     }
-    let mut prefix: Bytes = if chunked {
-        list.with_capacity(http_writer.CHUNK_PREFIX_BYTES)
-    } else {
-        list.new()
-    }
     let mut ok = true
-    while let Ok(take mail) = channel.receive(pipe.commands) {
+    loop {
+        if gathers && list.len(held.wire) != 0 {
+            let now = host.mono_ns(b.clock)
+            let due = now - held.sent_ns >= GATHER_NS
+            if !due {
+                // The handler is ready to run if it is not waiting, so it has its turn first.
+                task.yield()
+            }
+            if due || channel.depth(pipe.commands) == 0 {
+                ok = send_gathered(mut b, mut held, b"", 0, status, deadline, mut started)
+                held.sent_ns = now
+            }
+        }
+        let Ok(take mail) = channel.receive(pipe.commands) else {
+            return false
+        }
         let command = match take mail {
             Ask(take demand) => take demand,
             Done(..) => fail("handler finished inside its reply"),
@@ -2180,40 +2355,59 @@ fn write_worker_body[S: send, E: send](
                 let mut block = take piece
                 let size = list.len(block)
                 if ok && size != 0 {
-                    let ending = if chunked {
-                        http_writer.close_chunk(mut block)
+                    if gathers {
+                        ok = gather_block(
+                            mut b,
+                            mut held,
+                            mut block,
+                            status,
+                            chunked,
+                            deadline,
+                            mut started,
+                        )
                     } else {
-                        0
-                    }
-                    ok = write_succeeded(http_writer.write_block(
-                        mut b.writer,
-                        mut prefix,
-                        block,
-                        ending,
-                        chunked,
-                        b.clock,
-                        deadline,
-                        b.stop,
-                        check,
-                    ))
-                    if ok {
-                        if let Committed(written: mut written, ..) = b.exchange.output {
-                            written += size
+                        let ending = if chunked {
+                            http_writer.close_chunk(mut block)
+                        } else {
+                            0
+                        }
+                        ok = write_succeeded(http_writer.write_block(
+                            mut b.writer,
+                            mut held.wire,
+                            block,
+                            ending,
+                            chunked,
+                            b.clock,
+                            deadline,
+                            b.stop,
+                            check,
+                        ))
+                        if ok {
+                            commit_blocks(mut b.exchange.output, status, size)
                         }
                     }
                 }
                 if let Error(_) = channel.send(pipe.answers, Accepted(ok)) {
-                    fail_committed(mut b.exchange.output)
                     return false
                 }
             },
             Written(take buffer, completed, take terminals) => {
                 out = take buffer
                 if !ok || !completed {
-                    fail_committed(mut b.exchange.output)
                     return false
                 }
-                let finished = if list.len(terminals) != 0 {
+                if gathers {
+                    return end_gathered(
+                        mut b,
+                        mut held,
+                        terminals,
+                        status,
+                        chunked,
+                        deadline,
+                        mut started,
+                    )
+                }
+                return if list.len(terminals) != 0 {
                     write_succeeded(http_writer.write_trailer_block(
                         mut b.writer,
                         terminals,
@@ -2225,19 +2419,12 @@ fn write_worker_body[S: send, E: send](
                 } else {
                     http_writer.end_blocks(mut b.writer, chunked, b.clock, deadline, b.stop, check)
                 }
-                if !finished {
-                    fail_committed(mut b.exchange.output)
-                }
-                return finished
             },
             Read(..) | WatchTrailers(..) | Render(..) | LendBody(..) | HandlerDone => {
-                fail_committed(mut b.exchange.output)
                 return false
             },
         }
     }
-    fail_committed(mut b.exchange.output)
-    false
 }
 
 fn invoke_shared[S: shareable + send](

@@ -189,10 +189,14 @@ static void stack_owners(Context *ctx) {
     assert(!sigaction(SIGUSR2, &prior, NULL));
 }
 
-// Writes all of a deep frame, or one byte in each of its pages.
-static __attribute__((noinline)) void write_deep(size_t step) {
+enum { FillFrame, StepPages, TouchWord };
+
+static __attribute__((noinline)) void write_deep(Word pattern) {
     volatile unsigned char frame[1 << 20];
-    for (size_t i = 0; i < sizeof frame; i += step) frame[i] = 0x5a;
+    size_t step = pattern == FillFrame ? 1 : 4096;
+    size_t first = pattern < TouchWord ? 0
+        : (-(Word)frame & 4095) + (pattern - TouchWord) * sizeof(Word);
+    for (size_t i = first; i < sizeof frame; i += step) frame[i] = 0x5a;
 }
 
 static uint8_t deep_owner(Context *ctx, void *result, void *input) {
@@ -214,12 +218,15 @@ static void deep_once(Context *ctx) {
     enum { Deep = 2 << 20, Kept = 128 << 10 };
     static unsigned char pages[(Deep - Kept) / 4096];
     stack_owners(ctx);
-    for (int stepped = 0; stepped < 2; ++stepped) {
+    for (Word pattern = FillFrame; pattern <= TouchWord; ++pattern) {
         HirselCoreTask *tasks[Wave];
         wave_arrived = 0;
-        for (Word i = 0; i < Wave; ++i) tasks[i] = spawn_limited(ctx, deep_owner, stepped ? 4096 : 1, 4096);
+        for (Word i = 0; i < Wave; ++i) {
+            Word write = pattern == TouchWord ? pattern + i % 32 : pattern;
+            tasks[i] = spawn_limited(ctx, deep_owner, write, 4096);
+        }
         for (Word i = 0; i < Wave; ++i) assert(join(ctx, tasks[i]) == 1);
-        for (Word i = 0; stepped && i < 256; ++i) assert(join(ctx, spawn(ctx, shallow, i)) == i);
+        for (Word i = 0; pattern == StepPages && i < 256; ++i) assert(join(ctx, spawn(ctx, shallow, i)) == i);
         for (Word i = 0; i < Wave; ++i) {
             assert(!mincore((void *)(wave_tops[i] - Deep), Deep - Kept, pages));
             for (size_t k = 0; k < sizeof pages; ++k) assert(!(pages[k] & 1));
@@ -793,7 +800,7 @@ static void wake_order(Context *ctx) {
         assert(bell[i].sender && !bell[i].status);
         waiting[i] = spawn_limited(ctx, wait_bell, i, 4096);
     }
-    assert(hirsel_core_direct_yield(ctx));
+    hirsel_core_yield(ctx);
     HirselCoreTask *ringer = spawn_limited(ctx, ring, 0, 4096);
     HirselCoreTask *sibling = spawn_limited(ctx, wait_bell, Bells, 4096);
     for (unsigned i = 0; ran <= Bells && i < 64; ++i) assert(hirsel_core_direct_yield(ctx));
