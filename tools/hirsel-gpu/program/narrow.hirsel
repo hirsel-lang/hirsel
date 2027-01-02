@@ -1,0 +1,578 @@
+const NARROW_SIGN: u64 = 0x80000000
+
+const NARROW_INFINITY: u64 = 0x7f800000
+
+const NARROW_NAN: u64 = 0x7fc00000
+
+fn word_val(n: u64, mut p: shader.Program) -> shader.Value {
+    shader.uint(int.narrow(n), mut p)
+}
+
+fn word_op(op: shader.Binary, x: shader.Value, n: u64, mut p: shader.Program) -> shader.Value {
+    shader.binary(op, x, word_val(n, mut p), mut p)
+}
+
+fn narrow_size(x: shader.Value, mut p: shader.Program) -> shader.Value {
+    word_op(BitAnd, x, 0x7fffffff, mut p)
+}
+
+fn float_word(value: shader.Value, mut p: shader.Program) -> shader.Value {
+    let word = shader.bits(Uint, value, mut p)
+    let nan = word_op(Gt, narrow_size(word, mut p), NARROW_INFINITY, mut p)
+    shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), word, mut p)
+}
+
+fn narrow_subnormal_f32(
+    f: source.number.FloatFormat,
+    units: shader.Value,
+    mut p: shader.Program,
+) -> shader.Value {
+    let shift: u32 = int.narrow(128 - f.bias - f.fraction)
+    let quantum = shader.real(float.from_bits32(shift << 23), mut p)
+    shader.binary(Mul, shader.cast(Float, units, mut p), quantum, mut p)
+}
+
+fn narrow_from_bits(ty: u32, word: shader.Value, mut p: shader.Program) -> shader.Value {
+    let f = hcompiler.types.format(ty)
+    if f.exponent == 8 {
+        let shifted = word_op(Shl, word, 16, mut p)
+        let mag = narrow_size(shifted, mut p)
+        let nan = word_op(Gt, mag, NARROW_INFINITY, mut p)
+        return shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), shifted, mut p)
+    }
+    let sign_mask = 1u64 << (f.width - 1)
+    let mag_mask = sign_mask - 1
+    let sign_shift = 32 - f.width
+    let drop = 23 - f.fraction
+    let bias_diff = (127 - f.bias) << f.fraction
+    let sub_limit = 1u64 << f.fraction
+    let sign = word_op(Shl, word_op(BitAnd, word, sign_mask, mut p), sign_shift, mut p)
+    let mag = word_op(BitAnd, word, mag_mask, mut p)
+    let tiny = word_op(Lt, mag, sub_limit, mut p)
+    let normal = word_op(Shl, word_op(Add, mag, bias_diff, mut p), drop, mut p)
+    let small = shader.bits(Uint, narrow_subnormal_f32(f, mag, mut p), mut p)
+    let size = shader.ternary(Choose, tiny, small, normal, mut p)
+    if f.infinity {
+        let inf_bits = ((1u64 << f.exponent) - 1) << f.fraction
+        let special = word_op(Ge, mag, inf_bits, mut p)
+        let limited = shader.ternary(Choose, special, word_val(NARROW_INFINITY, mut p), size, mut p)
+        let signed = shader.binary(BitOr, sign, limited, mut p)
+        let nan = word_op(Gt, mag, inf_bits, mut p)
+        return shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), signed, mut p)
+    }
+    let max_bits = source.number.float_max(f)
+    let signed = shader.binary(BitOr, sign, size, mut p)
+    let nan = word_op(Gt, mag, max_bits, mut p)
+    shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), signed, mut p)
+}
+
+fn narrow_to_bits(ty: u32, word: shader.Value, mut p: shader.Program) -> shader.Value {
+    let f = hcompiler.types.format(ty)
+    if f.exponent == 8 {
+        return word_op(Shr, word, 16, mut p)
+    }
+    let sign_shift = 32 - f.width
+    let sign_mask = 1u64 << (f.width - 1)
+    let drop = 23 - f.fraction
+    let bias_diff = (127 - f.bias) << f.fraction
+    let least = (128 - f.bias) << 23
+    let scale_exp: u32 = int.narrow(126 + f.bias + f.fraction)
+    let sign = word_op(BitAnd, word_op(Shr, word, sign_shift, mut p), sign_mask, mut p)
+    let mag = narrow_size(word, mut p)
+    let tiny = word_op(Lt, mag, least, mut p)
+    let small = shader.ternary(Choose, tiny, mag, shader.uint(0, mut p), mut p)
+    let scale = shader.real(float.from_bits32(scale_exp << 23), mut p)
+    let units = shader.binary(Mul, shader.bits(Float, small, mut p), scale, mut p)
+    let normal = word_op(Sub, word_op(Shr, mag, drop, mut p), bias_diff, mut p)
+    let finite = shader.ternary(Choose, tiny, shader.cast(Uint, units, mut p), normal, mut p)
+    let nan = word_op(Gt, mag, NARROW_INFINITY, mut p)
+    if f.infinity {
+        let inf_bits = ((1u64 << f.exponent) - 1) << f.fraction
+        let special = word_op(Ge, mag, NARROW_INFINITY, mut p)
+        let size = shader.ternary(Choose, special, shader.uint(int.narrow(inf_bits), mut p), finite, mut p)
+        let signed = shader.binary(BitOr, sign, size, mut p)
+        return shader.ternary(Choose, nan, shader.uint(int.narrow(f.nan), mut p), signed, mut p)
+    }
+    let signed = shader.binary(BitOr, sign, finite, mut p)
+    shader.ternary(Choose, nan, shader.uint(int.narrow(f.nan), mut p), signed, mut p)
+}
+
+fn round_narrow(
+    ty: u32,
+    word: shader.Value,
+    saturate: bool,
+    mut p: shader.Program,
+) -> shader.Value {
+    let code = hcompiler.types.float_code(ty)
+    let f = source.number.float_format(code)
+    let max_f32 = hcompiler.check.float_converted(source.number.float_max(f), code, 32, false)
+    let mag = narrow_size(word, mut p)
+    let sign = word_op(BitAnd, word, NARROW_SIGN, mut p)
+    let kept = 23 - f.fraction
+    let (sig, drop) = if f.exponent == 8 {
+        (mag, word_val(kept, mut p))
+    } else {
+        // Below the least normal, round the significand in subnormal units.
+        // Dropping 25 bits already rounds every 24-bit input to zero.
+        let least = 128 - f.bias
+        let exp = shader.ternary(
+            Clamp,
+            word_op(Shr, mag, 23, mut p),
+            word_val(least - f.fraction - 2, mut p),
+            word_val(least, mut p),
+            mut p,
+        )
+        let frac = word_op(BitAnd, mag, 0x007fffff, mut p)
+        let tiny = word_op(Lt, mag, least << 23, mut p)
+        let sig = shader.ternary(Choose, tiny, word_op(BitOr, frac, 0x00800000, mut p), mag, mut p)
+        (sig, shader.binary(Sub, word_val(least + kept, mut p), exp, mut p))
+    }
+    let half = shader.binary(Shl, shader.uint(1, mut p), word_op(Sub, drop, 1, mut p), mut p)
+    let odd = word_op(BitAnd, shader.binary(Shr, sig, drop, mut p), 1, mut p)
+    let bias = shader.binary(Add, word_op(Sub, half, 1, mut p), odd, mut p)
+    let units = shader.binary(Shr, shader.binary(Add, sig, bias, mut p), drop, mut p)
+    let normal = word_op(Shl, units, kept, mut p)
+    let size = if f.exponent == 8 {
+        normal
+    } else {
+        let tiny = word_op(Lt, mag, (128 - f.bias) << 23, mut p)
+        let small = shader.bits(Uint, narrow_subnormal_f32(f, units, mut p), mut p)
+        shader.ternary(Choose, tiny, small, normal, mut p)
+    }
+    let overflow = word_op(Gt, size, max_f32, mut p)
+    let signed = shader.binary(BitOr, sign, size, mut p)
+    let exceptional = if saturate {
+        word_op(BitOr, sign, max_f32, mut p)
+    } else if f.infinity {
+        word_op(BitOr, sign, NARROW_INFINITY, mut p)
+    } else {
+        word_val(NARROW_NAN, mut p)
+    }
+    let limited = shader.ternary(Choose, overflow, exceptional, signed, mut p)
+    let nan = word_op(Gt, mag, NARROW_INFINITY, mut p)
+    shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), limited, mut p)
+}
+
+fn negate_narrow(x: shader.Value, mut p: shader.Program) -> shader.Value {
+    let nan = word_op(Eq, x, NARROW_NAN, mut p)
+    shader.ternary(Choose, nan, x, word_op(Xor, x, NARROW_SIGN, mut p), mut p)
+}
+
+fn narrow_order_key(x: shader.Value, mut p: shader.Program) -> shader.Value {
+    let negative = word_op(Ge, x, NARROW_SIGN, mut p)
+    let reversed = shader.binary(Sub, shader.uint(0, mut p), x, mut p)
+    shader.ternary(Choose, negative, reversed, word_op(BitOr, x, NARROW_SIGN, mut p), mut p)
+}
+
+fn narrow_relation(
+    op: shader.Binary,
+    a: shader.Value,
+    b: shader.Value,
+    mut p: shader.Program,
+) -> shader.Value {
+    let ordered = shader.binary(
+        And,
+        word_op(Ne, a, NARROW_NAN, mut p),
+        word_op(Ne, b, NARROW_NAN, mut p),
+        mut p,
+    )
+    let test = shader.binary(op, narrow_order_key(a, mut p), narrow_order_key(b, mut p), mut p)
+    shader.binary(And, ordered, test, mut p)
+}
+
+fn sticky_integer(x: shader.Value, mut p: shader.Program) -> shader.Value {
+    let zero = shader.uint(0, mut p)
+    let (mag, sign) = if shader.type_of(x) == shader.I {
+        let bits = shader.bits(Uint, x, mut p)
+        let s = word_op(BitAnd, bits, NARROW_SIGN, mut p)
+        let neg = shader.binary(Ne, s, zero, mut p)
+        (shader.ternary(Choose, neg, shader.binary(Sub, zero, bits, mut p), bits, mut p), s)
+    } else {
+        (x, zero)
+    }
+    let tail = word_op(BitAnd, mag, 511, mut p)
+    let sticky = shader.ternary(
+        Choose,
+        shader.binary(Ne, tail, zero, mut p),
+        shader.uint(512, mut p),
+        zero,
+        mut p,
+    )
+    let odd = shader.binary(BitOr, word_op(BitAnd, mag, 0xfffffe00, mut p), sticky, mut p)
+    let keep = shader.ternary(Choose, word_op(Lt, mag, 1 << 24, mut p), mag, odd, mut p)
+    let result = shader.bits(Uint, shader.cast(Float, keep, mut p), mut p)
+    if shader.type_of(x) == shader.I {
+        shader.binary(BitOr, result, sign, mut p)
+    } else {
+        result
+    }
+}
+
+type NarrowParts {
+    m: shader.Value,
+    e: shader.Value,
+    zero: shader.Value,
+    inf: shader.Value,
+    nan: shader.Value
+}
+
+fn narrow_parts(f: source.number.FloatFormat, raw: shader.Value, mut p: shader.Program) -> NarrowParts {
+    let mag = narrow_size(raw, mut p)
+    let exponent = word_op(Shr, mag, 23, mut p)
+    let drop = 23 - f.fraction
+    let frac_mask = (1u64 << f.fraction) - 1
+    let lead = 1u64 << f.fraction
+    let frac = word_op(BitAnd, word_op(Shr, mag, drop, mut p), frac_mask, mut p)
+    let (m, e) = if f.exponent == 8 {
+        let norm = word_op(Ne, exponent, 0, mut p)
+        let sig = shader.ternary(Choose, norm, word_op(BitOr, frac, lead, mut p), frac, mut p)
+        let scaled = shader.bits(Uint, shader.cast(Float, sig, mut p), mut p)
+        let norm_m = word_op(
+            BitOr,
+            word_op(BitAnd, word_op(Shr, scaled, drop, mut p), frac_mask, mut p),
+            lead,
+            mut p,
+        )
+        let shift = word_op(Shr, scaled, 23, mut p)
+        let norm_e = shader.binary(
+            Add,
+            word_op(Max, exponent, 1, mut p),
+            word_op(Add, shift, 256 - (127 + f.fraction), mut p),
+            mut p,
+        )
+        (norm_m, norm_e)
+    } else {
+        (word_op(BitOr, frac, lead, mut p), word_op(Add, exponent, 256, mut p))
+    }
+    NarrowParts(
+        m,
+        e,
+        zero: word_op(Eq, mag, 0, mut p),
+        inf: word_op(Eq, mag, NARROW_INFINITY, mut p),
+        nan: word_op(Gt, mag, NARROW_INFINITY, mut p),
+    )
+}
+
+fn narrow_ratio(
+    ty: u32,
+    left: shader.Value,
+    right: shader.Value,
+    divide: bool,
+    mut p: shader.Program,
+) -> shader.Value {
+    let f = hcompiler.types.format(ty)
+    let sign = word_op(BitAnd, shader.binary(Xor, left, right, mut p), NARROW_SIGN, mut p)
+    let a = narrow_parts(f, left, mut p)
+    let b = narrow_parts(f, right, mut p)
+    let frac = f.fraction
+    let (num, den, e) = if divide {
+        let smaller = shader.binary(Lt, a.m, b.m, mut p)
+        let adjust = shader.cast(Uint, smaller, mut p)
+        let shift = word_op(Add, adjust, frac, mut p)
+        let diff = shader.binary(Sub, word_op(Add, a.e, 512 + 127, mut p), b.e, mut p)
+        (shader.binary(Shl, a.m, shift, mut p), b.m, shader.binary(Sub, diff, adjust, mut p))
+    } else {
+        let product = shader.binary(Mul, a.m, b.m, mut p)
+        let adjust = word_op(Shr, product, 2 * frac + 1, mut p)
+        let shift = word_op(Add, adjust, frac, mut p)
+        let sum = word_op(Sub, shader.binary(Add, a.e, b.e, mut p), 127, mut p)
+        (
+            product,
+            shader.binary(Shl, shader.uint(1, mut p), shift, mut p),
+            shader.binary(Add, sum, adjust, mut p),
+        )
+    }
+    let floor = shader.uint(int.narrow(512 + 128 - f.bias), mut p)
+    let missing = shader.binary(Sub, floor, shader.binary(Min, floor, e, mut p), mut p)
+    let divisor = shader.binary(Shl, den, word_op(Min, missing, frac + 2, mut p), mut p)
+    let q = shader.binary(Div, num, divisor, mut p)
+    let remainder = shader.binary(Rem, num, divisor, mut p)
+    let twice = word_op(Shl, remainder, 1, mut p)
+    let odd = word_op(BitAnd, q, 1, mut p)
+    let up = shader.binary(Gt, shader.binary(Add, twice, odd, mut p), divisor, mut p)
+    let rounded = shader.binary(Add, q, shader.cast(Uint, up, mut p), mut p)
+    let binade = shader.binary(Sub, shader.binary(Max, floor, e, mut p), floor, mut p)
+    let total = shader.binary(Add, word_op(Shl, binade, frac, mut p), rounded, mut p)
+    let zero = shader.binary(
+        Or,
+        a.zero,
+        if divide {
+            b.inf
+        } else {
+            b.zero
+        },
+        mut p,
+    )
+    let inf = shader.binary(
+        Or,
+        a.inf,
+        if divide {
+            b.zero
+        } else {
+            b.inf
+        },
+        mut p,
+    )
+    let invalid = shader.binary(And, zero, inf, mut p)
+    let base_nan = shader.binary(Or, invalid, shader.binary(Or, a.nan, b.nan, mut p), mut p)
+    if f.exponent == 8 {
+        let size = word_op(Shl, word_op(Min, total, 0x7f80, mut p), 16, mut p)
+        let finite = shader.ternary(Choose, zero, shader.uint(0, mut p), size, mut p)
+        let mag = shader.ternary(Choose, inf, word_val(NARROW_INFINITY, mut p), finite, mut p)
+        let signed = shader.binary(BitOr, sign, mag, mut p)
+        return shader.ternary(Choose, base_nan, word_val(NARROW_NAN, mut p), signed, mut p)
+    }
+    let drop = 23 - frac
+    let bias_diff = (127 - f.bias) << frac
+    let sub_limit = 1u64 << frac
+    if f.infinity {
+        let inf_bits = ((1u64 << f.exponent) - 1) << frac
+        let clamped = word_op(Min, total, inf_bits, mut p)
+        let tiny = word_op(Lt, clamped, sub_limit, mut p)
+        let small = shader.bits(Uint, narrow_subnormal_f32(f, clamped, mut p), mut p)
+        let normal = word_op(Shl, word_op(Add, clamped, bias_diff, mut p), drop, mut p)
+        let finite_mag = shader.ternary(Choose, tiny, small, normal, mut p)
+        let size = shader.ternary(
+            Choose,
+            word_op(Ge, clamped, inf_bits, mut p),
+            word_val(NARROW_INFINITY, mut p),
+            finite_mag,
+            mut p,
+        )
+        let finite = shader.ternary(Choose, zero, shader.uint(0, mut p), size, mut p)
+        let mag = shader.ternary(Choose, inf, word_val(NARROW_INFINITY, mut p), finite, mut p)
+        let signed = shader.binary(BitOr, sign, mag, mut p)
+        return shader.ternary(Choose, base_nan, word_val(NARROW_NAN, mut p), signed, mut p)
+    }
+    let max_bits = source.number.float_max(f)
+    let overflow = shader.binary(
+        And,
+        shader.unary(Not, zero, mut p),
+        word_op(Gt, total, max_bits, mut p),
+        mut p,
+    )
+    let clamped = word_op(Min, total, max_bits, mut p)
+    let tiny = word_op(Lt, clamped, sub_limit, mut p)
+    let small = shader.bits(Uint, narrow_subnormal_f32(f, clamped, mut p), mut p)
+    let normal = word_op(Shl, word_op(Add, clamped, bias_diff, mut p), drop, mut p)
+    let size = shader.ternary(Choose, tiny, small, normal, mut p)
+    let finite = shader.ternary(Choose, zero, shader.uint(0, mut p), size, mut p)
+    let signed = shader.binary(BitOr, sign, finite, mut p)
+    let nan = shader.binary(Or, base_nan, shader.binary(Or, inf, overflow, mut p), mut p)
+    shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), signed, mut p)
+}
+
+fn bfloat_scale_up(x: shader.Value, mut p: shader.Program) -> shader.Value {
+    let sign = word_op(BitAnd, x, NARROW_SIGN, mut p)
+    let mag = narrow_size(x, mut p)
+    let sub = word_op(Lt, mag, 0x00800000, mut p)
+    let units = word_op(Shr, mag, 16, mut p)
+    let scaled = shader.binary(
+        Mul,
+        shader.cast(Float, units, mut p),
+        shader.real(float.from_bits32(0x0d000000), mut p),
+        mut p,
+    )
+    let normal = word_op(Add, mag, 0x10000000, mut p)
+    let mag_up = shader.ternary(Choose, sub, shader.bits(Uint, scaled, mut p), normal, mut p)
+    shader.binary(BitOr, sign, mag_up, mut p)
+}
+
+fn bfloat_scale_down(x: shader.Value, mut p: shader.Program) -> shader.Value {
+    let sign = word_op(BitAnd, x, NARROW_SIGN, mut p)
+    let mag = narrow_size(x, mut p)
+    let keep = word_op(Ge, mag, 0x01000000, mut p)
+    let down = shader.ternary(
+        Choose,
+        keep,
+        word_op(Sub, mag, 0x01000000, mut p),
+        shader.uint(0, mut p),
+        mut p,
+    )
+    shader.binary(BitOr, sign, down, mut p)
+}
+
+fn bfloat_add(a: shader.Value, rhs: shader.Value, mut p: shader.Program) -> shader.Value {
+    let am = narrow_size(a, mut p)
+    let bm = narrow_size(rhs, mut p)
+    let largest = shader.binary(Max, am, bm, mut p)
+    let special = word_op(Ge, largest, NARROW_INFINITY, mut p)
+    let tiny = word_op(Lt, largest, 0x10000000, mut p)
+    let huge = word_op(Ge, largest, 0x7f000000, mut p)
+    let zero = shader.uint(0, mut p)
+    let ax = shader.ternary(
+        Choose,
+        special,
+        zero,
+        shader.ternary(
+            Choose,
+            tiny,
+            bfloat_scale_up(a, mut p),
+            shader.ternary(Choose, huge, bfloat_scale_down(a, mut p), a, mut p),
+            mut p,
+        ),
+        mut p,
+    )
+    let bx = shader.ternary(
+        Choose,
+        special,
+        zero,
+        shader.ternary(
+            Choose,
+            tiny,
+            bfloat_scale_up(rhs, mut p),
+            shader.ternary(Choose, huge, bfloat_scale_down(rhs, mut p), rhs, mut p),
+            mut p,
+        ),
+        mut p,
+    )
+    let sum = shader.bits(
+        Uint,
+        shader.binary(Add, shader.bits(Float, ax, mut p), shader.bits(Float, bx, mut p), mut p),
+        mut p,
+    )
+    let sum_mag = narrow_size(sum, mut p)
+    let sum_sign = word_op(BitAnd, sum, NARROW_SIGN, mut p)
+    let exact_zero = word_op(Eq, sum_mag, 0, mut p)
+    let odd = word_op(BitAnd, word_op(Shr, sum_mag, 16, mut p), 1, mut p)
+    let rounded = word_op(
+        BitAnd,
+        shader.binary(Add, word_op(Add, sum_mag, 0x7fff, mut p), odd, mut p),
+        0xffff0000,
+        mut p,
+    )
+    let sub_result = shader.binary(And, tiny, word_op(Lt, sum_mag, 0x10800000, mut p), mut p)
+    let sub_bits = shader.ternary(Choose, sub_result, sum_mag, zero, mut p)
+    let sub_units = shader.binary(
+        Mul,
+        shader.bits(Float, sub_bits, mut p),
+        shader.real(float.from_bits32(0x72000000), mut p),
+        mut p,
+    )
+    let sub_mag = word_op(Shl, shader.cast(Uint, sub_units, mut p), 16, mut p)
+    let tiny_mag = shader.ternary(
+        Choose,
+        sub_result,
+        sub_mag,
+        word_op(Sub, rounded, 0x10000000, mut p),
+        mut p,
+    )
+    let huge_mag = shader.ternary(
+        Choose,
+        word_op(Gt, rounded, 0x7e7f0000, mut p),
+        word_val(NARROW_INFINITY, mut p),
+        word_op(Add, rounded, 0x01000000, mut p),
+        mut p,
+    )
+    let final_mag = shader.ternary(
+        Choose,
+        tiny,
+        tiny_mag,
+        shader.ternary(Choose, huge, huge_mag, rounded, mut p),
+        mut p,
+    )
+    let zero_sign = word_op(BitAnd, shader.binary(BitAnd, a, rhs, mut p), NARROW_SIGN, mut p)
+    let finite = shader.ternary(
+        Choose,
+        exact_zero,
+        zero_sign,
+        shader.binary(BitOr, sum_sign, final_mag, mut p),
+        mut p,
+    )
+    let xor = shader.binary(Xor, a, rhs, mut p)
+    let inf = shader.ternary(Choose, word_op(Eq, am, NARROW_INFINITY, mut p), a, rhs, mut p)
+    let opposite = word_op(Eq, xor, NARROW_SIGN, mut p)
+    let nan = shader.binary(Or, opposite, word_op(Gt, largest, NARROW_INFINITY, mut p), mut p)
+    let other = shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), inf, mut p)
+    shader.ternary(Choose, special, other, finite, mut p)
+}
+
+fn narrow_binary(
+    ty: u32,
+    op: shader.Binary,
+    a: shader.Value,
+    b: shader.Value,
+    mut p: shader.Program,
+) -> Result[shader.Value, String] {
+    if op == shader.Lt || op == shader.Le || op == shader.Gt || op == shader.Ge {
+        return Ok(narrow_relation(op, a, b, mut p))
+    }
+    if op == shader.Div {
+        return Ok(narrow_ratio(ty, a, b, true, mut p))
+    }
+    if ty == hcompiler.types.BF16 {
+        if op == shader.Mul {
+            return Ok(narrow_ratio(ty, a, b, false, mut p))
+        }
+        let rhs = if op == shader.Sub {
+            word_op(Xor, b, NARROW_SIGN, mut p)
+        } else {
+            b
+        }
+        return Ok(bfloat_add(a, rhs, mut p))
+    }
+    let f = hcompiler.types.format(ty)
+    let rhs = if op == shader.Sub {
+        word_op(Xor, b, NARROW_SIGN, mut p)
+    } else {
+        b
+    }
+    let am = narrow_size(a, mut p)
+    let bm = narrow_size(rhs, mut p)
+    let largest = shader.binary(Max, am, bm, mut p)
+    let special = word_op(Ge, largest, NARROW_INFINITY, mut p)
+    let zero = shader.uint(0, mut p)
+    let x = shader.bits(Float, shader.ternary(Choose, special, zero, a, mut p), mut p)
+    let y = shader.bits(Float, shader.ternary(Choose, special, zero, rhs, mut p), mut p)
+    let (result, zero_sign, other) = if op == shader.Mul {
+        let sign = word_op(BitAnd, shader.binary(Xor, a, rhs, mut p), NARROW_SIGN, mut p)
+        let res = shader.binary(Mul, x, y, mut p)
+        let nonfinite = if f.infinity {
+            let inf = word_op(BitOr, sign, NARROW_INFINITY, mut p)
+            let any_zero = word_op(Eq, shader.binary(Min, am, bm, mut p), 0, mut p)
+            let nan = shader.binary(Or, any_zero, word_op(Gt, largest, NARROW_INFINITY, mut p), mut p)
+            shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), inf, mut p)
+        } else {
+            word_val(NARROW_NAN, mut p)
+        }
+        (res, sign, nonfinite)
+    } else {
+        let sign = word_op(BitAnd, shader.binary(BitAnd, a, rhs, mut p), NARROW_SIGN, mut p)
+        let res = shader.binary(Add, x, y, mut p)
+        let nonfinite = if f.infinity {
+            let inf = shader.ternary(Choose, word_op(Eq, am, NARROW_INFINITY, mut p), a, rhs, mut p)
+            let opposite = word_op(Eq, shader.binary(Xor, a, rhs, mut p), NARROW_SIGN, mut p)
+            let nan = shader.binary(Or, opposite, word_op(Gt, largest, NARROW_INFINITY, mut p), mut p)
+            shader.ternary(Choose, nan, word_val(NARROW_NAN, mut p), inf, mut p)
+        } else {
+            word_val(NARROW_NAN, mut p)
+        }
+        (res, sign, nonfinite)
+    }
+    let bits = shader.bits(Uint, result, mut p)
+    let exact_zero = word_op(Eq, narrow_size(bits, mut p), 0, mut p)
+    let finite = shader.ternary(Choose, exact_zero, zero_sign, bits, mut p)
+    Ok(shader.ternary(Choose, special, other, round_narrow(ty, finite, false, mut p), mut p))
+}
+
+fn narrow_call(
+    ty: u32,
+    op: String,
+    args: List[shader.Value],
+    mut p: shader.Program,
+) -> Result[shader.Value, String] {
+    let a = args[0]
+    let value = match op {
+        "abs" => narrow_size(a, mut p),
+        "eq" => narrow_relation(Eq, a, args[1], mut p),
+        "lt" => narrow_relation(Lt, a, args[1], mut p),
+        "le" => narrow_relation(Le, a, args[1], mut p),
+        "gt" => narrow_relation(Gt, a, args[1], mut p),
+        "ge" => narrow_relation(Ge, a, args[1], mut p),
+        _ => {
+            let name = source.number.float_name(hcompiler.types.float_code(ty))
+            return Error("unsupported float.\(op) on \(name) on device")
+        },
+    }
+    Ok(value)
+}

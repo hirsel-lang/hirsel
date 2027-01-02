@@ -396,7 +396,10 @@ fn device_record(s: Scene, ty: u32) -> String {
 }
 
 fn value_type(s: Scene, ty: u32) -> Result[shader.Ty, String] {
-    if ty == hcompiler.types.U32 || ty == hcompiler.types.F16 || ty == hcompiler.types.U16 {
+    if ty == hcompiler.types.U32
+        || ty == hcompiler.types.U16
+        || ty == hcompiler.types.U8
+        || hcompiler.types.is_narrow_float(ty) {
         return Ok(shader.U)
     }
     if ty == hcompiler.types.I32 {
@@ -424,6 +427,9 @@ fn binding_kind(s: Scene, ty: u32) -> Result[BindingKind, String] {
     }
     if ty == hcompiler.types.F32 {
         return Ok(Real)
+    }
+    if hcompiler.types.is_narrow_float(ty) {
+        return Ok(Small(ty))
     }
     match device_record(s, ty) {
         "Read" => Ok(Read),
@@ -503,6 +509,7 @@ fn specialize(
         let push = shader.push(i - 1, mut w.p)
         let value = match kind {
             Real => shader.bits(Float, push, mut w.p),
+            Small(t) => round_narrow(t, push, false, mut w.p),
             Signed => shader.bits(Sint, push, mut w.p),
             Word | Read | Write | Atomic | Texture | Sampler => push,
         }
@@ -982,14 +989,15 @@ fn emit_expr(
 }
 
 fn constant_value(ty: u32, bits: u64, mut p: shader.Program) -> Result[shader.Value, String] {
-    let word: u32 = int.truncate(bits)
-    if ty == hcompiler.types.F16 {
-        return Ok(shader.uint(int.narrow(hcompiler.check.float_resized(bits, 16, 32)), mut p))
+    if hcompiler.types.is_narrow_float(ty) {
+        let wide = hcompiler.check.float_converted(bits, hcompiler.types.float_code(ty), 32, false)
+        return Ok(shader.uint(int.narrow(wide), mut p))
     }
+    let word: u32 = int.truncate(bits)
     if ty == hcompiler.types.F32 {
         return Ok(shader.real(float.from_bits32(word), mut p))
     }
-    if ty == hcompiler.types.U32 || ty == hcompiler.types.U16 {
+    if ty == hcompiler.types.U32 || ty == hcompiler.types.U16 || ty == hcompiler.types.U8 {
         return Ok(shader.uint(word, mut p))
     }
     if ty == hcompiler.types.I32 {
@@ -1029,7 +1037,7 @@ fn binary_value(
         }
     }
     let ty = shader.type_of(a)
-    if op <= source.syntax.SHR && ty != shader.F && operand != hcompiler.types.F16 {
+    if op <= source.syntax.SHR && ty != shader.F && !hcompiler.types.is_narrow_float(operand) {
         return Error("integer operation may trap on device, use explicit wrapping arithmetic")
     }
     let operator: shader.Binary = if op == source.syntax.ADD {
@@ -1061,8 +1069,8 @@ fn binary_value(
     } else {
         return Error("unsupported binary operation")
     }
-    if operand == hcompiler.types.F16 {
-        return half_binary(operator, a, b, mut p)
+    if hcompiler.types.is_narrow_float(operand) {
+        return narrow_binary(operand, operator, a, b, mut p)
     }
     Ok(shader.binary(operator, a, b, mut p))
 }
@@ -1110,16 +1118,46 @@ fn float_call(
 ) -> Result[shader.Value, String] {
     let ops = hcompiler.check.float_ops()
     let op = view ops[int.widen(target / 256)]
-    let a = args[0]
     let from = target % 256
+    let a = args[0]
     if op == "widen" || op == "narrow" || op == "narrow_saturating" {
-        return resize_float(from, result, a, op == "narrow_saturating", mut p)
+        if from == hcompiler.types.F64 || result == hcompiler.types.F64 {
+            return Error("unsupported device conversion involving f64")
+        }
+        if op == "widen" {
+            if hcompiler.types.is_narrow_float(from) && result == hcompiler.types.F32 {
+                return Ok(shader.bits(Float, a, mut p))
+            }
+            return Ok(a)
+        }
+        if hcompiler.types.is_narrow_float(result) {
+            let bits = if from == hcompiler.types.F32 {
+                shader.bits(Uint, a, mut p)
+            } else {
+                a
+            }
+            return Ok(round_narrow(result, bits, op == "narrow_saturating", mut p))
+        }
+        if op == "narrow_saturating" {
+            let bits = shader.bits(Uint, a, mut p)
+            let mag = narrow_size(bits, mut p)
+            let sign = word_op(BitAnd, bits, NARROW_SIGN, mut p)
+            let inf = word_op(Eq, mag, NARROW_INFINITY, mut p)
+            let clamped = word_op(BitOr, sign, 0x7f7fffff, mut p)
+            return Ok(shader.bits(Float, shader.ternary(Choose, inf, clamped, bits, mut p), mut p))
+        }
+        return Ok(a)
     }
-    if from == hcompiler.types.F16 {
-        return half_call(op, args, mut p)
+    if op == "from_bits16" || op == "from_bits8" {
+        return Ok(narrow_from_bits(result, a, mut p))
+    }
+    if op == "to_bits16" || op == "to_bits8" {
+        return Ok(narrow_to_bits(from, a, mut p))
+    }
+    if hcompiler.types.is_narrow_float(from) {
+        return narrow_call(from, op, args, mut p)
     }
     let value = match op {
-        "from_bits16" => half_from_bits(a, mut p),
         "eq" => shader.binary(Eq, a, args[1], mut p),
         "lt" => shader.binary(Lt, a, args[1], mut p),
         "le" => shader.binary(Le, a, args[1], mut p),
@@ -1168,6 +1206,8 @@ fn wrapping_call(
             shader.bits(Sint, value, mut p)
         } else if ty == hcompiler.types.U16 {
             shader.field(value, 0, 16, mut p)
+        } else if ty == hcompiler.types.U8 {
+            shader.field(value, 0, 8, mut p)
         } else {
             value
         },
@@ -1186,12 +1226,16 @@ fn emit_call(
     let target = s.c.target[i]
     let truncate = kind == hcompiler.check.TRUNCATE
         && target == hcompiler.types.U32
-        && s.c.types[i] == hcompiler.types.U16
+        && (s.c.types[i] == hcompiler.types.U16 || s.c.types[i] == hcompiler.types.U8)
     let widen = kind == hcompiler.check.SAME_WORDS
         && s.c.types[i] == hcompiler.types.U32
         && args.len == 1
-        && s.c.types[int.widen(hcompiler.check.arg(s.m, args, 0).value.index)]
-            == hcompiler.types.U16
+        && (
+            s.c.types[int.widen(hcompiler.check.arg(s.m, args, 0).value.index)]
+                == hcompiler.types.U16
+                || s.c.types[int.widen(hcompiler.check.arg(s.m, args, 0).value.index)]
+                    == hcompiler.types.U8
+        )
     if kind != hcompiler.check.FUNCTION
         && kind != hcompiler.check.FLOAT_CALL
         && kind != hcompiler.check.WRAPPING
@@ -1225,16 +1269,30 @@ fn emit_call(
         return Ok(Some(wrapping_call(s.c.types[i], target, values, mut w.p)?))
     }
     if truncate {
-        return Ok(Some(shader.field(values[0], 0, 16, mut w.p)))
+        let width = if s.c.types[i] == hcompiler.types.U8 {
+            8u32
+        } else {
+            16u32
+        }
+        return Ok(Some(shader.field(values[0], 0, width, mut w.p)))
     }
     if widen {
         return Ok(Some(values[0]))
     }
     if kind == hcompiler.check.FLOAT_FROM_INT {
-        if s.c.types[i] != hcompiler.types.F32 {
-            return Error("only conversion to f32 is supported")
+        let t = s.c.types[i]
+        if t == hcompiler.types.F32 {
+            return Ok(Some(shader.cast(Float, values[0], mut w.p)))
         }
-        return Ok(Some(shader.cast(Float, values[0], mut w.p)))
+        if !hcompiler.types.is_narrow_float(t) {
+            return Error("unsupported device integer conversion")
+        }
+        let bits = if t == hcompiler.types.BF16 {
+            sticky_integer(values[0], mut w.p)
+        } else {
+            shader.bits(Uint, shader.cast(Float, values[0], mut w.p), mut w.p)
+        }
+        return Ok(Some(round_narrow(t, bits, false, mut w.p)))
     }
     Ok(Some(float_call(target, s.c.types[i], values, mut w.p)?))
 }
@@ -1254,15 +1312,11 @@ fn emit_node(
         }
         return Ok(Some(load_slot(slot, mut w.p)))
     }
-    if kind == hcompiler.check.FLOAT_CALL {
-        let from = s.c.target[i] % 256
-        if ty == hcompiler.types.F16 && from == hcompiler.types.F64 {
-            return Error("unsupported f64 operand for f16 on device")
-        }
-        if (hcompiler.types.is_narrow_float(ty) && ty != hcompiler.types.F16)
-            || (hcompiler.types.is_narrow_float(from) && from != hcompiler.types.F16) {
-            return Error("only f16 is supported for narrow floats on device")
-        }
+    if kind == hcompiler.check.FLOAT_CALL
+        && hcompiler.types.is_narrow_float(ty)
+        && s.c.target[i] % 256 == hcompiler.types.F64 {
+        let name = source.number.float_name(hcompiler.types.float_code(ty))
+        return Error("unsupported f64 operand for \(name) on device")
     }
     if s.c.constant[i] && kind != hcompiler.check.NARROW {
         return Ok(Some(constant_value(ty, s.c.bits[i], mut w.p)?))
@@ -1370,12 +1424,14 @@ fn emit_node(
                 shader.unary(Not, a, mut w.p)
             } else if op == source.syntax.INVERT && ty == hcompiler.types.U16 {
                 shader.binary(Xor, a, shader.uint(0xffff, mut w.p), mut w.p)
+            } else if op == source.syntax.INVERT && ty == hcompiler.types.U8 {
+                shader.binary(Xor, a, shader.uint(0xff, mut w.p), mut w.p)
             } else if op == source.syntax.INVERT {
                 shader.unary(Complement, a, mut w.p)
             } else if op == source.syntax.NEG && ty == hcompiler.types.F32 {
                 shader.unary(Neg, a, mut w.p)
-            } else if op == source.syntax.NEG && ty == hcompiler.types.F16 {
-                negate_half(a, mut w.p)
+            } else if op == source.syntax.NEG && hcompiler.types.is_narrow_float(ty) {
+                negate_narrow(a, mut w.p)
             } else {
                 return Error("integer negation may trap on device")
             }
