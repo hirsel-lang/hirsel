@@ -1306,8 +1306,9 @@ static WIN int tls_set(unsigned key, void *s) {
 
 typedef int (WIN *handler)(unsigned);
 static handler console_handler;
-static unsigned installed, removed, delivered;
-static pthread_t console_thread;
+static unsigned installed, removed, delivered, idle;
+static _Atomic int landed;
+static pthread_t console_thread[2];
 static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
 static WIN void acquire(void *p) { CHECK(p && !pthread_mutex_lock(&registry)); }
 static WIN void release_lock(void *p) { CHECK(p && !pthread_mutex_unlock(&registry)); }
@@ -1323,9 +1324,8 @@ static WIN int set_console(handler fn, int add) {
     return 1;
 }
 static void *send_console(void *arg) {
-    handler fn = arg;
-    CHECK(fn(console_guest - 1));
-    CHECK(!fn(0));
+    CHECK(console_handler((unsigned)(uintptr_t)arg));
+    landed = 1;
     return NULL;
 }
 static WIN void wall_clock_real(uint64_t *v) {
@@ -2080,7 +2080,7 @@ static WIN int gcm_open(struct gcm *k, unsigned char *in, unsigned size, struct 
 }
 static WIN void provided_finish(unsigned status) {
     static const struct { const char *name; unsigned fibers, draws; int sleeps; } expected[] = {
-        {"Clock", 15, 0, 0}, {"Random", 8, 2, 0}, {"direct providers", 0, 2, 1},
+        {"Clock", 17, 0, 0}, {"Random", 8, 2, 0}, {"direct providers", 0, 2, 1},
         {"Local connections", 0, 0, 0},
     };
     int i = provided_guest - 1;
@@ -2098,12 +2098,14 @@ static WIN void task_sleep(uint32_t ms) {
         ticks += (uint64_t)ms * 1000000;
         return;
     }
-    if (console_guest && ms == 10) { usleep(10000); return; }
+    // Only the handler of a close waits like this, until the guest has finished.
+    if (console_guest && ms == 10) { landed = 1; usleep(10000); return; }
     if (cores_guest || console_guest || process_guest) {
         CHECK(ms == 1);
-        if (console_guest && !delivered) {
-            CHECK(console_handler && !pthread_create(&console_thread, NULL, send_console, console_handler));
-            ++delivered;
+        // The second signal follows once the guest has taken the first, or the two could coalesce.
+        if (console_guest && (!delivered || (delivered == 1 && landed && idle++))) {
+            uintptr_t signal = delivered ? 0 : console_guest - 1;
+            CHECK(console_handler && !pthread_create(&console_thread[delivered++], NULL, send_console, (void *)signal));
         }
         usleep(1000);
         ticks += 1000000;
@@ -2123,7 +2125,7 @@ static WIN void task_sleep(uint32_t ms) {
 static WIN void task_finish(unsigned status) {
     if (status) fprintf(stderr, "Tasks guest exit %u (%u switches, %u sleeps)\n", status, switches, sleeps);
     if (console_guest) {
-        CHECK(!status && delivered == 1 && !pthread_join(console_thread, NULL));
+        CHECK(!status && delivered == 2 && !pthread_join(console_thread[0], NULL) && !pthread_join(console_thread[1], NULL));
         CHECK(installed == 1 && removed == 1 && !console_handler && !live_blocks);
         printf("Win64 Console %d: %u checks, handler removed\n", console_guest - 1, checks);
         exit(0);
