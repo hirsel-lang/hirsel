@@ -1,0 +1,287 @@
+fn tcp_echo_one(take sock: Socket, rounds: u64) {
+    let (take r, take w) = net.split(take sock)
+    let mut reader = take r
+    let mut writer = take w
+    let mut buf: Bytes = list.with_capacity(64)
+    for _ in 0u64 .. rounds {
+        list.clear(mut buf)
+        if !result.unwrap(std.net.read_exact(mut reader, mut buf, 64, Never)) {
+            break
+        }
+        result.unwrap(std.net.send_all(mut writer, buf, b"", Never))
+    }
+}
+
+fn tcp_pingpong_server(take listener: Listener, rounds: u64) {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    tcp_echo_one(take sock, rounds)
+}
+
+fn bench_tcp_pingpong_64b(t: Tasks, c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let server = task.spawn(t, bytes TASK_BUDGET, take listener, rounds, tcp_pingpong_server)
+    let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+    let (take r, take w) = net.split(take sock)
+    let mut reader = take r
+    let mut writer = take w
+    let mut send_buf: Bytes = list.with_capacity(64)
+    let mut recv_buf: Bytes = list.with_capacity(64)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        fill_pattern(mut send_buf, i, 64)
+        let t0 = host.mono_ns(c)
+        result.unwrap(std.net.send_all(mut writer, send_buf, b"", Never))
+        list.clear(mut recv_buf)
+        assert(result.unwrap(std.net.read_exact(mut reader, mut recv_buf, 64, Never)))
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        acc = fold_digest(acc, int.widen(recv_buf[0]) + int.widen(recv_buf[63]) + 64)
+    }
+    std.task.value(take server)
+    BenchResult(ops: rounds, digest: acc, latencies: take lats, has_latency: true)
+}
+
+fn tcp_conc_accept_loop(t: Tasks, take listener: Listener, conns: u64, rounds: u64) {
+    let mut l = take listener
+    let mut handlers: List[Task[()]] = list.with_capacity(conns)
+    for _ in 0u64 .. conns {
+        let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+        list.push(mut handlers, task.spawn_unit(t, bytes 262144, take sock, rounds, tcp_echo_one))
+    }
+    while let Some(take h) = list.pop(mut handlers) {
+        std.task.value(take h)
+    }
+}
+
+type ConnOut: cross {
+    digest: u64,
+    latencies: List[u64],
+}
+
+fn tcp_conc_client(c: Clock, n: Net, addr: Addr, conn_id: u64, rounds: u64) -> ConnOut {
+    let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+    let (take r, take w) = net.split(take sock)
+    let mut reader = take r
+    let mut writer = take w
+    let mut send_buf: Bytes = list.with_capacity(64)
+    let mut recv_buf: Bytes = list.with_capacity(64)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        fill_conn_pattern(mut send_buf, conn_id, i, 64)
+        let t0 = host.mono_ns(c)
+        result.unwrap(std.net.send_all(mut writer, send_buf, b"", Never))
+        list.clear(mut recv_buf)
+        assert(result.unwrap(std.net.read_exact(mut reader, mut recv_buf, 64, Never)))
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        acc = fold_digest(acc, int.widen(recv_buf[0]) + int.widen(recv_buf[63]) + 64)
+    }
+    ConnOut(digest: acc, latencies: take lats)
+}
+
+fn bench_tcp_echo_conc(t: Tasks, c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let conns = 32u64
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 128, nodelay_opts()))
+    let server = task.spawn_unit(t, bytes 16777216, t, take listener, conns, rounds, tcp_conc_accept_loop)
+    let mut clients: List[Task[ConnOut]] = list.with_capacity(conns)
+    for id in 0u64 .. conns {
+        list.push(mut clients, task.spawn_unit(t, bytes 524288, c, n, addr, id, rounds, tcp_conc_client))
+    }
+    let mut total_digest = 0u64
+    let mut all_lats: List[u64] = list.with_capacity(conns * rounds)
+    while let Some(take cl) = list.pop(mut clients) {
+        let ConnOut(digest, latencies: take lats) = std.task.value(take cl)
+        total_digest = (total_digest + digest) & DIGEST_MASK
+        for x in lats {
+            list.push(mut all_lats, x)
+        }
+    }
+    std.task.value(take server)
+    BenchResult(ops: conns * rounds, digest: total_digest, latencies: take all_lats, has_latency: true)
+}
+
+fn tcp_bulk_reader(take listener: Listener) -> u64 {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    let (take r, _w) = net.split(take sock)
+    let mut reader = take r
+    let mut buf: Bytes = list.with_capacity(4096)
+    let mut total_bytes = 0u64
+    let mut byte_sum = 0u64
+    loop {
+        list.clear(mut buf)
+        let got = result.unwrap(host.recv_bounded(mut reader, mut buf, 4096, Never))
+        if got == 0 {
+            break
+        }
+        total_bytes += got
+        for i in 0u64 .. got {
+            byte_sum += int.widen(buf[i])
+        }
+    }
+    ((total_bytes & 0xffffffff) << 32) ^ (byte_sum & 0xffffffff)
+}
+
+fn bench_tcp_bulk_4k(t: Tasks, _c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let server = task.spawn(t, bytes TASK_BUDGET, take listener, tcp_bulk_reader)
+    {
+        let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+        let (_r, take w) = net.split(take sock)
+        let mut writer = take w
+        let mut chunk: Bytes = list.with_capacity(4096)
+        for j in 0u64 .. 4096 {
+            list.push(mut chunk, int.truncate((j * 13 + 7) & 255))
+        }
+        for _ in 0u64 .. rounds {
+            result.unwrap(std.net.send_all(mut writer, chunk, b"", Never))
+        }
+    }
+    let digest = std.task.value(take server)
+    BenchResult(ops: rounds * 4096, digest, latencies: list.new(), has_latency: false)
+}
+
+fn tcp_accept_server(take listener: Listener, rounds: u64) {
+    let mut l = take listener
+    let mut req: Bytes = list.with_capacity(64)
+    let mut rep: Bytes = list.with_capacity(2)
+    for _ in 0u64 .. rounds {
+        let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+        let (take r, take w) = net.split(take sock)
+        let mut reader = take r
+        let mut writer = take w
+        list.clear(mut req)
+        assert(result.unwrap(std.net.read_exact(mut reader, mut req, 64, Never)))
+        list.clear(mut rep)
+        list.push(mut rep, req[0])
+        list.push(mut rep, req[63])
+        result.unwrap(std.net.send_all(mut writer, rep, b"", Never))
+    }
+}
+
+fn bench_tcp_accept_connect(t: Tasks, c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 128, nodelay_opts()))
+    let server = task.spawn(t, bytes TASK_BUDGET, take listener, rounds, tcp_accept_server)
+    let mut req: Bytes = list.with_capacity(64)
+    let mut rep: Bytes = list.with_capacity(2)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        fill_pattern(mut req, i, 64)
+        let t0 = host.mono_ns(c)
+        let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+        let (take r, take w) = net.split(take sock)
+        let mut reader = take r
+        let mut writer = take w
+        result.unwrap(std.net.send_all(mut writer, req, b"", Never))
+        list.clear(mut rep)
+        assert(result.unwrap(std.net.read_exact(mut reader, mut rep, 2, Never)))
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        acc = fold_digest(acc, int.widen(rep[0]) + int.widen(rep[1]) * 256)
+    }
+    std.task.value(take server)
+    BenchResult(ops: rounds, digest: acc, latencies: take lats, has_latency: true)
+}
+
+fn udp_opts() -> UdpOptions noalloc {
+    UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+        reuse_port: false,
+    )
+}
+
+fn udp_echo_server(take sock: UdpSocket, rounds: u64) {
+    let mut s = take sock
+    let mut buf: Bytes = list.with_capacity(1536)
+    let mut pkts: List[UdpPacket] = list.with_capacity(4)
+    let mut tx: List[UdpTx] = list.with_capacity(1)
+    let mut handled = 0u64
+    while handled < rounds {
+        list.clear(mut buf)
+        list.clear(mut pkts)
+        let k = result.unwrap(host.udp_recv(mut s, mut buf, mut pkts, Never))
+        for p in pkts {
+            let UdpPacket(peer, at, len, ..) = p
+            list.clear(mut tx)
+            list.push(mut tx, UdpTx(to: peer, at, len, ecn: 0, dscp: 0))
+            assert(result.unwrap(host.udp_send(mut s, buf, tx, Never)) == 1)
+            handled += 1
+        }
+    }
+}
+
+fn bench_udp_echo_64b(t: Tasks, c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take srv_sock, srv_addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), udp_opts()))
+    let server = task.spawn(t, bytes TASK_BUDGET, take srv_sock, rounds, udp_echo_server)
+    let (take cli_sock, _) = result.unwrap(host.udp_bind(n, std.net.localhost(0), udp_opts()))
+    let mut cli = take cli_sock
+    let mut send_buf: Bytes = list.with_capacity(64)
+    let mut tx: List[UdpTx] = list.with_capacity(1)
+    let mut recv_buf: Bytes = list.with_capacity(1536)
+    let mut pkts: List[UdpPacket] = list.with_capacity(1)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        fill_pattern(mut send_buf, i, 64)
+        list.clear(mut tx)
+        list.push(mut tx, UdpTx(to: srv_addr, at: 0, len: 64, ecn: 0, dscp: 0))
+        let t0 = host.mono_ns(c)
+        assert(result.unwrap(host.udp_send(mut cli, send_buf, tx, Never)) == 1)
+        list.clear(mut recv_buf)
+        list.clear(mut pkts)
+        assert(result.unwrap(host.udp_recv(mut cli, mut recv_buf, mut pkts, Never)) == 1)
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        acc = fold_digest(acc, int.widen(recv_buf[0]) + int.widen(recv_buf[63]) + 64)
+    }
+    std.task.value(take server)
+    BenchResult(ops: rounds, digest: acc, latencies: take lats, has_latency: true)
+}
+
+fn unix_pingpong_server(take listener: UnixListener, rounds: u64) {
+    let mut l = take listener
+    let sock = result.unwrap(host.accept_unix(mut l, Never))
+    tcp_echo_one(take sock, rounds)
+}
+
+fn bench_unix_pingpong_64b(t: Tasks, c: Clock, d: Dir, n: Net, rounds: u64) -> BenchResult {
+    match host.remove(d, "bench.sock") {
+        Ok(()) => {},
+        Error(_) => {},
+    }
+    let listener = result.unwrap(host.listen_unix(n, "io", "bench.sock", 64))
+    let server = task.spawn(t, bytes TASK_BUDGET, take listener, rounds, unix_pingpong_server)
+    let sock = result.unwrap(host.connect_unix(n, "io", "bench.sock", Never))
+    let (take r, take w) = net.split(take sock)
+    let mut reader = take r
+    let mut writer = take w
+    let mut send_buf: Bytes = list.with_capacity(64)
+    let mut recv_buf: Bytes = list.with_capacity(64)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        fill_pattern(mut send_buf, i, 64)
+        let t0 = host.mono_ns(c)
+        result.unwrap(std.net.send_all(mut writer, send_buf, b"", Never))
+        list.clear(mut recv_buf)
+        assert(result.unwrap(std.net.read_exact(mut reader, mut recv_buf, 64, Never)))
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        acc = fold_digest(acc, int.widen(recv_buf[0]) + int.widen(recv_buf[63]) + 64)
+    }
+    std.task.value(take server)
+    match host.remove(d, "bench.sock") {
+        Ok(()) => {},
+        Error(_) => {},
+    }
+    BenchResult(ops: rounds, digest: acc, latencies: take lats, has_latency: true)
+}
