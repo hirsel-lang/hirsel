@@ -1,0 +1,130 @@
+// The small stacks that a unit's tasks take turns on. A task that is set aside leaves its live
+// bytes in a block of the unit and resumes at the same addresses. The first word of each
+// stack's header names the task whose bytes it holds, or is 0.
+type StackTurns {
+    tasks: u64,
+    count: u64,
+    next: u64,
+    stacks: Inline[u64, 32]
+}
+
+@private_kernel
+fn turns_stack(t: u64) -> bool noalloc {
+    (rt.borrow(DirectTask, t).stack & 128) != 0
+}
+
+// A run gives this many bounded tasks a stack each. Later ones cost the bytes they use.
+@private_kernel
+fn own_stacks() -> u64 noalloc {
+    512
+}
+
+// A bounded task names nothing on its stack to others but a channel ticket, which park_channel
+// keeps elsewhere for a task that takes turns.
+@private_kernel
+fn turn_stack(t: u64, obs: u64) -> u64 noalloc {
+    let ctx = rt.borrow(DirectTask, t).child
+    let cx = rt.borrow(DirectContext, ctx)
+    let live = small_stacks(cx.root) + rt.offset_of(SmallStacks, live)
+    if obs != 0 || cx.unit_root == ctx || rt.atomic_load64(live, Relaxed) < own_stacks() {
+        0
+    } else {
+        let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+        if unit.turns == 0 {
+            let fresh = slab_block(ctx, bytes[StackTurns], 0)
+            unit.turns = fresh
+        }
+        let turns = rt.borrow_mut(StackTurns, unit.turns)
+        let stacks = unit.turns + rt.offset_of(StackTurns, stacks)
+        turns.tasks = turns.tasks + 1
+        if turns.count < 32 {
+            let stack = take_small_stack(cx.root, obs)
+            rt.store64(stacks + turns.count * 8, stack)
+            turns.count = turns.count + 1
+            rt.store64(stack + small_stride() - bytes[StackHeader], t)
+            stack
+        } else {
+            let stack = rt.load64(stacks + (turns.next & 31) * 8)
+            turns.next = turns.next + 1
+            let top = stack + small_stride() - bytes[StackHeader]
+            let held = rt.load64(top)
+            if held != 0 {
+                set_aside(held, top)
+            }
+            rt.store64(top, t)
+            stack
+        }
+    }
+}
+
+@private_kernel
+fn set_aside(t: u64, top: u64) noalloc {
+    let tv = rt.borrow_mut(DirectTask, t)
+    let sp = tv.sp
+    let n = top - sp
+    let slot = if n <= 4096 {
+        take_slot(tv.child, n)
+    } else {
+        pages(n + bytes[BlockHeader])
+    }
+    rt.store64(slot + rt.offset_of(BlockHeader, flags), sp)
+    rt.copy(slot + bytes[BlockHeader], sp, n)
+    tv.sp = slot
+}
+
+// Makes the stack of `t` hold its bytes before a switch to it. The caller runs on another stack.
+@private_kernel
+fn seat_task(t: u64) noalloc {
+    if turns_stack(t) {
+        let top = stack_top(t) - bytes[StackHeader]
+        let held = rt.load64(top)
+        if held != t {
+            if held != 0 {
+                set_aside(held, top)
+            }
+            let tv = rt.borrow_mut(DirectTask, t)
+            let slot = tv.sp
+            let sp = rt.load64(slot + rt.offset_of(BlockHeader, flags))
+            let n = top - sp
+            rt.copy(sp, slot + bytes[BlockHeader], n)
+            tv.sp = sp
+            rt.store64(top, t)
+            if n <= 4096 {
+                recycle_slot(rt.load64(slot), slot)
+            } else {
+                unmap(slot, n + bytes[BlockHeader])
+            }
+        }
+    }
+}
+
+// A child that runs below its joiner's frames holds the stack for both until it ends.
+@private_kernel
+fn hold_stack(t: u64) noalloc {
+    rt.store64(stack_top(t) - bytes[StackHeader], t)
+}
+
+@private_kernel
+fn seat_apart(t: u64, next: u64) -> bool noalloc {
+    !turns_stack(next) || rt.borrow(DirectTask, t).stack != rt.borrow(DirectTask, next).stack
+}
+
+@private_kernel
+fn end_turns(ctx: u64, stack: u64) noalloc {
+    rt.store64(stack + small_stride() - bytes[StackHeader], 0)
+    let cx = rt.borrow(DirectContext, ctx)
+    let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+    let block = unit.turns
+    let turns = rt.borrow_mut(StackTurns, block)
+    turns.tasks = turns.tasks - 1
+    if turns.tasks == 0 {
+        unit.turns = 0
+        let mut i = 0
+        while i < turns.count {
+            keep_small_stack(cx.root, rt.load64(block + rt.offset_of(StackTurns, stacks) + i * 8), 0)
+            i = i + 1
+        }
+        let slot = block - bytes[BlockHeader]
+        recycle_slot(rt.load64(slot), slot)
+    }
+}
