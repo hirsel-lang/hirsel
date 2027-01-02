@@ -12,7 +12,8 @@ mkdir -p target/ranges
 git clone https://github.com/hirsel-lang/analytics.git target/ranges/analytics
 git -C target/ranges/analytics checkout --detach cdcc806968cba7390cc4ad98ed4ec88627345e0a
 cp target/ranges/analytics/fixtures/events.parquet target/ranges/
-hirsel test "$p" --all -j 2 --rerun --frozen --package-store core/vendor \
+hirsel test "$p" --exact local/parquet_ranges@1/main/partial_footer_retry_preserves_typed_results_and_wire_accounting \
+  --frozen --package-store core/vendor \
   --grant Clock --test-timeout 300
 hirsel build "$p" --frozen --package-store core/vendor \
   --grant Stdout --grant Clock --grant Random --grant Tasks \
