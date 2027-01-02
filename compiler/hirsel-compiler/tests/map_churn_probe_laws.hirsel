@@ -306,3 +306,123 @@ fn map_partial_compaction_keeps_order_and_exact_growth_debt_after_refusal() {
     )
     assert(ran.result == Some([42]) && ran.leaked == 0)
 }
+
+@test
+fn wrapped_keys_survive_promotion_when_a_clone_shrinks_then_empties() {
+    let code =
+        #|type Id: key { n: u64 }
+        #|type Key: key { id: Id }
+        #|fn put(mut m: Map[Key,u64], k: Key, n: u64) { map.insert(mut m, k, n) }
+        #|fn reserve(mut m: Map[Key,u64]) { map.reserve(mut m, 1024) }
+        #|fn replica(m: Map[Key,u64]) -> Map[Key,u64] { clone(m) }
+        #|fn get(m: Map[Key,u64], k: Key) -> Option[u64] { option.copied(map.get(m, k)) }
+        #|fn remove(mut m: Map[Key,u64], k: Key) -> Option[u64] { map.remove(mut m, k) }
+        #|fn release(take m: Map[Key,u64]) { drop(take m) }
+        #|
+    let (_, take bodies) = result.unwrap(encode_map_program(code))
+    let mut vm = upsert_vm(200000000)
+    let cell = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+    assert(rn_body(mut vm, bodies, 1, [cell]) == Some([]))
+    let mut keys: List[u64] = []
+    let mut key = 0u64
+    while list.len(keys) < 140 {
+        if upsert_hash(key) & 511 == 501 {
+            assert(rn_body(mut vm, bodies, 0, [cell, key, list.len(keys)]) == Some([]))
+            list.push(mut keys, key)
+        }
+        key += 1
+    }
+    let source = rn_load(vm, cell)
+    assert(rn_load(vm, source + 24) & UPSERT_MODE != 0)
+    let replica = option.unwrap(rn_body(mut vm, bodies, 2, [source]))[0]
+    assert(rn_load(vm, replica + 24) & UPSERT_MODE == 0)
+    rn_store(mut vm, cell, replica)
+    for i in 0u64 .. list.len(keys) {
+        assert(rn_body(mut vm, bodies, 3, [source, keys[i]]) == Some([1, i]))
+        assert(rn_body(mut vm, bodies, 4, [cell, keys[i]]) == Some([1, i]))
+    }
+    let empty = option.unwrap(rn_body(mut vm, bodies, 2, [replica]))[0]
+    let again = option.unwrap(rn_body(mut vm, bodies, 2, [empty]))[0]
+    rn_store(mut vm, cell, again)
+    for i in 0u64 .. 9 {
+        assert(rn_body(mut vm, bodies, 0, [cell, keys[i], i]) == Some([]))
+        let grown = rn_load(vm, cell)
+        assert(rn_load(vm, grown + 24) & UPSERT_MODE == 0)
+        assert(rn_body(mut vm, bodies, 3, [grown, keys[i]]) == Some([1, i]))
+    }
+    for table in [source, replica, empty, rn_load(vm, cell)] {
+        assert(rn_body(mut vm, bodies, 5, [table]) == Some([]))
+    }
+    rn_free(mut vm, cell)
+    assert(map.is_empty(vm.live))
+}
+
+@test
+fn byte_product_keys_keep_each_split_and_ignore_spare_capacity() {
+    let code =
+        #|type Part: key { bytes: Bytes }
+        #|type Pair: key { a: Part, b: Part }
+        #|fn put(mut m: Map[Pair,u64], k: Pair, n: u64) { map.insert(mut m, clone(k), n) }
+        #|fn get(m: Map[Pair,u64], k: Pair) -> Option[u64] { option.copied(map.get(m, k)) }
+        #|fn release(take m: Map[Pair,u64]) { drop(take m) }
+        #|
+    let (_, take bodies) = result.unwrap(encode_map_program(code))
+    let mut vm = upsert_vm(200000000)
+    let cell = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+    let data = rn_alloc(mut vm, 160)
+    let left = rn_alloc_words(mut vm, [data, 0, 160])
+    let right = rn_alloc_words(mut vm, [data, 0, 160])
+    let pair = rn_alloc_words(mut vm, [left, right])
+    let mut splits: List[u64] = []
+    for i in 0u64 .. 145 {
+        let n = 37 * i % 145
+        rn_store(mut vm, left + 8, n)
+        rn_store(mut vm, right + 8, 144 - n)
+        assert(rn_body(mut vm, bodies, 0, [cell, pair, i]) == Some([]))
+        list.push(mut splits, n)
+    }
+    let table = rn_load(vm, cell)
+    assert(rn_load(vm, table + 24) & UPSERT_MODE != 0)
+    for i in 0u64 .. list.len(splits) {
+        rn_store(mut vm, left + 8, splits[i])
+        rn_store(mut vm, right + 8, 144 - splits[i])
+        assert(rn_body(mut vm, bodies, 1, [pair, table]) == Some([1, i]))
+    }
+    assert(rn_body(mut vm, bodies, 2, [table]) == Some([]))
+    for ptr in [cell, pair, left, right, data] {
+        rn_free(mut vm, ptr)
+    }
+    assert(map.is_empty(vm.live))
+}
+
+@test
+fn narrow_keys_match_their_values_across_word_carriers() {
+    for (
+        kind,
+        mask,
+    ) in [("i8", 255u64), ("bool", 1u64), ("char", 0xffffffffu64), ("u16", 65535u64)] {
+        let code = "type Id: key { n: \(kind) }\nfn put(mut m: Map[Id,u64], k: Id, v: u64) { map.insert(mut m, k, v) }\nfn read(m: Map[Id,u64], k: Id) -> Option[u64] { option.copied(map.get(m, k)) }\nfn release(take m: Map[Id,u64]) { drop(take m) }\n"
+        let (_, take bodies) = result.unwrap(encode_map_program(code))
+        let mut vm = rn_vm()
+        let cell = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+        let keys: List[u64] = [0, 1, 0x7fu64 & mask, 0xfeu64 & mask, 0xffu64 & mask]
+        for i in 0u64 .. list.len(keys) {
+            let word = keys[i] | (0xa5a5a5a5a5a5a5a5u64 & (0xffffffffffffffffu64 ^ mask))
+            assert(rn_body(mut vm, bodies, 0, [cell, word, i]) == Some([]))
+        }
+        let table = rn_load(vm, cell)
+        assert(rn_load(vm, table + 24) & UPSERT_MODE != 0)
+        for key in keys {
+            let mut last = 0u64
+            for i in 0u64 .. list.len(keys) {
+                if keys[i] == key {
+                    last = i
+                }
+            }
+            assert(rn_body(mut vm, bodies, 1, [table, key]) == Some([1, last]), kind)
+        }
+        assert(rn_body(mut vm, bodies, 2, [table]) == Some([]))
+        rn_free(mut vm, cell)
+        assert(map.is_empty(vm.live))
+    }
+}

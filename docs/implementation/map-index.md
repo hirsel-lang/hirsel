@@ -42,12 +42,45 @@ A probe starts at bucket hash & mask and goes to the next bucket, wrapping at th
 finds the key or an empty bucket. It reads a row only when the hash bits in the bucket are the
 key's. An insertion takes the first removed bucket it passed, or else the empty one. Removal writes
 a removed bucket. When the next bucket is empty it writes an empty one instead, and also empties
-the removed buckets just before it. An insertion into a fast Map that walks 128 buckets changes
-the Map to strong hashes, and the index is built again.
+the removed buckets just before it. After 128 occupied or removed buckets an insertion in fast mode
+clears the fast bit, rebuilds with SipHash-1-3 and probes again. Placement while rebuilding or
+cloning uses the same limit. A pending insertion probes the new table after making room. The
+removed-row debt that decides admission survives promotion even when the rows are packed.
+Growth, removal and cloning preserve strong mode. A clone with no live rows uses a second
+shared empty block when strong, so even its first allocation keeps that mode.
 
-For a scalar key, or a `String` or byte key of 8 to 16 bytes, in a fast Map with 4-byte buckets, the
-probe is emitted in place, one bucket at a time. It leaves the walk to the general probe when an
-insertion meets a removed bucket or has gone 8 buckets from its first.
+**Native placement.** Flatten records and tuples in field order, through nested products.
+One leaf uses exactly the placement and probe of the leaf. The fast classes are one word
+(integer, `bool` or `char`), one byte sequence (`String`, `Bytes`, `List[u8]` or a frozen byte
+buffer), and products of two to four such leaves. Variants, recursive keys and all other
+shapes start strong. Capacities and addresses never enter a hash. Each narrow integer is cut
+to its width and extended by its signedness, a Boolean to one bit and a character to 32 bits.
+
+Write fold(a, b) for the XOR of the two halves of the unsigned 128-bit product. Write k0 and
+k1 for the run's two native seed words, C0 for `0x243f6a8885a308d3` and C1 for
+`0xe7037ed1a0b529db`. All word arithmetic wraps. The stored hash sets bit 63.
+
+- A word x gives fold(x ^ k1 ^ C0, (k1 ^ C1) | 1).
+- For n bytes, start z at k0 ^ C0 ^ n. Each pair (a, b) updates z to
+  fold(z ^ a, ((k1 ^ C1) | 1) ^ b). For 8 to 16 bytes use the first and last eight bytes,
+  and for 4 to 7 use the first and last four, read little-endian. For 1 to 3 use the first
+  byte plus the byte at n / 2 shifted left eight, then the last byte. Empty gives (0, 0).
+  Above 16, take consecutive 16-byte
+  chunks strictly before the final 16 bytes' starting position, then the final 16 bytes.
+  The two reads or the last two chunks may overlap.
+- A product starts at k0 ^ C0. In order, use P = `0x9e3779b97f4a7c15`,
+  `0xc2b2ae3d27d4eb4f`, `0x165667b19e3779f9` and `0x85ebca77c2b2ae63`.
+  For a scalar let x be its word. For bytes let x be the stored byte hash XOR (n × P).
+  XOR P and fold(x ^ k0 ^ P, (k1 ^ C1 ^ P) | 1) into the accumulator.
+  Finish by XORing k1. Each field has its own length boundary and position. The fast folds
+  need no collision-resistance assumption for the 128-bucket promotion rule.
+
+For one word or byte sequence in a fast Map with 4-byte buckets, the probe is emitted in
+place, one bucket at a time. A byte probe keeps the short key's two words or the long key's
+last chunk for comparison. An insertion hands a removed bucket or a walk of eight buckets
+to the general probe. Products use the general probe with their full stored hash and
+structural equality. Placement through a wrapper does not change `map.hash` or packed
+recipes. The following sections describe the separate core and recipe layouts.
 
 **Carrier.** A Map's carrier is `{data, used, cap}`: the block, the number of initialized entry
 slots, and the capacity. While `cap` is 0 the Map has no block and `used` is 0. Then `data` is not
