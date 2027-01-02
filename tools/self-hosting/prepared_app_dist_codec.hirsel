@@ -142,19 +142,9 @@ fn dist_read_text(data: Bytes, mut at: u64) -> Result[String, String] {
 }
 
 fn dist_ascii_lower(s: String) -> String {
-    let b = string.as_bytes(s)
-    let mut out: Bytes = list.with_capacity(list.len(b))
-    for c in b {
-        if c >= b'A' && c <= b'Z' {
-            list.push(mut out, c + 32u8)
-        } else {
-            list.push(mut out, c)
-        }
-    }
-    match string.from_utf8(take out) {
-        Ok(take low) => take low,
-        Error(_) => clone(s),
-    }
+    let mut out = clone(s)
+    std.string.make_ascii_lower(mut out)
+    take out
 }
 
 fn dist_path_tree_insert(
@@ -291,7 +281,31 @@ fn dist_add_file(
     mut path_tree: Map[String, DistPathTreeNode],
     mut total_size: u64,
     path: String,
-    data: Option[Bytes],
+    take data: Option[Bytes],
+) -> Result[(), String] {
+    dist_add_file_digested(
+        mut entries_map,
+        mut entries_order,
+        mut blobs_map,
+        mut blob_hexes,
+        mut path_tree,
+        mut total_size,
+        path,
+        take data,
+        None,
+    )
+}
+
+fn dist_add_file_digested(
+    mut entries_map: Map[String, DistFileEntry],
+    mut entries_order: List[String],
+    mut blobs_map: Map[String, (Inline[u8, 32], Bytes)],
+    mut blob_hexes: List[String],
+    mut path_tree: Map[String, DistPathTreeNode],
+    mut total_size: u64,
+    path: String,
+    take data: Option[Bytes],
+    precomputed: Option[Inline[u8, 32]],
 ) -> Result[(), String] {
     app_asset_path_rule(clone(path))?
     if list.len(entries_order) >= APP_PAYLOAD_LIMIT {
@@ -300,18 +314,21 @@ fn dist_add_file(
     if option.is_some(map.get(entries_map, path)) {
         return Error("duplicate App destination")
     }
-    dist_path_tree_insert(mut path_tree, clone(path), option.is_some(data))?
-    match data {
-        Some(raw_data) => {
+    dist_path_tree_insert(mut path_tree, clone(path), option.is_some(view data))?
+    match take data {
+        Some(take raw_data) => {
             let sz = list.len(raw_data)
             if sz > APP_ARCHIVE_LIMIT || total_size > APP_ARCHIVE_LIMIT - sz {
                 return Error("App logical size exceeds 512 MiB")
             }
             total_size += sz
-            let digest = std.sha256.hash(raw_data)
+            let digest = match precomputed {
+                Some(d) => d,
+                None => std.sha256.hash(raw_data),
+            }
             let dhex = pkg_archive.hex_digest(digest)
-            if option.is_none(map.get(blobs_map, dhex)) {
-                map.insert(mut blobs_map, clone(dhex), (digest, clone(raw_data)))
+            if !map.contains(blobs_map, dhex) {
+                map.insert(mut blobs_map, clone(dhex), (digest, take raw_data))
                 list.push(mut blob_hexes, take dhex)
             }
             map.insert(
@@ -575,14 +592,44 @@ fn dist_unpack_record(
     Ok((take files_map, take dirs_map))
 }
 
+fn sha256_add_u64_le(mut sha: std.sha256.Sha256, n: u64) {
+    for i in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut sha, int.truncate(n >> (8u64 * i)))
+    }
+}
+
+fn app_content_hash_start(payload_len: u64) -> std.sha256.Sha256 {
+    let db = b"hirsel.text.v1"
+    let mut sha = std.sha256.start()
+    sha256_add_u64_le(mut sha, list.len(db))
+    std.sha256.add(mut sha, db, 0, list.len(db))
+    sha256_add_u64_le(mut sha, payload_len)
+    sha
+}
+
 fn app_content_hash_bytes(payload: Bytes) -> String {
-    let db = string.as_bytes("hirsel.text.v1")
-    let mut buf: Bytes = list.with_capacity(16u64 + list.len(db) + list.len(payload))
-    list.put_word_le(mut buf, list.len(db))
-    list.append(mut buf, db)
-    list.put_word_le(mut buf, list.len(payload))
-    list.append(mut buf, payload)
-    app_review_core.hex_digest(std.sha256.hash(buf))
+    let mut sha = app_content_hash_start(list.len(payload))
+    std.sha256.add(mut sha, payload, 0, list.len(payload))
+    app_review_core.hex_digest(std.sha256.finish(sha))
+}
+
+fn app_content_and_raw_digest(payload: Bytes) -> (String, Inline[u8, 32]) {
+    let n = list.len(payload)
+    let mut content_sha = app_content_hash_start(n)
+    let mut raw_sha = std.sha256.start()
+    let mut at = 0u64
+    let step = 65536u64
+    while at < n {
+        let end = if n - at < step {
+            n
+        } else {
+            at + step
+        }
+        std.sha256.add(mut content_sha, payload, at, end)
+        std.sha256.add(mut raw_sha, payload, at, end)
+        at = end
+    }
+    (app_review_core.hex_digest(std.sha256.finish(content_sha)), std.sha256.finish(raw_sha))
 }
 
 // Capture only files owned by the child's production closure. Asset slots
@@ -596,13 +643,15 @@ fn dist_child_input(
 ) -> Result[app_review_core.PublicationInputData, String] {
     let mut needed: List[String] = [clone(child.selector)]
     let mut selected: List[String] = []
+    let mut selected_set: Map[String, bool] = map.new()
     let mut selections: List[String] = []
     let mut manifests: List[(String, Bytes)] = []
     let mut tree: List[(String, Bytes)] = []
     while let Some(sel) = list.pop(mut needed) {
-        if list.contains(selected, sel) {
+        if map.contains(selected_set, sel) {
             continue
         }
+        map.insert(mut selected_set, clone(sel), true)
         list.push(mut selected, clone(sel))
         let Some(pm) = map.get(plan.packages, sel) else {
             return Error("missing publication member")
@@ -644,7 +693,7 @@ fn dist_child_input(
         return Error("missing publication workspace")
     }
     let manifest = source.app_manifest.portable_manifest(root, selected, selections, map.new())?
-    if list.contains(selected, ".") {
+    if map.contains(selected_set, ".") {
         list.push(mut manifests, (".", clone(manifest)))
     }
     let (lock, _) = dep_edit_cli.publication_inputs(d, manifest, manifests, libraries)?
@@ -738,7 +787,10 @@ fn dist_metadata(
         } else {
             clone(root.value)
         }
-        let checked: app_review_core.PermissionIdentities = match map.get(identities, root.package) {
+        let checked: app_review_core.PermissionIdentities = match map.get(
+            identities,
+            root.package,
+        ) {
             Some(entries) => clone(entries),
             None => map.new(),
         }
@@ -1160,11 +1212,14 @@ fn dev_app(
     take source_bytes: Bytes,
     take text: String,
 ) -> Result[DevApp, String] {
-    let selected = view plan.checked.selected
-    let mut others: List[String] = []
+    let mut selected_set: Map[String, bool] = map.new()
+    for s in plan.checked.selected {
+        map.insert(mut selected_set, clone(s), true)
+    }
+    let mut others_set: Map[String, bool] = map.new()
     for r in plan.rows {
-        if app_member_kind(r.kind) && !list.contains(selected, r.key) {
-            list.push(mut others, clone(r.key))
+        if app_member_kind(r.kind) && !map.contains(selected_set, r.key) {
+            map.insert(mut others_set, clone(r.key), true)
         }
     }
     let mut unsupported: Option[String] = None
@@ -1185,15 +1240,15 @@ fn dev_app(
         assembly: Some(dev_launch_core.assembly_packages()),
     )
     let mut hosted: List[DevEntry] = []
-    let mut program_keys: List[String] = []
-    let mut managers: List[String] = []
+    let mut program_set: Map[String, bool] = map.new()
+    let mut manager_set: Map[String, bool] = map.new()
     for member in session.members {
         if member.foreground || member.runtime != evaluator.dev_session_plan.RUNTIME_PROGRAM {
             continue
         }
         let key = result.unwrap(string.from_utf8(clone(member.key)))
         if manages_places(plan, key) {
-            list.push(mut managers, take key)
+            map.insert(mut manager_set, take key, true)
             continue
         }
         let mut program = dev_entry(plan, key, map.new())?
@@ -1206,12 +1261,58 @@ fn dev_app(
             program.listener = true
         }
         list.push(mut hosted, take program)
-        list.push(mut program_keys, take key)
+        map.insert(mut program_set, take key, true)
+    }
+    let mut review_by_key: Map[String, List[u64]] = map.new()
+    for i in 0u64 .. list.len(review.members) {
+        let mk = view review.members[i].key
+        if let Some(mut idxs) = map.remove(mut review_by_key, mk) {
+            list.push(mut idxs, i)
+            map.insert(mut review_by_key, clone(mk), take idxs)
+        } else {
+            map.insert(mut review_by_key, clone(mk), [i])
+        }
+    }
+    let mut session_link_argv: Map[String, List[u64]] = map.new()
+    for b in plan.checked.bindings {
+        if b.delivery == std.app.Link && b.source == app_review_core.Session {
+            if let Some(at) = b.argv_index {
+                if let Some(mut ats) = map.remove(mut session_link_argv, b.consumer) {
+                    list.push(mut ats, at)
+                    map.insert(mut session_link_argv, clone(b.consumer), take ats)
+                } else {
+                    map.insert(mut session_link_argv, clone(b.consumer), [at])
+                }
+            }
+        }
+    }
+    let mut place_assets_by_key: Map[String, List[(String, String)]] = map.new()
+    for (row, _) in plan.checked.provenance {
+        if let Owned(member: m, detail: PlaceAssets(slot: slot, directory: directory)) = row {
+            if let Some(mut dirs) = map.remove(mut place_assets_by_key, m.key) {
+                list.push(mut dirs, (clone(slot), clone(directory)))
+                map.insert(mut place_assets_by_key, clone(m.key), take dirs)
+            } else {
+                map.insert(mut place_assets_by_key, clone(m.key), [(clone(slot), clone(directory))])
+            }
+        }
+    }
+    let mut web_sdks_by_key: Map[String, List[u64]] = map.new()
+    for i in 0u64 .. list.len(plan.rows) {
+        let sdk = view plan.rows[i]
+        if source.app_archive.own_web_sdk(sdk) {
+            if let Some(mut idxs) = map.remove(mut web_sdks_by_key, sdk.key) {
+                list.push(mut idxs, i)
+                map.insert(mut web_sdks_by_key, clone(sdk.key), take idxs)
+            } else {
+                map.insert(mut web_sdks_by_key, clone(sdk.key), [i])
+            }
+        }
     }
     let mut places: List[DevPlace] = []
     let mut outputs: List[(String, String)] = []
     for r in plan.rows {
-        if list.contains(others, r.key) {
+        if map.contains(others_set, r.key) {
             continue
         }
         if r.key == foreground
@@ -1227,15 +1328,14 @@ fn dev_app(
             }
             continue
         }
-        let program = list.contains(program_keys, r.key) || list.contains(managers, r.key)
+        let program = map.contains(program_set, r.key) || map.contains(manager_set, r.key)
         if !dev_serves(r, program) && (r.key != foreground || !dev_delivers(r.kind)) {
             if unsupported == None {
                 unsupported = Some(dev_unserved(r))
             }
             continue
         }
-        if (r.kind != std.app.Host && r.kind != std.app.Local)
-            || list.contains(program_keys, r.key) {
+        if (r.kind != std.app.Host && r.kind != std.app.Local) || map.contains(program_set, r.key) {
             continue
         }
         let Some(package) = map.get(plan.packages, r.package) else {
@@ -1252,18 +1352,15 @@ fn dev_app(
         }
         let mut arguments: Option[List[release_input.EndpointArgument]] = None
         let mut fronts: List[release_input.Front] = []
-        for m in review.members {
-            if m.key == r.key {
+        if let Some(m_idxs) = map.get(review_by_key, r.key) {
+            for mi in m_idxs {
+                let m = view review.members[mi]
                 arguments = clone(m.endpoint_args)
                 // In dev a site connects to its session listener, just as it does for an entry.
                 if let Some(mut refs) = arguments {
-                    for b in plan.checked.bindings {
-                        if b.consumer == r.key
-                            && b.delivery == std.app.Link
-                            && b.source == app_review_core.Session {
-                            if let Some(at) = b.argv_index {
-                                refs[at - 1].address = ""
-                            }
+                    if let Some(ats) = map.get(session_link_argv, r.key) {
+                        for at in ats {
+                            refs[at - 1].address = ""
                         }
                     }
                 }
@@ -1294,18 +1391,14 @@ fn dev_app(
             facts,
             r.key,
         )?
-        let mut asset_dirs: List[(String, String)] = []
-        let mut sdks: List[(String, String)] = []
-        for (row, _) in plan.checked.provenance {
-            if let Owned(
-                member: m,
-                detail: PlaceAssets(slot: slot, directory: directory),
-            ) = row && m.key == r.key {
-                list.push(mut asset_dirs, (clone(slot), clone(directory)))
-            }
+        let asset_dirs = match map.get(place_assets_by_key, r.key) {
+            Some(dirs) => clone(dirs),
+            None => [],
         }
-        for sdk in plan.rows {
-            if sdk.key == r.key && source.app_archive.own_web_sdk(sdk) {
+        let mut sdks: List[(String, String)] = []
+        if let Some(sdk_idxs) = map.get(web_sdks_by_key, r.key) {
+            for si in sdk_idxs {
+                let sdk = view plan.rows[si]
                 let output = view sdk.value
                 let client = sdk_web.client_path(output)?
                 source.app_archive.check_sdk_assets(plan.rows, sdk, output)?
@@ -1324,9 +1417,10 @@ fn dev_app(
         }
         let mut assets: List[(String, Bytes)] = []
         let staged = live_member_assets(DiskSource(d, clone(plan.checked.workspace)), plan, r.key)?
-        if let Some(found) = view staged {
-            for (path, body) in found.files {
-                list.push(mut assets, (clone(path), clone(body)))
+        if let Some(take found) = take staged {
+            let release_input.Assets(files: take staged_files, ..) = take found
+            for take (path, body) in take staged_files {
+                list.push(mut assets, (take path, take body))
             }
         }
         list.sort_ordered(mut assets)
@@ -1397,11 +1491,7 @@ pub fn dev_stale(file: CapturedFile, body: Bytes) -> bool {
 
 /// The bytes of every file that `place` reads from the workspace, which must still be the ones the
 /// plan checked.
-pub fn dev_files(
-    d: Dir,
-    workspace: String,
-    place: DevPlace,
-) -> Result[Map[String, Bytes], String] {
+pub fn dev_files(d: Dir, workspace: String, place: DevPlace) -> Result[Map[String, Bytes], String] {
     let mut out: Map[String, Bytes] = map.new()
     for file in place.files {
         let body = app_read_file_rel(d, app_join_rel(workspace, file.path), MAX_APP_FILE_BYTES)?
@@ -1568,12 +1658,13 @@ fn open_app_above(given: String) -> Result[Option[AppTarget], String] {
         return Ok(None)
     }
     let mut dir = first
+    let mut prefix_parts: List[String] = []
     while !app_file_exists_rel(dir, "hirsel.hdata") && base != "/" {
         let (parent, leaf) = match string.rsplit_once(base, "/") {
             Some((parent, leaf)) => (clone(parent), clone(leaf)),
             None => break,
         }
-        source = "\(leaf)/\(source)"
+        list.push(mut prefix_parts, take leaf)
         base = if string.is_empty(parent) {
             "/"
         } else {
@@ -1584,7 +1675,20 @@ fn open_app_above(given: String) -> Result[Option[AppTarget], String] {
         }
         dir = above
     }
-    Ok(Some(AppTarget(dir, source: take source, explicit, base: Some(take base))))
+    let final_source = if list.is_empty(prefix_parts) {
+        take source
+    } else {
+        let mut joined = string.new()
+        let mut k = list.len(prefix_parts)
+        while k > 0u64 {
+            k -= 1u64
+            string.push(mut joined, prefix_parts[k])
+            string.push_char(mut joined, '/')
+        }
+        string.push(mut joined, source)
+        take joined
+    }
+    Ok(Some(AppTarget(dir, source: take final_source, explicit, base: Some(take base))))
 }
 
 // Why `dev` and `secret` refuse an App whose workspace is not within the working directory.
@@ -1666,11 +1770,7 @@ fn locate_plan(target: AppTarget, mut plan: AppPlan) {
     }
 }
 
-fn check_target(
-    target: AppTarget,
-    t: Dir,
-    settings: List[String],
-) -> Result[AppPlan, AppDiag] {
+fn check_target(target: AppTarget, t: Dir, settings: List[String]) -> Result[AppPlan, AppDiag] {
     let Some(
         root,
     ) = find_workspace_root_for_app(target.dir, app_parent_dir(clone(target.source))) else {
@@ -1711,10 +1811,7 @@ fn offline_recipes(
     inputs: RecipeInputs,
     deploy: service_commands.Deployment,
     mut plan: AppPlan,
-) -> Result[
-    (service_commands.RecipeLookup, List[release_input.CodeObject]),
-    (String, String),
-] {
+) -> Result[(service_commands.RecipeLookup, List[release_input.CodeObject]), (String, String)] {
     recipes_with(inputs, deploy, mut plan, None)
 }
 
@@ -1723,10 +1820,7 @@ fn recipes_with(
     deploy: service_commands.Deployment,
     mut plan: AppPlan,
     admitted: Option[compiler_flags_cli.AdmittedRecipes],
-) -> Result[
-    (service_commands.RecipeLookup, List[release_input.CodeObject]),
-    (String, String),
-] {
+) -> Result[(service_commands.RecipeLookup, List[release_input.CodeObject]), (String, String)] {
     let mut objects: List[release_input.CodeObject] = []
     let Some(path) = view deploy.code_store else {
         return Ok((service_commands.RecipeLookup(checked: [], absent: []), take objects))
@@ -1773,11 +1867,7 @@ fn recipes_with(
 
 // Every locked package of the workspace must be whole in the operator's own store, whatever
 // the default cache holds.
-fn check_package_store(
-    target: AppTarget,
-    workspace: String,
-    store: String,
-) -> Result[(), String] {
+fn check_package_store(target: AppTarget, workspace: String, store: String) -> Result[(), String] {
     let root = if workspace == "." {
         ""
     } else {
@@ -2470,9 +2560,7 @@ fn called_ceiling(targets: List[String], mut ceiling: List[release_input.Ceiling
 }
 
 fn live_member_classes(
-    workspace: scoped fn(
-        String,
-    ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String],
+    workspace: scoped fn(String) -> Result[(List[CapturedFile], List[(String, Bytes)]), String],
     plan: AppPlan,
     facts: List[service_commands.ReleaseFact],
     member_key: String,
@@ -2678,20 +2766,17 @@ fn live_desired_json(name: String, desired_digest: String, recipe: Option[String
     "[\"hirsel.deploy.desired.v1\",{\(std.json.quote(name)):{\"desired_state_digest\":\(std.json.quote(desired_digest)),\"recipe\":\(rec)}}]"
 }
 
-fn has_archive(objects: List[release_input.CodeObject], digest: Inline[u8, 32]) -> bool {
-    list.any(
-        objects,
-        scoped fn(object: release_input.CodeObject) -> bool {
-            object.kind == release_input.ArchiveObject && object.digest == digest
-        },
-    )
-}
-
-fn add_archive(mut objects: List[release_input.CodeObject], digest: Inline[u8, 32], data: Bytes) {
-    if !has_archive(objects, digest) {
+fn add_archive_seen(
+    mut objects: List[release_input.CodeObject],
+    mut seen: Map[Inline[u8, 32], bool],
+    digest: Inline[u8, 32],
+    take data: Bytes,
+) {
+    if !map.contains(seen, digest) {
+        map.insert(mut seen, digest, true)
         list.push(
             mut objects,
-            release_input.CodeObject(kind: release_input.ArchiveObject, digest, data: clone(data)),
+            release_input.CodeObject(kind: release_input.ArchiveObject, digest, data: take data),
         )
     }
 }
@@ -2700,9 +2785,7 @@ fn add_archive(mut objects: List[release_input.CodeObject], digest: Inline[u8, 3
 /// other package comes from `store`, or from the copies that `tools` vendors.
 fn lower_live_release(
     input: AppSource,
-    workspace: scoped fn(
-        String,
-    ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String],
+    workspace: scoped fn(String) -> Result[(List[CapturedFile], List[(String, Bytes)]), String],
     plan: AppPlan,
     review: service_commands.ReleaseReview,
     deploy: service_commands.Deployment,
@@ -2718,8 +2801,11 @@ fn lower_live_release(
             None => clone(key),
         }
     }
-    let mut members: List[release_input.Member] = []
+    let mut members: List[release_input.Member] = list.with_capacity(list.len(review.members))
     let mut locked: Map[Inline[u8, 32], String] = map.new()
+    let mut seen_locks: Map[Inline[u8, 32], bool] = map.new()
+    let mut cached_bodies: Map[String, Bytes] = map.new()
+    let mut cached_ws_files: Map[String, Map[String, Bytes]] = map.new()
     for m in review.members {
         let Some(pkg_sel) = live_member_package(plan, m.key) else {
             return Error("missing package for hosted member \(m.key)")
@@ -2727,24 +2813,44 @@ fn lower_live_release(
         let Some(pkg) = map.get(plan.packages, pkg_sel) else {
             return Error("no package \(pkg_sel) for \(m.key)")
         }
-        let (captured_files, made) = workspace(pkg.selector)?
-        let mut files: Map[String, Bytes] = map.new()
-        for file in captured_files {
-            let body = read_source_file(input, file.path, MAX_APP_FILE_BYTES)?
-            if dev_stale(file, body) {
-                return Error("\(file.path) changed while deploy read it")
+        let files = if let Some(cached) = map.get(cached_ws_files, pkg.selector) {
+            clone(cached)
+        } else {
+            let (captured_files, take made) = workspace(pkg.selector)?
+            let mut built: Map[String, Bytes] = map.new()
+            for file in captured_files {
+                let body = if let Some(prev) = map.get(cached_bodies, file.path) {
+                    if dev_stale(file, prev) {
+                        return Error("\(file.path) changed while deploy read it")
+                    }
+                    clone(prev)
+                } else {
+                    let fresh = read_source_file(input, file.path, MAX_APP_FILE_BYTES)?
+                    if dev_stale(file, fresh) {
+                        return Error("\(file.path) changed while deploy read it")
+                    }
+                    map.insert(mut cached_bodies, clone(file.path), clone(fresh))
+                    take fresh
+                }
+                map.insert(mut built, clone(file.path), take body)
             }
-            map.insert(mut files, clone(file.path), take body)
-        }
-        for (mp, mb) in made {
-            map.insert(mut files, clone(mp), clone(mb))
-        }
-        if let Some(lock) = map.get(files, "hirsel.lock") {
-            for row in source.lock.read(clone(lock)) ?=> |why| "\(m.key) hirsel.lock: \(why)" {
-                if let Some(root) = row.root {
-                    map.insert(mut locked, root, clone(row.id))
+            for take (mp, mb) in take made {
+                map.insert(mut built, take mp, take mb)
+            }
+            if let Some(lock) = map.get(built, "hirsel.lock") {
+                let lock_digest = std.sha256.hash(lock)
+                if !map.contains(seen_locks, lock_digest) {
+                    for row in source.lock.read(clone(lock))
+                        ?=> |why| "\(m.key) hirsel.lock: \(why)" {
+                        if let Some(root) = row.root {
+                            map.insert(mut locked, root, clone(row.id))
+                        }
+                    }
+                    map.insert(mut seen_locks, lock_digest, true)
                 }
             }
+            map.insert(mut cached_ws_files, clone(pkg.selector), clone(built))
+            take built
         }
         let withheld = app_review_core.left_out_grants(plan.checked, m.key)?
         let fronts = member_fronts(m)?
@@ -2803,19 +2909,28 @@ fn lower_live_release(
     }
     let mut name = clone(plan.checked.key)
     let mut installation: Option[release_input.Installation] = None
+    let mut archive_seen: Map[Inline[u8, 32], bool] = map.new()
+    for obj in code_objects {
+        if obj.kind == release_input.ArchiveObject {
+            map.insert(mut archive_seen, obj.digest, true)
+        }
+    }
     if let Some((install, libraries)) = view installed {
         for (digest, data) in libraries {
-            add_archive(mut code_objects, digest, data)
+            if !map.contains(archive_seen, digest) {
+                add_archive_seen(mut code_objects, mut archive_seen, digest, clone(data))
+            }
         }
         name = "app-\(std.hex.encode(install.install_id))"
         installation = Some(clone(install))
     }
     // The host compiles the sources and asks for the packages that it lacks.
     for (root, id) in locked {
-        if !has_archive(code_objects, root) {
-            let content = dep_edit_cli.stored_library(tools, store, root)
+        if !map.contains(archive_seen, root) {
+            let take content = dep_edit_cli.stored_library(tools, store, root)
                 ?=> |why| "package \(id): \(why)"
-            add_archive(mut code_objects, root, content.raw)
+            let pkg_archive_core.DecodedContent(raw: take content_raw, ..) = take content
+            add_archive_seen(mut code_objects, mut archive_seen, root, take content_raw)
         }
     }
     let previous: List[String] = match service_commands.previous_revision(deploy.settings) {
@@ -2897,9 +3012,7 @@ fn prepare_live_deploy(
         ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
     let payload = lower_live_release(
         DiskSource(target.dir, clone(plan.checked.workspace)),
-        scoped fn(
-            selector: String,
-        ) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] {
+        scoped fn(selector: String) -> Result[(List[CapturedFile], List[(String, Bytes)]), String] {
             dev_workspace(target.dir, plan, selector, mut sources)
         },
         plan,
