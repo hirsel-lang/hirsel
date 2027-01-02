@@ -153,10 +153,195 @@ fn histogram_shares_grid_and_preserves_returned_and_ignored_atomics() -> Result[
 }
 
 @test
+fn workgroup_shuffle_reuses_one_tile_across_loop_and_helper_calls() -> Result[(), String] {
+    let text =
+        #|fn relay(word: u32, lane: u32) -> u32 {
+        #|    gpu.workgroup_shuffle(word, lane)
+        #|}
+        #|pub fn run(i: u32, output: gpu.Write, count: u32) {
+        #|    let lane = gpu.local_index()
+        #|    let mut total = if i < count { i } else { 0u32 }
+        #|    let mut distance = 1u32
+        #|    while distance < gpu.workgroup_size() {
+        #|        total = total +% relay(total, lane -% distance)
+        #|        distance = distance *% 2u32
+        #|    }
+        #|    let last = relay(total, gpu.workgroup_size() -% 1u32)
+        #|    gpu.store(output, lane, last)
+        #|}
+    for (
+        x,
+        y,
+        z,
+    ) in [(1u32, 1u32, 1u32), (3u32, 5u32, 7u32), (8u32, 4u32, 2u32), (63u32, 1u32, 1u32)] {
+        let e = lower(text, "run", shader.Compute(x, y, z))?
+        let size = x * y * z
+        assert(e.layout.local_size == [x, y, z])
+        assert(e.layout.shared_bytes == 4 * int.widen::[u32, u64](size))
+        assert(e.layout.push_bytes == 8)
+        let metal = emitted_metal(e)?
+        assert(string.contains(metal, "threadgroup_barrier(mem_flags::mem_threadgroup)"))
+        for immediate in [false, true] {
+            let (
+                code,
+                ranges,
+            ) = shader.wgsl_mapped(e.program, immediate) ?=> |d| entry_diagnostic(e, d)
+            assert(string.contains(code, "@builtin(local_invocation_index)"))
+            assert(string.contains(code, "array<u32, \(size)>"))
+            let mut barriers = 0u64
+            for (id, start, end) in ranges {
+                if string.slice(code, start, end) == "workgroupBarrier();" {
+                    let Some(origin) = instruction_origin(e.source, id) else {
+                        return Error("missing exchange site")
+                    }
+                    assert(e.source.frames[origin.frame].stack == "run -> relay")
+                    assert(
+                        string.slice(text, origin.site.start, origin.site.end)
+                            == "gpu.workgroup_shuffle(word, lane)",
+                    )
+                    barriers += 1
+                }
+            }
+            assert(barriers == 4)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn workgroup_shuffle_requires_convergence_at_the_original_call() -> Result[(), String] {
+    let operation = "gpu.workgroup_shuffle(i, i)"
+    for body in [
+        "if i != 0u32 { let _ = relay(i) }",
+        "if i == 0u32 { return }\nlet _ = relay(i)",
+        "let _ = i == 0u32 || relay(i) != 0u32",
+        "if relay(i) == 1u32 { let _ = relay(i) }",
+        "let mut n = 0u32\nwhile n < 8u32 { let _ = relay(i)\nif i == n { break }\nn = n +% 1u32 }",
+        "let mut n = 0u32\nwhile n < 8u32 { n = n +% 1u32\nif i == n { continue }\nlet _ = relay(i) }",
+        "let mut n = 0u32\nwhile n < 8u32 { let _ = relay(i)\nn = n +% i }",
+    ] {
+        let text = "fn relay(i: u32) -> u32 { \(operation) }\npub fn run(i: u32) {\n\(body)\n}"
+        let Error(message) = lower(text, "run", shader.Compute(x: 7, y: 1, z: 1)) else {
+            return Error("accepted nonuniform exchange in \(body)")
+        }
+        let Some(fault) = driver.gpu_fault(message) else {
+            return Error("unlocated failure in \(body): \(message)")
+        }
+        if !string.contains(fault.message, "divergent barrier") {
+            return Error("wrong refusal in \(body): \(fault.message)")
+        }
+        assert(string.slice(text, fault.primary.start, fault.primary.end) == operation)
+        let site = view fault.related[0].site
+        assert(string.slice(text, site.start, site.end) == "relay(i)")
+    }
+    Ok(())
+}
+
+@test
+fn workgroup_shuffle_before_varying_return_is_converged() -> Result[(), String] {
+    let text =
+        #|fn relay(word: u32) -> u32 {
+        #|    gpu.workgroup_shuffle(word, 0u32)
+        #|}
+        #|pub fn run(i: u32, output: gpu.Write) {
+        #|    let received = relay(i)
+        #|    if i == 0u32 { return }
+        #|    gpu.store(output, i, received)
+        #|}
+    let stage = shader.Compute(x: 7, y: 1, z: 1)
+    let good = lower(text, "run", stage)?
+    let code = result.unwrap(shader.wgsl(good.program, false))
+    let loop_at = option.unwrap(string.find(code, 0, "loop {"))
+    assert(option.unwrap(string.find(code, 0, "workgroupBarrier();")) < loop_at)
+    assert(string.find(code, loop_at, "workgroupBarrier();") == None)
+    let guard =
+        #|pub fn run(i: u32, output: gpu.Write) {
+        #|    if gpu.workgroup_shuffle(i, i) == 0u32 { return }
+        #|    gpu.store(output, i, i)
+        #|}
+    let guarded = lower(guard, "run", stage)?
+    let guarded_code = result.unwrap(shader.wgsl(guarded.program, false))
+    let barrier = option.unwrap(string.find(guarded_code, 0, "workgroupBarrier();"))
+    assert(barrier < option.unwrap(string.find(guarded_code, 0, "loop {")))
+    let bad =
+        #|fn relay(word: u32) -> u32 {
+        #|    gpu.workgroup_shuffle(word, 0u32)
+        #|}
+        #|pub fn run(i: u32, output: gpu.Write) {
+        #|    let received = relay(i)
+        #|    if i == 0u32 { return }
+        #|    gpu.store(output, i, relay(received))
+        #|}
+    let Error(message) = lower(bad, "run", stage) else {
+        return Error("accepted exchange after a varying return")
+    }
+    let Some(fault) = driver.gpu_fault(message) else {
+        return Error("unlocated exchange after return: \(message)")
+    }
+    assert(string.contains(fault.message, "divergent barrier"))
+    let call = view fault.related[0].site
+    assert(string.slice(bad, call.start, call.end) == "relay(received)")
+    Ok(())
+}
+
+@test
+fn workgroup_storage_is_checked_and_only_allocated_for_reachable_shuffle() -> Result[(), String] {
+    let declaration = "fn unused(i: u32) -> u32 { gpu.workgroup_shuffle(i, i) }"
+    let size =
+        "pub fn run(i: u32, output: gpu.Write) { gpu.store(output, i, gpu.workgroup_size()) }"
+    let stage = shader.Compute(x: 7, y: 1, z: 1)
+    let unchanged = lower("\(declaration)\n\(size)", "run", stage)?
+    assert(unchanged.layout.shared_bytes == 0)
+    let constant = lower(
+        "pub fn run(i: u32, output: gpu.Write) { gpu.store(output, i, 7u32) }",
+        "run",
+        stage,
+    )?
+    assert(emitted_metal(unchanged)? == emitted_metal(constant)?)
+    let text =
+        "pub fn run(i: u32, output: gpu.Write) { gpu.store(output, i, gpu.workgroup_shuffle(i, 0xffffffffu32)) }"
+    let shuffled = lower(text, "run", stage)?
+    assert(shuffled.layout.shared_bytes == 28)
+    let code = result.unwrap(shader.wgsl(shuffled.program, false))
+    let mut start = 0u64
+    for part in [
+        "@builtin(local_invocation_index)",
+        " < ",
+        "select(",
+        "] = ",
+        "workgroupBarrier();",
+        " = hTile",
+        "workgroupBarrier();",
+        "select(",
+    ] {
+        let Some(at) = string.find(code, start, part) else {
+            return Error("missing guarded exchange step \(part) in \(code)")
+        }
+        start = at + string.byte_len(part)
+    }
+    for invalid in [
+        shader.Compute(x: 0, y: 1, z: 1),
+        shader.Compute(x: 1, y: 0, z: 1),
+        shader.Compute(x: 1, y: 1, z: 0),
+        shader.Compute(x: 65536, y: 65536, z: 1),
+        shader.Compute(x: 1024, y: 1024, z: 4096),
+        shader.Compute(x: 0x40000000, y: 1, z: 1),
+    ] {
+        let Error(message) = lower(text, "run", invalid) else {
+            return Error("unchecked workgroup or tile overflow")
+        }
+        assert(string.contains(message, "workgroup"))
+    }
+    Ok(())
+}
+
+@test
 fn compute_intrinsics_refuse_graphics_and_map_at_the_source() -> Result[(), String] {
     for call in [
         "gpu.grid_y()",
         "gpu.grid_z()",
+        "gpu.workgroup_size()",
+        "gpu.workgroup_shuffle(0u32, 1u32)",
         "gpu.store(dst, 0u32, 1u32)",
         "gpu.atomic_add(bins, 0u32, 1u32)",
     ] {
@@ -174,7 +359,12 @@ fn compute_intrinsics_refuse_graphics_and_map_at_the_source() -> Result[(), Stri
         }
     }
     let stage = shader.Compute(x: 8, y: 1, z: 1)
-    for call in ["gpu.grid_y()", "gpu.grid_z()"] {
+    for call in [
+        "gpu.grid_y()",
+        "gpu.grid_z()",
+        "gpu.workgroup_size()",
+        "gpu.workgroup_shuffle(1u32, 0u32)",
+    ] {
         let text = "fn row() -> u32 { \(call) }\npub fn run(i: u32) -> u32 { row() }"
         let Error(message) = lower_scene(read_scene(text)?, "run", stage, true) else {
             return Error("accepted \(call) in a map")

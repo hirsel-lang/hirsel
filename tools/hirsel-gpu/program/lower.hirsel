@@ -12,9 +12,12 @@ type ExprId = source.syntax.ExprId
 
 type Slot = Direct(shader.Value) | Variable(shader.Local)
 
+type LoopStart = BeforeReturn(u64) | AfterCondition(ExprId)
+
 type Frame {
     locals: Map[u32, Slot],
     returning: bool,
+    defer_loop: Option[LoopStart],
     loop_depth: u32,
     destination: Option[shader.Local]
 }
@@ -49,6 +52,12 @@ pub type ShaderSourceMap {
     parameters: List[u64]
 }
 
+type ComputeInputs {
+    grid: shader.Value,
+    size: u32,
+    exchange: Option[(shader.Value, shader.Tile)]
+}
+
 type Emitter {
     p: shader.Program,
     calls: List[u64],
@@ -56,8 +65,8 @@ type Emitter {
     site: source.lex.Span,
     source: ShaderSourceMap,
     lines: List[hcompiler.check.FileLines],
-    early: Map[u64, bool],
-    compute_grid: Option[shader.Value],
+    early: Map[u64, Option[u64]],
+    compute: Option[ComputeInputs],
     builtin: Option[(u64, shader.Value)]
 }
 
@@ -451,7 +460,7 @@ fn stage_input(
             }
             Ok(shader.input(VertexId, shader.U, mut w.p))
         },
-        shader.Compute(..) => {
+        shader.Compute(x, y, z) => {
             if mapped && sig.result != hcompiler.types.U32 {
                 return Error("a mapped helper must return u32")
             }
@@ -460,7 +469,10 @@ fn stage_input(
             }
             let grid = shader.input(GridId, shader.U3, mut w.p)
             if !mapped {
-                w.compute_grid = Some(grid)
+                if x == 0 || y == 0 || z == 0 || x > 0xffffffffu32 / y / z {
+                    return Error("invalid compute workgroup size")
+                }
+                w.compute = Some(ComputeInputs(grid, size: x * y * z, exchange: None))
             }
             Ok(shader.lane(grid, 0, mut w.p))
         },
@@ -572,7 +584,7 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
             lines: take lines,
             source: ShaderSourceMap(frames: [take entry], origins: [], parameters: []),
             early: map.new(),
-            compute_grid: None,
+            compute: None,
             builtin: None,
         )
         let bindings = match specialize(s, f, stage, mapped, mut w) {
@@ -642,6 +654,7 @@ fn prepare_functions(
     mut w: Emitter,
 ) -> Result[(), String] {
     let mut pending: List[u64] = [root]
+    let mut shuffle = false
     let input = match stage {
         shader.Vertex => "instance_id",
         shader.Fragment => "position",
@@ -655,7 +668,7 @@ fn prepare_functions(
         let source.syntax.Block(tail: tail, ..) = source.syntax.expr(s.m, body) else {
             return Error("device function requires a body")
         }
-        let mut early = false
+        let mut early: Option[u64] = None
         for i in hcompiler.check.expressions(s.m, body) {
             let at: u64 = int.widen(i)
             if s.c.kind[at] == hcompiler.check.FUNCTION {
@@ -663,22 +676,35 @@ fn prepare_functions(
                 let callee = view s.m.functions[target]
                 if captured(s, callee.unit) {
                     list.push(mut pending, target)
-                } else if callee.unit == 0
-                    && option.is_none(w.builtin)
-                    && hcompiler.check.spelled(s.m, callee.name, input) {
-                    if let Some(value) = intrinsic(input, [], w.compute_grid, mut w.p)? {
-                        w.builtin = Some((target, value))
+                } else if callee.unit == 0 {
+                    if option.is_none(w.builtin)
+                        && hcompiler.check.spelled(s.m, callee.name, input) {
+                        if let Some(value) = intrinsic(input, [], w.compute, mut w.p)? {
+                            w.builtin = Some((target, value))
+                        }
+                    } else if !shuffle
+                        && hcompiler.check.spelled(s.m, callee.name, "workgroup_shuffle") {
+                        shuffle = true
                     }
                 }
             }
             let e = source.syntax.ExprId(index: i)
             if Some(e) != tail {
                 if let source.syntax.Return(..) = source.syntax.expr(s.m, e) {
-                    early = true
+                    let start: u64 = int.widen(source.syntax.expr_span(s.m, e).start)
+                    early = Some(std.order.min(start, option.unwrap_or(early, start)))
                 }
             }
         }
         map.insert(mut w.early, f, early)
+    }
+    if let Some(mut group) = w.compute && shuffle {
+        let lane = if let Some((_, value)) = w.builtin {
+            value
+        } else {
+            shader.input(LocalIndex, shader.U, mut w.p)
+        }
+        group.exchange = Some((lane, shader.shared_array(shader.U, group.size, mut w.p)))
     }
     mark(s, true, mut w)
     Ok(())
@@ -736,16 +762,27 @@ fn inline_function(
         }
         map.insert(mut locals, s.c.local_base[f] + int.narrow(i), Direct(args[i]))
     }
-    let returning = option.unwrap_or(option.copied(map.get(w.early, f)), false)
+    let early = option.unwrap_or(option.copied(map.get(w.early, f)), None)
+    let returning = option.is_some(early)
     let destination = if returning {
         result_slot(s, sig.result, mut w.p)?
     } else {
         None
     }
-    let mut frame = Frame(locals: take locals, returning, loop_depth: 0, destination)
-    if returning {
-        shader.begin_loop(mut w.p)
-        mark(s, true, mut w)
+    let mut frame = Frame(
+        locals: take locals,
+        returning,
+        defer_loop: None,
+        loop_depth: 0,
+        destination,
+    )
+    if let Some(first) = early {
+        if let Some(ComputeInputs(exchange: Some(_), ..)) = w.compute {
+            frame.defer_loop = Some(BeforeReturn(first))
+        } else {
+            shader.begin_loop(mut w.p)
+            mark(s, true, mut w)
+        }
     }
     let tail = emit_expr(s, function.body, mut frame, mut w)?
     if function.waits {
@@ -836,6 +873,11 @@ fn emit_branch(
     mut w: Emitter,
 ) -> Result[Option[shader.Value], String] {
     let condition_value = emit_value(s, condition, mut frame, mut w)?
+    if let Some(AfterCondition(test)) = frame.defer_loop && condition == test {
+        frame.defer_loop = None
+        shader.begin_loop(mut w.p)
+        mark(s, true, mut w)
+    }
     let slot = result_slot(s, ty, mut w.p)?
     shader.begin_if(condition_value, mut w.p)
     let a = emit_expr(s, yes, mut frame, mut w)?
@@ -1098,7 +1140,7 @@ fn emit_call(
                 return Ok(Some(value))
             }
             let name = hcompiler.check.token_text(s.m, s.m.functions[f].name)
-            return intrinsic(name, values, w.compute_grid, mut w.p)
+            return intrinsic(name, values, w.compute, mut w.p)
         }
         return inline_function(s, f, values, mut w)
     }
@@ -1149,7 +1191,44 @@ fn emit_node(
             emit_expr(s, child, mut frame, mut w)
         },
         source.syntax.Block(stmts: stmts, tail: tail, ..) => {
-            for j in stmts.start .. stmts.start + stmts.len {
+            let mut start = stmts.start
+            let end = start + stmts.len
+            if let Some(BeforeReturn(first)) = frame.defer_loop {
+                // A varying return becomes a break. Keep preceding statements outside
+                // its synthetic loop so a later exit cannot taint an earlier barrier.
+                frame.defer_loop = None
+                let mut next = tail
+                while start < end {
+                    let value = match s.m.stmts[int.widen(start)] {
+                        source.syntax.Eval(v)
+                            | source.syntax.Let(value: v, ..)
+                            | source.syntax.Assign(value: v, ..) => v,
+                    }
+                    if source.lex.end(source.syntax.expr_span(s.m, value)) > first {
+                        next = Some(value)
+                        break
+                    }
+                    emit_statement(s, int.widen(start), mut frame, mut w)?
+                    start += 1
+                }
+                // The guard itself may exchange words before any invocation exits.
+                if let Some(v) = next && !s.c.constant[int.widen(v.index)] {
+                    if let source.syntax.If(
+                        condition: test,
+                        ..,
+                    ) = source.syntax.expr(
+                        s.m,
+                        v,
+                    ) && source.lex.end(source.syntax.expr_span(s.m, test)) <= first {
+                        frame.defer_loop = Some(AfterCondition(test))
+                    }
+                }
+                if option.is_none(frame.defer_loop) {
+                    shader.begin_loop(mut w.p)
+                    mark(s, true, mut w)
+                }
+            }
+            for j in start .. end {
                 emit_statement(s, int.widen(j), mut frame, mut w)?
             }
             if let Some(last) = tail {

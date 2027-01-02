@@ -187,6 +187,29 @@ Run `hirsel build . --gpu bins.gpu.json -o bins.json`. Use `--emit native` to bu
 
 Choose a map for one output per x with a generated tail guard. Only general compute accepts the other two grid coordinates and explicit stores and atomic updates. The compiler checks the stage and resource classes. The host packer rejects aliased writable slots. The author of a general compute entry must also prove the accessed words are in range and that ordinary stores from different invocations are disjoint. The compiler cannot infer those facts for arbitrary address expressions.
 
+### Sharing values within a workgroup
+
+Only a `compute` entry or its helpers can call `gpu.workgroup_size()` and `gpu.workgroup_shuffle(value, lane)`. Size is the product of the plan's three workgroup dimensions. The exchange returns the u32 supplied at the same call by the invocation whose local index is `lane`. Each invocation may request a different lane. A lane outside the group returns zero.
+
+Every invocation in the group must reach each exchange together, including lanes past the end of the input. The compiler rejects divergent calls. Use a neutral value for inactive lanes and guard memory access separately. This example computes an inclusive sum within each group. Choose a one-dimensional workgroup and separate input and output buffers with at least `count` words.
+
+```hirsel
+pub fn prefix(i: u32, data: gpu.Read, sums: gpu.Write, count: u32) {
+    let mut value = if i < count { gpu.load(data, i) } else { 0u32 }
+    let mut stride = 1u32
+    while stride < gpu.workgroup_size() {
+        let source = gpu.local_index() -% stride
+        value = value +% gpu.workgroup_shuffle(value, source)
+        stride = stride *% 2u32
+    }
+    if i < count {
+        gpu.store(sums, i, value)
+    }
+}
+```
+
+The wrapping subtraction makes a missing predecessor read zero. All exchanges reuse one shared word per invocation. Each exchange synchronizes this shared storage. Other buffers still require their own ordering, and workgroups cannot exchange values within a dispatch. To scan the full input, combine the group totals in subsequent dispatches.
+
 ### Packed half precision
 
 The shader compiler supports `f16` locals, literals, helper parameters and results. Push fields and storage access still use whole words. Use `int.truncate` from u32 to u16 and `int.widen` back to u32 to unpack and pack the words explicitly. The high bits of a u16 are always zero. The compiler accepts bitwise operations and wrapping addition, subtraction and multiplication on u16. A u32 shift needs a proven count below 32.
