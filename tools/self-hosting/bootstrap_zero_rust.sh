@@ -152,20 +152,6 @@ NAMES
         link target/launcher
         shell=(--launcher-shell target/launcher/linux-x86_64 "$(sha256sum "$scratch/target/launcher/linux-x86_64" | cut -d' ' -f1)")
     fi
-    # A seed without the launcher's manifest knows only the sources that it was built from, and it
-    # names those files. Hand it each other row through the CLI manifest, which it reads. It names
-    # the three files excepted here in two parts. This step can go once the pinned seed has the manifest.
-    cli=compiler/hirsel-cli-args
-    rows=tools/self-hosting/launcher.hdata
-    grep -qF "$rows" "$seed" || while IFS=: read -r file module; do
-        case $file in core/std/zstd-tables.hirsel | core/std/zstd-encoder.hirsel | */prepared_pkg_codec.hirsel) continue ;; esac
-        if grep -qF "${file##*/}" "$seed"; then continue; fi
-        copy=seed_${file//\//_}
-        cp "$file" "$scratch/$cli/$copy"
-        edit "$scratch/$cli/hirsel.hdata" "s/.*(\"test_controls.hirsel\", \"test_controls\"),.*/        (\"$copy\", \"$module\"),\\
-&/"
-    done < <(sed -n 's/^ *("\([^"]*\.hirsel\)", "\([^"]*\)"),$/tools\/self-hosting\/\1:\2/p' "$scratch/$rows" |
-        sed -e 's/^tools\/self-hosting\/\.\.\/\.\.\///' -e 's/^tools\/self-hosting\/\.\.\//tools\//')
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"

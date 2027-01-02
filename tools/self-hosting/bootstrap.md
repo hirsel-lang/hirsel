@@ -226,11 +226,6 @@ manifest nor the command line can change the recipe. The emitter checks the targ
 qualified entry, signature and grants and binds only the entry module's private
 `worker_startup_image` to the launcher's discovery slot.
 
-The pinned seed is older than that list and knows only the files it was built from, so
-`bootstrap_zero_rust.sh --reader` hands it the others. That covers the rows alone: when `hirsel`
-starts to use a new module of a package under `dependencies`, give the module a row as well until
-the pinned seed has it. A seed built since the list exists reads it, and that step can go.
-
 ## Git library
 
 The launcher and Hirsel CI use the 37 sources of
