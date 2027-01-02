@@ -1033,7 +1033,9 @@ classes. The concrete host binds row addresses when it loads the module.
 1. **Frame pointers** are kept in every compiler-generated function, including leaves. Each
    one saves the caller's frame pointer before its body runs. Only an entry guard that
    compares one argument may return before that. A leaf that stores nothing reserves no
-   stack below the saved frame pointer.
+   stack below the saved frame pointer. On x86-64 Linux, a function that uses the stack only
+   for a frame of at most 128 bytes leaves `rsp` at the saved frame pointer and keeps the frame
+   below it, where signal handlers do not write.
 2. **CFI is not resident.** A module's `cfi` section holds DWARF call frame information
    whose code addresses are offsets into `text`, with one CIE per module and one FDE per
    span. It stays in the content store. The loader does not read it and registers nothing

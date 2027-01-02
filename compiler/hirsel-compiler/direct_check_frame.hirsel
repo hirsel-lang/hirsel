@@ -262,7 +262,122 @@ pkg fn x86_opening(m: member.Member) -> Result[(), RefFault] {
         return Error(Member(member.SectionCount))
     }
     let s = m.sections[c]
-    x86_prologue(ir.slice_list(m.bytes, s.start, s.start + s.len), m.exec.entry, m.exec.frame)
+    let code = ir.slice_list(m.bytes, s.start, s.start + s.len)
+    if x86_prologue(code, m.exec.entry, m.exec.frame)? {
+        let mut lengths: List[u64] = ir.empty_list()
+        let mut insns: List[Insn] = ir.empty_list()
+        scan(code, ir.empty_list(), false, mut lengths, mut insns)?
+        x86_stays_below(m, code, lengths)?
+    }
+    Ok(())
+}
+
+/// Whether compiled function `m` keeps its frame below an unmoved rsp.
+pkg fn x86_frame_below(m: member.Member) -> bool {
+    let Some(c) = member.code_section(m) else {
+        return false
+    }
+    let s = m.sections[c]
+    let code = ir.slice_list(m.bytes, s.start, s.start + s.len)
+    x86_prologue(code, m.exec.entry, m.exec.frame) == Ok(true)
+}
+
+// A frame below rsp is safe only on a system whose signal handlers skip it, and only while
+// nothing else in the function uses the stack.
+fn x86_stays_below(m: member.Member, code: Bytes, lengths: List[u64]) -> Result[(), RefFault] {
+    if m.header.target != member.X86_64Linux {
+        return Error(Metadata(at: m.exec.entry))
+    }
+    let mut at = m.exec.entry
+    if x86_early_return(code, at) {
+        at += 15
+    }
+    at += 4
+    while at < list.len(code) {
+        let n = length_at(lengths, at)
+        if n == 0 || uses_rsp(code, at, n) {
+            return Error(Metadata(at: at))
+        }
+        at += n
+    }
+    Ok(())
+}
+
+// Whether the instruction of `n` bytes at `at`, after the frame opens, may read or write rsp
+// other than by `pop rbp` and `ret`. Two-byte and vector opcodes reach it only through an address.
+fn uses_rsp(code: Bytes, at: u64, n: u64) -> bool {
+    let end = at + n
+    let mut pc = at
+    let first = code[pc]
+    if first == 0x66 || first == 0xF2 || first == 0xF3 || first == 0x64 || first == 0xF0 {
+        pc += 1
+    }
+    let mut high_reg = false
+    let mut high_base = false
+    let mut short = true
+    if pc < end && code[pc] & 0xF0 == 0x40 {
+        high_reg = code[pc] & 4 != 0
+        high_base = code[pc] & 1 != 0
+        pc += 1
+    }
+    if pc >= end {
+        return true
+    }
+    let op = code[pc]
+    if op == 0xC5 {
+        short = false
+        pc += 3
+    } else if op == 0xC4 {
+        short = false
+        high_base = pc + 1 < end && code[pc + 1] & 0x20 == 0
+        pc += 4
+    } else if op == 0x0F {
+        short = false
+        if pc + 1 >= end {
+            return true
+        }
+        let next = code[pc + 1]
+        if next & 0xF0 == 0x80 || next == 0x0B {
+            return false
+        }
+        pc += if next == 0x38 || next == 0x3A {
+            3
+        } else {
+            2
+        }
+    } else {
+        if op == 0x5D && n == 1 || op == 0xC3 {
+            return false
+        }
+        if op & 0xF0 == 0x50 || op == 0xC9 || op == 0xE8 || op == 0xFF {
+            return true
+        }
+        // Immediates, jumps and accumulator forms have no operand byte.
+        if op & 0xF0 == 0x70
+            || op & 0xF0 == 0xB0
+            || op == 0xE9
+            || op == 0xEB
+            || op < 0x40 && op & 7 >= 4
+            || op >= 0x90 && op < 0xC0
+            || op == 0xF9 {
+            return false
+        }
+        pc += 1
+    }
+    if pc >= end {
+        // Only an instruction without operands ends at its opcode.
+        return short
+    }
+    let m = code[pc]
+    if m >> 6 != 3 {
+        if m & 7 == 4 && (pc + 1 >= end || code[pc + 1] & 7 == 4 && !high_base) {
+            return true
+        }
+    } else if short && m & 7 == 4 && !high_base {
+        return true
+    }
+    let names_reg = op < 0x40 || op >= 0x60 && op < 0x70 || op >= 0x84 && op < 0x90
+    short && names_reg && (m >> 3) & 7 == 4 && !high_reg
 }
 
 // A routine or supplied code may have no frame.
@@ -278,7 +393,11 @@ fn x86_member_prologue(m: member.Member, lengths: List[u64]) -> Result[(), RefFa
     if length_at(lengths, entry) == 0 {
         return Error(Metadata(at: entry))
     }
-    x86_prologue(ir.slice_list(m.bytes, s.start, s.start + s.len), entry, m.exec.frame)
+    let code = ir.slice_list(m.bytes, s.start, s.start + s.len)
+    if x86_prologue(code, entry, m.exec.frame)? {
+        x86_stays_below(m, code, lengths)?
+    }
+    Ok(())
 }
 
 // A return before the frame opens may only compare an argument, return an argument
@@ -308,7 +427,8 @@ pkg fn x86_early_return(code: Bytes, at: u64) -> bool {
     cmp && mov
 }
 
-fn x86_prologue(code: Bytes, entry: u64, frame: u64) -> Result[(), RefFault] {
+// Whether the function at `entry` keeps its frame of `frame` bytes below an unmoved rsp.
+fn x86_prologue(code: Bytes, entry: u64, frame: u64) -> Result[bool, RefFault] {
     if frame % 16 != 0 || frame > x86_64.FRAME_LIMIT {
         return Error(Metadata(at: entry))
     }
@@ -321,6 +441,12 @@ fn x86_prologue(code: Bytes, entry: u64, frame: u64) -> Result[(), RefFault] {
         return Error(Metadata(at: entry))
     }
     let mut pc = open + 4
+    if frame != 0
+        && frame <= direct.RED_ZONE
+        && !bytes_match(code, pc, b"\x48\x83\xec")
+        && !bytes_match(code, pc, b"\x48\x81\xec") {
+        return Ok(true)
+    }
     let mut opened = 0u64
     let mut unprobed = 0u64
     while opened < frame {
@@ -374,7 +500,7 @@ fn x86_prologue(code: Bytes, entry: u64, frame: u64) -> Result[(), RefFault] {
             pc += 8
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 // Check a body's machine plan.
