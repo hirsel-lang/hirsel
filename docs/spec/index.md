@@ -72,8 +72,8 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [Memory](memory.md) | MEM-1 to MEM-18, MEM-29, with engine references at MEM-31 and MEM-32 |
 | [Budgets](budgets.md) | MEM-19 to MEM-28, MEM-30, MEM-33, MEM-34 |
 | [Failure](failure.md) | FAIL-1 to FAIL-17 |
-| [Tasks](tasks.md) | CONC-1 to CONC-15, CONC-17 |
-| [Capabilities](capabilities.md) | CAP-1 to CAP-11 |
+| [Tasks](tasks.md) | CONC-1 to CONC-15, CONC-17, CONC-18 |
+| [Capabilities](capabilities.md) | CAP-1 to CAP-11 (including CAP-7a) |
 | [Protected values](secret.md) | SECRET-1 to SECRET-7 |
 | [Semantics](semantics.md) | SEM-1 to SEM-11 |
 | [Programs](programs.md) | PROG-1 to PROG-6, PROG-9 to PROG-11 ([Map index](../implementation/map-index.md) is an implementation document) |
@@ -88,24 +88,27 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [Launch](launch.md) | |
 | [Operator settings](settings.md) | SET-1 to SET-5 (built for Place, Store and Host owners) |
 | [Foreign calls](foreign.md) | FFI-1 to FFI-16 |
-| [Process creation](exec.md) | EXEC-1 to EXEC-8 |
+| [Process creation](exec.md) | EXEC-1 to EXEC-11 |
 | [In-process code loading](packing.md) | PACK-1 to PACK-19 |
 | [SDK](sdk.md) | |
 | [Client kernel](CLIENT-SPEC.md) | |
 | [Registry](registry.md) | |
 | [Fleet](fleet.md) | FLT-1 to FLT-10 |
-| [Certs](certs.md) | CERT-1 to CERT-7 |
+| [Certs](certs.md) | CERT-1 to CERT-9 |
 | [Tenants](tenants.md) | TEN-1 to TEN-5, TEN-7, TEN-8 |
 | [Compute](compute.md) | COMP-1 to COMP-10 |
 | [GPU shaders](gpu.md) | |
 | [Embedding](embed.md) | EMB-1 to EMB-9 |
 | [Core library](core.md) | |
+| [Unicode](unicode.md) | UNI-1 to UNI-8 |
 | [Core cryptography](core-crypto.md) | |
 | [HTTP/1.1 trailers](http1-trailers.md) | |
 | [Provider operations](provider-operations.md) | |
 | [Release statements](release-statements.md) | |
 | [Unit stream format](unit-stream-format.md) | |
 | [Reserved](reserved.md) | |
+
+Normative version-pin files in this directory: `inline-toolchain-floor` and `package-minimum-base`.
 
 See the [library list](../../README.md#whats-included) for separate repositories
 and [Hirsel formats](https://github.com/hirsel-lang/formats) for the TOML, YAML,

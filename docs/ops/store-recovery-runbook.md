@@ -70,17 +70,9 @@ Check for `result.phase` equal to `installed` and `result.health` equal to `Serv
 
 ## Restore to a standalone Bucket
 
-**`hirsel store restore` cannot write to a Bucket in this version.** It refuses a `--to @PROFILE.json` destination.
+**`hirsel store restore` cannot read from or write to a Bucket Place profile in this version.** It refuses `--from @PROFILE.json` and requires `--to` to be a relative Directory path.
 
-Put the destination profile in an operator-owned file under a trusted directory. Give the destination its own empty prefix and write credential. Supply the source Place and host stream coordinates from deployment configuration. Use JSON null for a namespace that is absent.
-
-```json
-{"location":{"endpoint":"https://objects.example.org","region":"auto","bucket":"recovery","prefix":"children/drill/"},"level":"bucket","source_place":null,"host_stream":null}
-```
-
-Set `HIRSEL_RESTORE_BUCKET_ACCESS_KEY_ID` and `HIRSEL_RESTORE_BUCKET_SECRET_ACCESS_KEY` for that prefix. Temporary credentials also need `HIRSEL_RESTORE_BUCKET_SESSION_TOKEN` and the RFC 3339 `HIRSEL_RESTORE_BUCKET_SESSION_EXPIRATION` it lapses at. Use `--to @/absolute/path/to/bucket.json` with the same plan and decision commands. If the commit reply is lost, `op get` can identify the published child from the destination with its own credential.
-
-A Platform embedding that supplies Bucket backing can enroll the published child with `add_restored_bucket_group`. Quiesce writes before capturing the source and verify the backup against the last acknowledged boundary. Complete retirement of any parent group in the same Catalog before enrollment. Supply a scoped client for the published prefix and the retained release description. Keep the publication receipt and leave the destination unopened by other writers before enrollment. The native `hirsel host adopt` command accepts only a published Directory child. A streamed Bucket also requires host-owned credentials, a slot for the child, conditional ATTACH and acknowledgement of its current claim.
+A Platform embedding that supplies Bucket backing can enroll a published Bucket child with `add_restored_bucket_group`. Quiesce writes before capturing the source and verify the backup against the last acknowledged boundary. Complete retirement of any parent group in the same Catalog before enrollment. Supply a scoped client for the published prefix and the retained release description. Keep the publication receipt and leave the destination unopened by other writers before enrollment. The native `hirsel host adopt` command accepts only a published Directory child. A streamed Bucket also requires host-owned credentials, a slot for the child, conditional ATTACH and acknowledgement of its current claim.
 
 ## Retire the old incarnation
 

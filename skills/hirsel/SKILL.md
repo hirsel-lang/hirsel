@@ -36,8 +36,8 @@ Read AGENTS.md and hirsel.hdata (new manifests use deterministic `("src/**/*.hir
 - Waiting is inferred; require `nowait` to forbid waiting, `nofail` to forbid
   failures, and `noalloc` to forbid allocation (reserve first, check
   `list.append_within(mut dst, src)`).
-- Pass capabilities and `Secret[T]` explicitly (`HIRSEL_RECORD_MODE=sealed` for
-  recording). Narrow dirs with `host.read_only(d)`. Check program grants separately
+- Pass capabilities and `Secret[T]` explicitly (`HIRSEL_RECORD_MODE=sealed` with
+  `HIRSEL_RECORD_KEY=PATH` for recording). Narrow dirs with `host.read_only(d)`. Check program grants separately
   from `tests.grants`. Trace with `hirsel inspect --why-grant Stdout`.
 
 ## Verify the change
@@ -47,6 +47,6 @@ Read AGENTS.md and hirsel.hdata (new manifests use deterministic `("src/**/*.hir
    for syntax-aware 3-way merges.
 2. Run `hirsel test --list` and `hirsel test --exact NAME`. Use `--sim --seed 7`
    or `hirsel sim` for `@sim`, and `hirsel prove` for `@rule`/`@prove`. Keep repro lines.
-3. Run with `hirsel run`, `hirsel dev`, or `--gpu` on `hirsel build` / `hirsel dev`
-   for shaders. Profile via `hirsel docs show guide/cookbook#find-the-hot-spot`.
+3. Run with `hirsel run`, `hirsel dev`, or `--gpu PLAN.json -o OUT` on `hirsel build`
+   and `hirsel dev` for shaders. Profile via `hirsel docs show guide/cookbook#find-the-hot-spot`.
    Check flags via `hirsel docs show command/test#exact`.

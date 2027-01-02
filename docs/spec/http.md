@@ -1567,7 +1567,7 @@ via a validator. A gone alias can check only the encoded keys.
 | 6 | u64 | a **string** of canonical decimal, because JSON numbers above 2^53 are not portable | canonical decimal |
 | 7-9 | i8, i16, i32 | a number matching `-?(0\|[1-9][0-9]*)`, in range, with no `-0` | the same |
 | 10 | i64 | a **string** of canonical decimal | canonical decimal |
-| 11, 12, 22 | f32, f64, f16 | below | refused at bind |
+| 11, 12, 22-25 | f32, f64, f16, bf16, f8e4m3, f8e5m2 | below | refused at bind |
 | 13 | String | a string. `\u` escapes decode; a lone surrogate gives 400. The output escapes `"`, `\` and U+0000-U+001F as `\u00XX`, and nothing else | path: percent-decoded; query: form-decoded (`+` is a space, then percent-decoding). Must be UTF-8 |
 | 14 | `List[u8]` (Bytes) | a string in RFC 4648 §4 base64 with padding; non-canonical padding bits give 400 | refused |
 | 14 | `List[E]` | an array, in order. An E with LEAST 0 is refused at bind | query only, below |
@@ -1590,11 +1590,14 @@ RFC 3986, where `+` is literal.
 Nullability follows nominal and `via` definitions down to unit or Option. Refuse `Option[T]`
 at bind when T itself admits `null`.
 
-Floats accept JSON numbers and the strings `"NaN"`, `"Infinity"` and `"-Infinity"`. Round
+`f16`, `bf16`, `f8e5m2`, `f32`, and `f64` accept JSON numbers and the strings `"NaN"`,
+`"Infinity"` and `"-Infinity"`. `f8e4m3` has no infinity: it accepts only JSON numbers and
+`"NaN"`, refusing `"Infinity"` and `"-Infinity"` with 400. Round
 once to the target width, nearest, ties to even. A finite number rounding beyond that width
 gives 400. Finite output uses ECMA-262's fixed/exponent choice and shortest round-trip
 digits at the target width. Emit negative zero as `-0`. Non-finite values use the strings
-above. `"NaN"` means the codec's canonical quiet NaN.
+above. `"NaN"` means the codec's canonical quiet NaN. (SDK JSON uses `"inf"`/`"-inf"`
+instead; see [SDK terminal JSON encoding](sdk.md#calling-an-entry-from-the-terminal).)
 
 Map insertion order is part of the value and its digest. The TypeScript client uses pair
 arrays or insertion-ordered ES Maps.

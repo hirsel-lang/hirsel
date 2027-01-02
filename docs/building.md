@@ -1,6 +1,6 @@
 # Building and running Hirsel programs
 
-The compiler always applies its optimizations and keeps frame pointers even in leaf functions. Because there is one native build mode, `--release` was removed and is rejected if passed.
+The compiler always applies its optimizations and keeps frame pointers even in leaf functions. Because `build` and `test` have one native mode, `--release` was removed from them and is rejected if passed.
 See the [language specification](spec/index.md) for language and capability rules.
 
 ## The installation

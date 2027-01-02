@@ -546,10 +546,12 @@ host. The physical generation is
 `$HIRSEL_HOME/toolchains/<canonical-tag>/<host>/<archive-sha256>/`.
 
 A warm pin uses authenticated local bytes. A cold pin may fetch its exact
-record and host archive, including under `--locked`. A compiler-owned `--offline` or
-`--frozen` ([packages §8](packages.md#8-hirsellock)), a manager
+record and host archive, including under `--locked`. A compiler-owned `--offline`, a manager
 command's `--offline`, or `HIRSEL_OFFLINE=1` forbids all transport, including discovery, DNS,
-freshness checks and self-update. An unknown argument boundary also forbids transport.
+freshness checks, self-update, HTTP remote caches, the Depot and the worker pool. `--frozen`
+([packages §8](packages.md#8-hirsellock)) forbids package, registry, toolchain-pin, freshness,
+self-update and HTTP remote-cache transport while still permitting the configured Depot and
+worker pool. An unknown argument boundary also forbids transport.
 An offline miss names the requested release, host and preinstallation command. Manager
 commands have no lock, so they take `--offline` and refuse `--locked` and `--frozen`.
 

@@ -28,8 +28,10 @@ the place it views and the later read that keeps it borrowed. A loan with no
 later read at the operation is reported as such.
 
 An editor can send the custom LSP request `hirsel/ownership` for an open document.
-Positions use the negotiated encoding and start at 0. Supply the document version
-to reject a request sent for an older revision.
+Positions use the negotiated encoding and start at 0. Supply `textDocument.version`
+to reject a request sent for an older revision (the server returns JSON-RPC error
+`-32801` `"Content modified"` on a version mismatch). While workspace changes are
+pending, the server returns an unknown result (`"Workspace changes are pending."`).
 
 ```json
 {"textDocument":{"uri":"file:///project/main.hirsel","version":7},"position":{"line":3,"character":4}}
@@ -81,6 +83,19 @@ Open a `.hirsel` or `.hdata` file to start the server, and hover a symbol or che
 ## LSP client options and custom requests
 
 The sections below document `hirsel lsp` protocol options for editor integrations. For command-line semantic merge checks without an LSP client, run `hirsel merge BASE LEFT RIGHT [MERGED] [--apply] [--json]`.
+
+### Expression evaluation (`hirsel/eval`)
+
+An editor can send the custom LSP request `hirsel/eval` to evaluate a constant or
+pure Hirsel expression in the context of an open document:
+
+- `textDocument`: `{ "uri": "..." }` identifying the open document;
+- `expression` (string) **or** `range` (`{ "start": ..., "end": ... }` using the negotiated position encoding) selecting the expression text.
+
+Missing or invalid `textDocument.uri` or an empty `expression`/`range` returns
+JSON-RPC error `-32602`. Otherwise the reply reports either a `"complete"` result
+with the evaluated value and JSON representation, or a refusal when the expression
+cannot be evaluated in the editor.
 
 ### Shadowed match arms (`shadowedArms`)
 

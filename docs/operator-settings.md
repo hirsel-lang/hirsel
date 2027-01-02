@@ -998,12 +998,6 @@ The native host binds this `u64` at startup. Default: 997, or one below a tenth 
 
 The native host binds this `u64` at startup. Default: 8192. Linux CPU stack snapshots take 8 through 65408 bytes in multiples of eight. Other providers refuse this setting.
 
-<a id="host-prof-rss-ms"></a>
-
-## `host.prof.rss_ms`
-
-The native host binds this `u64` at startup. Default: 10. Linux live sampled memory waits this many milliseconds between residency observations. The positive interval must convert to nanoseconds.
-
 <a id="host-prof-mem-rate"></a>
 
 ## `host.prof.mem_rate`

@@ -519,11 +519,13 @@ cannot be sent. `wait.set(n)` reserves space for `n` registrations and returns
 Zero raises `Bounds`. Register sources once, then wait as often as needed.
 
 ```hirsel
-let mut pending = wait.set(3)?
-channel.watch(mut pending, jobs, 10)
-conn.watch(mut pending, requests, 20)
-task.watch(mut pending, children, 30)
-let result = wait.next(mut pending, until)
+fn poll_any(jobs: Receiver[u64], requests: Inbox[u64], children: TaskSet[u64], until: Until) -> Result[WaitResult, Capacity] {
+  let mut pending = wait.set(3)?
+  channel.watch(mut pending, jobs, 10)
+  conn.watch(mut pending, requests, 20)
+  task.watch(mut pending, children, 30)
+  Ok(wait.next(mut pending, until))
+}
 ```
 
 A `watch` associates the caller's `u64` key with a `Receiver[T]`, an `Inbox[T]`

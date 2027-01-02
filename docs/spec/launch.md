@@ -953,7 +953,8 @@ objects it lacks.
    match the parameter type. For `Foreign[D]` the binding must also name the same
    interface definition identity D. The interface of each listed foreign function is one a
    `Foreign` binding names. A mismatch is `Binding`. For `Replay`: the signature is
-   exactly `fn() -> runner.ReplayEntry[G, H] nowait` for the toolchain's `runner@1`,
+   `fn() -> runner.ReplayEntry[G, H]` for the toolchain's `runner@1` and must not wait
+   (inferred or declared `nowait`),
    the export has no grant binding, and a recipe with a foreign leaf has no
    `Replay` export (FFI-8). For `Publish`: the member is `pub`, cannot wait, takes no
    capability parameter, its parameter and result types have a PACK-15 adapter, and no grant

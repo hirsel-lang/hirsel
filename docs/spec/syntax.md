@@ -41,8 +41,8 @@ may also use a keyword as its former name after `was` or as a member of a part p
 `parts` is contextual before `{` after record fields or a bodyless core record header.
 It remains an ordinary name elsewhere. In other positions a keyword cannot
 be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `byte_array`, `packed`,
-`streamable`, `codec` and `inert` in a bound list; `via` after a bound list, and `to` and `from` in
-its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `nowait` after a function, callable or closure header; `noalloc` after a function, callable or closure header, after `nowait`, and after a finalizer's parameter; `nofail` after a function, callable or closure header, in the place of `noalloc`; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `plain` before `[` at the start of a primary expression, unless a parameter, `let`, mapper or pattern earlier in the same item names a local `plain`, which `plain[i]` then indexes; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
+`streamable`, `readable`, `buildable`, `codec`, `inert` and `noalloc_drop` in a bound list; `via` after a bound list, and `to` and `from` in
+its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `nowait` after a function, callable or closure header; `noalloc` after a function, callable or closure header, after `nowait`, and after a finalizer's parameter; `nofail` after a function, callable or closure header, in the place of `noalloc`; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `plain` before `[` at the start of a primary expression, unless a parameter, `let`, mapper or pattern earlier in the same item names a local `plain`, which `plain[i]` then indexes; `pkg` in the visibility position of a named declaration; `cold` or `secret` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
 `View`, `Rc`, `Arc` and `Capacity`, are ordinary names. `_` is the discard pattern, and after `const` it names an assertion
 ([LANG-20](language.md#lang-20-constants)). In a function or closure parameter list,
 it discards the parameter without introducing a name. Each discarded parameter keeps its
@@ -275,7 +275,7 @@ ends in a block is written in parentheses.
 ```ebnf
 (* files and items *)
 file        = { NL | item, ( END | EOF ) }, EOF ;
-item        = { attribute }, ( [ visibility ], [ "cold" ], function
+item        = { attribute }, ( [ visibility ], [ "cold" | "secret" ], function
             | [ visibility, [ "opaque" ] ], type-def | [ visibility ], const-def | [ visibility ], bound-alias
             | "const", "_", ":", type, "=", expression )
             | "clone", fn-header, block ;

@@ -39,7 +39,7 @@
   a workdir.
 
 - **Per-generation asset tree handoff.** A start serves its staged assets by the launcher handing
-  the child its own generation's `tree` directory (dedicated children at fd 12 via `HIRSEL_ASSETS`,
+  the child its own generation's `tree` directory (dedicated children at fd 5 via `HIRSEL_ASSETS`,
   packed children by `SCM_RIGHTS` on the pack host's Start), and a read-only Dir grant whose first
   component the tree holds opens only in that tree (never the workdir); with a tree, a relative
   grant naming `..` is refused, and an absolute path skips the tree. One tree descriptor serves a
@@ -67,14 +67,14 @@
 - **Store integer helpers.** `core@1/int/div_ceil` and `core@1/int/next_power_of_two` are permitted
   in the frozen Store hook allowlist. Both are pure integer helpers and grant no authority.
 
-- **Store cursor observation.** `core@1/log/cursor_reads` replaces `core@1/log/append_sampled` in
-  the Store hook allowlist. A served call has no observation buffer and writes no witness evidence.
-  Detached `.hrep` replay records cursor keys and bounds in storage it supplies before the call.
-  Both paths must use the same guest cursor step budget. `Samples`, `SampleBuffer`, `samples` and
-  `finish_samples` remain in the allowlist while detached replay uses them; remove each allowlist
-  entry in the commit that removes its last use. The observation buffer is private to an attempt.
-  Its layout can change independently of the `.hrep` wire format; a change to the wire bytes must
-  bump the version and refuse the old format.
+- **Store cursor observation.** A served call has no observation buffer and writes no witness
+  evidence; `core@1/log/cursor_reads`, `core@1/log/append_sampled`, `Samples`, `SampleBuffer`,
+  `samples`, and `finish_samples` have all been removed from `core/HOOK-ALLOWLIST` (only
+  `core@1/log/Log`, `append`, `finish`, and `new` remain). Detached `.hrep` replay records cursor
+  keys and bounds in storage it supplies before the call. Both paths must use the same guest
+  cursor step budget. The observation buffer is private to an attempt. Its layout can change
+  independently of the `.hrep` wire format; a change to the wire bytes must bump the version and
+  refuse the old format.
 
 ## Single-host Apps vs userspace topologies
 

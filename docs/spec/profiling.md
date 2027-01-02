@@ -111,7 +111,7 @@ host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
 
 `run_meta` has the keys `hprof_version` (query/metadata schema version `1`, distinct from
-the binary archive header version `7`), `capture_mode`, `target`, `cmdline`,
+the binary archive header version `8`), `capture_mode`, `target`, `cmdline`,
 `build_id`, `image_digest`, `symbol_tier`, `clock`, `primary_event`,
 `primary_unit`, `freq_hz`, `fallback_reason`, `start_ns`, `duration_ns`,
 `samples_total`, `samples_lost`, `stacks_truncated`, `unwind_failed`,

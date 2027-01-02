@@ -11,18 +11,18 @@ as the bundle is. Each package uses `charge-v1`. Per-workload `DERIVATION.md`
 contains the hand-check output and named-site charge calculation.
 
 Each `corpus/m1/<workload>/SPEC.md` defines its algorithm, inputs, sizes, failure sites,
-observable output and small hand check. `inputs/` and `EXPECTED/` are committed fixtures;
+observable output and small hand check. `inputs/` holds the committed input fixtures;
 `cases.json` selects the input and variant for each case. Exit codes are 0 for success,
 2 for domain or I/O errors, 3 for Capacity and 4 for cancellation. Stderr is empty.
 Cleanup events appear before the final `failure=` line. Resources close exactly once.
 No depth limit, typed count-limit error, copy-on-write or shared mutex is part of M1.
 
-The committed inputs and expected outputs came from an independent Python oracle that
+The committed inputs came from an independent Python oracle that
 used Python's JSON decoder, OrderedDict, complete BFS paths, value arrays and byte-origin
 sets rather than the Rust storage implementations, and never ran Rust or Hirsel. That
-oracle and its Rust output verifier left the tree with the Rust toolchain; the expected
-files are now frozen. Each SPEC states the derivation of every input and expected file by
-case family.
+oracle, its Rust output verifier, and the 61 golden `EXPECTED/` output sets were retired
+(coverage now lives in `core/core/tests` and `core/std/tests`; see [`programs/m1/README.md`](programs/m1/README.md)).
+Each SPEC states the derivation of every input and expected output by case family.
 Checksums are unsigned sums of UTF-8 output bytes, without modulo reduction. They are
 known-answer checks, not collision-resistant integrity checks. Small cases also show
 full values, paths or pretty output. Arithmetic is checked in both of the Rust twins' profiles;
@@ -38,11 +38,13 @@ other idiomatic payloads. A named Capacity injection occurs before the named all
 or commit. It models portable admission, not a host allocator OOM or a guess at future
 canonical byte charges. Ordinary Rust allocation exhaustion remains environmental.
 
-[`programs/m1/README.md`](programs/m1/README.md) gives the command that runs the corpus as
-native code. The manifest includes all eighteen entries. JSON's matched entry uses `std.json`
+[`programs/m1/README.md`](programs/m1/README.md) records the retirement of the standalone
+M1 corpus runner; active coverage lives in `core/core/tests` and `core/std/tests`.
+The manifest includes nineteen entries (`support.hirsel` plus eighteen workload entries).
+JSON's matched entry uses `std.json`
 to size once and publish one closed indexed blob per document.
 `files` shares one implementation across its two entries, as its Rust twins do.
-The host outcome contract records the required mapping from `support.Error.code`
+The host outcome contract records the required mapping from `support.Error.exit.status`
 to 2, 3 or 4. PROG-3 itself defines an error outcome and does not specify OS exit
 status or error rendering; that mapping still needs driver support.
 
