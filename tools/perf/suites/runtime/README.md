@@ -1,7 +1,7 @@
 # Native runtime calibration
 
-The nightly run measures these Linux rows in a box window
-(`deploy/box-lease/`). The registered `hirsel-perf kit` recipe `runtime`
+The nightly run measures these Linux rows on a dedicated box. The
+registered `hirsel-perf kit` recipe `runtime`
 builds the four images: `runtime`, `runtime-burst`, `runtime-lazy` and
 `runtime-width`.
 The package and the compiler's core and std come from the `--source`
