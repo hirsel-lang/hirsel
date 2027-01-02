@@ -67,8 +67,9 @@ pub fn carrier(directory: String, take line: Line, tasks: Tasks, take ca: Receiv
   Store transaction the holder replaces that catalog's declarations and records the
   applied catalog position. Replaying a position or delivering an older one leaves the
   declarations unchanged. A replay may reconcile new operator pairs. An unchanged
-  ACME name keeps its order and alarms. A change of owner or
-  challenge retires work for the old declaration. When a name leaves, the holder
+  ACME name keeps its order and alarms. A change of owner with the same challenge
+  retires any in-flight order while retaining a valid unexpired certificate; a change of
+  challenge retires both the order and the certificate. When a name leaves, the holder
   deletes its `names`, `certs`, `orders` and `challenges` rows together. A name that an
   update took from a group leaves only when the host stops retaining the
   [earlier release](launch.md#the-edge-feed) that had it.
@@ -195,19 +196,22 @@ Before an order starts, and before a challenge is marked ready,
 is a count of events in a trailing window. At its limit the step does not start: the
 order's state is `Held(Deferred { by, until_ms })`, where `until_ms` is when the oldest
 counted event leaves the window, and that time is the row's next alarm. Nothing is
-dropped and no answer is changed: a held order runs when its window opens.
+dropped and no answer is changed: a held order runs when its window opens. If the host
+restarts with a raised or disabled budget, host sync re-evaluates held orders and re-arms
+any order whose budget now opens immediately or at an earlier deadline.
 
 | budget | key | counts | `letsencrypt` preset | reference CA limit |
 |---|---|---|---|---|
 | `Orders` | the account | new orders without `replaces` | 150 in 3 hours | 300 new orders per account per 3 hours |
 | `Domain` | the registered domain | new orders without `replaces` | 25 in 7 days | 50 new certificates per registered domain per 7 days |
-| `NameSet` | the name | new orders without `replaces` | 2 in 7 days | 5 new certificates per exact set of identifiers per 7 days |
+| `NameSet` | the name | new orders without `replaces` | 5 in 7 days | 5 new certificates per exact set of identifiers per 7 days |
 | `Failures` | the name | failed validations, with or without `replaces` | 3 in 1 hour | 5 authorization failures per identifier per account per hour |
 
-- The preset values are half of each Let's Encrypt limit or less, taken from
-  [Let's Encrypt's rate limits](https://letsencrypt.org/docs/rate-limits/). The limits
-  are the operator's settings `place.certs.budget.orders`, `.domain`, `.name_set` and
-  `.failures`, each a count and a window.
+- The `Orders`, `Domain` and `Failures` preset values are about half of Let's Encrypt's
+  limits, while `NameSet` matches Let's Encrypt's 5-per-7-days duplicate-certificate limit,
+  taken from [Let's Encrypt's rate limits](https://letsencrypt.org/docs/rate-limits/). The
+  limits are the operator's settings `place.certs.budget.orders`, `.domain`, `.name_set`
+  and `.failures`, each a count and a window.
 - That page exempts a renewal the CA's renewal information coordinates from every limit,
   when the order's `replaces` names a certificate that has not been replaced before. An
   order that carries `replaces` is therefore not counted against `Orders`, `Domain` or
@@ -399,7 +403,10 @@ its step, `attempt`, `retry_at` and last cause. For each host: the certificate s
 installed rows, each failed proof, and the KEK generations it holds. `certs.status_of`
 and `certs.statuses` read the per-name part from `certs`, `orders` and `names` in one
 snapshot, and `certs.rotation` reads the `kek` row. They return no blob. A `Deferred`
-order is `Held` with its `until`.
+order is `Held` with its `until`. When `Seed.errors` is set (as `certs_host` configures),
+renewal attempts also emit a single bounded, secret-free line to `stderr` when a
+certificate is issued, deferred by a budget, failed and scheduled for retry, unconfigured,
+or left doubtful.
 
 ### CERT-8: The carrier
 
@@ -522,7 +529,7 @@ it does any group's serving child.
 | `place.certs.budget.preset` | Place | `letsencrypt` for the two Let's Encrypt v2 directories, `none` for others |
 | `place.certs.budget.orders` | Place | 150 in 10,800 s |
 | `place.certs.budget.domain` | Place | 25 in 604,800 s |
-| `place.certs.budget.name_set` | Place | 2 in 604,800 s |
+| `place.certs.budget.name_set` | Place | 5 in 604,800 s |
 | `place.certs.budget.failures` | Place | 3 in 3,600 s |
 | `place.certs.dns_wait_s` | Place | 600 |
 | `host.edge.kek` | Host | none; a list of distinct u32 generation numbers provisioned under the host seal. With none, the host holds no `certs@1` |

@@ -1618,7 +1618,7 @@ the certificate helper's `certs/` directory. Changes take effect at child start.
 | `contact`, `terms_agreed` | No contact and no agreement. Set a contact URI and accept terms before ordering. |
 | `eab_kid`, `eab_key_file` | Absent. Supply both the external account id and a file of raw HS256 key bytes, at least 32 bytes. |
 | `budget.preset` | `letsencrypt` for production and staging, `none` elsewhere. The former selects the shortlived profile for IP orders. |
-| `budget.orders`, `domain`, `name_set`, `failures` | The preset allows 150 in 10,800 seconds, 25 and 2 in 604,800 seconds, and 3 in 3,600 seconds respectively. Set `CertLimit(enabled: Some(false))` to disable a limit or set `count` and `window_s` to replace it. |
+| `budget.orders`, `domain`, `name_set`, `failures` | The preset allows 150 in 10,800 seconds, 25 and 5 in 604,800 seconds, and 3 in 3,600 seconds respectively. Set `CertLimit(enabled: Some(false))` to disable a limit or set `count` and `window_s` to replace it. |
 | `retry_initial_s`, `retry_max_s` | 60 and 21,600 seconds. Retries honor backoff and Retry-After with every preset. |
 | `cloudflare_api` | `https://api.cloudflare.com/client/v4`. The token can be sent only to the configured host. |
 | `route53_api` | `https://route53.amazonaws.com/2013-04-01`. Include the version path in overrides. Both DNS bases require verified HTTPS. |
