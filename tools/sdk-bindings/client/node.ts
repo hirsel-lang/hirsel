@@ -5,9 +5,9 @@ import {open, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFi
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {
-  admitImage, applyPatch, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, installationRows, intact,
-  matchesRecords, matchesScope, readInstallationRows, RECOVERY_VERSION, type ImageIndex, type Installation, type InstallationRows,
-  type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
+  admitImage, applyPatch, copyInstallation, CorruptState, decodeState, encodeEdits, encodePatch, encodeState, installationRows,
+  intact, matchesRecords, matchesScope, readInstallationRows, RECOVERY_VERSION, type ImageIndex, type Installation,
+  type InstallationRows, type InstallationScope, type Lease, type QueueEdits, type Storage, type StreamEdits,
 } from './persistence.js';
 import {NodeKept} from './node-kept.js';
 export {KeptImages} from './kept.js';
@@ -127,7 +127,7 @@ export class NodeStorage implements Storage {
 
   async read(): Promise<Installation | null> {
     const journal = await this.load();
-    return journal && structuredClone(journal.state);
+    return journal && copyInstallation(journal.state);
   }
 
   async [readInstallationRows](scope: InstallationScope): Promise<InstallationRows | undefined> {
@@ -163,11 +163,11 @@ export class NodeStorage implements Storage {
     });
     if (!previous || previous.state.generation !== state.generation ||
         previous.state.installation !== state.installation || previous.state.version !== state.version) {
-      await this.checkpoint(structuredClone(state));
+      await this.checkpoint(copyInstallation(state));
       return;
     }
     const frame = encodeFrame(encodePatch(previous.state, state));
-    await this.append(previous, frame, () => structuredClone(state));
+    await this.append(previous, frame, () => copyInstallation(state));
   }
 
   // One frame holds the stream records and the stored intents of a bind or a settlement, so a
@@ -207,15 +207,15 @@ export class NodeStorage implements Storage {
   async putImage(key: string, snapshot: Uint8Array, bytesMax: number): Promise<void> {
     await mkdir(this.imagesPath, {recursive: true, mode: 0o700});
     const index: ImageIndex = {seq: 0, entries: {}}, files: [string, BigIntStats][] = [];
-    for (const name of await readdir(this.imagesPath)) {
-      if (!/^[0-9a-f]{64}$/.test(name)) continue;
-      const found = await stat(join(this.imagesPath, name), {bigint: true}).catch(missing);
-      if (found) files.push([name, found]);
-    }
+    const [dirEntries, keptBytes] = await Promise.all([readdir(this.imagesPath), this.kept?.bytes() ?? Promise.resolve(0)]);
+    const hexNames = dirEntries.filter(name => /^[0-9a-f]{64}$/.test(name));
+    const stats = await Promise.all(hexNames.map(async name =>
+      [name, await stat(join(this.imagesPath, name), {bigint: true}).catch(missing)] as const));
+    for (const [name, found] of stats) if (found) files.push([name, found]);
     files.sort(([a, x], [b, y]) => x.mtimeNs < y.mtimeNs ? -1 : x.mtimeNs > y.mtimeNs ? 1 : a < b ? -1 : 1);
     for (const [name, found] of files) index.entries[name] = [Number(found.size), ++index.seq];
     // Kept bytes are charged first: an ordinary snapshot never displaces a pin.
-    const room = bytesMax - (await this.kept?.bytes() ?? 0);
+    const room = bytesMax - keptBytes;
     const name = imageFile(key), {store, evict} = admitImage(index, name, snapshot.length, room);
     for (const old of evict) await unlink(join(this.imagesPath, old)).catch(missing);
     if (!store) return;

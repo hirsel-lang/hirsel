@@ -61,7 +61,12 @@ export interface Sub extends ImageState {
 }
 export type Proof = ReadonlyMap<bigint, bigint | null>;
 
-export const key = (b: Uint8Array) => Array.from(b, n => n.toString(16).padStart(2, '0')).join('');
+const HEX = Array.from({length: 256}, (_, i) => i.toString(16).padStart(2, '0'));
+export function key(b: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < b.length; i++) out += HEX[b[i]!]!;
+  return out;
+}
 
 // `row` is the slot row as received, kept so a snapshot stores it as received.
 export type ImageValue = {raw: Uint8Array; decoded: unknown; row?: SlotRow};
@@ -133,22 +138,60 @@ export function imageCovers(sub: Sub): SlotCover[] {
 
 // Groups apply in wire order. A Complete discards the value and rows that earlier groups
 // of its sub carried and keeps their events; a later Delta's rows follow the earlier rows.
-export function foldGroups(groups: readonly Group[]): Map<number, GroupStep> {
+export function foldGroups(groups: readonly Group[], parsedCovers?: readonly Map<number, Cover>[]): Map<number, GroupStep> {
   const steps = new Map<number, GroupStep>();
-  for (const group of groups) {
+  let ownedRows: Set<number> | undefined;
+  let ownedEvents: Set<number> | undefined;
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i]!;
     const sub = group.values[0];
     const prior = steps.get(sub);
-    const covers = groupCovers(group)!;
+    const covers = parsedCovers ? parsedCovers[i]! : groupCovers(group)!;
     if (group.tag === 'Complete') {
-      steps.set(sub, {sub, first: !prior || prior.first, replaced: true, value: group.values[1],
-        rows: group.values[2], events: prior?.events ?? [], covers});
+      ownedRows?.delete(sub);
+      if (prior) {
+        prior.replaced = true;
+        prior.value = group.values[1];
+        prior.rows = group.values[2];
+        prior.covers = covers;
+      } else {
+        steps.set(sub, {sub, first: true, replaced: true, value: group.values[1],
+          rows: group.values[2], events: [], covers});
+      }
       continue;
     }
     const [, value, rows, events] = group.values;
     const bytes = value.tag === 'Some' ? value.value : undefined;
-    if (!prior) steps.set(sub, {sub, first: false, replaced: false, value: bytes, rows, events, covers});
-    else steps.set(sub, {...prior, value: bytes ?? prior.value, rows: [...prior.rows, ...rows],
-      events: [...prior.events, ...events], covers: new Map([...prior.covers, ...covers])});
+    if (!prior) {
+      steps.set(sub, {sub, first: false, replaced: false, value: bytes, rows, events, covers});
+      continue;
+    }
+    if (bytes !== undefined) prior.value = bytes;
+    if (rows.length > 0) {
+      if (prior.rows.length === 0) {
+        prior.rows = rows;
+        ownedRows?.delete(sub);
+      } else {
+        if (!ownedRows?.has(sub)) {
+          (ownedRows ??= new Set()).add(sub);
+          prior.rows = prior.rows.slice();
+        }
+        for (let j = 0; j < rows.length; j++) prior.rows.push(rows[j]!);
+      }
+    }
+    if (events.length > 0) {
+      if (prior.events.length === 0) {
+        prior.events = events;
+        ownedEvents?.delete(sub);
+      } else {
+        if (!ownedEvents?.has(sub)) {
+          (ownedEvents ??= new Set()).add(sub);
+          prior.events = prior.events.slice();
+        }
+        for (let j = 0; j < events.length; j++) prior.events.push(events[j]!);
+      }
+    }
+    for (const [slot, cover] of covers) prior.covers.set(slot, cover);
   }
   return steps;
 }

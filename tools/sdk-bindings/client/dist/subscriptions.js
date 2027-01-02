@@ -109,6 +109,14 @@ export class Subscriptions {
          * @type {Group[]}
          */
         const accepted = [];
+        /**
+         * @type {Map<number, Cover>[]}
+         */
+        const parsedCovers = [];
+        const groupCounts = (/**
+         * @type {Map<number, number>}
+         */
+        (new Map()));
         for (const group of groups) {
             const wire = group.values[0];
             if (wire >= this.nextWire)
@@ -116,7 +124,8 @@ export class Subscriptions {
             const sub = this.instances.get(wire);
             if (!sub)
                 continue;
-            if (!groupCovers(group))
+            const covers = groupCovers(group);
+            if (!covers)
                 return;
             if (group.tag === 'Complete') {
                 initialized.add(sub);
@@ -136,23 +145,38 @@ export class Subscriptions {
                 }
             }
             accepted.push(group);
+            parsedCovers.push(covers);
+            groupCounts.set(wire, (groupCounts.get(wire) ?? 0) + 1);
         }
-        const folded = foldGroups(accepted);
-        const retained = new Map([...folded].map(([wire, group]) => [wire, new Set(group.rows)]));
+        const folded = foldGroups(accepted, parsedCovers);
         // A later Complete may replace an earlier group. Its discarded values
         // still need validation before any part of this frame can publish.
-        for (const group of accepted) {
-            const [wire, raw, rows] = group.values;
-            const sub = (/**
-             * @type {Sub}
+        if (folded.size < accepted.length) {
+            const retained = (/**
+             * @type {Map<number, Set<import("./protocol/codec.js").Row>>}
              */
-            (this.instances.get(wire)));
-            const value = raw instanceof Uint8Array ? raw : raw.tag === 'Some' ? raw.value : undefined;
-            if (value !== undefined && value !== folded.get(wire)?.value)
-                sub.codec.value(value);
-            for (const row of rows)
-                if (!retained.get(wire)?.has(row))
-                    sub.codec.row(row);
+            (new Map()));
+            for (const [wire, group] of folded) {
+                if ((groupCounts.get(wire) ?? 0) > 1)
+                    retained.set(wire, new Set(group.rows));
+            }
+            for (const group of accepted) {
+                const [wire, raw, rows] = group.values;
+                if ((groupCounts.get(wire) ?? 0) <= 1)
+                    continue;
+                const sub = (/**
+                 * @type {Sub}
+                 */
+                (this.instances.get(wire)));
+                const step = folded.get(wire);
+                const value = raw instanceof Uint8Array ? raw : raw.tag === 'Some' ? raw.value : undefined;
+                if (value !== undefined && value !== step?.value)
+                    sub.codec.value(value);
+                const kept = retained.get(wire);
+                for (const row of rows)
+                    if (!kept?.has(row))
+                        sub.codec.row(row);
+            }
         }
         for (const group of folded.values()) {
             const sub = this.instances.get(group.sub);
@@ -253,9 +277,21 @@ export class Subscriptions {
      * @returns {void}
      */
     undecided(queue) {
-        for (const sub of this.entries)
-            if (sub.proof && !sub.proof.has(queue))
-                sub.proof = new Map(sub.proof).set(queue, null);
+        /**
+         * @type {Map<Proof, Proof> | undefined}
+         */
+        let copied;
+        for (const sub of this.entries) {
+            const proof = sub.proof;
+            if (!proof || proof.has(queue))
+                continue;
+            let next = copied?.get(proof);
+            if (!next) {
+                next = new Map(proof).set(queue, null);
+                (copied ??= new Map()).set(proof, next);
+            }
+            sub.proof = next;
+        }
     }
     /**
      * @param {readonly Part[]} parts

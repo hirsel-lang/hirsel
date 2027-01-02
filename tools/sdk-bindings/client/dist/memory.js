@@ -1,8 +1,8 @@
 import { copyWant } from './bindings.js';
 /**
- * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueEdits, RetainedOutcome, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
+ * @import {Caller, ImageIndex, Installation, InstallationRows, InstallationScope, Lease, MemoryLedger, MemorySettleEntry, MemorySlot, OwedDelivery, QueueEdits, Storage, Stored, StreamEdits, StreamRecord} from './persistence.js'
  */
-import { admitImage, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock } from './persistence.js';
+import { admitImage, copyCaller, copyOutcome, copyStored, copyStreamRecord, intact, matchesRecords, matchesScope, maxU64, memoryLedger, patchMemory, queueKey, readInstallationRows, RECOVERY_VERSION, runMemoryInstallation, sameCaller, tryMemoryLock, unlockMemoryLock } from './persistence.js';
 const released = Promise.resolve();
 /**
  * @typedef {{ queue?: Array<() => void> }} LockCell
@@ -50,73 +50,6 @@ class MemoryLease {
         this.storage.releaseLock(this.name, this.cell);
         return released;
     }
-}
-/**
- * @param {Caller | null} caller
- * @returns {Caller | null}
- */
-function copyCaller(caller) {
-    return caller && { issuer: caller.issuer, subject: new Uint8Array(caller.subject) };
-}
-/**
- * @template {RetainedOutcome} T
- * @param {T} outcome
- * @returns {T}
- */
-function copyOutcome(outcome) {
-    if (outcome.tag === 'Returned')
-        return { ...outcome, value: new Uint8Array(outcome.value) };
-    return structuredClone(outcome);
-}
-/**
- * @param {Stored | null} row
- * @param {boolean} shareRequest
- * @returns {Stored | null}
- */
-function copyStored(row, shareRequest) {
-    if (!row)
-        return null;
-    const { delivery, retained } = row;
-    const owed = delivery && { ...delivery, outcome: copyOutcome(delivery.outcome) };
-    return { ...row, want: shareRequest ? row.want : copyWant(row.want),
-        args: shareRequest ? row.args : new Uint8Array(row.args),
-        caller: copyCaller(row.caller),
-        ...(owed && { delivery: owed }), ...(retained && { retained: { ...retained,
-                outcome: owed && retained.outcome === delivery?.outcome ? owed.outcome : copyOutcome(retained.outcome) } }) };
-}
-/**
- * @param {StreamRecord} record
- * @param {boolean} deep
- * @returns {StreamRecord}
- */
-function copyStreamRecord(record, deep) {
-    const { id, ordered, pending } = record;
-    /**
-     * @type {StreamRecord}
-     */
-    const copy = {
-        ...(id && { id: { t: id.t, n: id.n } }),
-        ...(ordered && { ordered: {
-                token: ordered.token, epoch: ordered.epoch, genesis: ordered.genesis,
-                history: { hi: ordered.history.hi, lo: ordered.history.lo }, branch: ordered.branch,
-                ...(ordered.settled !== undefined && { settled: ordered.settled }),
-                ...(ordered.allocated !== undefined && { allocated: ordered.allocated }),
-            } }),
-        caller: deep ? copyCaller(record.caller) : record.caller,
-        next: record.next,
-        retired: record.retired,
-        minter: record.minter,
-        sent: record.sent,
-    };
-    if (pending) {
-        copy.pending = deep ? {
-            ...pending,
-            want: copyWant(pending.want),
-            args: new Uint8Array(pending.args),
-            ...(pending.http && { http: { ...pending.http } }),
-        } : { ...pending };
-    }
-    return copy;
 }
 /**
  * @param {OwnedSlot} slot
@@ -544,30 +477,51 @@ export class MemoryStorage {
      * @returns {Promise<void>}
      */
     async write(state) {
-        const snapshot = structuredClone(state);
+        const caller = state.caller ? copyCaller(state.caller) : state.caller;
+        /**
+         * @type {Record<string, StreamRecord>}
+         */
+        const streams = {};
+        if (state.streams && typeof state.streams === 'object') {
+            for (const name in state.streams)
+                if (Object.hasOwn(state.streams, name)) {
+                    const stream = copyStreamRecord(state.streams[name], true);
+                    if (sameCaller(stream.caller, caller))
+                        ((/**
+                         * @type {{caller: Caller | null}}
+                         */
+                        (stream))).caller = caller;
+                    streams[name] = stream;
+                }
+        }
+        /**
+         * @type {Installation}
+         */
+        const snapshot = {
+            version: state.version,
+            installation: state.installation,
+            generation: state.generation,
+            caller,
+            directory: Array.isArray(state.directory) ? [...state.directory] : state.directory,
+            streams,
+            queue: {},
+        };
         this.clearLedgers();
         this.mutationEpoch++;
         this.matchedCaller = undefined;
-        const rawQueue = snapshot.queue;
-        snapshot.queue = {};
-        for (const name in snapshot.streams)
-            if (Object.hasOwn(snapshot.streams, name)) {
-                const stream = snapshot.streams[name];
-                if (sameCaller(stream.caller, snapshot.caller))
-                    ((/**
-                     * @type {{caller: Caller | null}}
-                     */
-                    (stream))).caller = snapshot.caller;
-            }
         this.installation = snapshot;
         this.isIntact = undefined;
         this.rows = undefined;
         this.deliveryCount = 0;
         this.deliveryNext = 0n;
+        const rawQueue = state.queue;
         if (rawQueue && typeof rawQueue === 'object' && !Array.isArray(rawQueue)) {
             for (const key in rawQueue)
                 if (Object.hasOwn(rawQueue, key)) {
-                    const row = rawQueue[key];
+                    const row = (/**
+                     * @type {Stored}
+                     */
+                    (copyStored(rawQueue[key], false)));
                     const parsed = parseQueueKey(key);
                     if (parsed && row && row.queue === parsed[0] && row.order === parsed[1]) {
                         this.putSlot(row, true);

@@ -133,7 +133,7 @@ private struct PartialRecord: Sendable {
 
 private enum AssemblyStep: Sendable {
     case incomplete
-    case complete(Frame)
+    case complete(Frame, Int)
     case invalid
 }
 
@@ -181,7 +181,7 @@ private struct LiveLink: Sendable {
         guard let frame = try? FrameCodec.decode(open.record),
               case let .batch(_, _, _, groups, _, _, _, _, _) = frame,
               groups.contains(where: { if case .complete = $0 { true } else { false } }) else { return .invalid }
-        return .complete(frame)
+        return .complete(frame, open.record.count)
     }
 
     func close() {
@@ -330,8 +330,10 @@ public actor RemoteSession {
     public func close() { _ = apply(.host(.close)) }
 
     @discardableResult
-    private func apply(_ input: StepInput, arrivalUs: UInt64 = 0, fromPeer: Bool = true) -> StepOutput {
-        let (next, output) = ClientState.step(state, input, arrivalUs: arrivalUs, fromPeer: fromPeer)
+    private func apply(_ input: StepInput, arrivalUs: UInt64 = 0, fromPeer: Bool = true,
+                       wireBytes: Int? = nil) -> StepOutput {
+        let (next, output) = ClientState.step(state, input, arrivalUs: arrivalUs, fromPeer: fromPeer,
+                                              wireBytes: wireBytes)
         state = next
 #if HIRSEL_TAP
         tapHook?(input, output)
@@ -488,7 +490,7 @@ public actor RemoteSession {
             link = .up(live)
             switch arrival {
             case let .bytes(bytes, arrivalUs):
-                if let frame = try? FrameCodec.decode(bytes) { received(live.attempt, frame, arrivalUs) }
+                if let frame = try? FrameCodec.decode(bytes) { received(live.attempt, frame, arrivalUs, bytes.count) }
                 else { lost(live.attempt, 1007, fromPeer: false) }
             case let .ended(code, fromPeer):
                 lost(live.attempt, code, fromPeer: fromPeer)
@@ -523,9 +525,10 @@ public actor RemoteSession {
         answerClock(confirmed: true)
     }
 
-    private func received(_ id: UInt64, _ frame: Frame, _ arrivalUs: UInt64) {
+    private func received(_ id: UInt64, _ frame: Frame, _ arrivalUs: UInt64, _ wireBytes: Int) {
         guard case var .up(live) = link, live.attempt == id else { return }
         var whole = frame
+        var recordBytes = wireBytes
         switch frame {
         case let .piece(transfer, total, offset, data):
             switch live.assemble(transfer, total, offset, data, recordLimit: state.recordLimit) {
@@ -536,8 +539,9 @@ public actor RemoteSession {
             case .incomplete:
                 link = .up(live)
                 return
-            case let .complete(record):
+            case let .complete(record, size):
                 whole = record
+                recordBytes = size
             }
         case .batch where live.assembling != nil:
             link = .up(live)
@@ -549,7 +553,7 @@ public actor RemoteSession {
             break
         }
         link = .up(live)
-        _ = apply(.received(id, whole), arrivalUs: arrivalUs)
+        _ = apply(.received(id, whole), arrivalUs: arrivalUs, wireBytes: recordBytes)
     }
 
     private func lost(_ id: UInt64, _ code: UInt32, fromPeer: Bool = true) {

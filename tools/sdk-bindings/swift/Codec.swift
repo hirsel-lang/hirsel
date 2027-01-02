@@ -29,9 +29,15 @@ public struct HirselCodec<Value: Sendable & Equatable>: Sendable {
     }
 
     public func encode(_ value: Value) throws -> Data {
-        var writer = WireWriter(key: key)
+        var writer = WireWriter(key: key, capacity: 64)
         try write(value, &writer)
         return writer.data
+    }
+
+    public func encodedSize(_ value: Value) throws -> Int {
+        var writer = WireWriter(key: key, counting: true)
+        try write(value, &writer)
+        return writer.byteCount
     }
 }
 
@@ -46,6 +52,8 @@ public struct WireReader {
     var at = 0
     var inverted = false
 
+    var remaining: Int { data.count - at }
+
     mutating func take(_ count: Int) throws -> Data.SubSequence {
         guard count <= data.count - at else { throw HirselCodecError.truncated }
         let start = data.startIndex + at
@@ -54,13 +62,19 @@ public struct WireReader {
     }
 
     mutating func word<T: FixedWidthInteger>(_ type: T.Type, ordered: Bool = false) throws -> T {
-        let bytes = try take(T.bitWidth / 8)
-        let mask: UInt8 = inverted ? 255 : 0
-        var value: T = 0
-        for (index, byte) in bytes.enumerated() {
-            let shift = (ordered ? bytes.count - 1 - index : index) * 8
-            value |= T(truncatingIfNeeded: byte ^ mask) << shift
+        let width = MemoryLayout<T>.size
+        guard width <= data.count - at else { throw HirselCodecError.truncated }
+        let offset = at
+        at += width
+        var raw = data.withUnsafeBytes { buf -> T in
+            var value: T = 0
+            withUnsafeMutableBytes(of: &value) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: buf[offset..<(offset + width)]))
+            }
+            return value
         }
+        if inverted { raw = ~raw }
+        var value = ordered ? T(bigEndian: raw) : T(littleEndian: raw)
         if ordered && T.isSigned { value ^= T.min }
         return value
     }
@@ -72,17 +86,54 @@ public struct WireReader {
 
 public struct WireWriter {
     let key: Bool
-    var data = Data()
+    let counting: Bool
+    var data: Data
+    var byteCount = 0
     var inverted = false
 
+    init(key: Bool, inverted: Bool = false, capacity: Int = 64, counting: Bool = false) {
+        self.key = key
+        self.counting = counting
+        self.inverted = inverted
+        self.data = counting || capacity <= 0 ? Data() : Data(capacity: capacity)
+    }
+
     public mutating func word<T: FixedWidthInteger>(_ word: T, ordered: Bool = false) {
-        let width = T.bitWidth / 8
-        let value = ordered && T.isSigned ? word ^ T.min : word
-        let mask: UInt8 = inverted ? 255 : 0
-        for index in 0..<width {
-            let shift = (ordered ? width - 1 - index : index) * 8
-            data.append(UInt8(truncatingIfNeeded: value >> shift) ^ mask)
+        let width = MemoryLayout<T>.size
+        if counting {
+            byteCount += width
+            return
         }
+        let adjusted = ordered && T.isSigned ? word ^ T.min : word
+        let raw = inverted ? ~adjusted : adjusted
+        let encoded = ordered ? raw.bigEndian : raw.littleEndian
+        withUnsafeBytes(of: encoded) { buf in
+            if let base = buf.baseAddress {
+                data.append(base.assumingMemoryBound(to: UInt8.self), count: width)
+            }
+        }
+    }
+
+    mutating func appendBytes(_ bytes: Data) {
+        if counting {
+            byteCount += bytes.count
+        } else {
+            data.append(bytes)
+        }
+    }
+
+    mutating func appendEscaped<S: Sequence>(_ bytes: S) where S.Element == UInt8 {
+        if counting {
+            var total = 2
+            for byte in bytes { total += byte == 0 ? 2 : 1 }
+            byteCount += total
+            return
+        }
+        for byte in bytes {
+            word(byte)
+            if byte == 0 { word(UInt8(255)) }
+        }
+        word(UInt16(0))
     }
 
     mutating func count(_ count: Int) throws {
@@ -250,32 +301,55 @@ extension Data: WireValue {
     public func write(_ writer: inout WireWriter) throws {
         if !writer.key {
             try writer.count(count)
-            writer.data.append(self)
+            writer.appendBytes(self)
             return
         }
-        for byte in self {
-            writer.word(byte)
-            if byte == 0 { writer.word(UInt8(255)) }
-        }
-        writer.word(UInt16(0))
+        writer.appendEscaped(self)
     }
 }
 
 extension String: WireValue {
     public static func read(_ reader: inout WireReader) throws -> Self {
+        if !reader.key {
+            let count = try reader.count()
+            let slice = try reader.take(count)
+            guard let string = Self(data: slice, encoding: .utf8) else {
+                throw HirselCodecError.invalidUTF8
+            }
+            return string
+        }
         guard let string = Self(data: try Data.read(&reader), encoding: .utf8) else {
             throw HirselCodecError.invalidUTF8
         }
         return string
     }
 
-    public func write(_ writer: inout WireWriter) throws { try Data(utf8).write(&writer) }
+    public func write(_ writer: inout WireWriter) throws {
+        if !writer.key {
+            let utf8 = self.utf8
+            try writer.count(utf8.count)
+            if writer.counting {
+                writer.byteCount += utf8.count
+            } else {
+                let wrote = utf8.withContiguousStorageIfAvailable { buf -> Bool in
+                    if let base = buf.baseAddress {
+                        writer.data.append(base, count: buf.count)
+                    }
+                    return true
+                } ?? false
+                if !wrote { writer.data.append(contentsOf: utf8) }
+            }
+            return
+        }
+        writer.appendEscaped(utf8)
+    }
 }
 
 extension Array: WireValue where Element: WireValue {
     public static func read(_ reader: inout WireReader) throws -> Self {
         let count = try reader.count()
         var values = Self()
+        values.reserveCapacity(min(count, reader.remaining))
         for _ in 0..<count { values.append(try Element.read(&reader)) }
         return values
     }
@@ -366,8 +440,11 @@ public struct HirselMap<Key: Equatable & Sendable, Value: Equatable & Sendable>:
 extension HirselMap: WireValue where Key: WireValue, Value: WireValue {
     public static func read(_ reader: inout WireReader) throws -> Self {
         let count = try reader.count()
+        let hint = min(count, reader.remaining)
         var entries: [Entry] = []
+        entries.reserveCapacity(hint)
         var seen: Set<Data> = []
+        seen.reserveCapacity(hint)
         for _ in 0..<count {
             let start = reader.data.startIndex + reader.at
             let key = try Key.read(&reader)
@@ -383,11 +460,13 @@ extension HirselMap: WireValue where Key: WireValue, Value: WireValue {
     public func write(_ writer: inout WireWriter) throws {
         try writer.count(entries.count)
         var seen: Set<Data> = []
+        seen.reserveCapacity(entries.count)
+        var scratch = WireWriter(key: writer.key, inverted: writer.inverted, capacity: 32)
         for entry in entries {
-            var key = WireWriter(key: writer.key, inverted: writer.inverted)
-            try entry.key.write(&key)
-            guard seen.insert(key.data).inserted else { throw HirselCodecError.duplicateMapKey }
-            writer.data.append(key.data)
+            scratch.data.removeAll(keepingCapacity: true)
+            try entry.key.write(&scratch)
+            guard seen.insert(scratch.data).inserted else { throw HirselCodecError.duplicateMapKey }
+            writer.appendBytes(scratch.data)
             try entry.value.write(&writer)
         }
     }

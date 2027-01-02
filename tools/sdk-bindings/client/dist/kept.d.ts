@@ -1,5 +1,6 @@
 import type { Caller, StreamId } from './protocol/frame.js';
 import { type Installation, type Snapshot, type Storage } from './persistence.js';
+import { key as hex } from './image.js';
 import { type SlotCover } from './cover.js';
 export interface QueueProof {
     readonly caller: Caller;
@@ -64,9 +65,11 @@ export interface KeptDriver {
     headers(): Promise<Array<[key: string, bytes: Uint8Array]>>;
     putContent(digest: Uint8Array, bytes: Uint8Array): Promise<void>;
     content(digest: Uint8Array): Promise<Uint8Array | null>;
+    hasContent?(digest: Uint8Array): Promise<boolean>;
     contents(): Promise<Map<string, number>>;
     putCode(digest: Uint8Array, bytes: Uint8Array): Promise<void>;
     code(digest: Uint8Array): Promise<Uint8Array | null>;
+    hasCode?(digest: Uint8Array): Promise<boolean>;
     codes(): Promise<Map<string, number>>;
     swap(key: string, expect: Uint8Array | null, next: Uint8Array | null): Promise<boolean>;
     evictOrdinary(keep: number): Promise<void>;
@@ -138,7 +141,7 @@ export interface Authority {
     readonly caller: Caller | null;
     readonly generation: bigint;
 }
-export declare const digestHex: (bytes: Uint8Array) => string;
+export declare const digestHex: typeof hex;
 export declare function sha256(bytes: Uint8Array): Promise<Uint8Array>;
 export declare function encodeHeader(header: KeptHeader): Promise<Uint8Array>;
 export declare function decodeHeader(bytes: Uint8Array, key: string): Promise<KeptHeader>;
@@ -164,6 +167,7 @@ export declare class KeptImages {
     private room;
     collect(driver?: KeptDriver | undefined): Promise<void>;
     private sweep;
+    private sweepFrom;
     unpin(key: string, pin: bigint): Promise<boolean>;
     suspend(caller: Caller | null): Promise<void>;
     private invalidate;

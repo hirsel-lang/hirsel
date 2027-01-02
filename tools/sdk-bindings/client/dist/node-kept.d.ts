@@ -14,10 +14,12 @@ export declare class NodeKept implements KeptDriver {
     swap(key: string, expect: Uint8Array | null, next: Uint8Array | null): Promise<boolean>;
     putContent(digest: Uint8Array, bytes: Uint8Array): Promise<void>;
     content(digest: Uint8Array): Promise<Uint8Array | null>;
+    hasContent(digest: Uint8Array): Promise<boolean>;
     contents(): Promise<Map<string, number>>;
     deleteContent(digest: string): Promise<void>;
     putCode(digest: Uint8Array, bytes: Uint8Array): Promise<void>;
     code(digest: Uint8Array): Promise<Uint8Array | null>;
+    hasCode(digest: Uint8Array): Promise<boolean>;
     codes(): Promise<Map<string, number>>;
     deleteCode(digest: string): Promise<void>;
     bytes(): Promise<number>;

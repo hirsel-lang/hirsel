@@ -56,10 +56,23 @@ import { normalizeSpans, slotKey } from './cover.js';
 /**
  * @typedef {ReadonlyMap<bigint, bigint | null>} Proof
  */
-export const key = (/**
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+/**
  * @param {Uint8Array} b
+ * @returns {string}
  */
-(b) => Array.from(b, n => n.toString(16).padStart(2, '0')).join(''));
+export function key(b) {
+    let out = '';
+    for (let i = 0; i < b.length; i++)
+        out += (/**
+         * @type {string}
+         */
+        (HEX[(/**
+         * @type {number}
+         */
+        (b[i]))]));
+    return out;
+}
 /**
  * @typedef {{raw: Uint8Array; decoded: unknown; row?: SlotRow}} ImageValue
  */
@@ -184,32 +197,94 @@ export function imageCovers(sub) {
 // of its sub carried and keeps their events; a later Delta's rows follow the earlier rows.
 /**
  * @param {readonly Group[]} groups
+ * @param {readonly Map<number, Cover>[]} [parsedCovers]
  * @returns {Map<number, GroupStep>}
  */
-export function foldGroups(groups) {
+export function foldGroups(groups, parsedCovers) {
     const steps = (/**
      * @type {Map<number, GroupStep>}
      */
     (new Map()));
-    for (const group of groups) {
+    /**
+     * @type {Set<number> | undefined}
+     */
+    let ownedRows;
+    /**
+     * @type {Set<number> | undefined}
+     */
+    let ownedEvents;
+    for (let i = 0; i < groups.length; i++) {
+        const group = (/**
+         * @type {Group}
+         */
+        (groups[i]));
         const sub = group.values[0];
         const prior = steps.get(sub);
-        const covers = (/**
+        const covers = parsedCovers ? (/**
+         * @type {Map<number, Cover>}
+         */
+        (parsedCovers[i])) : (/**
          * @type {Map<number, Cover>}
          */
         (groupCovers(group)));
         if (group.tag === 'Complete') {
-            steps.set(sub, { sub, first: !prior || prior.first, replaced: true, value: group.values[1],
-                rows: group.values[2], events: prior?.events ?? [], covers });
+            ownedRows?.delete(sub);
+            if (prior) {
+                prior.replaced = true;
+                prior.value = group.values[1];
+                prior.rows = group.values[2];
+                prior.covers = covers;
+            }
+            else {
+                steps.set(sub, { sub, first: true, replaced: true, value: group.values[1],
+                    rows: group.values[2], events: [], covers });
+            }
             continue;
         }
         const [, value, rows, events] = group.values;
         const bytes = value.tag === 'Some' ? value.value : undefined;
-        if (!prior)
+        if (!prior) {
             steps.set(sub, { sub, first: false, replaced: false, value: bytes, rows, events, covers });
-        else
-            steps.set(sub, { ...prior, value: bytes ?? prior.value, rows: [...prior.rows, ...rows],
-                events: [...prior.events, ...events], covers: new Map([...prior.covers, ...covers]) });
+            continue;
+        }
+        if (bytes !== undefined)
+            prior.value = bytes;
+        if (rows.length > 0) {
+            if (prior.rows.length === 0) {
+                prior.rows = rows;
+                ownedRows?.delete(sub);
+            }
+            else {
+                if (!ownedRows?.has(sub)) {
+                    (ownedRows ??= new Set()).add(sub);
+                    prior.rows = prior.rows.slice();
+                }
+                for (let j = 0; j < rows.length; j++)
+                    prior.rows.push((/**
+                     * @type {SlotRow}
+                     */
+                    (rows[j])));
+            }
+        }
+        if (events.length > 0) {
+            if (prior.events.length === 0) {
+                prior.events = events;
+                ownedEvents?.delete(sub);
+            }
+            else {
+                if (!ownedEvents?.has(sub)) {
+                    (ownedEvents ??= new Set()).add(sub);
+                    prior.events = prior.events.slice();
+                }
+                for (let j = 0; j < events.length; j++)
+                    prior.events.push((/**
+                     * @type {GroupEvent}
+                     */
+                    (events[j])));
+            }
+        }
+        for (const [slot, cover] of covers)
+            prior.covers.set(slot, cover);
     }
     return steps;
 }

@@ -1,7 +1,8 @@
 /**
  * @import {Caller, StreamId, Want} from './protocol/frame.js'
  */
-import { equal } from './image.js';
+import { copyWant } from './bindings.js';
+import { equal, key as bytesHex } from './image.js';
 import { StorageVersion } from './client-api.js';
 /**
  * @import {Outcome} from './outcome.js'
@@ -9,6 +10,167 @@ import { StorageVersion } from './client-api.js';
 /**
  * @import {KeptDriver} from './kept.js'
  */
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+/**
+ * @param {Uint8Array} bytes
+ * @returns {Uint8Array<ArrayBuffer>}
+ */
+export function arrayBufferView(bytes) {
+    return bytes.buffer instanceof ArrayBuffer ? (/**
+     * @type {Uint8Array<ArrayBuffer>}
+     */
+    (bytes)) : bytes.slice();
+}
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_DEC = new Int8Array(128).fill(-1);
+for (let i = 0; i < 64; i++)
+    B64_DEC[B64.charCodeAt(i)] = i;
+/**
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+function encodeBase64(bytes) {
+    const len = bytes.length;
+    if (len === 0)
+        return '';
+    let out = '';
+    let i = 0;
+    for (; i + 2 < len; i += 3) {
+        const n = ((/**
+         * @type {number}
+         */
+        (bytes[i])) << 16) | ((/**
+         * @type {number}
+         */
+        (bytes[i + 1])) << 8) | (/**
+         * @type {number}
+         */
+        (bytes[i + 2]));
+        out += (/**
+         * @type {string}
+         */
+        (B64[(n >>> 18) & 63])) + (/**
+         * @type {string}
+         */
+        (B64[(n >>> 12) & 63])) + (/**
+         * @type {string}
+         */
+        (B64[(n >>> 6) & 63])) + (/**
+         * @type {string}
+         */
+        (B64[n & 63]));
+    }
+    const rem = len - i;
+    if (rem === 1) {
+        const n = (/**
+         * @type {number}
+         */
+        (bytes[i]));
+        out += (/**
+         * @type {string}
+         */
+        (B64[n >>> 2])) + (/**
+         * @type {string}
+         */
+        (B64[(n & 3) << 4])) + '==';
+    }
+    else if (rem === 2) {
+        const n = ((/**
+         * @type {number}
+         */
+        (bytes[i])) << 8) | (/**
+         * @type {number}
+         */
+        (bytes[i + 1]));
+        out += (/**
+         * @type {string}
+         */
+        (B64[n >>> 10])) + (/**
+         * @type {string}
+         */
+        (B64[(n >>> 4) & 63])) + (/**
+         * @type {string}
+         */
+        (B64[(n & 15) << 2])) + '=';
+    }
+    return out;
+}
+/**
+ * @param {string} text
+ * @returns {Uint8Array}
+ */
+function decodeBase64(text) {
+    const len = text.length;
+    if (len === 0)
+        return new Uint8Array(0);
+    if ((len & 3) !== 0)
+        throw new CorruptState();
+    let pad = 0;
+    if (text.charCodeAt(len - 1) === 61)
+        pad = text.charCodeAt(len - 2) === 61 ? 2 : 1;
+    const out = new Uint8Array(((len >>> 2) * 3) - pad);
+    const full = pad ? len - 4 : len;
+    let o = 0;
+    for (let i = 0; i < full; i += 4) {
+        const c0 = text.charCodeAt(i), c1 = text.charCodeAt(i + 1), c2 = text.charCodeAt(i + 2), c3 = text.charCodeAt(i + 3);
+        if ((c0 | c1 | c2 | c3) > 127)
+            throw new CorruptState();
+        const a = (/**
+         * @type {number}
+         */
+        (B64_DEC[c0])), b = (/**
+         * @type {number}
+         */
+        (B64_DEC[c1])), c = (/**
+         * @type {number}
+         */
+        (B64_DEC[c2])), d = (/**
+         * @type {number}
+         */
+        (B64_DEC[c3]));
+        if ((a | b | c | d) < 0)
+            throw new CorruptState();
+        const n = (a << 18) | (b << 12) | (c << 6) | d;
+        out[o++] = n >>> 16;
+        out[o++] = (n >>> 8) & 0xff;
+        out[o++] = n & 0xff;
+    }
+    if (pad) {
+        const c0 = text.charCodeAt(full), c1 = text.charCodeAt(full + 1);
+        if ((c0 | c1) > 127)
+            throw new CorruptState();
+        const a = (/**
+         * @type {number}
+         */
+        (B64_DEC[c0])), b = (/**
+         * @type {number}
+         */
+        (B64_DEC[c1]));
+        if ((a | b) < 0)
+            throw new CorruptState();
+        if (pad === 2) {
+            if ((b & 15) !== 0)
+                throw new CorruptState();
+            out[o++] = (a << 2) | (b >>> 4);
+        }
+        else {
+            const c2 = text.charCodeAt(full + 2);
+            if (c2 > 127)
+                throw new CorruptState();
+            const c = (/**
+             * @type {number}
+             */
+            (B64_DEC[c2]));
+            if (c < 0 || (c & 3) !== 0)
+                throw new CorruptState();
+            const n = (a << 12) | (b << 6) | c;
+            out[o++] = n >>> 10;
+            out[o++] = (n >>> 2) & 0xff;
+        }
+    }
+    return out;
+}
 export const formContentType = 'application/x-www-form-urlencoded';
 /**
  * @typedef {{ readonly path: string; readonly body?: string; readonly contentType?: typeof formContentType }} HttpRequest
@@ -89,14 +251,10 @@ export const memoryLedger = Symbol('memoryLedger');
  * @returns {Promise<string>}
  */
 export async function imageKey(caller, want, args) {
-    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', args.slice()));
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', arrayBufferView(args)));
     return [caller.issuer, bytesHex(caller.subject), bytesHex(want.identity), hex(want.args_fp, 16), hex(want.result_fp, 16),
         bytesHex(digest)].join('.');
 }
-const bytesHex = (/**
- * @param {Uint8Array} bytes
- */
-(bytes) => Array.from(bytes, n => n.toString(16).padStart(2, '0')).join(''));
 const snapshotMagic = 0x48534931; // HSI1
 // The record holds its own key, so a record read under another key is refused. Its length is
 // what the bound counts.
@@ -106,7 +264,7 @@ const snapshotMagic = 0x48534931; // HSI1
  * @returns {Uint8Array}
  */
 export function encodeSnapshot(key, { value, rows }) {
-    const name = new TextEncoder().encode(key);
+    const name = utf8Encoder.encode(key);
     let length = 16 + name.length + value.length;
     for (const row of rows)
         length += 12 + row.key.length + row.value.length;
@@ -148,7 +306,7 @@ export function decodeSnapshot(bytes, key) {
         return bytes.slice(at, at += n);
     };
     try {
-        if (u32() !== snapshotMagic || new TextDecoder().decode(take()) !== key)
+        if (u32() !== snapshotMagic || utf8Decoder.decode(take()) !== key)
             return null;
         const value = take();
         /**
@@ -349,12 +507,120 @@ export function installationRows(state, next = (/**
     return { caller: state.caller, stream: name => state.streams[name], intent: key => state.queue[key], nextDeliveryUnit: next };
 }
 /**
+ * @param {Caller | null} caller
+ * @returns {Caller | null}
+ */
+export function copyCaller(caller) {
+    return caller && { issuer: caller.issuer, subject: new Uint8Array(caller.subject) };
+}
+/**
+ * @template {RetainedOutcome} T
+ * @param {T} outcome
+ * @returns {T}
+ */
+export function copyOutcome(outcome) {
+    if (outcome.tag === 'Returned')
+        return { ...outcome, value: new Uint8Array(outcome.value) };
+    if (outcome.tag === 'LocalRefusal' || outcome.tag === 'LocallyUnknown')
+        return { ...outcome };
+    return structuredClone(outcome);
+}
+/**
+ * @param {Stored | null} row
+ * @param {boolean} shareRequest
+ * @returns {Stored | null}
+ */
+export function copyStored(row, shareRequest) {
+    if (!row)
+        return null;
+    const { delivery, retained } = row;
+    const owed = delivery && { ...delivery, outcome: copyOutcome(delivery.outcome) };
+    return { ...row, want: shareRequest ? row.want : copyWant(row.want),
+        args: shareRequest ? row.args : new Uint8Array(row.args),
+        caller: copyCaller(row.caller),
+        ...(owed && { delivery: owed }), ...(retained && { retained: { ...retained,
+                outcome: owed && retained.outcome === delivery?.outcome ? owed.outcome : copyOutcome(retained.outcome) } }) };
+}
+/**
+ * @param {StreamRecord} record
+ * @param {boolean} deep
+ * @returns {StreamRecord}
+ */
+export function copyStreamRecord(record, deep) {
+    const { id, ordered, pending } = record;
+    /**
+     * @type {StreamRecord}
+     */
+    const copy = {
+        ...(id && { id: { t: id.t, n: id.n } }),
+        ...(ordered && { ordered: {
+                token: ordered.token, epoch: ordered.epoch, genesis: ordered.genesis,
+                history: { hi: ordered.history.hi, lo: ordered.history.lo }, branch: ordered.branch,
+                ...(ordered.settled !== undefined && { settled: ordered.settled }),
+                ...(ordered.allocated !== undefined && { allocated: ordered.allocated }),
+            } }),
+        caller: deep ? copyCaller(record.caller) : record.caller,
+        next: record.next,
+        retired: record.retired,
+        minter: record.minter,
+        sent: record.sent,
+    };
+    if (pending) {
+        copy.pending = deep ? {
+            ...pending,
+            want: copyWant(pending.want),
+            args: new Uint8Array(pending.args),
+            ...(pending.http && { http: { ...pending.http } }),
+        } : { ...pending };
+    }
+    return copy;
+}
+/**
+ * @param {Installation} state
+ * @returns {Installation}
+ */
+export function copyInstallation(state) {
+    const caller = state.caller ? copyCaller(state.caller) : state.caller;
+    /**
+     * @type {Record<string, StreamRecord>}
+     */
+    const streams = {};
+    if (state.streams && typeof state.streams === 'object') {
+        for (const name in state.streams)
+            if (Object.hasOwn(state.streams, name)) {
+                streams[name] = copyStreamRecord(state.streams[name], true);
+            }
+    }
+    /**
+     * @type {Record<string, Stored>}
+     */
+    const queue = {};
+    if (state.queue && typeof state.queue === 'object') {
+        for (const key in state.queue)
+            if (Object.hasOwn(state.queue, key)) {
+                queue[key] = (/**
+                 * @type {Stored}
+                 */
+                (copyStored(state.queue[key], false)));
+            }
+    }
+    return {
+        version: state.version,
+        installation: state.installation,
+        generation: state.generation,
+        caller,
+        directory: Array.isArray(state.directory) ? [...state.directory] : state.directory,
+        streams,
+        queue,
+    };
+}
+/**
  * @param {object} value
  * @returns {string}
  */
 export function encodeState(value) {
     return JSON.stringify(value, (_, value) => typeof value === 'bigint' ? { $bigint: value.toString() }
-        : value instanceof Uint8Array ? { $bytes: [...value] } : value);
+        : value instanceof Uint8Array ? { $bytes: encodeBase64(value) } : value);
 }
 // Parse JSON on the native fast path, then visit only the containers that can hold tagged values.
 /**
@@ -384,9 +650,9 @@ function reviveState(value) {
         }
         if (keys[0] === '$bytes') {
             const bytes = object.$bytes;
-            if (!Array.isArray(bytes) || !bytes.every(byte))
+            if (typeof bytes !== 'string')
                 throw new CorruptState();
-            return Uint8Array.from(bytes);
+            return decodeBase64(bytes);
         }
     }
     for (const key of keys) {
@@ -590,16 +856,6 @@ const validDirectory = (/**
  * @returns {value is string[]}
  */
 (value) => Array.isArray(value) && value.every(streamKey) && new Set(value).size === value.length);
-const byte = (/**
- * @param {unknown} n
- */
-(n) => Number.isInteger(n) && ((/**
- * @type {number}
- */
-(n))) >= 0 && ((/**
- * @type {number}
- */
-(n))) <= 255);
 const u32 = (/**
  * @param {unknown} n
  */

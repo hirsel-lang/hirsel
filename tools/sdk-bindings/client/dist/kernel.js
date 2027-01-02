@@ -6,7 +6,6 @@ import { copyWant, indexWants } from './bindings.js';
 /**
  * @import {StorePosition, StreamId, Want, WindowWant} from './protocol/frame.js'
  */
-import { Frame } from './protocol/frame.js';
 /**
  * @import {Option} from './protocol/codec.js'
  */
@@ -557,37 +556,337 @@ function finish(state, operation, completed) {
     }
     return result(state, [], [], none, none, completed);
 }
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const utf8LenEncoder = new TextEncoder();
+/**
+ * @param {string} s
+ * @returns {number}
+ */
+function utf8ByteLength(s) {
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code < 0x80)
+            bytes += 1;
+        else if (code < 0x800)
+            bytes += 2;
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+            const low = s.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                bytes += 4;
+                i++;
+            }
+            else
+                return utf8LenEncoder.encode(s).byteLength;
+        }
+        else if (code >= 0xd800 && code <= 0xdfff) {
+            return utf8LenEncoder.encode(s).byteLength;
+        }
+        else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+/**
+ * @param {import('./protocol/frame.js').Outcome} outcome
+ * @returns {number}
+ */
+function outcomeCostBytes(outcome) {
+    switch (outcome.tag) {
+        case 'Returned': return 8 + outcome.value.byteLength;
+        case 'Abandoned':
+        case 'InDoubt': return 4;
+        case 'Failed': {
+            const fault = outcome.value;
+            switch (fault.tag) {
+                case 'Raised': return 12;
+                case 'OutOfBytes':
+                case 'ReplyMax': return 24;
+                case 'OutOfTime': return 16;
+                case 'Gone': return 8;
+                case 'Conflict': return 12 + utf8ByteLength(fault.value);
+            }
+        }
+        case 'Refused': {
+            const r = outcome.value;
+            switch (r.tag) {
+                case 'NoEntry':
+                case 'Overloaded':
+                case 'Deadline':
+                case 'NotAllowed':
+                case 'RequestMismatch':
+                case 'HistoryUnavailable': return 8;
+                case 'Malformed': return 20;
+                case 'Budget': return 24;
+                case 'StreamFuture': return 16;
+                case 'Behind': return 36;
+                case 'RoomMembershipQuota': return 12;
+            }
+        }
+    }
+}
+/**
+ * @param {readonly import('./protocol/frame.js').Row[]} rows
+ * @returns {number}
+ */
+function rowsCostBytes(rows) {
+    let bytes = 4;
+    for (let i = 0; i < rows.length; i++) {
+        const row = (/**
+         * @type {import("./protocol/codec.js").Row}
+         */
+        (rows[i]));
+        bytes += 10 + row.key.byteLength + (row.value.tag === 'Some' ? 4 + row.value.value.byteLength : 0);
+    }
+    return bytes;
+}
+/**
+ * @param {readonly import('./protocol/frame.js').SlotCover[]} covers
+ * @returns {number}
+ */
+function coversCostBytes(covers) {
+    let bytes = 4;
+    for (let i = 0; i < covers.length; i++) {
+        const cover = (/**
+         * @type {import("./protocol/codec.js").SlotCover}
+         */
+        (covers[i])).cover;
+        bytes += 6; // u16 slot + u32 Coverage tag
+        if (cover.tag === 'Covered') {
+            const [spans, tail] = cover.values;
+            bytes += 8 + (tail.tag === 'Some' ? 8 : 0); // list len + Option<u64> tag + optional u64
+            for (let j = 0; j < spans.length; j++) {
+                const span = (/**
+                 * @type {import("./protocol/codec.js").KeySpan}
+                 */
+                (spans[j]));
+                bytes += 8
+                    + (span.lo.tag === 'Some' ? 4 + span.lo.value.byteLength : 0)
+                    + (span.hi.tag === 'Some' ? 4 + span.hi.value.byteLength : 0);
+            }
+        }
+    }
+    return bytes;
+}
+/**
+ * @param {import('./protocol/frame.js').RoomUpdate} u
+ * @returns {number}
+ */
+function roomUpdateCostBytes(u) {
+    let bytes = 49; // incarnation(16) + revision(8) + snapshot(1) + 4 list lens(16) + gap(4) + lost(4)
+    for (let i = 0; i < u.joined.length; i++)
+        bytes += 9 + (/**
+         * @type {[number, import("./protocol/codec.js").Caller]}
+         */
+        (u.joined[i]))[1].subject.byteLength;
+    for (let i = 0; i < u.states.length; i++) {
+        const state = (/**
+         * @type {[number, Option<Uint8Array<ArrayBufferLike>>]}
+         */
+        (u.states[i]))[1];
+        bytes += 8 + (state.tag === 'Some' ? 4 + state.value.byteLength : 0);
+    }
+    for (let i = 0; i < u.msgs.length; i++)
+        bytes += 9 + (/**
+         * @type {[number, boolean, Uint8Array<ArrayBufferLike>]}
+         */
+        (u.msgs[i]))[2].byteLength;
+    bytes += u.left.length * 4;
+    return bytes;
+}
 /**
  * @param {Frame} frame
  * @returns {number}
  */
 function frameCostBytes(frame) {
-    if (frame.tag === 'Batch') {
-        const [, , , groups, done, local, ordered, credit, round] = frame.values;
-        if (groups.length === 0 && local.length === 0 && round.tag === 'None') {
-            let bytes = credit.tag === 'Some' ? 76 : 48;
-            for (let i = 0; i < done.length; i++) {
-                const outcome = done[i].outcome;
-                if (outcome.tag !== 'Returned') {
-                    bytes = 0;
-                    break;
+    switch (frame.tag) {
+        case 'Batch': {
+            const [, , , groups, done, local, ordered, credit, round] = frame.values;
+            let bytes = 48 + (credit.tag === 'Some' ? 28 : 0);
+            for (let i = 0; i < groups.length; i++) {
+                const group = (/**
+                 * @type {import("./protocol/codec.js").Group}
+                 */
+                (groups[i]));
+                if (group.tag === 'Complete') {
+                    bytes += 12 + group.values[1].byteLength + rowsCostBytes(group.values[2]) + coversCostBytes(group.values[3]);
                 }
-                bytes += 32 + outcome.value.byteLength;
+                else {
+                    const [, value, rows, events, covers] = group.values;
+                    bytes += 16 + (value.tag === 'Some' ? 4 + value.value.byteLength : 0) + rowsCostBytes(rows) + coversCostBytes(covers);
+                    for (let j = 0; j < events.length; j++)
+                        bytes += 8 + (/**
+                         * @type {import("./protocol/codec.js").GroupEvent}
+                         */
+                        (events[j])).payload.byteLength;
+                }
             }
-            if (bytes !== 0)
-                for (let i = 0; i < ordered.length; i++) {
-                    const result = ordered[i].result;
-                    if (result.tag === 'Settled' || result.value.tag !== 'Returned') {
-                        bytes = 0;
-                        break;
-                    }
-                    bytes += 44 + result.value.value.byteLength;
+            for (let i = 0; i < done.length; i++)
+                bytes += 24 + outcomeCostBytes((/**
+                 * @type {import("./protocol/codec.js").Done}
+                 */
+                (done[i])).outcome);
+            for (let i = 0; i < local.length; i++)
+                bytes += 8 + outcomeCostBytes((/**
+                 * @type {import("./protocol/codec.js").LocalDone}
+                 */
+                (local[i])).outcome);
+            for (let i = 0; i < ordered.length; i++) {
+                const res = (/**
+                 * @type {import("./protocol/codec.js").QueueReply}
+                 */
+                (ordered[i])).result;
+                bytes += 36 + (res.tag === 'Settled' ? 8 : outcomeCostBytes(res.value));
+            }
+            if (round.tag === 'Some') {
+                const { advances, due } = round.value;
+                bytes += 8 + due.length * 4;
+                for (let i = 0; i < advances.length; i++)
+                    bytes += (/**
+                     * @type {[bigint, Option<bigint>]}
+                     */
+                    (advances[i]))[1].tag === 'Some' ? 20 : 12;
+            }
+            return bytes;
+        }
+        case 'Reset': {
+            const [, , , done, local, ordered] = frame.values;
+            let bytes = 36;
+            for (let i = 0; i < done.length; i++)
+                bytes += 24 + outcomeCostBytes((/**
+                 * @type {import("./protocol/codec.js").Done}
+                 */
+                (done[i])).outcome);
+            for (let i = 0; i < local.length; i++)
+                bytes += 8 + outcomeCostBytes((/**
+                 * @type {import("./protocol/codec.js").LocalDone}
+                 */
+                (local[i])).outcome);
+            for (let i = 0; i < ordered.length; i++) {
+                const res = (/**
+                 * @type {import("./protocol/codec.js").QueueReply}
+                 */
+                (ordered[i])).result;
+                bytes += 36 + (res.tag === 'Settled' ? 8 : outcomeCostBytes(res.value));
+            }
+            return bytes;
+        }
+        case 'Live': {
+            let bytes = 8;
+            for (let i = 0; i < frame.value.length; i++) {
+                const part = (/**
+                 * @type {import("./protocol/codec.js").Part}
+                 */
+                (frame.value[i]));
+                if (part.tag === 'Waiting')
+                    bytes += 12;
+                else if (part.tag === 'Complete')
+                    bytes += 12 + (part.values[1].tag === 'Some' ? 4 : 0) + roomUpdateCostBytes(part.values[2]);
+                else
+                    bytes += 8 + roomUpdateCostBytes(part.values[1]);
+            }
+            return bytes;
+        }
+        case 'Ended': return 8 + outcomeCostBytes(frame.values[1]);
+        case 'Welcome': return 125 + frame.values[0].subject.byteLength + frame.values[5].byteLength + utf8ByteLength(frame.values[6]);
+        case 'Placed': {
+            const entry = frame.value;
+            return entry.tag === 'Gone' ? 8 : entry.tag === 'Ready' ? 12 : 16 + entry.values[1].byteLength;
+        }
+        case 'Credit': return 40;
+        case 'WindowRefused': return 20;
+        case 'SubjectTooLong': return 20;
+        case 'SendCredit':
+        case 'Ping':
+        case 'Pong':
+        case 'Revoked': return 12;
+        case 'Latest': return 20;
+        case 'LatestPosition': {
+            const pos = frame.values[1];
+            return 24 + (pos.tag === 'Some' ? 12 + pos.value[1].byteLength : 0);
+        }
+        case 'RefusedOpen': {
+            const r = frame.value;
+            switch (r.tag) {
+                case 'NoEntry':
+                case 'Overloaded':
+                case 'Deadline':
+                case 'NotAllowed':
+                case 'RequestMismatch':
+                case 'HistoryUnavailable': return 8;
+                case 'Malformed': return 20;
+                case 'Budget': return 24;
+                case 'StreamFuture': return 16;
+                case 'Behind': return 36;
+                case 'RoomMembershipQuota': return 12;
+            }
+        }
+        case 'QueueReady': {
+            const s = frame.values[2];
+            switch (s.tag) {
+                case 'Owned': return 48 + (s.values[1].tag === 'Some' ? 8 : 0) + (s.values[2].tag === 'Some' ? 8 : 0);
+                case 'OwnershipLost':
+                case 'HistoryMissing':
+                case 'InvalidCursor':
+                case 'QueueFull': return 32;
+                case 'TooEarly': return 40;
+                case 'QueueCapacity': return 56;
+            }
+        }
+        case 'Piece': return 24 + frame.values[3].byteLength;
+        case 'CallPiece': return 20 + frame.values[2].byteLength;
+        case 'Hello': {
+            const [wants, , bookmark] = frame.values;
+            let bytes = 32 + (bookmark.tag === 'Some' ? 28 : 0);
+            for (let i = 0; i < wants.length; i++) {
+                const w = (/**
+                 * @type {Want}
+                 */
+                (wants[i]));
+                bytes += 24 + w.identity.byteLength + (w.recovery.tag === 'Some' ? 4 : 0);
+            }
+            return bytes;
+        }
+        case 'Call': {
+            const [starts, cursors] = frame.values;
+            let bytes = 12 + cursors.length * 24;
+            for (let i = 0; i < starts.length; i++) {
+                const start = (/**
+                 * @type {import("./protocol/codec.js").CallStart}
+                 */
+                (starts[i]));
+                if (start.tag === 'StreamStart') {
+                    const item = start.values[1];
+                    bytes += 48 + item.arg.byteLength + (item.trace.tag === 'Some' ? 25 : 0);
                 }
-            if (bytes !== 0)
-                return bytes;
+                else if (start.tag === 'LocalStart') {
+                    const item = start.values[1];
+                    bytes += 32 + item.arg.byteLength + (item.trace.tag === 'Some' ? 25 : 0);
+                }
+                else {
+                    const item = start.values[1];
+                    bytes += 52 + item.key.byteLength + item.arg.byteLength + (item.trace.tag === 'Some' ? 25 : 0);
+                }
+            }
+            return bytes;
+        }
+        case 'Subscribe': {
+            const [, , arg, bookmark, freshness, trace] = frame.values;
+            return 28 + arg.byteLength
+                + (bookmark.tag === 'Some' ? 4 + bookmark.value.byteLength : 0)
+                + (freshness.tag === 'Some' ? 4 + (freshness.value.tag === 'AtLeast' ? 28 : freshness.value.tag === 'BoundedStale' ? 8 : 0) : 0)
+                + (trace.tag === 'Some' ? 25 : 0);
+        }
+        case 'Unsubscribe': return 8;
+        case 'Set': return 12 + (frame.values[1].tag === 'Some' ? 4 + frame.values[1].value.byteLength : 0);
+        case 'Send': return 16 + (frame.values[1].tag === 'Some' ? 4 : 0) + frame.values[2].byteLength;
+        case 'Window': return 48 + frame.values[4].length * 24;
+        case 'QueueResume': {
+            const q = frame.value;
+            return 93 + (q.settled.tag === 'Some' ? 8 : 0) + (q.allocated.tag === 'Some' ? 8 : 0) + q.pending.length * 16;
         }
     }
-    return Frame.encode(frame).byteLength;
 }
 /**
  * @param {Frame} frame
@@ -696,10 +995,22 @@ function owedRecoveries(state) {
         return [{ scope, intent, position: { stream, p: phase.value } }];
     }) : [];
 }
-const hexBytes = (/**
+/**
  * @param {Uint8Array} bytes
+ * @returns {string}
  */
-(bytes) => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join(''));
+function hexBytes(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++)
+        out += (/**
+         * @type {string}
+         */
+        (HEX[(/**
+         * @type {number}
+         */
+        (bytes[i]))]));
+    return out;
+}
 /**
  * @param {Uint8Array} intent
  * @returns {bigint | string}

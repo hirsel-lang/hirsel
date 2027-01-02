@@ -9,6 +9,7 @@ const bad = m => { throw new TypeError(m); }, oor = m => { throw new RangeError(
 const op21 = t => t[1] === undefined ? bad('missing operand for codec opcode 21') : t[1];
 function writeString(v, w, key) {
   if (typeof v !== 'string') bad('expected String');
+  if (!v.isWellFormed()) bad('unpaired surrogate');
   w.fit?.(v.length + 4);
   if (!key && v.length <= 64 && !/[^\x00-\x7f]/.test(v)) {
     w.u32(v.length);
@@ -16,21 +17,20 @@ function writeString(v, w, key) {
     for (let i = 0; i < v.length; i++) w.bytes[at + i] = v.charCodeAt(i);
     return;
   }
-  const bytes = text.encode(v);
-  if (utf8.decode(bytes) !== v) bad('unpaired surrogate');
-  writeBytes(bytes, w, key);
+  writeBytes(text.encode(v), w, key);
 }
 class Reader {
   reset(bytes) {
     if (!(bytes instanceof Uint8Array)) bad('expected Uint8Array');
-    this.bytes = bytes; this.at = 0; this.inverted = false;
-    if (!byteLength.call(bytes)) this.scalarView = new DataView(byteBuffer.call(bytes), byteOffset.call(bytes), 0);
+    const len = byteLength.call(bytes);
+    this.bytes = bytes; this.length = len; this.at = 0; this.inverted = false;
+    if (!len) this.scalarView = new DataView(byteBuffer.call(bytes), byteOffset.call(bytes), 0);
   }
-  get view() { return this.scalarView ??= new DataView(byteBuffer.call(this.bytes), byteOffset.call(this.bytes), byteLength.call(this.bytes)); }
-  take(n) { if (n > byteLength.call(this.bytes) - this.at) mf('truncated'); const at = this.at; this.at += n; return at; }
+  get view() { return this.scalarView ??= new DataView(byteBuffer.call(this.bytes), byteOffset.call(this.bytes), this.length); }
+  take(n) { if (n > this.length - this.at) mf('truncated'); const at = this.at; this.at += n; return at; }
   count() { const at = this.take(4), b = this.bytes; return (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0; }
   byte() { return this.bytes[this.take(1)] ^ (this.inverted ? 255 : 0); }
-  done() { if (this.at !== byteLength.call(this.bytes)) mf('trailing bytes'); }
+  done() { if (this.at !== this.length) mf('trailing bytes'); }
 }
 const empty = new Uint8Array();
 class Writer {
@@ -164,12 +164,18 @@ function readBytes(r) {
   const n = r.count(), at = r.take(n);
   return n <= 64 ? copySmall(r.bytes, at, n) : new Uint8Array(r.bytes.subarray(at, r.at));
 }
+let keyBuf = new Uint8Array(64);
 function readKey(r) {
-  const b = [];
+  let len = 0;
   for (;;) {
-    const x = r.byte();
-    if (x !== 0) b.push(x);
-    else { const n = r.byte(); if (n === 0) return Uint8Array.from(b); if (n !== 255) mf('key escape'); b.push(0); }
+    let x = r.byte();
+    if (x === 0) {
+      const n = r.byte();
+      if (n === 0) return len <= 64 ? copySmall(keyBuf, 0, len) : keyBuf.slice(0, len);
+      if (n !== 255) mf('key escape');
+    }
+    if (len === keyBuf.length) { const b = new Uint8Array(len * 2); b.set(keyBuf); keyBuf = b; }
+    keyBuf[len++] = x;
   }
 }
 function writeBytes(bytes, w, key) {
@@ -178,7 +184,8 @@ function writeBytes(bytes, w, key) {
   for (const b of bytes) { w.byte(b); if (b === 0) w.byte(255); } w.byte(0); w.byte(0);
 }
 function decodeString(b) { try { return utf8.decode(b); } catch { mf('invalid UTF-8'); } }
-function keyString(b) { let k = ''; for (const x of b) k += x.toString(16).padStart(2, '0'); return k; }
+const hexLut = Array.from({length: 256}, (_, i) => i.toString(16).padStart(2, '0'));
+function keyString(b) { let k = ''; for (let i = 0; i < b.length; i++) k += hexLut[b[i]]; return k; }
 function readBool(r) { const b = r.byte(); if (b > 1) mf('bool'); return b === 1; }
 function readChar(r) { const c = r.count(); if (c > 0x10ffff || c >= 0xd800 && c <= 0xdfff) mf('char'); return String.fromCodePoint(c); }
 // Value opcodes 22..25. Magnitudes above the last finite word are
@@ -216,9 +223,14 @@ function namedPayload(fields) {
 function compileReader(root, defs, key, bounded = false) {
   const rs = [];
   function record(fields) {
-    const fs = fields.map(f => [f.name, compile(f.type)]);
-    const shape = Object.fromEntries(fs.map(([n]) => [n, undefined]));
-    return r => { const o = {...shape}; for (let j = 0; j < fs.length; j++) o[fs[j][0]] = fs[j][1](r); return o; };
+    const n = fields.length;
+    if (!n) return () => ({});
+    const names = fields.map(f => f.name), fns = fields.map(f => compile(f.type));
+    if (n === 1) { const [k0] = names, [r0] = fns; return r => ({[k0]: r0(r)}); }
+    if (n === 2) { const [k0, k1] = names, [r0, r1] = fns; return r => ({[k0]: r0(r), [k1]: r1(r)}); }
+    if (n === 3) { const [k0, k1, k2] = names, [r0, r1, r2] = fns; return r => ({[k0]: r0(r), [k1]: r1(r), [k2]: r2(r)}); }
+    if (n === 4) { const [k0, k1, k2, k3] = names, [r0, r1, r2, r3] = fns; return r => ({[k0]: r0(r), [k1]: r1(r), [k2]: r2(r), [k3]: r3(r)}); }
+    return r => { const o = {}; for (let j = 0; j < n; j++) o[names[j]] = fns[j](r); return o; };
   }
   function def(i) {
     if (rs[i]) return rs[i];
@@ -459,58 +471,65 @@ export function prepareArguments(parameters) {
     for (let i = 0; i < n; i++) writers[i](values[i], w);
   };
 }
+function lazyCodec(root, definitions = [], key = false) {
+  let read, writeFn;
+  return Object.freeze({
+    encode(value) { return encodeValue(writeFn ??= compileWriter(root, definitions, key), value); },
+    decode(bytes) { return decodeValue(bytes, read ??= compileReader(root, definitions, key)); }
+  });
+}
 function scalars(key) {
   const result = {};
   'unit bool char u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 string'.split(' ').forEach((name, op) => {
-    if (!key || op === 1 || integers[op] || op === 13) result[name] = makeCodec([op], [], key);
+    if (!key || op === 1 || integers[op] || op === 13) result[name] = lazyCodec([op], [], key);
   });
-  if (!key) ['f16', 'bf16', 'f8e4m3', 'f8e5m2'].forEach((name, i) => { result[name] = makeCodec([22 + i]); });
-  result.bytes = makeCodec([14,[3]], [], key);
+  if (!key) ['f16', 'bf16', 'f8e4m3', 'f8e5m2'].forEach((name, i) => { result[name] = lazyCodec([22 + i]); });
+  result.bytes = lazyCodec([14,[3]], [], key);
   return Object.freeze(result);
 }
 export const values = scalars(false);
 export const keys = scalars(true);
 export const frameDefinitions = [{"arguments":[],"body":[{"fields":[[14,[19,1]],[19,3],[16,[19,4]],[5]],"name":"Hello","removed":false},{"fields":[[14,[19,6]],[14,[19,12]]],"name":"Call","removed":false},{"fields":[[5],[5],[14,[3]],[16,[14,[3]]],[16,[19,13]],[16,[19,9]]],"name":"Subscribe","removed":false},{"fields":[[5]],"name":"Unsubscribe","removed":false},{"fields":[[19,14],[6],[19,15],[5],[6],[14,[3]],[13],[6],[6],[6],[19,5],[5],[19,16]],"name":"Welcome","removed":false},{"fields":[[19,17]],"name":"Placed","removed":false},{"fields":[[6],[19,18],[6],[14,[19,19]],[14,[19,25]],[14,[19,32]],[14,[19,33]],[16,[19,15]],[16,[19,35]]],"name":"Batch","removed":false},{"fields":[[5],[19,26]],"name":"Ended","removed":false},{"fields":[[6],[19,18],[6],[14,[19,25]],[14,[19,32]],[14,[19,33]]],"name":"Reset","removed":false},{"fields":[[5],[16,[14,[3]]]],"name":"Set","removed":false},{"fields":[[5],[16,[5]],[14,[3]]],"name":"Send","removed":false},{"fields":[[14,[19,36]]],"name":"Live","removed":false},{"fields":[[6],[19,3],[6],[6],[14,[19,12]]],"name":"Window","removed":false},{"fields":[[6],[19,15]],"name":"Credit","removed":false},{"fields":[[6],[5],[5]],"name":"WindowRefused","removed":false},{"fields":[[6],[6]],"name":"SubjectTooLong","removed":false},{"fields":[[6]],"name":"SendCredit","removed":false},{"fields":[[6]],"name":"Ping","removed":false},{"fields":[[6]],"name":"Pong","removed":false},{"fields":[[19,8]],"name":"Latest","removed":false},{"fields":[[19,8],[16,[18,[[6],[14,[3]]]]]],"name":"LatestPosition","removed":false},{"fields":[[19,30]],"name":"RefusedOpen","removed":false},{"fields":[[19,39]],"name":"QueueResume","removed":false},{"fields":[[19,8],[6],[19,42]],"name":"QueueReady","removed":false},{"fields":[[6],[5],[14,[3]]],"name":"CallPiece","removed":false},{"fields":[[6]],"name":"Revoked","removed":false},{"fields":[[6],[5],[5],[14,[3]]],"name":"Piece","removed":false}],"kind":1,"name":"runner.runner.Frame"},{"arguments":[],"body":[{"name":"identity","removed":false,"type":[14,[3]]},{"name":"args_fp","removed":false,"type":[6]},{"name":"result_fp","removed":false,"type":[6]},{"name":"recovery","removed":false,"type":[16,[19,2]]}],"kind":0,"name":"runner.runner.Want"},{"arguments":[],"body":[{"fields":[],"name":"Recovered","removed":false},{"fields":[],"name":"Unrecovered","removed":false},{"fields":[],"name":"Participating","removed":false}],"kind":1,"name":"runner.runner.Recovery"},{"arguments":[],"body":[{"name":"calls","removed":false,"type":[5]},{"name":"byte_count","removed":false,"type":[6]},{"name":"head_bytes","removed":false,"type":[5]}],"kind":0,"name":"runner.runner.WindowWant"},{"arguments":[],"body":[{"name":"store","removed":false,"type":[19,5]},{"name":"branch","removed":false,"type":[5]},{"name":"version","removed":false,"type":[6]}],"kind":0,"name":"store.store.Position"},{"arguments":[],"body":[{"name":"hi","removed":false,"type":[6]},{"name":"lo","removed":false,"type":[6]}],"kind":0,"name":"store.store.StoreId"},{"arguments":[],"body":[{"fields":[[5],[19,7]],"name":"StreamStart","removed":false},{"fields":[[5],[19,10]],"name":"LocalStart","removed":false},{"fields":[[5],[19,11]],"name":"NumberedStart","removed":false},{"fields":[[5],[19,11]],"name":"OnceStart","removed":false}],"kind":1,"name":"runner.runner.CallStart"},{"arguments":[],"body":[{"name":"stream","removed":false,"type":[19,8]},{"name":"p","removed":false,"type":[6]},{"name":"slot","removed":false,"type":[5]},{"name":"deadline_ms","removed":false,"type":[5]},{"name":"arg","removed":false,"type":[14,[3]]},{"name":"trace","removed":false,"type":[16,[19,9]]}],"kind":0,"name":"runner.runner.CallItem"},{"arguments":[],"body":[{"name":"t","removed":false,"type":[6]},{"name":"n","removed":false,"type":[6]}],"kind":0,"name":"store.store.StreamId"},{"arguments":[],"body":[18,[[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3]]],"kind":2,"name":"std.telemetry.Context"},{"arguments":[],"body":[{"name":"id","removed":false,"type":[6]},{"name":"slot","removed":false,"type":[5]},{"name":"deadline_ms","removed":false,"type":[5]},{"name":"arg","removed":false,"type":[14,[3]]},{"name":"trace","removed":false,"type":[16,[19,9]]}],"kind":0,"name":"runner.runner.LocalItem"},{"arguments":[],"body":[{"name":"handle","removed":false,"type":[6]},{"name":"epoch","removed":false,"type":[6]},{"name":"key","removed":false,"type":[14,[3]]},{"name":"position","removed":false,"type":[6]},{"name":"slot","removed":false,"type":[5]},{"name":"deadline_ms","removed":false,"type":[5]},{"name":"arg","removed":false,"type":[14,[3]]},{"name":"trace","removed":false,"type":[16,[19,9]]}],"kind":0,"name":"runner.runner.QueueCallItem"},{"arguments":[],"body":[{"name":"handle","removed":false,"type":[6]},{"name":"epoch","removed":false,"type":[6]},{"name":"through","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.SettledCursor"},{"arguments":[],"body":[{"fields":[],"name":"Primary","removed":false},{"fields":[[19,4]],"name":"AtLeast","removed":false},{"fields":[[6]],"name":"BoundedStale","removed":false}],"kind":1,"name":"runner.runner.Freshness"},{"arguments":[],"body":[{"name":"issuer","removed":false,"type":[3]},{"name":"subject","removed":false,"type":[14,[3]]}],"kind":0,"name":"store.store.Caller"},{"arguments":[],"body":[{"name":"calls","removed":false,"type":[6]},{"name":"byte_count","removed":false,"type":[6]},{"name":"share_calls","removed":false,"type":[5]},{"name":"share_bytes","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.CallCredit"},{"arguments":[],"body":[{"name":"item_bytes","removed":false,"type":[5]},{"name":"positions","removed":false,"type":[5]},{"name":"retained_bytes","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.QueueLimits"},{"arguments":[],"body":[{"fields":[[5]],"name":"Ready","removed":false},{"fields":[[5],[14,[3]]],"name":"Resolve","removed":false},{"fields":[],"name":"Gone","removed":false}],"kind":1,"name":"runner.runner.Entry"},{"arguments":[],"body":[{"fields":[],"name":"Holder","removed":false},{"fields":[],"name":"Reader","removed":false}],"kind":1,"name":"runner.runner.Server"},{"arguments":[],"body":[{"fields":[[5],[14,[3]],[14,[19,20]],[14,[19,21]]],"name":"Complete","removed":false},{"fields":[[5],[16,[14,[3]]],[14,[19,20]],[14,[19,24]],[14,[19,21]]],"name":"Delta","removed":false}],"kind":1,"name":"runner.runner.Group"},{"arguments":[],"body":[{"name":"slot","removed":false,"type":[4]},{"name":"key","removed":false,"type":[14,[3]]},{"name":"value","removed":false,"type":[16,[14,[3]]]}],"kind":0,"name":"runner.runner.Row"},{"arguments":[],"body":[{"name":"slot","removed":false,"type":[4]},{"name":"cover","removed":false,"type":[19,22]}],"kind":0,"name":"runner.runner.SlotCover"},{"arguments":[],"body":[{"fields":[],"name":"Opaque","removed":false},{"fields":[[14,[19,23]],[16,[6]]],"name":"Covered","removed":false}],"kind":1,"name":"runner.runner.Coverage"},{"arguments":[],"body":[{"name":"lo","removed":false,"type":[16,[14,[3]]]},{"name":"hi","removed":false,"type":[16,[14,[3]]]}],"kind":0,"name":"runner.runner.KeySpan"},{"arguments":[],"body":[{"name":"order","removed":false,"type":[5]},{"name":"payload","removed":false,"type":[14,[3]]}],"kind":0,"name":"runner.runner.GroupEvent"},{"arguments":[],"body":[{"name":"stream","removed":false,"type":[19,8]},{"name":"p","removed":false,"type":[6]},{"name":"outcome","removed":false,"type":[19,26]}],"kind":0,"name":"runner.runner.Done"},{"arguments":[],"body":[{"fields":[[14,[3]]],"name":"Returned","removed":false},{"fields":[[19,27]],"name":"Failed","removed":false},{"fields":[[19,30]],"name":"Refused","removed":false},{"fields":[],"name":"Abandoned","removed":false},{"fields":[],"name":"InDoubt","removed":false}],"kind":1,"name":"runner.runner.Outcome"},{"arguments":[],"body":[{"fields":[[5]],"name":"Raised","removed":false},{"fields":[[19,28]],"name":"OutOfBytes","removed":false},{"fields":[[6]],"name":"OutOfTime","removed":false},{"fields":[],"name":"Gone","removed":false},{"fields":[[13]],"name":"Conflict","removed":false},{"fields":[[19,29]],"name":"ReplyMax","removed":false}],"kind":1,"name":"runner.runner.Fault"},{"arguments":[],"body":[{"name":"requested","removed":false,"type":[6]},{"name":"available","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.Room"},{"arguments":[],"body":[{"name":"reply_max","removed":false,"type":[6]},{"name":"size","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.ReplyOver"},{"arguments":[],"body":[{"fields":[],"name":"NoEntry","removed":false},{"fields":[[19,31]],"name":"Malformed","removed":false},{"fields":[],"name":"Overloaded","removed":false},{"fields":[],"name":"Deadline","removed":false},{"fields":[[19,28]],"name":"Budget","removed":false},{"fields":[],"name":"NotAllowed","removed":false},{"fields":[],"name":"RequestMismatch","removed":false},{"fields":[],"name":"HistoryUnavailable","removed":false},{"fields":[[6]],"name":"StreamFuture","removed":false},{"fields":[[19,4]],"name":"Behind","removed":false},{"fields":[{"name":"limit","type":[5]}],"name":"RoomMembershipQuota","removed":false}],"kind":1,"name":"runner.runner.Refusal"},{"arguments":[],"body":[{"name":"kind","removed":false,"type":[5]},{"name":"at","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.Bad"},{"arguments":[],"body":[{"name":"id","removed":false,"type":[6]},{"name":"outcome","removed":false,"type":[19,26]}],"kind":0,"name":"runner.runner.LocalDone"},{"arguments":[],"body":[{"name":"send_id","removed":false,"type":[6]},{"name":"handle","removed":false,"type":[6]},{"name":"epoch","removed":false,"type":[6]},{"name":"position","removed":false,"type":[6]},{"name":"result","removed":false,"type":[19,34]}],"kind":0,"name":"runner.runner.QueueReply"},{"arguments":[],"body":[{"fields":[[19,26]],"name":"Decided","removed":false},{"fields":[[19,26]],"name":"OnceDecided","removed":false},{"fields":[[19,26]],"name":"RetryNumbered","removed":false},{"fields":[[19,26]],"name":"RetryOnce","removed":false},{"fields":[[6]],"name":"Settled","removed":false}],"kind":1,"name":"runner.runner.QueueResult"},{"arguments":[],"body":[{"name":"advances","removed":false,"type":[14,[18,[[6],[16,[6]]]]]},{"name":"due","removed":false,"type":[14,[5]]}],"kind":0,"name":"runner.runner.Round"},{"arguments":[],"body":[{"fields":[[5],[19,37]],"name":"Waiting","removed":false},{"fields":[[5],[16,[5]],[19,38]],"name":"Complete","removed":false},{"fields":[[5],[19,38]],"name":"Delta","removed":false}],"kind":1,"name":"runner.runner.Part"},{"arguments":[],"body":[{"fields":[],"name":"RoomSeats","removed":false},{"fields":[],"name":"RosterBytes","removed":false},{"fields":[],"name":"PeerIds","removed":false},{"fields":[],"name":"AdmissionIds","removed":false}],"kind":1,"name":"runner.runner.RoomFullReason"},{"arguments":[],"body":[{"name":"incarnation","removed":false,"type":[18,[[6],[6]]]},{"name":"revision","removed":false,"type":[6]},{"name":"snapshot","removed":false,"type":[1]},{"name":"joined","removed":false,"type":[14,[18,[[5],[19,14]]]]},{"name":"states","removed":false,"type":[14,[18,[[5],[16,[14,[3]]]]]]},{"name":"msgs","removed":false,"type":[14,[18,[[5],[1],[14,[3]]]]]},{"name":"left","removed":false,"type":[14,[5]]},{"name":"gap","removed":false,"type":[5]},{"name":"lost","removed":false,"type":[5]}],"kind":0,"name":"runner.runner.RoomUpdate"},{"arguments":[],"body":[{"name":"history","removed":false,"type":[19,5]},{"name":"branch","removed":false,"type":[5]},{"name":"stream","removed":false,"type":[19,8]},{"name":"binding","removed":false,"type":[19,40]},{"name":"epoch","removed":false,"type":[6]},{"name":"settled","removed":false,"type":[16,[6]]},{"name":"allocated","removed":false,"type":[16,[6]]},{"name":"genesis","removed":false,"type":[1]},{"name":"pending","removed":false,"type":[14,[19,41]]}],"kind":0,"name":"runner.runner.ResumeQueue"},{"arguments":[],"body":[{"name":"generation","removed":false,"type":[18,[[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3]]]},{"name":"token","removed":false,"type":[18,[[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3]]]}],"kind":0,"name":"store.store.QueueBinding"},{"arguments":[],"body":[{"name":"slot","removed":false,"type":[5]},{"name":"argument_bytes","removed":false,"type":[5]},{"name":"request_bytes","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.QueuePendingSize"},{"arguments":[],"body":[{"fields":[[6],[16,[6]],[16,[6]]],"name":"Owned","removed":false},{"fields":[],"name":"OwnershipLost","removed":false},{"fields":[],"name":"HistoryMissing","removed":false},{"fields":[],"name":"InvalidCursor","removed":false},{"fields":[],"name":"QueueFull","removed":false},{"fields":[[6]],"name":"TooEarly","removed":false},{"fields":[[6],[6],[6]],"name":"QueueCapacity","removed":false}],"kind":1,"name":"runner.runner.QueuePlacementStatus"}];
-export const Frame = makeCodec([19,0], frameDefinitions);
-export const Want = makeCodec([19,1], frameDefinitions);
-export const Recovery = makeCodec([19,2], frameDefinitions);
-export const WindowWant = makeCodec([19,3], frameDefinitions);
-export const StorePosition = makeCodec([19,4], frameDefinitions);
-export const StoreId = makeCodec([19,5], frameDefinitions);
-export const CallStart = makeCodec([19,6], frameDefinitions);
-export const CallItem = makeCodec([19,7], frameDefinitions);
-export const StreamId = makeCodec([19,8], frameDefinitions);
-export const Context = makeCodec([19,9], frameDefinitions);
-export const LocalItem = makeCodec([19,10], frameDefinitions);
-export const QueueCallItem = makeCodec([19,11], frameDefinitions);
-export const SettledCursor = makeCodec([19,12], frameDefinitions);
-export const Freshness = makeCodec([19,13], frameDefinitions);
-export const Caller = makeCodec([19,14], frameDefinitions);
-export const CallCredit = makeCodec([19,15], frameDefinitions);
-export const QueueLimits = makeCodec([19,16], frameDefinitions);
-export const Entry = makeCodec([19,17], frameDefinitions);
-export const Server = makeCodec([19,18], frameDefinitions);
-export const Group = makeCodec([19,19], frameDefinitions);
-export const Row = makeCodec([19,20], frameDefinitions);
-export const SlotCover = makeCodec([19,21], frameDefinitions);
-export const Coverage = makeCodec([19,22], frameDefinitions);
-export const KeySpan = makeCodec([19,23], frameDefinitions);
-export const GroupEvent = makeCodec([19,24], frameDefinitions);
-export const Done = makeCodec([19,25], frameDefinitions);
-export const Outcome = makeCodec([19,26], frameDefinitions);
-export const Fault = makeCodec([19,27], frameDefinitions);
-export const Room = makeCodec([19,28], frameDefinitions);
-export const ReplyOver = makeCodec([19,29], frameDefinitions);
-export const Refusal = makeCodec([19,30], frameDefinitions);
-export const Bad = makeCodec([19,31], frameDefinitions);
-export const LocalDone = makeCodec([19,32], frameDefinitions);
-export const QueueReply = makeCodec([19,33], frameDefinitions);
-export const QueueResult = makeCodec([19,34], frameDefinitions);
-export const Round = makeCodec([19,35], frameDefinitions);
-export const Part = makeCodec([19,36], frameDefinitions);
-export const RoomFullReason = makeCodec([19,37], frameDefinitions);
-export const RoomUpdate = makeCodec([19,38], frameDefinitions);
-export const ResumeQueue = makeCodec([19,39], frameDefinitions);
-export const QueueBinding = makeCodec([19,40], frameDefinitions);
-export const QueuePendingSize = makeCodec([19,41], frameDefinitions);
-export const QueuePlacementStatus = makeCodec([19,42], frameDefinitions);
+export const Frame = lazyCodec([19,0], frameDefinitions);
+export const Want = lazyCodec([19,1], frameDefinitions);
+export const Recovery = lazyCodec([19,2], frameDefinitions);
+export const WindowWant = lazyCodec([19,3], frameDefinitions);
+export const StorePosition = lazyCodec([19,4], frameDefinitions);
+export const StoreId = lazyCodec([19,5], frameDefinitions);
+export const CallStart = lazyCodec([19,6], frameDefinitions);
+export const CallItem = lazyCodec([19,7], frameDefinitions);
+export const StreamId = lazyCodec([19,8], frameDefinitions);
+export const Context = lazyCodec([19,9], frameDefinitions);
+export const LocalItem = lazyCodec([19,10], frameDefinitions);
+export const QueueCallItem = lazyCodec([19,11], frameDefinitions);
+export const SettledCursor = lazyCodec([19,12], frameDefinitions);
+export const Freshness = lazyCodec([19,13], frameDefinitions);
+export const Caller = lazyCodec([19,14], frameDefinitions);
+export const CallCredit = lazyCodec([19,15], frameDefinitions);
+export const QueueLimits = lazyCodec([19,16], frameDefinitions);
+export const Entry = lazyCodec([19,17], frameDefinitions);
+export const Server = lazyCodec([19,18], frameDefinitions);
+export const Group = lazyCodec([19,19], frameDefinitions);
+export const Row = lazyCodec([19,20], frameDefinitions);
+export const SlotCover = lazyCodec([19,21], frameDefinitions);
+export const Coverage = lazyCodec([19,22], frameDefinitions);
+export const KeySpan = lazyCodec([19,23], frameDefinitions);
+export const GroupEvent = lazyCodec([19,24], frameDefinitions);
+export const Done = lazyCodec([19,25], frameDefinitions);
+export const Outcome = lazyCodec([19,26], frameDefinitions);
+export const Fault = lazyCodec([19,27], frameDefinitions);
+export const Room = lazyCodec([19,28], frameDefinitions);
+export const ReplyOver = lazyCodec([19,29], frameDefinitions);
+export const Refusal = lazyCodec([19,30], frameDefinitions);
+export const Bad = lazyCodec([19,31], frameDefinitions);
+export const LocalDone = lazyCodec([19,32], frameDefinitions);
+export const QueueReply = lazyCodec([19,33], frameDefinitions);
+export const QueueResult = lazyCodec([19,34], frameDefinitions);
+export const Round = lazyCodec([19,35], frameDefinitions);
+export const Part = lazyCodec([19,36], frameDefinitions);
+export const RoomFullReason = lazyCodec([19,37], frameDefinitions);
+export const RoomUpdate = lazyCodec([19,38], frameDefinitions);
+export const ResumeQueue = lazyCodec([19,39], frameDefinitions);
+export const QueueBinding = lazyCodec([19,40], frameDefinitions);
+export const QueuePendingSize = lazyCodec([19,41], frameDefinitions);
+export const QueuePlacementStatus = lazyCodec([19,42], frameDefinitions);

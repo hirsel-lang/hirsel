@@ -8,7 +8,7 @@
 /** @typedef {End | {tag: 'Expired'; cause: string} | {tag: 'Lost' | 'Eof' | 'Reset' | 'Unavailable'}} StreamResult */
 import {defaultClock} from './browser.js';
 import {resolvePlaceHttpUrl, subjectLengthError} from './delivery.js';
-import {commitImage, foldGroups, freezeDecoded, invalidation, stageImageValue, subscriptionHandle} from './image.js';
+import {commitImage, freezeDecoded, invalidation, stageImageValue, subscriptionHandle} from './image.js';
 import {eventCallback} from './event.js';
 
 const own = Object.hasOwn;
@@ -37,10 +37,29 @@ async function* eventStream(body, signal, retry) {
       buffer += skipLF && text[0] === '\n' ? text.slice(1) : text;
       skipLF = false;
       let start = 0;
-      for (const match of buffer.matchAll(/\r\n|\r|\n/g)) {
-        const line = buffer.slice(start, match.index);
-        start = match.index + match[0].length;
-        skipLF = match[0] === '\r' && start === buffer.length;
+      const len = buffer.length;
+      while (start < len) {
+        const lf = buffer.indexOf('\n', start);
+        const cr = buffer.indexOf('\r', start);
+        let cut, advance;
+        if (cr >= 0 && (lf < 0 || cr < lf)) {
+          cut = cr;
+          if (cr + 1 < len && buffer.charCodeAt(cr + 1) === 10) {
+            advance = 2;
+            skipLF = false;
+          } else {
+            advance = 1;
+            skipLF = cr + 1 === len;
+          }
+        } else if (lf >= 0) {
+          cut = lf;
+          advance = 1;
+          skipLF = false;
+        } else {
+          break;
+        }
+        const line = buffer.slice(start, cut);
+        start = cut + advance;
         if (!line) {
           if (data.length) yield {name: name || 'message', data: data.join('\n'), id};
           name = ''; data = []; id = undefined;
@@ -48,13 +67,13 @@ async function* eventStream(body, signal, retry) {
         }
         const colon = line.indexOf(':');
         const field = colon < 0 ? line : line.slice(0, colon);
-        const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+        const value = colon < 0 ? '' : (line.charCodeAt(colon + 1) === 32 ? line.slice(colon + 2) : line.slice(colon + 1));
         if (field === 'event') name = value;
         else if (field === 'data') data.push(value);
         else if (field === 'id' && !value.includes('\0')) id = value;
         else if (field === 'retry' && /^[0-9]+$/.test(value)) retry(Math.min(10000, Number(value)));
       }
-      buffer = buffer.slice(start);
+      buffer = start === len ? '' : buffer.slice(start);
     }
     return 'eof';
   } finally {
@@ -88,50 +107,60 @@ function pause(clock, delay, signal) {
  * @param {WireBatch} envelope
  * @param {boolean} initialized
  * @param {SseCodecs} codecs
+ * @param {Map<string, import('./http-subscribe.js').Projection>} slots
  */
-function sseBatch(binding, envelope, initialized, {httpVersion, batchGroups, completeGroup, readGroup, convert}) {
+function sseBatch(binding, envelope, initialized, {httpVersion, batchGroups, completeGroup, readGroup, convert}, slots) {
   const version = httpVersion(envelope.version);
-  const slots = new Map(binding.projections.map(slot => [slot.slot, slot]));
-  /** @type {Group[]} */
-  const groups = batchGroups(envelope).map(group => {
+  const rawGroups = batchGroups(envelope);
+  let first = false, replaced = false;
+  /** @type {Uint8Array | undefined} */
+  let value;
+  /** @type {Row[]} */
+  let rows = [];
+  /** @type {Array<{version: bigint; order: number; payload: unknown}>} */
+  const events = [];
+  for (let gi = 0; gi < rawGroups.length; gi++) {
+    const group = rawGroups[gi];
     const complete = completeGroup(group);
     if (!binding.event && own(group, 'events')) throw new TypeError('events on an ordinary subscription');
     const decoded = readGroup(binding, group, slots);
-    /** @type {Row[]} */
-    const rows = decoded.rows.map(row => {
+    if (complete) {
+      if (gi === 0) first = true;
+      replaced = true;
+      value = binding.value.encode(decoded.value);
+      rows = [];
+    } else {
+      if (own(decoded, 'value')) value = binding.value.encode(decoded.value);
+      if (binding.event) pushSseOccurrences(binding, version, group.events, convert, events);
+    }
+    for (let ri = 0; ri < decoded.rows.length; ri++) {
+      const row = decoded.rows[ri];
       const slot = /** @type {number} */ (binding.slotIndex.get(row.slot));
-      return {slot, key: binding.keys[slot].encode(row.key), value: row.present
-        ? {tag: 'Some', value: binding.rows[slot].encode(row.value)} : {tag: 'None'}};
-    });
-    if (complete) return {tag: 'Complete', values: [0, binding.value.encode(decoded.value), rows, []]};
-    /** @type {import('./protocol/codec.js').Option<Uint8Array>} */
-    const value = own(decoded, 'value') ? {tag: 'Some', value: binding.value.encode(decoded.value)} : {tag: 'None'};
-    const events = binding.event ? sseOccurrences(binding, group.events, convert) : [];
-    return {tag: 'Delta', values: [0, value, rows, events, []]};
-  });
-  const step = /** @type {GroupStep} */ (foldGroups(groups).get(0));
-  if (!step.first && !initialized) throw new TypeError('delta before complete');
-  const events = step.events.map(({order, payload}) => ({
-    version, order, payload: freezeDecoded(/** @type {NonNullable<SseBinding['payload']>} */ (binding.payload).decode(payload)),
-  }));
-  return {version, step, events};
+      rows.push({slot, key: binding.keys[slot].encode(row.key), value: row.present
+        ? {tag: 'Some', value: binding.rows[slot].encode(row.value)} : {tag: 'None'}});
+    }
+  }
+  if (!first && !initialized) throw new TypeError('delta before complete');
+  return {version, step: {sub: 0, first, replaced, value, rows}, events};
 }
 
 /**
  * @param {SseBinding} binding
- * @param {unknown} events
+ * @param {bigint} version
+ * @param {unknown} rawEvents
  * @param {SseCodecs["convert"]} convert
- * @returns {GroupEvent[]}
+ * @param {Array<{version: bigint; order: number; payload: unknown}>} out
  */
-function sseOccurrences(binding, events, convert) {
-  if (!Array.isArray(events) || events.length > 64) throw new TypeError('invalid SSE events');
-  return events.map((event, i) => {
+function pushSseOccurrences(binding, version, rawEvents, convert, out) {
+  if (!Array.isArray(rawEvents) || rawEvents.length > 64) throw new TypeError('invalid SSE events');
+  for (let i = 0; i < rawEvents.length; i++) {
+    const event = rawEvents[i];
     if (!event || !own(event, 'payload')) throw new TypeError('missing SSE event payload');
     const {order, payload} = event;
     if (order !== i) throw new TypeError('invalid SSE event order');
-    const value = convert(.../** @type {NonNullable<SseBinding['event']>} */ (binding.event), payload, false);
-    return {order, payload: /** @type {NonNullable<SseBinding['payload']>} */ (binding.payload).encode(value)};
-  });
+    const decoded = convert(.../** @type {NonNullable<SseBinding['event']>} */ (binding.event), payload, false);
+    out.push({version, order, payload: freezeDecoded(decoded)});
+  }
 }
 
 /**
@@ -146,6 +175,8 @@ function sseOccurrences(binding, events, convert) {
  */
 export function subscribeHttp(client, options, binding, request, codecs, bookmark, subscription = {}) {
   const {httpVersion, convert, outcomeSchema} = codecs;
+  /** @type {Map<string, import('./http-subscribe.js').Projection> | undefined} */
+  let slots;
   // The shared image owns keys and rows erased from a particular binding.
   const codec = /** @type {SubscriptionCodec<unknown, ImageSlots, ImageSlots>} */ (
     /** @type {unknown} */ (binding.codec)
@@ -289,7 +320,8 @@ export function subscribeHttp(client, options, binding, request, codecs, bookmar
             if (event.done) return {tag: event.value === 'lost' ? 'Lost' : 'Eof'};
             const {name, data, id} = event.value;
             if (name === 'batch') {
-              const batch = sseBatch(binding, JSON.parse(data), version !== undefined, codecs);
+              slots ??= new Map((binding.projections ?? []).map(slot => [slot.slot, slot]));
+              const batch = sseBatch(binding, JSON.parse(data), version !== undefined, codecs, slots);
               if (id !== undefined) {
                 bookmark.advance(sent, id);
                 sent = [id];

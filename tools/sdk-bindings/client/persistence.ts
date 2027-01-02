@@ -1,9 +1,82 @@
 import type {Caller, StreamId, Want} from './protocol/frame.js';
 export type {Caller, StreamId} from './protocol/frame.js';
-import {equal} from './image.js';
+import {copyWant} from './bindings.js';
+import {equal, key as bytesHex} from './image.js';
 import {StorageVersion} from './client-api.js';
 import type {Outcome} from './outcome.js';
 import type {KeptDriver} from './kept.js';
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+export function arrayBufferView(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer ? bytes as Uint8Array<ArrayBuffer> : bytes.slice();
+}
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const B64_DEC = new Int8Array(128).fill(-1);
+for (let i = 0; i < 64; i++) B64_DEC[B64.charCodeAt(i)] = i;
+
+function encodeBase64(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (len === 0) return '';
+  let out = '';
+  let i = 0;
+  for (; i + 2 < len; i += 3) {
+    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out += B64[(n >>> 18) & 63]! + B64[(n >>> 12) & 63]! + B64[(n >>> 6) & 63]! + B64[n & 63]!;
+  }
+  const rem = len - i;
+  if (rem === 1) {
+    const n = bytes[i]!;
+    out += B64[n >>> 2]! + B64[(n & 3) << 4]! + '==';
+  } else if (rem === 2) {
+    const n = (bytes[i]! << 8) | bytes[i + 1]!;
+    out += B64[n >>> 10]! + B64[(n >>> 4) & 63]! + B64[(n & 15) << 2]! + '=';
+  }
+  return out;
+}
+
+function decodeBase64(text: string): Uint8Array {
+  const len = text.length;
+  if (len === 0) return new Uint8Array(0);
+  if ((len & 3) !== 0) throw new CorruptState();
+  let pad = 0;
+  if (text.charCodeAt(len - 1) === 61) pad = text.charCodeAt(len - 2) === 61 ? 2 : 1;
+  const out = new Uint8Array(((len >>> 2) * 3) - pad);
+  const full = pad ? len - 4 : len;
+  let o = 0;
+  for (let i = 0; i < full; i += 4) {
+    const c0 = text.charCodeAt(i), c1 = text.charCodeAt(i + 1),
+      c2 = text.charCodeAt(i + 2), c3 = text.charCodeAt(i + 3);
+    if ((c0 | c1 | c2 | c3) > 127) throw new CorruptState();
+    const a = B64_DEC[c0]!, b = B64_DEC[c1]!, c = B64_DEC[c2]!, d = B64_DEC[c3]!;
+    if ((a | b | c | d) < 0) throw new CorruptState();
+    const n = (a << 18) | (b << 12) | (c << 6) | d;
+    out[o++] = n >>> 16;
+    out[o++] = (n >>> 8) & 0xff;
+    out[o++] = n & 0xff;
+  }
+  if (pad) {
+    const c0 = text.charCodeAt(full), c1 = text.charCodeAt(full + 1);
+    if ((c0 | c1) > 127) throw new CorruptState();
+    const a = B64_DEC[c0]!, b = B64_DEC[c1]!;
+    if ((a | b) < 0) throw new CorruptState();
+    if (pad === 2) {
+      if ((b & 15) !== 0) throw new CorruptState();
+      out[o++] = (a << 2) | (b >>> 4);
+    } else {
+      const c2 = text.charCodeAt(full + 2);
+      if (c2 > 127) throw new CorruptState();
+      const c = B64_DEC[c2]!;
+      if (c < 0 || (c & 3) !== 0) throw new CorruptState();
+      const n = (a << 12) | (b << 6) | c;
+      out[o++] = n >>> 10;
+      out[o++] = (n >>> 2) & 0xff;
+    }
+  }
+  return out;
+}
 
 export const formContentType = 'application/x-www-form-urlencoded';
 export interface HttpRequest {
@@ -152,16 +225,15 @@ export interface Snapshot { readonly value: Uint8Array; readonly rows: readonly 
 // The key of a snapshot: the Caller, the entry's identity and fingerprints, and the SHA-256
 // digest of the subscription's argument bytes.
 export async function imageKey(caller: Caller, want: Want, args: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', args.slice()));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', arrayBufferView(args)));
   return [caller.issuer, bytesHex(caller.subject), bytesHex(want.identity), hex(want.args_fp, 16), hex(want.result_fp, 16),
     bytesHex(digest)].join('.');
 }
-const bytesHex = (bytes: Uint8Array) => Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
 const snapshotMagic = 0x48534931; // HSI1
 // The record holds its own key, so a record read under another key is refused. Its length is
 // what the bound counts.
 export function encodeSnapshot(key: string, {value, rows}: Snapshot): Uint8Array {
-  const name = new TextEncoder().encode(key);
+  const name = utf8Encoder.encode(key);
   let length = 16 + name.length + value.length;
   for (const row of rows) length += 12 + row.key.length + row.value.length;
   const bytes = new Uint8Array(length), view = new DataView(bytes.buffer);
@@ -182,7 +254,7 @@ export function decodeSnapshot(bytes: Uint8Array, key: string): Snapshot | null 
     return bytes.slice(at, at += n);
   };
   try {
-    if (u32() !== snapshotMagic || new TextDecoder().decode(take()) !== key) return null;
+    if (u32() !== snapshotMagic || utf8Decoder.decode(take()) !== key) return null;
     const value = take(), rows: SnapshotRow[] = [];
     for (let count = u32(); count > 0; count--) rows.push({slot: u32(), key: take(), value: take()});
     return at === bytes.length ? {value, rows} : null;
@@ -280,9 +352,82 @@ export function installationRows(state: Installation, next = (_lastGroup: number
   return {caller: state.caller, stream: name => state.streams[name], intent: key => state.queue[key], nextDeliveryUnit: next};
 }
 
+export function copyCaller(caller: Caller | null): Caller | null {
+  return caller && {issuer: caller.issuer, subject: new Uint8Array(caller.subject)};
+}
+
+export function copyOutcome<T extends RetainedOutcome>(outcome: T): T {
+  if (outcome.tag === 'Returned') return {...outcome, value: new Uint8Array(outcome.value)};
+  if (outcome.tag === 'LocalRefusal' || outcome.tag === 'LocallyUnknown') return {...outcome};
+  return structuredClone(outcome);
+}
+
+export function copyStored(row: Stored | null, shareRequest: boolean): Stored | null {
+  if (!row) return null;
+  const {delivery, retained} = row;
+  const owed = delivery && {...delivery, outcome: copyOutcome(delivery.outcome)};
+  return {...row, want: shareRequest ? row.want : copyWant(row.want),
+    args: shareRequest ? row.args : new Uint8Array(row.args),
+    caller: copyCaller(row.caller),
+    ...(owed && {delivery: owed}), ...(retained && {retained: {...retained,
+      outcome: owed && retained.outcome === delivery?.outcome ? owed.outcome : copyOutcome(retained.outcome)}})};
+}
+
+export function copyStreamRecord(record: StreamRecord, deep: boolean): StreamRecord {
+  const {id, ordered, pending} = record;
+  const copy: StreamRecord = {
+    ...(id && {id: {t: id.t, n: id.n}}),
+    ...(ordered && {ordered: {
+      token: ordered.token, epoch: ordered.epoch, genesis: ordered.genesis,
+      history: {hi: ordered.history.hi, lo: ordered.history.lo}, branch: ordered.branch,
+      ...(ordered.settled !== undefined && {settled: ordered.settled}),
+      ...(ordered.allocated !== undefined && {allocated: ordered.allocated}),
+    }}),
+    caller: deep ? copyCaller(record.caller) : record.caller,
+    next: record.next,
+    retired: record.retired,
+    minter: record.minter,
+    sent: record.sent,
+  };
+  if (pending) {
+    copy.pending = deep ? {
+      ...pending,
+      want: copyWant(pending.want),
+      args: new Uint8Array(pending.args),
+      ...(pending.http && {http: {...pending.http}}),
+    } : {...pending};
+  }
+  return copy;
+}
+
+export function copyInstallation(state: Installation): Installation {
+  const caller = state.caller ? copyCaller(state.caller) : state.caller;
+  const streams: Record<string, StreamRecord> = {};
+  if (state.streams && typeof state.streams === 'object') {
+    for (const name in state.streams) if (Object.hasOwn(state.streams, name)) {
+      streams[name] = copyStreamRecord(state.streams[name], true);
+    }
+  }
+  const queue: Record<string, Stored> = {};
+  if (state.queue && typeof state.queue === 'object') {
+    for (const key in state.queue) if (Object.hasOwn(state.queue, key)) {
+      queue[key] = copyStored(state.queue[key], false)!;
+    }
+  }
+  return {
+    version: state.version,
+    installation: state.installation,
+    generation: state.generation,
+    caller,
+    directory: Array.isArray(state.directory) ? [...state.directory] : state.directory,
+    streams,
+    queue,
+  };
+}
+
 export function encodeState(value: object): string {
   return JSON.stringify(value, (_, value) => typeof value === 'bigint' ? {$bigint: value.toString()}
-    : value instanceof Uint8Array ? {$bytes: [...value]} : value);
+    : value instanceof Uint8Array ? {$bytes: encodeBase64(value)} : value);
 }
 // Parse JSON on the native fast path, then visit only the containers that can hold tagged values.
 function reviveState(value: unknown): unknown {
@@ -302,8 +447,8 @@ function reviveState(value: unknown): unknown {
     }
     if (keys[0] === '$bytes') {
       const bytes = object.$bytes;
-      if (!Array.isArray(bytes) || !bytes.every(byte)) throw new CorruptState();
-      return Uint8Array.from(bytes);
+      if (typeof bytes !== 'string') throw new CorruptState();
+      return decodeBase64(bytes);
     }
   }
   for (const key of keys) {
@@ -419,7 +564,6 @@ const recordMap = (value: unknown) => !!value && typeof value === 'object' && !A
 const validDirectory = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every(streamKey) && new Set(value).size === value.length;
 
-const byte = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
 const u32 = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 0xffffffff;
 const token = (n: unknown) => typeof n === 'bigint' && n >= 0n && n < 1n << 128n;
 const validBound = (caller: Caller | null) => caller === null || validCaller(caller);

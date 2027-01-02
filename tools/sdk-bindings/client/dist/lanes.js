@@ -15,6 +15,7 @@ import { empty } from './fifo.js';
 /**
  * @import {FindWant} from './bindings.js'
  */
+import { key as hex } from './image.js';
 /**
  * @import {Caller, HttpRequest, Installation, Lease, Pending, Storage, StreamId, StreamRecord} from './persistence.js'
  */
@@ -574,14 +575,32 @@ export function watchWaiter(clock, deadlines, call, signal, deadlineMs, drop) {
         deadlines.set(call, call.deadlineAt);
     }
 }
+const wantPrefixes = (/**
+ * @type {WeakMap<Want, string>}
+ */
+(new WeakMap()));
+/**
+ * @param {Want} want
+ * @returns {string}
+ */
+function wantPrefix(want) {
+    let prefix = wantPrefixes.get(want);
+    if (prefix === undefined) {
+        const rec = want.recovery.tag === 'Some' ? want.recovery.value.tag : '';
+        prefix = `${want.args_fp}:${want.result_fp}:${hex(want.identity)}:${rec}`;
+        wantPrefixes.set(want, prefix);
+    }
+    return prefix;
+}
 /**
  * @param {Want} want
  * @param {HttpRequest} request
  * @returns {string}
  */
 function httpKey(want, request) {
-    return JSON.stringify([want.args_fp.toString(), want.result_fp.toString(), Array.from(want.identity),
-        want.recovery.tag === 'Some' ? want.recovery.value.tag : null, request.path, request.body, request.contentType]);
+    const ct = request.contentType ?? '';
+    const body = request.body;
+    return `${wantPrefix(want)}\0${request.path.length}:${request.path}\0${ct.length}:${ct}\0${body === undefined ? 'u' : `s${body}`}`;
 }
 export class PendingLanes {
     frameMax = defaultFrameMax;
@@ -611,6 +630,10 @@ export class PendingLanes {
      * @type {Map<string, Set<Lane>>}
      */
     (new Map()));
+    laneHttpKey = (/**
+     * @type {WeakMap<Lane, string>}
+     */
+    (new WeakMap()));
     /**
      * @param {Lane} lane
      * @returns {void}
@@ -628,6 +651,7 @@ export class PendingLanes {
             return;
         }
         const key = httpKey(pending.want, pending.http);
+        this.laneHttpKey.set(lane, key);
         let lanes = this.pending.get(key);
         if (!lanes)
             this.pending.set(key, lanes = new Set());
@@ -649,7 +673,9 @@ export class PendingLanes {
                 this.unsent--;
             return;
         }
-        const key = httpKey(pending.want, pending.http), lanes = (/**
+        const key = this.laneHttpKey.get(lane) ?? httpKey(pending.want, pending.http);
+        this.laneHttpKey.delete(lane);
+        const lanes = (/**
          * @type {Set<Lane>}
          */
         (this.pending.get(key)));

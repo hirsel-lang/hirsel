@@ -108,10 +108,18 @@ export class Snapshots {
   // such record is left out, so the reopen counts its queue as behind.
   private async progress(caller: Caller, proof: Sub['proof']): Promise<Progress[]> {
     if (!proof?.size) return [];
-    const state = await this.storage.read(), out: Progress[] = [];
+    const state = await this.storage.read();
+    if (!state) return [];
+    const byToken = new Map<bigint, import('./persistence.js').StreamRecord>();
+    for (const record of Object.values(state.streams)) {
+      if (record.ordered && record.id && !record.retired && sameCaller(record.caller, caller)
+          && !byToken.has(record.ordered.token)) {
+        byToken.set(record.ordered.token, record);
+      }
+    }
+    const out: Progress[] = [];
     for (const [token, through] of proof) {
-      const record = state && Object.values(state.streams).find(r =>
-        r.ordered?.token === token && r.id && !r.retired && sameCaller(r.caller, caller));
+      const record = byToken.get(token);
       if (record) out.push({through, proof: {caller, history: record.ordered!.history, generation: state.generation,
         token, stream: record.id!}});
     }

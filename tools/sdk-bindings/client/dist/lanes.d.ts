@@ -132,6 +132,7 @@ export declare class PendingLanes {
     unsent: number;
     readonly candidates: Set<Lane>;
     private readonly pending;
+    private readonly laneHttpKey;
     add(lane: Lane, record?: StreamRecord): void;
     remove(lane: Lane): void;
     replace(lane: Lane, record: StreamRecord): void;

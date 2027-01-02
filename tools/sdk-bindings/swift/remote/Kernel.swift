@@ -54,6 +54,20 @@ struct Roster: Sendable {
     var members: Set<UInt32>
 }
 
+private struct StreamKey: Hashable, Sendable {
+    let t: UInt64
+    let n: UInt64
+    init(_ stream: StreamId) {
+        self.t = stream.t
+        self.n = stream.n
+    }
+}
+
+private struct LanePosKey: Hashable, Sendable {
+    let lane: UInt64
+    let position: UInt64
+}
+
 private struct Lane: Sendable {
     let stream: StreamId
     var position: UInt64 = 0
@@ -214,9 +228,17 @@ public struct ClientState: Sendable {
     private var refreshingCredential = false
     private var caller: Caller?
     private var subscriptions: [Subscription] = []
+    private var subIndexByHandle: [UInt32: Int] = [:]
+    private var subIndexByWire: [UInt32: Int] = [:]
+    private var subscriptionBytes: UInt64 = 0
     private var nextWire: UInt64 = 1
     private var intents: [Intent] = []
+    private var intentIndexByID: [Data: Int] = [:]
+    private var sendingStreamIndex: [LanePosKey: Int] = [:]
+    private var sendingLocalIndex: [UInt64: Int] = [:]
+    private var intentBytes: UInt64 = 0
     private var lanes: [UInt64: Lane] = [:]
+    private var laneByStream: [StreamKey: UInt64] = [:]
     private var nextLane: UInt64 = 0
     private var nextIntent: UInt64 = 1
     private var open: Open?
@@ -282,12 +304,13 @@ public struct ClientState: Sendable {
     var hasLatest: Bool { latest != nil }
 
     func roomRoster(_ handle: UInt32) -> Roster? {
-        subscriptions.first { $0.handle == handle }?.live?.roster
+        guard let index = subIndexByHandle[handle] else { return nil }
+        return subscriptions[index].live?.roster
     }
 
     package mutating func playout(_ handle: UInt32, want: Want, rate: UInt32, minDelayUs: UInt32,
                                   maxDelayUs: UInt32, history: Int, id: UUID, tick: @escaping @Sendable (Data) throws -> UInt32) throws {
-        guard let index = subscriptions.firstIndex(where: { $0.handle == handle }),
+        guard let index = subIndexByHandle[handle],
               place.entries[subscriptions[index].entry].want == want,
               place.entries[subscriptions[index].entry].kind == .room else { throw HirselCodecError.invalidTag }
         subscriptions[index].playback = try RoomPlayback(rate: rate, minDelayUs: minDelayUs, maxDelayUs: maxDelayUs,
@@ -295,7 +318,7 @@ public struct ClientState: Sendable {
     }
 
     package mutating func roomSample(_ handle: UInt32, id: UUID, peer: UInt32, nowUs: UInt64) -> RoomSample<Data>? {
-        guard let index = subscriptions.firstIndex(where: { $0.handle == handle }),
+        guard let index = subIndexByHandle[handle],
               subscriptions[index].playback?.id == id else { return nil }
         return subscriptions[index].playback?.sample(peer, at: nowUs)
     }
@@ -314,7 +337,7 @@ public struct ClientState: Sendable {
     }
 
     package static func step(_ prior: Self, _ input: StepInput, arrivalUs: UInt64,
-                             fromPeer: Bool = true) -> (Self, StepOutput) {
+                             fromPeer: Bool = true, wireBytes: Int? = nil) -> (Self, StepOutput) {
         var state = prior
         var effects: [StepEffect] = []
         var pull: PullResult?
@@ -326,7 +349,7 @@ public struct ClientState: Sendable {
             case let .completed(operation, completion):
                 try state.complete(operation, completion, &effects)
             case let .received(attempt, frame):
-                if attempt == state.phase.attempt { try state.receive(frame, arrivalUs, &effects) }
+                if attempt == state.phase.attempt { try state.receive(frame, arrivalUs, &effects, wireBytes: wireBytes) }
             case let .lost(attempt, code):
                 if attempt == state.phase.attempt { try state.lost(code, &effects, fromPeer: fromPeer) }
             case .leaseLost:
@@ -370,8 +393,9 @@ public struct ClientState: Sendable {
             guard let head = queued.first else { return (.empty, nil) }
             guard head.budget.fits(budget) else { return (.needBudget(head.budget), nil) }
             queued.removeFirst()
-            let ids = Set(head.fates.map(\.intent))
-            intents.removeAll { ids.contains($0.id) }
+            if !head.fates.isEmpty {
+                removeIntents(Set(head.fates.map(\.intent)))
+            }
             let id = nextPage
             nextPage += 1
             held[id] = head.budget
@@ -395,44 +419,44 @@ public struct ClientState: Sendable {
             // This port stores no intent: a call names a deadline and no queue.
             case let .call(id, want, argument, limit, queue):
                 guard let entry = entryIndex(want), place.entries[entry].kind.acceptsCall,
-                      !intents.contains(where: { $0.id == id }), let deadline = limit, deadline > 0, queue.isEmpty
+                      intentIndexByID[id] == nil, let deadline = limit, deadline > 0, queue.isEmpty
                 else { return (nil, .malformed) }
-                let bytes = intents.reduce(UInt64(argument.count + id.count)) {
-                    $0 + UInt64($1.argument.count + $1.id.count)
-                }
+                let bytes = intentBytes + UInt64(argument.count + id.count)
                 guard UInt64(intents.count) < open.reserve.work, bytes <= open.hard.bytes - open.reserve.bytes
                 else { return (nil, .capacity(CapacityEnd(required: Budget(bytes: bytes, work: UInt64(intents.count + 1)), hard: open.hard, owed: []))) }
                 try place.entries[entry].arguments(argument)
-                intents.append(Intent(id: id, order: nextIntent, entry: entry, argument: argument, deadline: deadline))
+                appendIntent(Intent(id: id, order: nextIntent, entry: entry, argument: argument, deadline: deadline))
                 nextIntent += 1
             case let .subscribe(handle, want, argument):
                 guard let entry = entryIndex(want), !place.entries[entry].kind.acceptsCall,
-                      !subscriptions.contains(where: { $0.handle == handle })
+                      subIndexByHandle[handle] == nil
                 else { return (nil, .malformed) }
-                let bytes = subscriptions.reduce(UInt64(argument.count)) { $0 + UInt64($1.arguments.count) }
+                let bytes = subscriptionBytes + UInt64(argument.count)
                 guard UInt64(subscriptions.count) < open.hard.work, bytes <= open.hard.bytes - open.reserve.bytes
                 else { return (nil, .capacity(CapacityEnd(required: Budget(bytes: bytes, work: UInt64(subscriptions.count + 1)), hard: open.hard, owed: []))) }
                 try place.entries[entry].arguments(argument)
-                subscriptions.append(Subscription(handle: handle, entry: entry, arguments: argument))
+                appendSubscription(Subscription(handle: handle, entry: entry, arguments: argument))
             case let .unsubscribe(handle):
-                if let index = subscriptions.firstIndex(where: { $0.handle == handle }) {
-                    if let wire = subscriptions.remove(at: index).live?.wire { send(.unsubscribe(wire), &effects) }
+                if let index = subIndexByHandle[handle] {
+                    if let wire = removeSubscription(at: index).live?.wire { send(.unsubscribe(wire), &effects) }
                 }
             case let .detach(id):
-                if let index = intents.firstIndex(where: { $0.id == id && $0.isWaiting }) {
+                if let index = intentIndexByID[id], intents[index].isWaiting {
                     let fate = refuse(index, "Cancelled")
                     try publishLocal([fate])
                 }
             case let .set(handle, state):
-                guard let sub = subscriptions.first(where: { $0.handle == handle }),
-                      let validate = place.entries[sub.entry].state, let live = sub.live,
+                guard let index = subIndexByHandle[handle],
+                      let validate = place.entries[subscriptions[index].entry].state,
+                      let live = subscriptions[index].live,
                       live.roster?.seat != nil else { return (nil, .malformed) }
                 if let state { try validate(state) }
                 send(.set(live.wire, state), &effects)
             case let .send(handle, peer, message):
                 guard case var .ready(conn) = phase,
-                      let sub = subscriptions.first(where: { $0.handle == handle }),
-                      let validate = place.entries[sub.entry].message, let live = sub.live,
+                      let index = subIndexByHandle[handle],
+                      let validate = place.entries[subscriptions[index].entry].message,
+                      let live = subscriptions[index].live,
                       live.roster?.seat != nil else { return (nil, .malformed) }
                 try validate(message)
                 guard conn.sends < conn.sendCredit else {
@@ -508,8 +532,9 @@ public struct ClientState: Sendable {
         }
     }
 
-    private mutating func receive(_ frame: Frame, _ arrivalUs: UInt64, _ effects: inout [StepEffect]) throws {
-        let bytes = try FrameCodec.encode(frame).count
+    private mutating func receive(_ frame: Frame, _ arrivalUs: UInt64, _ effects: inout [StepEffect],
+                                  wireBytes: Int? = nil) throws {
+        let bytes = try wireBytes ?? FrameCodec.encodedSize(frame)
         var limit = frameLimit
         if case let .batch(_, _, _, groups, _, _, _, _, _) = frame,
            groups.contains(where: { if case .complete = $0 { true } else { false } }) {
@@ -525,7 +550,7 @@ public struct ClientState: Sendable {
         case (.awaitingWelcome, let .subjectTooLong(limit, actual)):
             guard actual > limit else { throw HirselCodecError.invalidTag }
             handshakeRefusal = .subjectTooLong(limit: limit, actual: actual)
-            intents.removeAll()
+            clearIntents()
             retire(&effects)
         case let (.awaitingWelcome(attempt, window, recordOffer),
                   .welcome(principal, epoch, grant, limit, argumentMax, digest, target, allowance, time, ttl, store, branch, limits)):
@@ -542,7 +567,7 @@ public struct ClientState: Sendable {
             }
             if caller != nil && caller != principal {
                 try publishLocal(unknownFates())
-                lanes.removeAll()
+                clearLanes()
             }
             caller = principal
             handshakeRefusal = nil
@@ -620,7 +645,7 @@ public struct ClientState: Sendable {
             remember(version)
         case (.ready, let .ended(wire, outcome)):
             if let index = try subscription(wire) {
-                let sub = subscriptions.remove(at: index)
+                let sub = removeSubscription(at: index)
                 try validate(outcome, sub.entry, stored: false)
                 try enqueue(.ended(PublishedEnd(reason: .subscription(sub.handle, outcome), fates: [])),
                             bytes, 0, [], &effects)
@@ -655,6 +680,7 @@ public struct ClientState: Sendable {
             }
             nextWire += 1
             subscriptions[index].live = LiveSubscription(wire: wire)
+            subIndexByWire[wire] = index
             send(.subscribe(wire, slot, sub.arguments, nil, nil, nil), &effects)
         }
         if let asked = latest, !asked.sent {
@@ -730,11 +756,11 @@ public struct ClientState: Sendable {
                 let position = retryingPosition?.position ?? lane.position
                 lane.occupied = true
                 lanes[id] = lane
-                intents[index].state = .sendingStream(lane: id, position: position, attempt: sendAttempt)
+                setIntentState(index, .sendingStream(lane: id, position: position, attempt: sendAttempt))
                 frame = .call([.streamStart(UInt32(length), CallItem(stream: lane.stream, p: position, slot: slot,
                                         deadline_ms: intent.deadline, arg: intent.argument.prefix(initial), trace: nil))], [])
             } else {
-                intents[index].state = .sendingLocal
+                setIntentState(index, .sendingLocal)
                 frame = .call([.localStart(UInt32(length), LocalItem(id: intent.order, slot: slot, deadline_ms: intent.deadline, arg: intent.argument.prefix(initial), trace: nil))], [])
             }
             conn.spentCalls += 1
@@ -765,50 +791,172 @@ public struct ClientState: Sendable {
         }
     }
 
+    private mutating func appendSubscription(_ sub: Subscription) {
+        let index = subscriptions.count
+        subscriptions.append(sub)
+        subIndexByHandle[sub.handle] = index
+        subscriptionBytes += UInt64(sub.arguments.count)
+    }
+
+    private mutating func removeSubscription(at index: Int) -> Subscription {
+        let sub = subscriptions.remove(at: index)
+        subIndexByHandle.removeValue(forKey: sub.handle)
+        if let wire = sub.live?.wire { subIndexByWire.removeValue(forKey: wire) }
+        subscriptionBytes -= UInt64(sub.arguments.count)
+        for i in index..<subscriptions.count {
+            subIndexByHandle[subscriptions[i].handle] = i
+            if let wire = subscriptions[i].live?.wire { subIndexByWire[wire] = i }
+        }
+        return sub
+    }
+
+    private mutating func clearSubscriptions() {
+        subscriptions.removeAll()
+        subIndexByHandle.removeAll()
+        subIndexByWire.removeAll()
+        subscriptionBytes = 0
+    }
+
+    private mutating func appendIntent(_ intent: Intent) {
+        let index = intents.count
+        intents.append(intent)
+        intentIndexByID[intent.id] = index
+        intentBytes += UInt64(intent.argument.count + intent.id.count)
+    }
+
+    private mutating func setIntentState(_ index: Int, _ next: IntentState) {
+        switch intents[index].state {
+        case let .sendingStream(lane, position, _):
+            sendingStreamIndex.removeValue(forKey: LanePosKey(lane: lane, position: position))
+        case .sendingLocal:
+            sendingLocalIndex.removeValue(forKey: intents[index].order)
+        default:
+            break
+        }
+        intents[index].state = next
+        switch next {
+        case let .sendingStream(lane, position, _):
+            sendingStreamIndex[LanePosKey(lane: lane, position: position)] = index
+        case .sendingLocal:
+            sendingLocalIndex[intents[index].order] = index
+        default:
+            break
+        }
+    }
+
+    private mutating func clearIntents() {
+        intents.removeAll()
+        intentIndexByID.removeAll()
+        sendingStreamIndex.removeAll()
+        sendingLocalIndex.removeAll()
+        intentBytes = 0
+    }
+
+    private mutating func removeIntents(_ ids: Set<Data>) {
+        guard !ids.isEmpty else { return }
+        var write = 0
+        for read in intents.indices {
+            let intent = intents[read]
+            if ids.contains(intent.id) {
+                intentBytes -= UInt64(intent.argument.count + intent.id.count)
+                intentIndexByID.removeValue(forKey: intent.id)
+                switch intent.state {
+                case let .sendingStream(lane, position, _):
+                    sendingStreamIndex.removeValue(forKey: LanePosKey(lane: lane, position: position))
+                case .sendingLocal:
+                    sendingLocalIndex.removeValue(forKey: intent.order)
+                default:
+                    break
+                }
+                continue
+            }
+            if write != read {
+                intents[write] = intent
+                intentIndexByID[intent.id] = write
+                switch intent.state {
+                case let .sendingStream(lane, position, _):
+                    sendingStreamIndex[LanePosKey(lane: lane, position: position)] = write
+                case .sendingLocal:
+                    sendingLocalIndex[intent.order] = write
+                default:
+                    break
+                }
+            }
+            write += 1
+        }
+        if write < intents.count {
+            intents.removeSubrange(write..<intents.count)
+        }
+    }
+
+    private mutating func insertLane(_ id: UInt64, _ lane: Lane) {
+        lanes[id] = lane
+        laneByStream[StreamKey(lane.stream)] = id
+    }
+
+    private mutating func removeLane(_ id: UInt64) {
+        if let removed = lanes.removeValue(forKey: id) {
+            laneByStream.removeValue(forKey: StreamKey(removed.stream))
+        }
+    }
+
+    private mutating func clearLanes() {
+        lanes.removeAll()
+        laneByStream.removeAll()
+    }
+
     private mutating func refuse(_ index: Int, _ reason: String) -> Fate {
         let intent = intents[index]
         switch intent.state {
         case .unsent:
-            intents[index].state = .publishing(.queued)
+            setIntentState(index, .publishing(.queued))
             return Fate(intent: intent.id, outcome: .localRefusal(reason))
         case .sendingLocal:
-            intents[index].state = .publishing(.queued)
+            setIntentState(index, .publishing(.queued))
             return Fate(intent: intent.id, outcome: .locallyUnknown)
         case let .sendingStream(lane, position, _):
-            lanes.removeValue(forKey: lane)
-            intents[index].state = .publishing(.sent(position))
+            removeLane(lane)
+            setIntentState(index, .publishing(.sent(position)))
             return Fate(intent: intent.id, outcome: .locallyUnknown)
         case let .retryStream(lane, position):
-            lanes.removeValue(forKey: lane)
-            intents[index].state = .publishing(.persisted(position))
+            removeLane(lane)
+            setIntentState(index, .publishing(.persisted(position)))
             return Fate(intent: intent.id, outcome: .locallyUnknown)
         case let .publishing(phase):
-            intents[index].state = .publishing(phase)
+            setIntentState(index, .publishing(phase))
             return Fate(intent: intent.id, outcome: .locallyUnknown)
         }
     }
 
     private mutating func availableLane(at now: UInt64, retention: UInt64) -> UInt64 {
-        if now >= retention {
-            lanes = lanes.filter { $0.value.occupied || $0.value.stream.t > now - retention }
+        let expireCutoff: UInt64? = now >= retention ? now - retention : nil
+        var expired: [UInt64] = []
+        var bestFree: UInt64?
+        for (id, lane) in lanes {
+            if !lane.occupied {
+                if let cutoff = expireCutoff, lane.stream.t <= cutoff {
+                    expired.append(id)
+                } else if let current = bestFree {
+                    if id < current { bestFree = id }
+                } else {
+                    bestFree = id
+                }
+            }
         }
-        if let id = lanes.filter({ !$0.value.occupied }).keys.min() { return id }
+        for id in expired { removeLane(id) }
+        if let id = bestFree { return id }
         let id = nextLane
         nextLane += 1
-        lanes[id] = Lane(stream: StreamId(t: now, n: nonce &+ id))
+        insertLane(id, Lane(stream: StreamId(t: now, n: nonce &+ id)))
         return id
     }
 
     private mutating func settle(_ stored: [Done], _ local: [LocalDone], _ version: UInt64) throws -> [Fate] {
         var fates: [Fate] = []
+        fates.reserveCapacity(stored.count + local.count)
         for done in stored {
-            guard let id = lanes.first(where: { $0.value.stream == done.stream })?.key,
-                  let index = intents.firstIndex(where: {
-                      if case let .sendingStream(lane, position, _) = $0.state {
-                          return lane == id && position == done.p
-                      }
-                      return false
-                  }),
+            guard let id = laneByStream[StreamKey(done.stream)],
+                  let index = sendingStreamIndex[LanePosKey(lane: id, position: done.p)],
                   case let .sendingStream(_, _, attempt) = intents[index].state
             else { throw HirselCodecError.invalidTag }
             let intent = intents[index]
@@ -816,19 +964,19 @@ public struct ClientState: Sendable {
             try validate(done.outcome, intent.entry, stored: true)
             switch done.outcome {
             case .refused(.requestMismatch), .refused(.historyUnavailable):
-                lanes.removeValue(forKey: id)
+                removeLane(id)
             case .refused:
                 lanes[id]?.occupied = false
             default:
                 if recorded && done.p == .max {
-                    lanes.removeValue(forKey: id)
+                    removeLane(id)
                 } else {
                     // Compute and granted calls use the position as a reply label only.
                     if recorded { lanes[id]?.position = done.p + 1 }
                     lanes[id]?.occupied = false
                 }
             }
-            intents[index].state = .publishing(.sent(done.p))
+            setIntentState(index, .publishing(.sent(done.p)))
             let outcome: FateOutcome
             if attempt == .replay && done.outcome == .refused(.historyUnavailable) {
                 outcome = .locallyUnknown
@@ -838,13 +986,10 @@ public struct ClientState: Sendable {
             fates.append(Fate(intent: intent.id, outcome: outcome))
         }
         for done in local {
-            guard let index = intents.firstIndex(where: {
-                if case .sendingLocal = $0.state { return $0.order == done.id }
-                return false
-            })
+            guard let index = sendingLocalIndex[done.id]
             else { throw HirselCodecError.invalidTag }
             try validate(done.outcome, intents[index].entry, stored: false)
-            intents[index].state = .publishing(.queued)
+            setIntentState(index, .publishing(.queued))
             fates.append(Fate(intent: intents[index].id, outcome: .runner(done.outcome, version)))
         }
         return fates
@@ -869,7 +1014,7 @@ public struct ClientState: Sendable {
 
     private func subscription(_ wire: UInt32) throws -> Int? {
         guard wire != 0 && UInt64(wire) < nextWire else { throw HirselCodecError.invalidTag }
-        return subscriptions.firstIndex { $0.live?.wire == wire }
+        return subIndexByWire[wire]
     }
 
     private func wireID(_ group: Group) -> UInt32 {
@@ -1020,6 +1165,7 @@ public struct ClientState: Sendable {
             }
             subscriptions[index].playback?.tracks.removeAll()
         }
+        subIndexByWire.removeAll()
         return affected
     }
 
@@ -1071,7 +1217,7 @@ public struct ClientState: Sendable {
                 let fates = unknownFates(nonReplayableOnly: true)
                 for index in intents.indices {
                     if case let .sendingStream(lane, position, _) = intents[index].state {
-                        intents[index].state = .retryStream(lane: lane, position: position)
+                        setIntentState(index, .retryStream(lane: lane, position: position))
                     }
                 }
                 let gap = PublishedGap(after: after, handles: affected, fates: fates)
@@ -1092,7 +1238,7 @@ public struct ClientState: Sendable {
             let fates = unknownFates(nonReplayableOnly: true)
             for index in intents.indices {
                 if case let .sendingStream(lane, position, _) = intents[index].state {
-                    intents[index].state = .retryStream(lane: lane, position: position)
+                    setIntentState(index, .retryStream(lane: lane, position: position))
                 }
             }
             let gap = PublishedGap(after: after, handles: affected, fates: fates)
@@ -1107,24 +1253,24 @@ public struct ClientState: Sendable {
             switch intent.state {
             case .unsent:
                 guard includeQueued else { continue }
-                intents[index].state = .publishing(.queued)
+                setIntentState(index, .publishing(.queued))
                 fates.append(Fate(intent: intent.id, outcome: .localRefusal("Closed")))
             case .sendingLocal:
-                intents[index].state = .publishing(.queued)
+                setIntentState(index, .publishing(.queued))
                 fates.append(Fate(intent: intent.id, outcome: .locallyUnknown))
             case let .sendingStream(lane, position, _):
                 if nonReplayableOnly {
                     guard place.entries[intent.entry].kind == .granted else { continue }
                     lanes[lane]?.occupied = false
                 }
-                intents[index].state = .publishing(.sent(position))
+                setIntentState(index, .publishing(.sent(position)))
                 fates.append(Fate(intent: intent.id, outcome: .locallyUnknown))
             case let .retryStream(lane, position):
                 if nonReplayableOnly {
                     guard place.entries[intent.entry].kind == .granted else { continue }
                     lanes[lane]?.occupied = false
                 }
-                intents[index].state = .publishing(.persisted(position))
+                setIntentState(index, .publishing(.persisted(position)))
                 fates.append(Fate(intent: intent.id, outcome: .locallyUnknown))
             case .publishing:
                 continue
@@ -1159,7 +1305,7 @@ public struct ClientState: Sendable {
         let hadAttempt = phase.attempt != nil
         phase = .ended
         inFlight.removeAll()
-        subscriptions.removeAll()
+        clearSubscriptions()
         latest = nil
         if hadAttempt { _ = effect(.hangup, &effects) }
     }

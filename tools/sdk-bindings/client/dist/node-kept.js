@@ -10,6 +10,8 @@ const named = (text) => hash('sha256', text, 'hex');
 // A header file that holds no key of its own is listed under its file name behind this mark, so a
 // revocation can still delete it.
 const unnamed = '\0';
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 // Kept headers, content and code of one Node installation. Each file is written to a temporary
 // name, synced, renamed into place and its directory synced, so a crash leaves the old file or the
 // new one. A header file holds its key before the header bytes, since its name is a digest.
@@ -40,14 +42,19 @@ export class NodeKept {
         return framed && framed[0] === key ? framed[1] : new Uint8Array(0);
     }
     async headers() {
-        const out = [];
-        for (const name of await list(this.headersPath)) {
+        const names = await list(this.headersPath);
+        const entries = await Promise.all(names.map(async (name) => {
             const file = await readFile(join(this.headersPath, name)).catch(missing);
-            const framed = file && unframe(file);
+            if (!file)
+                return null;
+            const framed = unframe(file);
             // An unframed file still counts, under its file name, so it is invalidated rather than skipped.
-            if (file)
-                out.push(framed && named(framed[0]) === name ? framed : [unnamed + name, new Uint8Array(0)]);
-        }
+            return framed && named(framed[0]) === name ? framed : [unnamed + name, new Uint8Array(0)];
+        }));
+        const out = [];
+        for (const entry of entries)
+            if (entry)
+                out.push(entry);
         return out;
     }
     async swap(key, expect, next) {
@@ -65,28 +72,32 @@ export class NodeKept {
         return durable(this.contentPath, join(this.contentPath, digestHex(digest)), bytes);
     }
     content(digest) { return read(join(this.contentPath, digestHex(digest))); }
+    hasContent(digest) { return exists(join(this.contentPath, digestHex(digest))); }
     contents() { return sizes(this.contentPath); }
     deleteContent(digest) { return remove(this.contentPath, join(this.contentPath, digest)); }
     putCode(digest, bytes) {
         return durable(this.codePath, join(this.codePath, digestHex(digest)), bytes);
     }
     code(digest) { return read(join(this.codePath, digestHex(digest))); }
+    hasCode(digest) { return exists(join(this.codePath, digestHex(digest))); }
     codes() { return sizes(this.codePath); }
     deleteCode(digest) { return remove(this.codePath, join(this.codePath, digest)); }
     // The bytes kept records hold: their headers and each content blob.
     async bytes() {
+        const [headers, contents] = await Promise.all([this.headers(), this.contents()]);
         let total = 0;
-        for (const [, header] of await this.headers())
+        for (const [, header] of headers)
             total += header.length;
-        for (const size of (await this.contents()).values())
+        for (const size of contents.values())
             total += size;
         return total;
     }
     async evictOrdinary(keep) {
+        const names = await list(this.imagesPath);
+        const stats = await Promise.all(names.map(async (name) => [name, await stat(join(this.imagesPath, name), { bigint: true }).catch(missing)]));
         const files = [];
         let total = 0;
-        for (const name of await list(this.imagesPath)) {
-            const found = await stat(join(this.imagesPath, name), { bigint: true }).catch(missing);
+        for (const [name, found] of stats) {
             if (found) {
                 files.push([name, found.mtimeNs, Number(found.size)]);
                 total += Number(found.size);
@@ -105,12 +116,12 @@ export class NodeKept {
         return file === 'allow' ? 'allow' : 'locked';
     }
     setPolicy(caller, policy) {
-        return durable(this.policyPath, join(this.policyPath, callerName(caller)), new TextEncoder().encode(policy));
+        return durable(this.policyPath, join(this.policyPath, callerName(caller)), utf8Encoder.encode(policy));
     }
 }
 const callerName = (caller) => named(`${caller.issuer}.${digestHex(caller.subject)}`);
 function frame(key, header) {
-    const name = new TextEncoder().encode(key), out = new Uint8Array(4 + name.length + header.length);
+    const name = utf8Encoder.encode(key), out = new Uint8Array(4 + name.length + header.length);
     new DataView(out.buffer).setUint32(0, name.length);
     out.set(name, 4);
     out.set(header, 4 + name.length);
@@ -122,7 +133,10 @@ function unframe(file) {
     const length = new DataView(file.buffer, file.byteOffset, file.byteLength).getUint32(0);
     if (4 + length > file.length)
         return null;
-    return [new TextDecoder().decode(file.subarray(4, 4 + length)), new Uint8Array(file.subarray(4 + length))];
+    return [utf8Decoder.decode(file.subarray(4, 4 + length)), new Uint8Array(file.subarray(4 + length))];
+}
+async function exists(path) {
+    return (await stat(path).catch(missing)) !== null;
 }
 async function read(path) {
     const file = await readFile(path).catch(missing);
@@ -132,12 +146,12 @@ async function list(directory) {
     return ((await readdir(directory).catch(missing)) ?? []).filter(name => /^[0-9a-f]{64}$/.test(name));
 }
 async function sizes(directory) {
+    const names = await list(directory);
+    const stats = await Promise.all(names.map(async (name) => [name, await stat(join(directory, name)).catch(missing)]));
     const out = new Map();
-    for (const name of await list(directory)) {
-        const found = await stat(join(directory, name)).catch(missing);
+    for (const [name, found] of stats)
         if (found)
             out.set(name, found.size);
-    }
     return out;
 }
 async function syncDirectory(directory) {

@@ -78,7 +78,7 @@ export interface Sub extends ImageState {
     cover?: ReadonlyMap<number, Cover>;
 }
 export type Proof = ReadonlyMap<bigint, bigint | null>;
-export declare const key: (b: Uint8Array) => string;
+export declare function key(b: Uint8Array): string;
 export type ImageValue = {
     raw: Uint8Array;
     decoded: unknown;
@@ -118,7 +118,7 @@ export interface GroupStep {
 }
 export declare function groupCovers(group: Group): Map<number, Cover> | undefined;
 export declare function imageCovers(sub: Sub): SlotCover[];
-export declare function foldGroups(groups: readonly Group[]): Map<number, GroupStep>;
+export declare function foldGroups(groups: readonly Group[], parsedCovers?: readonly Map<number, Cover>[]): Map<number, GroupStep>;
 export declare const rawSubscription: SubscriptionCodec<Uint8Array, Record<number, SlotRow>>;
 export declare function freezeDecoded(value: unknown): unknown;
 export declare function stageImageValue(codec: SubscriptionCodec<unknown, ImageSlots, ImageSlots>, image: Image | undefined, group: {

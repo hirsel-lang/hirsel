@@ -189,12 +189,24 @@ export class Snapshots {
         if (!proof?.size)
             return [];
         const state = await this.storage.read();
+        if (!state)
+            return [];
+        const byToken = (/**
+         * @type {Map<bigint, import("./persistence.js").StreamRecord>}
+         */
+        (new Map()));
+        for (const record of Object.values(state.streams)) {
+            if (record.ordered && record.id && !record.retired && sameCaller(record.caller, caller)
+                && !byToken.has(record.ordered.token)) {
+                byToken.set(record.ordered.token, record);
+            }
+        }
         /**
          * @type {Progress[]}
          */
         const out = [];
         for (const [token, through] of proof) {
-            const record = state && Object.values(state.streams).find(r => r.ordered?.token === token && r.id && !r.retired && sameCaller(r.caller, caller));
+            const record = byToken.get(token);
             if (record)
                 out.push({ through, proof: { caller, history: (/**
                          * @type {import("./persistence.js").QueueHeader}

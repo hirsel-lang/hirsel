@@ -2,14 +2,20 @@
  * @import {Caller, StreamId} from './protocol/frame.js'
  */
 /**
- * @import {Installation, Lease, Snapshot, Storage} from './persistence.js'
+ * @import {Installation, Lease, Snapshot, Storage, StreamRecord} from './persistence.js'
  */
-import { CorruptState, encodeState, parseRecoveryValue, randomGeneration, sameCaller, u64, validCaller } from './persistence.js';
-import { equal } from './image.js';
+import { arrayBufferView, CorruptState, encodeState, parseRecoveryValue, randomGeneration, sameCaller, streamHex, u64, validCaller } from './persistence.js';
+import { equal, key as hex } from './image.js';
 /**
  * @import {SlotCover} from './cover.js'
  */
 import { decodeContent, encodeContent, normalizeContent } from './cover.js';
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+const verifiedDigests = (/**
+ * @type {WeakMap<Uint8Array<ArrayBufferLike>, Uint8Array<ArrayBufferLike>>}
+ */
+(new WeakMap()));
 /**
  * @typedef {{ readonly caller: Caller; readonly history: {readonly hi: bigint; readonly lo: bigint}; readonly generation: bigint; readonly token: bigint; readonly stream: StreamId }} QueueProof
  */
@@ -37,7 +43,9 @@ export async function releaseArtifact(name, bytes) {
     if (typeof name !== 'string' || !name.length)
         throw new TypeError('InvalidArtifactName');
     const copy = new Uint8Array(bytes);
-    return { ref: { name, bytes: copy.length, digest: await sha256(copy) }, bytes: copy };
+    const digest = await sha256(copy);
+    verifiedDigests.set(copy, digest);
+    return { ref: { name, bytes: copy.length, digest }, bytes: copy };
 }
 /**
  * Fetches and hashes release modules served under `base` into `Artifact[]` for `offline: {release}`.
@@ -89,7 +97,7 @@ export async function fetchRelease(base, names, fetcher = fetch) {
  * @typedef {{ readonly key: string; readonly caller: Caller; readonly pin: bigint; readonly generation: bigint; readonly state: KeptState; readonly basis: Basis | null; readonly release: readonly CodeRef[]; readonly content: {readonly digest: Uint8Array; readonly bytes: number} | null; readonly progress: readonly Progress[]; readonly maxBytes: number }} KeptHeader
  */
 /**
- * @typedef {{ readonly codeBytesMax: number; header(key: string): Promise<Uint8Array | null>; headers(): Promise<Array<[key: string, bytes: Uint8Array]>>; putContent(digest: Uint8Array, bytes: Uint8Array): Promise<void>; content(digest: Uint8Array): Promise<Uint8Array | null>; contents(): Promise<Map<string, number>>; putCode(digest: Uint8Array, bytes: Uint8Array): Promise<void>; code(digest: Uint8Array): Promise<Uint8Array | null>; codes(): Promise<Map<string, number>>; swap(key: string, expect: Uint8Array | null, next: Uint8Array | null): Promise<boolean>; evictOrdinary(keep: number): Promise<void>; deleteContent(digest: string): Promise<void>; deleteCode(digest: string): Promise<void>; policy(caller: Caller): Promise<OfflinePolicy>; setPolicy(caller: Caller, policy: OfflinePolicy): Promise<void> }} KeptDriver
+ * @typedef {{ readonly codeBytesMax: number; header(key: string): Promise<Uint8Array | null>; headers(): Promise<Array<[key: string, bytes: Uint8Array]>>; putContent(digest: Uint8Array, bytes: Uint8Array): Promise<void>; content(digest: Uint8Array): Promise<Uint8Array | null>; hasContent?(digest: Uint8Array): Promise<boolean>; contents(): Promise<Map<string, number>>; putCode(digest: Uint8Array, bytes: Uint8Array): Promise<void>; code(digest: Uint8Array): Promise<Uint8Array | null>; hasCode?(digest: Uint8Array): Promise<boolean>; codes(): Promise<Map<string, number>>; swap(key: string, expect: Uint8Array | null, next: Uint8Array | null): Promise<boolean>; evictOrdinary(keep: number): Promise<void>; deleteContent(digest: string): Promise<void>; deleteCode(digest: string): Promise<void>; policy(caller: Caller): Promise<OfflinePolicy>; setPolicy(caller: Caller, policy: OfflinePolicy): Promise<void> }} KeptDriver
  */
 /**
  * @typedef {'allow' | 'locked'} OfflinePolicy
@@ -120,24 +128,20 @@ export async function fetchRelease(base, names, fetcher = fetch) {
  * @typedef {{ readonly caller: Caller | null; readonly generation: bigint }} Authority
  */
 const magic = [0x48, 0x53, 0x4b, 0x31]; // HSK1
-const hex = (/**
- * @param {Uint8Array} bytes
- */
-(bytes) => Array.from(bytes, n => n.toString(16).padStart(2, '0')).join(''));
 export const digestHex = hex;
 /**
  * @param {Uint8Array} bytes
  * @returns {Promise<Uint8Array>}
  */
 export async function sha256(bytes) {
-    return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes.slice()));
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', arrayBufferView(bytes)));
 }
 /**
  * @param {KeptHeader} header
  * @returns {Promise<Uint8Array>}
  */
 export async function encodeHeader(header) {
-    const payload = new TextEncoder().encode(encodeState(header));
+    const payload = utf8Encoder.encode(encodeState(header));
     const out = new Uint8Array(36 + payload.length);
     out.set(magic);
     out.set(await sha256(payload), 4);
@@ -159,7 +163,7 @@ export async function decodeHeader(bytes, key) {
     const h = (/**
      * @type {KeptHeader}
      */
-    (parseRecoveryValue(new TextDecoder().decode(payload))));
+    (parseRecoveryValue(utf8Decoder.decode(payload))));
     if (!validHeader(h, key))
         throw new CorruptState('kept header');
     return h;
@@ -208,6 +212,36 @@ const proofName = (/**
  * @param {QueueProof} arg0
  */
 ({ history, generation, token, stream }) => `${history.hi}.${history.lo}.${generation}.${token}.${stream.t}.${stream.n}`);
+const incRef = (/**
+ * @param {Map<string, number>} refs
+ * @param {string} key
+ * @returns {number}
+ */
+(refs, key) => {
+    const next = (refs.get(key) ?? 0) + 1;
+    refs.set(key, next);
+    return next;
+});
+const decRef = (/**
+ * @param {Map<string, number>} refs
+ * @param {string} key
+ * @returns {void}
+ */
+(refs, key) => {
+    const count = refs.get(key);
+    if (count === undefined)
+        return;
+    if (count <= 1)
+        refs.delete(key);
+    else
+        refs.set(key, count - 1);
+});
+/**
+ * @typedef {{ bytes: number; content: Map<string, number>; code: Map<string, number>; corrupt: boolean }} KeptUsage
+ */
+/**
+ * @typedef {Map<string, {raw: Uint8Array; header: KeptHeader | null}>} HeaderCache
+ */
 // Kept images of one installation. Content is staged outside the
 // installation lease; ownership, scope and generation are rechecked under it before the strict
 // pointer swap. A revocation or a suspension is counted before it awaits anything, so a commit
@@ -300,8 +334,16 @@ export class KeptImages {
         if (blob.length > request.maxBytes)
             return { tag: 'Capacity', required: blob.length, available: request.maxBytes };
         const digest = await sha256(blob);
+        const digestName = hex(digest);
         for (const { ref, bytes } of request.release) {
-            if (bytes.length !== ref.bytes || !equal(await sha256(bytes), ref.digest))
+            if (bytes.length !== ref.bytes)
+                return { tag: 'Refused', reason: 'CodeDigest' };
+            let cached = verifiedDigests.get(bytes);
+            if (!cached) {
+                cached = await sha256(bytes);
+                verifiedDigests.set(bytes, cached);
+            }
+            if (!equal(cached, ref.digest))
                 return { tag: 'Refused', reason: 'CodeDigest' };
         }
         const { raw, header: old } = await this.read(driver, request.key);
@@ -328,44 +370,119 @@ export class KeptImages {
         if (!validHeader(next, request.key))
             return { tag: 'Refused', reason: 'Basis' };
         const header = await encodeHeader(next);
-        const staged = await this.room(driver, digest, blob.length, header.length, request.release);
-        if ('tag' in staged)
-            return staged;
+        /**
+         * @type {HeaderCache}
+         */
+        const headerCache = new Map();
+        if (raw)
+            headerCache.set(request.key, { raw, header: prior ?? null });
+        const staged = await this.room(driver, digestName, blob.length, header.length, request.release, headerCache);
+        if ('result' in staged)
+            return staged.result;
         // Immutable code and content are durable before any header can name them.
-        for (const { ref, bytes } of request.release)
-            if (!await driver.code(ref.digest))
+        for (const { ref, bytes } of request.release) {
+            const present = driver.hasCode ? await driver.hasCode(ref.digest) : await driver.code(ref.digest) !== null;
+            if (!present)
                 await driver.putCode(ref.digest, bytes);
-        if (!staged.shared)
-            await driver.putContent(digest, blob);
+        }
+        if (!staged.shared) {
+            const present = driver.hasContent ? await driver.hasContent(digest) : false;
+            if (!present)
+                await driver.putContent(digest, blob);
+        }
         let swapped = false;
-        const refused = await this.leased(true, async () => {
+        /**
+         * @type {PinResult | undefined}
+         */
+        let refused;
+        const outer = (/**
+         * @type {Lease}
+         */
+        (await this.storage.lock('install', true)));
+        let outerReleased = false;
+        const releaseOuter = async () => {
+            if (!outerReleased) {
+                outerReleased = true;
+                await outer.release();
+            }
+        };
+        /**
+         * @type {Lease}
+         */
+        let keptLease;
+        try {
+            keptLease = (/**
+             * @type {Lease}
+             */
+            (await this.storage.lock('kept', true)));
+        }
+        catch (error) {
+            await releaseOuter();
+            throw error;
+        }
+        /**
+         * @type {{usage: KeptUsage; contents?: Map<string, number>; codes?: Map<string, number>} | undefined}
+         */
+        let sweepPlan;
+        try {
             const state = await this.storage.read(), now = this.authority();
             if (revocations !== this.revocations || !state || state.generation !== scope.generation
                 || !sameCaller(state.caller, request.caller)
                 || !now?.caller || !sameCaller(now.caller, request.caller)) {
-                return (/**
-                 * @type {const}
-                 */
-                ({ tag: 'Refused', reason: 'Revoked' }));
+                refused = { tag: 'Refused', reason: 'Revoked' };
             }
-            if (suspensions !== this.suspensions)
-                return (/**
-                 * @type {const}
-                 */
-                ({ tag: 'Refused', reason: 'Suspended' }));
-            const room = await this.room(driver, digest, blob.length, header.length, request.release);
-            if ('tag' in room)
-                return room;
-            // A collection between staging and this lease may have deleted the staged bytes.
-            const codes = await driver.codes();
-            for (const { ref, bytes } of request.release)
-                if (!codes.has(hex(ref.digest)))
-                    await driver.putCode(ref.digest, bytes);
-            if (!(await driver.contents()).has(hex(digest)))
-                await driver.putContent(digest, blob);
-            await driver.evictOrdinary(this.bytesMax - room.peak);
-            swapped = await driver.swap(request.key, raw, header);
-        }).finally(() => this.collect(driver));
+            else if (suspensions !== this.suspensions) {
+                refused = { tag: 'Refused', reason: 'Suspended' };
+            }
+            else {
+                const room = await this.room(driver, digestName, blob.length, header.length, request.release, headerCache);
+                if ('result' in room) {
+                    refused = room.result;
+                    sweepPlan = { usage: room.usage, codes: room.codes };
+                }
+                else {
+                    // A collection between staging and this lease may have deleted the staged bytes.
+                    const codes = room.codes;
+                    for (const { ref, bytes } of request.release) {
+                        const name = hex(ref.digest);
+                        if (!codes.has(name)) {
+                            await driver.putCode(ref.digest, bytes);
+                            codes.set(name, bytes.length);
+                        }
+                    }
+                    const contents = await driver.contents();
+                    if (!contents.has(digestName)) {
+                        await driver.putContent(digest, blob);
+                        contents.set(digestName, blob.length);
+                    }
+                    await driver.evictOrdinary(this.bytesMax - room.peak);
+                    swapped = await driver.swap(request.key, raw, header);
+                    if (swapped) {
+                        if (prior?.content)
+                            decRef(room.usage.content, hex(prior.content.digest));
+                        if (prior)
+                            for (const r of prior.release)
+                                decRef(room.usage.code, hex(r.digest));
+                        incRef(room.usage.content, digestName);
+                        for (const r of next.release)
+                            incRef(room.usage.code, hex(r.digest));
+                    }
+                    sweepPlan = { usage: room.usage, contents, codes };
+                }
+            }
+        }
+        finally {
+            await releaseOuter();
+            try {
+                if (sweepPlan)
+                    await this.sweepFrom(driver, sweepPlan.usage, sweepPlan.contents, sweepPlan.codes);
+                else
+                    await this.sweep(driver);
+            }
+            finally {
+                await keptLease.release();
+            }
+        }
         if (refused)
             return refused;
         if (!swapped)
@@ -423,64 +540,85 @@ export class KeptImages {
     // Every header and each distinct content blob a header names, charged once.
     /**
      * @param {KeptDriver} driver
-     * @returns {Promise<{bytes: number; content: Set<string>; code: Set<string>}>}
+     * @param {HeaderCache} [cache]
+     * @returns {Promise<KeptUsage>}
      */
-    async usage(driver) {
+    async usage(driver, cache) {
         const content = (/**
-         * @type {Set<string>}
+         * @type {Map<string, number>}
          */
-        (new Set())), code = (/**
-         * @type {Set<string>}
+        (new Map())), code = (/**
+         * @type {Map<string, number>}
          */
-        (new Set()));
-        let bytes = 0;
+        (new Map()));
+        let bytes = 0, corrupt = false;
         for (const [key, raw] of await driver.headers()) {
             bytes += raw.length;
-            const h = await decodeHeader(raw, key).catch(() => null);
-            const d = h?.content && hex(h.content.digest);
-            if (d && !content.has(d)) {
-                content.add(d);
+            const cached = cache?.get(key);
+            /**
+             * @type {KeptHeader | null}
+             */
+            let h;
+            if (cached && equal(cached.raw, raw)) {
+                h = cached.header;
+            }
+            else {
+                h = await decodeHeader(raw, key).catch(() => null);
+                cache?.set(key, { raw, header: h });
+            }
+            if (!h) {
+                corrupt = true;
+                continue;
+            }
+            const d = h.content && hex(h.content.digest);
+            if (d && incRef(content, d) === 1)
                 bytes += (/**
                  * @type {{ readonly digest: Uint8Array; readonly bytes: number; }}
                  */
-                ((/**
-                 * @type {KeptHeader}
-                 */
-                (h)).content)).bytes;
-            }
-            for (const r of h?.release ?? [])
-                code.add(hex(r.digest));
+                (h.content)).bytes;
+            for (const r of h.release)
+                incRef(code, hex(r.digest));
         }
-        return { bytes, content, code };
+        return { bytes, content, code, corrupt };
     }
     // Capacity at the peak, with both generations and the new bytes present. Ordinary snapshots
     // are evictable; a promised pin never is. Code is bounded by its own cache limit.
     /**
      * @param {KeptDriver} driver
-     * @param {Uint8Array} digest
+     * @param {string} digestName
      * @param {number} blob
      * @param {number} header
      * @param {readonly Artifact[]} release
-     * @returns {Promise<{peak: number; shared: boolean} | PinResult>}
+     * @param {HeaderCache} [cache]
+     * @returns {Promise<
+          {peak: number; shared: boolean; usage: KeptUsage; codes: Map<string, number>}
+          | {result: PinResult; usage: KeptUsage; codes?: Map<string, number>}>}
      */
-    async room(driver, digest, blob, header, release) {
-        const use = await this.usage(driver), shared = use.content.has(hex(digest));
+    async room(driver, digestName, blob, header, release, cache) {
+        const use = await this.usage(driver, cache), shared = use.content.has(digestName);
         const fresh = header + (shared ? 0 : blob);
-        if (use.bytes + fresh > this.bytesMax)
-            return { tag: 'Capacity', required: fresh, available: Math.max(0, this.bytesMax - use.bytes) };
+        if (use.bytes + fresh > this.bytesMax) {
+            return { result: { tag: 'Capacity', required: fresh, available: Math.max(0, this.bytesMax - use.bytes) }, usage: use };
+        }
         const codes = await driver.codes();
         let code = 0, needed = 0;
-        for (const d of use.code)
+        for (const d of use.code.keys())
             code += codes.get(d) ?? 0;
+        const added = (/**
+         * @type {Set<string>}
+         */
+        (new Set()));
         for (const { ref } of release) {
-            if (use.code.has(hex(ref.digest)))
+            const name = hex(ref.digest);
+            if (use.code.has(name) || added.has(name))
                 continue;
-            use.code.add(hex(ref.digest));
+            added.add(name);
             needed += ref.bytes;
         }
-        if (code + needed > driver.codeBytesMax)
-            return { tag: 'Capacity', required: needed, available: Math.max(0, driver.codeBytesMax - code) };
-        return { peak: use.bytes + fresh, shared };
+        if (code + needed > driver.codeBytesMax) {
+            return { result: { tag: 'Capacity', required: needed, available: Math.max(0, driver.codeBytesMax - code) }, usage: use, codes };
+        }
+        return { peak: use.bytes + fresh, shared, usage: use, codes };
     }
     // Deletes content and code no header names. It runs after every swap, so a crash between a
     // swap and its collection leaves only unreferenced bytes for the next one.
@@ -496,28 +634,24 @@ export class KeptImages {
      * @returns {Promise<void>}
      */
     async sweep(driver) {
-        const content = (/**
-         * @type {Set<string>}
-         */
-        (new Set())), code = (/**
-         * @type {Set<string>}
-         */
-        (new Set()));
-        for (const [key, raw] of await driver.headers()) {
-            const h = await decodeHeader(raw, key).catch(() => null);
-            // A corrupt header could name anything; keep every blob until it is resolved.
-            if (!h)
-                return;
-            if (h.content)
-                content.add(hex(h.content.digest));
-            for (const r of h.release)
-                code.add(hex(r.digest));
-        }
-        for (const name of (await driver.contents()).keys())
-            if (!content.has(name))
+        await this.sweepFrom(driver, await this.usage(driver));
+    }
+    /**
+     * @param {KeptDriver} driver
+     * @param {KeptUsage} use
+     * @param {Map<string, number>} [contents]
+     * @param {Map<string, number>} [codes]
+     * @returns {Promise<void>}
+     */
+    async sweepFrom(driver, use, contents, codes) {
+        // A corrupt header could name anything; keep every blob until it is resolved.
+        if (use.corrupt)
+            return;
+        for (const name of (contents ?? await driver.contents()).keys())
+            if (!use.content.has(name))
                 await driver.deleteContent(name);
-        for (const name of (await driver.codes()).keys())
-            if (!code.has(name))
+        for (const name of (codes ?? await driver.codes()).keys())
+            if (!use.code.has(name))
                 await driver.deleteCode(name);
     }
     // Releases the pin `pin` names, and nothing else: a newer pin of the same key keeps its record.
@@ -716,7 +850,14 @@ export class KeptImages {
         const content = decodeContent(blob);
         if (!content)
             return { tag: 'Refused', reason: 'DataCorrupt' };
-        const progress = h.progress.map(p => restore(p, state));
+        const byStream = (/**
+         * @type {Map<string, StreamRecord>}
+         */
+        (new Map()));
+        for (const record of Object.values(state.streams))
+            if (record.id)
+                byStream.set(streamHex(record.id), record);
+        const progress = h.progress.map(p => restore(p, state, byStream));
         const historical = progress.some(p => p.attestation.tag === 'Unattested') || behind(h, caller, state);
         return { tag: 'Saved', basis: (/**
              * @type {Basis}
@@ -735,10 +876,11 @@ const tombstone = (/**
 /**
  * @param {Progress} p
  * @param {Installation} state
+ * @param {ReadonlyMap<string, StreamRecord>} byStream
  * @returns {Restored}
  */
-function restore(p, state) {
-    const record = Object.values(state.streams).find(r => r.id?.t === p.proof.stream.t && r.id?.n === p.proof.stream.n);
+function restore(p, state, byStream) {
+    const record = byStream.get(streamHex(p.proof.stream));
     const q = record?.ordered;
     const same = !!q && !!record && sameCaller(record.caller, p.proof.caller) && state.generation === p.proof.generation
         && q.history.hi === p.proof.history.hi && q.history.lo === p.proof.history.lo && q.token === p.proof.token;

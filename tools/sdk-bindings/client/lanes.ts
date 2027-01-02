@@ -4,6 +4,7 @@ import type {Deadlines} from './deadlines.js';
 import {ClientError, type EntryKind, type Options} from './client-api.js';
 import {empty} from './fifo.js';
 import type {FindWant} from './bindings.js';
+import {key as hex} from './image.js';
 import {CorruptState, fresh, intact, leaseStreams, maxU64, recover, sameCaller, type Caller, type HttpRequest, type Installation, type Lease, type Pending, type Storage, type StreamId, type StreamRecord} from './persistence.js';
 import {defaultFrameMax, callHeader, callItemBytes, callsMax, entryKey, localItemBytes, type SendWindow} from './credit.js';
 import type {CallItem, CallStart, Done, LocalDone, LocalItem, Want, WindowWant} from './protocol/frame.js';
@@ -276,9 +277,21 @@ export function watchWaiter(clock: Clock, deadlines: Deadlines, call: QueuedCall
   }
 }
 
+const wantPrefixes = new WeakMap<Want, string>();
+function wantPrefix(want: Want): string {
+  let prefix = wantPrefixes.get(want);
+  if (prefix === undefined) {
+    const rec = want.recovery.tag === 'Some' ? want.recovery.value.tag : '';
+    prefix = `${want.args_fp}:${want.result_fp}:${hex(want.identity)}:${rec}`;
+    wantPrefixes.set(want, prefix);
+  }
+  return prefix;
+}
+
 function httpKey(want: Want, request: HttpRequest): string {
-  return JSON.stringify([want.args_fp.toString(), want.result_fp.toString(), Array.from(want.identity),
-    want.recovery.tag === 'Some' ? want.recovery.value.tag : null, request.path, request.body, request.contentType]);
+  const ct = request.contentType ?? '';
+  const body = request.body;
+  return `${wantPrefix(want)}\0${request.path.length}:${request.path}\0${ct.length}:${ct}\0${body === undefined ? 'u' : `s${body}`}`;
 }
 
 export class PendingLanes {
@@ -299,6 +312,7 @@ export class PendingLanes {
   readonly candidates = new Set<Lane>();
 
   private readonly pending = new Map<string, Set<Lane>>();
+  private readonly laneHttpKey = new WeakMap<Lane, string>();
 
   add(lane: Lane, record = lane.record): void {
     const pending = record.pending;
@@ -311,6 +325,7 @@ export class PendingLanes {
       return;
     }
     const key = httpKey(pending.want, pending.http);
+    this.laneHttpKey.set(lane, key);
     let lanes = this.pending.get(key);
     if (!lanes) this.pending.set(key, lanes = new Set());
     lanes.add(lane);
@@ -325,7 +340,9 @@ export class PendingLanes {
       if (!pending.inflight) this.unsent--;
       return;
     }
-    const key = httpKey(pending.want, pending.http), lanes = this.pending.get(key)!;
+    const key = this.laneHttpKey.get(lane) ?? httpKey(pending.want, pending.http);
+    this.laneHttpKey.delete(lane);
+    const lanes = this.pending.get(key)!;
     lanes.delete(lane);
     if (lanes.size === 0) this.pending.delete(key);
   }
