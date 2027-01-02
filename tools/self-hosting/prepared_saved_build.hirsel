@@ -4938,6 +4938,134 @@ fn program_tag(request: Request) -> Inline[u8, 32] {
     std.sha256.hash(key)
 }
 
+/// What a resident keeps of its last test program, which the next one starts from.
+pub opaque type TestCode {
+    // Where the checks of the program go, if they are not saved yet.
+    checks: Option[(self_host.BuildCache, Bytes)],
+    // The code of `program`, or of a build before the first test program.
+    members: native.Members,
+    program: Option[HeldProgram],
+}
+
+type HeldProgram {
+    saving: ProgramStore,
+    base: native.ProgramProofs,
+    linked: Option[native.SavedImage],
+    image: Bytes,
+    saved: bool,
+}
+
+pub fn test_code(take members: native.Members) -> TestCode {
+    TestCode(checks: None, members: take members, program: None)
+}
+
+/// The directory that `settle_tests` writes in, or None if it has nothing to save.
+pub fn unsettled_tests(code: TestCode) -> Option[Dir] {
+    if let Some((store, _)) = view code.checks {
+        return Some(store.workspace)
+    }
+    if let Some(held) = view code.program && !held.saved {
+        return Some(held.saving.store.workspace)
+    }
+    None
+}
+
+/// Saves one part of what the last test program left in memory: its checks, which are in `last`,
+/// and then its code.
+pub fn settle_tests(
+    mut code: TestCode,
+    last: check.Checkpoint,
+    mut history: Option[Hbin],
+    mut notes: String,
+) {
+    let mut timed = compile_stats.sections(false)
+    if let Some(take store) = replace(mut code.checks, None) {
+        let mut saved = SavedCheck(
+            store: Some(take store),
+            history: replace(mut history, None),
+            found: None,
+            loaded: true,
+            proofs: check.no_checkpoint(),
+            kept: None,
+        )
+        keep_check(mut saved, clone(last), true, false, mut notes, mut timed)
+        history = left_history(take saved)
+        return
+    }
+    if let Some(mut held) = code.program && !held.saved {
+        held.saved = true
+        let pages = MemberPages(pages: clone(code.members.pages), old: [])
+        if let Error(
+            take why,
+        ) = save_program(
+            held.saving,
+            clone(held.base),
+            encoded_image(held.linked, [0; 32]),
+            take pages,
+            held.image,
+            mut history,
+            mut notes,
+            mut timed,
+        ) {
+            notes = take why
+        }
+    }
+}
+
+// A session that starts from the program that `held` holds, if it is the one of `saving`.
+fn resident_code(
+    saving: ProgramStore,
+    checked: check.Checked,
+    guard: Inline[u32, 8],
+    mut held: TestCode,
+) -> Option[(native.Session, Bytes)] {
+    let HeldProgram(
+        saving: take owner,
+        base: take base,
+        linked: take linked,
+        image: take image,
+        ..,
+    ) = replace(mut held.program, None)?
+    if owner.identity != saving.identity || owner.tag != saving.tag {
+        return None
+    }
+    let mut code = native.encoded_incremental(
+        code.describe(driver_call.encode_body_key),
+        code.describe(driver_call.decode_body_key),
+        replace(mut held.members, native.empty_members()),
+    )
+    if let Some(take table) = take linked {
+        native.resume_image(mut code, take table)
+    }
+    code.backing = native.ResidentSparse
+    native.resume_program(mut code, checked, guard, false, [take base])
+    Some((take code, take image))
+}
+
+fn hold_code(
+    take saving: ProgramStore,
+    mut code: native.Session,
+    take image: Bytes,
+    mut held: TestCode,
+) {
+    let base = native.take_program_proofs(mut code)
+    let (take members, _) = native.take_checkpoint(mut code)
+    held.members = take members
+    held.program = None
+    if let Some(take proofs) = take base {
+        let mut owner = take saving
+        owner.loaded = []
+        held
+            .program = Some(HeldProgram(
+            saving: take owner,
+            base: take proofs,
+            linked: native.take_saved_image(mut code),
+            image: take image,
+            saved: false,
+        ))
+    }
+}
+
 // A session that starts from the code the program's last build compiled.
 fn resumed_code(
     mut saving: ProgramStore,
@@ -4945,6 +5073,11 @@ fn resumed_code(
     guard: Inline[u32, 8],
     mut progress: Progress,
 ) -> (native.Session, Bytes) {
+    if let Some(mut resident) = progress.resident {
+        if let Some(take ready) = resident_code(saving, checked, guard, mut resident.code) {
+            return take ready
+        }
+    }
     let mut timed = compile_stats.sections(observing(progress.observed))
     let mut reader = reopen_history(saving.store, mut progress.history, "program", mut timed)
     let rows = history_revisions(mut reader, saving.identity, 0, mut timed)
@@ -4988,9 +5121,11 @@ fn resumed_code(
     let (mut members, take loaded) = read_code(saving.store, mut reader, wanted, mut timed)
     saving.loaded = take loaded
     let mut backing = native.DiskStored
-    if let Some(mut resident) = progress.resident && list.is_empty(saving.loaded)
-        && native.members_len(resident.members) != 0 {
-        members = replace(mut resident.members, native.empty_members())
+    if let Some(mut resident) = progress.resident {
+        let held = replace(mut resident.code.members, native.empty_members())
+        if list.is_empty(saving.loaded) && native.members_len(held) != 0 {
+            members = take held
+        }
         backing = native.ResidentSparse
     }
     let mut code = native.encoded_incremental(
@@ -5228,6 +5363,41 @@ fn unchanged_image(
     Some(cache_auth.inline32_to_bytes(digest))
 }
 
+fn encoded_image(
+    table: Option[native.SavedImage],
+    shaped: Inline[u8, 32],
+) -> Option[(Bytes, Inline[u8, 32])] {
+    let image = view table?
+    let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
+    let mut raw: Bytes = []
+    result.ok(std.codec.encode(codec, mut raw, image))?
+    Some((take raw, shaped))
+}
+
+fn save_program(
+    saving: ProgramStore,
+    take base: native.ProgramProofs,
+    take linked: Option[(Bytes, Inline[u8, 32])],
+    take members: MemberPages,
+    image: Bytes,
+    mut history: Option[Hbin],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] {
+    save_revision(
+        saving.store,
+        mut history,
+        saving.identity,
+        "",
+        None,
+        image,
+        (take members, TestRevision(saving.tag, saving.seen, take base, take linked)),
+        None,
+        mut notes,
+        mut timed,
+    )
+}
+
 fn keep_code(
     mut saving: ProgramStore,
     mut code: native.Session,
@@ -5247,33 +5417,18 @@ fn keep_code(
     let Some(take base) = native.take_program_proofs(mut code) else {
         return
     }
-    let members = if code.backing == native.ResidentSparse {
-        let (take kept, _) = native.take_checkpoint(mut code)
-        MemberPages(pages: clone(kept.pages), old: [])
-    } else {
-        member_pages(code, saving.loaded)
-    }
-    let mut linked: Option[(Bytes, Inline[u8, 32])] = None
-    if let Some(take table) = native.take_saved_image(mut code) {
-        let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
-        let mut raw: Bytes = []
-        if result.is_ok(std.codec.encode(codec, mut raw, table)) {
-            linked = Some((take raw, saving.shaped))
-        }
-    }
-    let facts = TestRevision(saving.tag, saving.seen, take base, take linked)
+    let members = member_pages(code, saving.loaded)
+    let linked = encoded_image(native.take_saved_image(mut code), saving.shaped)
     compile_stats.leave(mut timed, "history_encode")
     let mut notes = ""
     // Saving only makes the next build faster, so a run reports a refusal and goes on.
-    let saved = save_revision(
-        saving.store,
-        mut progress.history,
-        saving.identity,
-        "",
-        None,
+    let saved = save_program(
+        saving,
+        take base,
+        take linked,
+        take members,
         image,
-        (take members, take facts),
-        None,
+        mut progress.history,
         mut notes,
         mut timed,
     )
