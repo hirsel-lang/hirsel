@@ -258,6 +258,170 @@ type FinalizerEdges {
     by_routine: List[(u32, u64)],
 }
 
+// Only routines whose entire call tree stays in the runtime reserve. In particular a
+// join may start a child on this very stack, a transfer replaces the task's entry, and
+// a foreign call can run code outside the image. New operations default to a full stack.
+fn bounded_routine(r: CleaningRoutines, id: u32) -> bool {
+    if id >= direct.TASK_FIRST && int.widen(id - direct.TASK_FIRST) < list.len(r.names) {
+        return match view r.names[int.widen(id - direct.TASK_FIRST)] {
+            "task_status"
+                | "task_tick"
+                | "task_check_cancel"
+                | "task_poll_cancel"
+                | "task_stack_check"
+                | "task_work_steps"
+                | "task_clean_fail"
+                | "task_raise_unwrap"
+                | "task_raise_capacity"
+                | "task_raise_string"
+                | "task_channel_send"
+                | "task_channel_try_send"
+                | "task_channel_receive"
+                | "task_channel_try_receive"
+                | "task_channel_depth"
+                | "task_sender_drop"
+                | "task_channel_sender"
+                | "task_receiver_close"
+                | "task_receiver_drop"
+                | "task_resource_alloc"
+                | "task_resource_free"
+                | "task_finalizer_begin"
+                | "task_finalizer_end"
+                | "task_direct_yield" => true,
+            _ => false,
+        }
+    }
+    if id >= direct.FIRST_RUNTIME && int.widen(id - direct.FIRST_RUNTIME) < list.len(r.core_names) {
+        return match view r.core_names[int.widen(id - direct.FIRST_RUNTIME)] {
+            "free" | "free_list" | "move_bytes" | "list_new" | "fail_status" => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+// Use the finalizer walk, which follows checks and typed cleanup edges. A task may
+// also be given arbitrary code in its input, so an indirect call ends the proof.
+fn task_member(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: Session,
+    members: List[member.Member],
+    found: FinalizerEdges,
+    i: u64,
+) -> FinalizerBody {
+    let item = view members[i]
+    let b = member_body(m, c, s.inputs, members, found, s.stack.roles, i)
+    let mut unknown = b.points || !list.is_empty(b.named) || list.is_empty(item.bytes)
+    for r in item.refs {
+        match r.target {
+            member.Runtime(id) => {
+                unknown = unknown || !bounded_routine(found.routines, id)
+            },
+            member.Function(_) => {
+                if let Some(at) = member.symbol_get(found.places, r.target) {
+                    unknown = unknown || s.stack.roles[at] == CALLED_BACK || at == i
+                } else {
+                    unknown = true
+                }
+            },
+            member.Slot(_) => {
+                unknown = true
+            },
+            member.Pool(_) => {},
+        }
+    }
+    if unknown {
+        // An unknown body alone exceeds the allowance. Do not follow its edges.
+        return FinalizerBody(
+            frame: 2 * stack_proof.FRAME_CEILING + 1,
+            calls: [],
+            named: [],
+            runs: [],
+            points: false,
+        )
+    }
+    take b
+}
+
+// Return the location of each skipped stack word and the bound of its entry. These
+// are image fixups, not member facts: changing a distant callee can revoke a bound
+// even when neither the caller nor the adapter was recompiled.
+pkg fn task_stacks(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: Session,
+    link: layout.Link,
+) -> List[(u64, u32)] {
+    let n = list.len(link.members)
+    if list.len(s.stack.roles) != n {
+        return []
+    }
+    let mut entries: List[u64] = []
+    let mut callbacks = Callbacks(cleaners: [], every: [])
+    for at in s.stack.callbacks {
+        if let Some((action, ty)) = helper_of(s.inputs, link.members[at]) {
+            if lower.is_task_body(action) {
+                ir.push(mut entries, at)
+            } else if lower.cleans_payload(action) {
+                ir.push(mut callbacks.cleaners, (ty, at))
+            }
+        }
+    }
+    if list.is_empty(entries) {
+        return []
+    }
+    let mut places = member.symbol_table()
+    for i in 0u64 .. n {
+        let sym = link.members[i].header.origin
+        if let member.Function(_) = sym {
+            member.symbol_set(mut places, sym, i)
+        }
+    }
+    let found = FinalizerEdges(
+        places: take places,
+        routines: cleaning_routines(),
+        callbacks: take callbacks,
+        by_routine: [],
+    )
+    let mut bounds: Map[member.Symbol, u32] = map.new()
+    for at in entries {
+        let image = finalizer_image(
+            at,
+            [],
+            fn(i: u64) -> FinalizerBody {
+                task_member(m, c, s, link.members, found, i)
+            },
+        )
+        if let Some(size) = stack_proof.task_stack(image.bodies) {
+            ir.map_insert(mut bounds, link.members[at].header.origin, size)
+        }
+    }
+    let prologue = task_prologue()
+    let mut out: List[(u64, u32)] = []
+    for i in 0u64 .. n {
+        let item = view link.members[i]
+        if link.cells[i] == 0 || list.is_empty(item.bytes) {
+            continue
+        }
+        for r in item.refs {
+            let Some(size) = ir.map_get(bounds, r.target) else {
+                continue
+            }
+            if r.kind != member.CallRel32 || r.insn < list.len(prologue) + 15 {
+                continue
+            }
+            let entry = r.insn - list.len(prologue)
+            if ir.slice_list(item.bytes, entry, r.insn) == prologue
+                && ir.slice_list(item.bytes, entry - 15, entry)
+                    == b"\xba\x00\x00\x00\x00\x48\xba\x08\x00\x00\x00\x00\x00\x00\x00" {
+                ir.push(mut out, (link.starts[i] + entry - 14, size))
+            }
+        }
+    }
+    take out
+}
+
 fn member_body(
     m: source.syntax.Module,
     c: check.Checked,
