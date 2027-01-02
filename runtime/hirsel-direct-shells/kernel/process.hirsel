@@ -72,6 +72,32 @@ fn withdraw_processes(ctx: u64, payer: u64) noalloc {
         force_progress(ctx)
         if owed != 0 { notify_pool(owed) }
     }
+    if payer == 0 && ctx == cx.root {
+        let root = cx.root
+        let mutex = root + rt.offset_of(DirectContext, providers_lock)
+        let mut draining = true
+        while draining {
+            lock(mutex)
+            let mut cur = rt.borrow(DirectContext, root).process_cells
+            while cur != 0 && rt.load64(cur + rt.offset_of(StopCell, process)) >> 61 != 7 {
+                cur = rt.load64(cur)
+            }
+            if cur != 0 {
+                let cell = rt.borrow(StopCell, cur)
+                rt.store64(cell.link, cell.next)
+                if cell.next != 0 {
+                    rt.store64(cell.next + rt.offset_of(StopCell, link), cell.link)
+                }
+            }
+            unlock(mutex)
+            if cur != 0 {
+                hirsel_core_free(cur, 0)
+                release_stop(false)
+            } else {
+                draining = false
+            }
+        }
+    }
 }
 
 // Wakes every task parked on the cell and takes it off the list, so none reads the cell
@@ -164,7 +190,7 @@ fn process_state(ctx: u64, handle: u64, op: u64) -> u64 noalloc {
             cell.users = cell.users + 1
             state = 0
         } else if op == 4 {
-            cell.users = cell.users - 1
+            if cell.users != 0 { cell.users = cell.users - 1 }
             if cell.users == 0 { cell.fired = 0 }
         } else if op == 1 && cell.closed == 0 {
             if cell.fired == 0 {
@@ -199,6 +225,77 @@ fn virtual_stop(ctx: u64, handle: u64, trigger: bool, site: u64) -> Outcome noal
 }
 
 @private_kernel
+fn open_host_stop(ctx: u64) -> Outcome noalloc {
+    let a = hirsel_core_alloc(ctx, 0, bytes[StopCell], 8, 0, false, 0u8)
+    if a.ptr == 0 {
+        Outcome(value: a.requested, error: 1, written: a.available, status: 0u8, kind: 0u8)
+    } else {
+        let id = c.hirsel_core_dest_id()
+        if id == 0 || id >= 0x1000000000000000 {
+            hirsel_core_free(a.ptr, 0)
+            stop(102)
+        }
+        if !acquire_stop(false) {
+            hirsel_core_free(a.ptr, 0)
+            stop(102)
+        }
+        let handle = 0xe000000000000000 | (id << 1)
+        let root = rt.borrow(DirectContext, ctx).root
+        let cell = rt.borrow_mut(StopCell, a.ptr)
+        cell.process = handle
+        cell.users = 1
+        cell.fired = 0
+        cell.closed = 0
+        cell.waiters = 0
+        cell.older = 0
+        let mutex = root + rt.offset_of(DirectContext, providers_lock)
+        lock(mutex)
+        cell.link = root + rt.offset_of(DirectContext, process_cells)
+        cell.next = rt.load64(cell.link)
+        if cell.next != 0 { rt.store64(cell.next + rt.offset_of(StopCell, link), a.ptr) }
+        rt.store64(cell.link, a.ptr)
+        unlock(mutex)
+        outcome(handle, 0, 0u8)
+    }
+}
+
+@private_kernel
+fn host_stop_live(ctx: u64, handle: u64) -> bool noalloc {
+    if !granted(ctx, 9) || handle >> 61 != 7 || (handle & 1) != 0 || handle == 0xe000000000000000 {
+        false
+    } else {
+        let root = rt.borrow(DirectContext, ctx).root
+        let mutex = root + rt.offset_of(DirectContext, providers_lock)
+        lock(mutex)
+        let live = stop_cell(root, handle) != 0
+        unlock(mutex)
+        live
+    }
+}
+
+@private_kernel
+fn drop_host_stop(ctx: u64, handle: u64) noalloc {
+    if handle >> 61 == 7 && (handle & 1) == 0 && handle != 0xe000000000000000 {
+        let root = rt.borrow(DirectContext, ctx).root
+        let mutex = root + rt.offset_of(DirectContext, providers_lock)
+        lock(mutex)
+        let p = stop_cell(root, handle)
+        if p != 0 {
+            let cell = rt.borrow(StopCell, p)
+            rt.store64(cell.link, cell.next)
+            if cell.next != 0 {
+                rt.store64(cell.next + rt.offset_of(StopCell, link), cell.link)
+            }
+        }
+        unlock(mutex)
+        if p != 0 {
+            hirsel_core_free(p, 0)
+            release_stop(false)
+        }
+    }
+}
+
+@private_kernel
 pub fn hirsel_core_process_io(
     ctx: u64,
     op: u8,
@@ -216,7 +313,7 @@ pub fn hirsel_core_process_io(
             outcome(0, 0, bounds(ctx, site))
         }
     } else if op == 31u8 && mode == 0u8 && operand < 4 {
-        if handle == 0xe000000000000000 { end_stop_by(operand) }
+        if host_stop_live(ctx, handle) { end_stop_by(operand) }
         outcome(0, 0, bounds(ctx, site))
     } else if op == 29u8 && mode == 0u8 && operand == 0 {
         if handle >> 61 == 3 && (handle & 1) == 0 {
@@ -226,13 +323,16 @@ pub fn hirsel_core_process_io(
                 outcome(handle, 0, 0u8)
             }
         } else if handle == 9 && granted(ctx, handle) {
-            if !acquire_stop(false) { stop(102) }
-            outcome(0xe000000000000000, 0, 0u8)
+            open_host_stop(ctx)
         } else {
             Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
         }
-    } else if op == 30u8 && mode == 0u8 && operand == 0 && handle == 0xe000000000000000 {
-        next_stop(ctx, site)
+    } else if op == 30u8 && mode == 0u8 && operand == 0 && handle >> 61 == 7 {
+        if host_stop_live(ctx, handle) {
+            next_stop(ctx, site)
+        } else {
+            Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+        }
     } else if op == 228u8 && mode == 0u8 && handle == 0 && operand == 0 {
         hirsel_core_provide_process(ctx, site)
     } else if op == 228u8 && mode == 1u8 && operand == 0 && handle >> 61 == 3 && (handle & 1) == 1 {

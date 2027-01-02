@@ -807,6 +807,14 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_host_io(ctx, 231, UINTPTR_MAX, (Word)&b, 0, 7).error == 1);
     assert(hirsel_core_host_io(ctx, 231, (Word)a, 0, 0, 7).error == 1);
     assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 2, 7).error == 1);
+    // Regression law (P1-11): prefix lengths that wrap `bytes[Places] - 80 + n` or `data + n`
+    // must be rejected before allocation/copy.
+    Bytes wrap_bypass = {(const void *)(Word)0x10, UINT64_MAX - 0x10, 0};
+    Bytes wrap_header = {(const void *)(Word)0x10, UINT64_MAX - 80 - (sizeof(Places) - 80) + 1, 0};
+    Bytes wrap_ptr = {(const void *)(Word)(UINT64_MAX - 4), 8, 0};
+    assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&wrap_bypass, 0, 7).error == 1);
+    assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&wrap_header, 0, 7).error == 1);
+    assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&wrap_ptr, 0, 7).error == 1);
     assert(hirsel_core_limit_enter(ctx, 32).ptr);
     Outcome full = hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 0, 7);
     assert(!full.status && full.error == 2 && full.value == 49 && full.written == 32);

@@ -551,6 +551,57 @@ static uint8_t absent(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+typedef struct {
+    char *uses_buf;
+    Operands *ops;
+    int mutated;
+} ProtectedRace;
+
+static uint8_t protected_toctou_mutator(Word ctx, Word *out, Word *input) {
+    (void)ctx;
+    ProtectedRace *r = (ProtectedRace *)(*input);
+    // Overwrite live `uses` in-place (F -> G, both 15B) and mutate `ops.n` across the yield.
+    memcpy(r->uses_buf, G, 15);
+    r->ops->uses = G;
+    r->ops->uses_len = strlen(G);
+    r->ops->n = 32;
+    r->mutated = 1;
+    *out = 1;
+    return 0;
+}
+
+static uint8_t protected_toctou_entry(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Word key = seal(ctx, raw, 16, "mac " F);
+    char uses_buf[16];
+    memcpy(uses_buf, F, 15);
+    uses_buf[15] = 0;
+    Operands o = {.a = "xyz", .a_len = 3, .b = "pq", .b_len = 2, .n = 16, .uses = uses_buf, .uses_len = 15};
+    ProtectedRace race = {uses_buf, &o, 0};
+    Word race_ptr = (Word)&race;
+    Value word = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 2000, 65536, &race_ptr, protected_toctou_mutator, (Layout){word, word}, 1);
+    assert(s.task && !s.status);
+    // Exhaust fuel so `hirsel_core_work_steps` in `protected_invoke` yields deterministically
+    // between `protected_pin` and `protected_reserve` on the single worker core.
+    Word *task = (Word *)ctx;
+    task[2] = 1;
+    Word made = 0;
+    Word words[] = {(Word)&rows[DERIVE], (Word)&key, (Word)&o, (Word)&made};
+    ok(OP(0, 0, words));
+    Word joined_val = 0;
+    Join j = hirsel_core_join(ctx, s.task, &joined_val, 1);
+    assert(!j.status && !j.kind && joined_val == 1 && race.mutated == 1);
+    assert(made != 0);
+    // Regression law (P1-9): the derived child retains only snapshotted `F` and length 16, never `G` or 32.
+    refuse(ctx, SEE_G, made, (Operands){0}, 1);
+    ok(invoke(ctx, SEE, &made, (Operands){0}, 0));
+    assert(seen_len == 16);
+    hirsel_core_secret_drop(ctx, made);
+    hirsel_core_secret_drop(ctx, key);
+    return 0;
+}
+
 // The compiled comparison sees one changed bit anywhere.
 static int misjudged(Kernel same, Word depth) {
     int wrong = 0;
@@ -565,12 +616,16 @@ static int misjudged(Kernel same, Word depth) {
     return wrong;
 }
 
-static uint8_t launch(Entry body, const Table *t, Word mask) {
+static uint8_t launch_cores(Entry body, const Table *t, Word mask, Word cores) {
     Word params[][2] = {{2, 0}, {3, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"random", 6, (Word)"issuer", 6};
     Word source[] = {(Word)"issuer", 6, (Word)"synthetic-v1", 12, 0, 0};
-    Word input[40] = {4194304, [5] = 12 | mask, [7] = (Word)params, [8] = 3, [25] = (Word)source, [26] = 1, [31] = (Word)t};
+    Word input[40] = {4194304, [5] = 12 | mask, [7] = (Word)params, [8] = 3, [25] = (Word)source, [26] = 1, [31] = (Word)t, [38] = cores};
     return hirsel_core_os_run(input, (Word)names, body);
+}
+
+static uint8_t launch(Entry body, const Table *t, Word mask) {
+    return launch_cores(body, t, mask, 0);
 }
 
 int main(int argc, char **argv) {
@@ -583,6 +638,7 @@ int main(int argc, char **argv) {
     }
     build();
     assert(!launch(calls, &table, mark));
+    assert(!launch_cores(protected_toctou_entry, &table, mark, 1));
     Table none = {0, rows}, null = {ROWS, 0};
     assert(!launch(absent, &table, 0) && !launch(absent, 0, mark));
     assert(!launch(absent, &none, mark) && !launch(absent, &null, mark));

@@ -64,7 +64,12 @@ struct ProtectedCall {
     // A prompted Secret is shorter than its backing.
     lengths: Inline[u64, 4],
     // What the entry says its body took, beside the steps that its row states.
-    steps: u64
+    steps: u64,
+    // Kernel-owned snapshot of caller operands and validated uses across yields.
+    ops: ProtectedOperands,
+    uses_inline: Inline[u8, 512],
+    uses_alloc: u64,
+    uses_alloc_len: u64
 }
 
 struct ProtectedView { data: u64, len: u64, cap: u64 }
@@ -178,12 +183,14 @@ fn protected_length(row: u64, n: u64) -> u64 noalloc {
     }
 }
 
-// Check the caller's lengths and uses, and size the stage.
+// Snapshot and check the caller's lengths and uses, and size the stage.
 @private_kernel
-fn protected_request(ctx: u64, call: u64, slots: u64) -> bool noalloc {
+fn protected_request(ctx: u64, call: u64, slots: u64) -> Outcome noalloc {
     let s = rt.borrow_mut(ProtectedCall, call)
     let k = rt.borrow(ProtectedKernel, s.kernel)
-    let o = rt.borrow(ProtectedOperands, s.operands)
+    let ops_ptr = call + rt.offset_of(ProtectedCall, ops)
+    rt.copy(ops_ptr, s.operands, bytes[ProtectedOperands])
+    let o = rt.borrow_mut(ProtectedOperands, ops_ptr)
     s.stage = k.stage
     let open = s.outputs != 0
         && rt.borrow(
@@ -193,16 +200,7 @@ fn protected_request(ctx: u64, call: u64, slots: u64) -> bool noalloc {
     if open {
         s.stage = k.stage + o.n
     }
-    if s.outputs != 0 && o.uses != 0 {
-        s.uses = granted_uses(
-            rt.borrow(LiveConfig, config_of(ctx)).base.input,
-            o.uses,
-            o.uses_len,
-            32,
-            slots,
-        )
-    }
-    (o.a != 0 || o.a_len == 0)
+    let shape_ok = (o.a != 0 || o.a_len == 0)
         && (o.b != 0 || o.b_len == 0)
         && o.a_len <= 0x7fffffffffff
         && o.b_len <= 0x7fffffffffff
@@ -215,9 +213,44 @@ fn protected_request(ctx: u64, call: u64, slots: u64) -> bool noalloc {
         && if s.outputs == 0 {
             o.uses_len == 0
         } else {
-            s.uses != 0
+            o.uses != 0 && o.uses_len != 0 && o.uses_len <= 0x7fffffff && launch_range(o.uses, o.uses_len)
         }
         && (s.out != 0 || (s.outputs == 0 && k.disclosed == 0))
+    if !shape_ok {
+        result(0, 2, 0)
+    } else if s.outputs == 0 {
+        result(0, 0, 0)
+    } else {
+        let mut answer = result(0, 0, 0)
+        if o.uses_len <= 512 {
+            let dst = call + rt.offset_of(ProtectedCall, uses_inline)
+            rt.copy(dst, o.uses, o.uses_len)
+            o.uses = dst
+        } else {
+            let a = c.hirsel_core_alloc(ctx, 0, o.uses_len, 8, o.uses_len, false, 0u8)
+            if a.ptr == 0 {
+                answer = result(a.requested, 4, a.available)
+            } else {
+                rt.copy(a.ptr, o.uses, o.uses_len)
+                s.uses_alloc = a.ptr
+                s.uses_alloc_len = o.uses_len
+                o.uses = a.ptr
+            }
+        }
+        if answer.error == 0 {
+            s.uses = granted_uses(
+                rt.borrow(LiveConfig, config_of(ctx)).base.input,
+                o.uses,
+                o.uses_len,
+                32,
+                slots,
+            )
+            if s.uses == 0 {
+                answer = result(0, 2, 0)
+            }
+        }
+        answer
+    }
 }
 
 // Only a whole word of the policy names the kernel.
@@ -332,7 +365,7 @@ fn contract_record(ctx: u64, rights: u64, size: u64, n: u64, origin: u64) -> All
 fn protected_reserve(ctx: u64, call: u64) -> Outcome noalloc {
     let s = rt.borrow_mut(ProtectedCall, call)
     let k = rt.borrow(ProtectedKernel, s.kernel)
-    let o = rt.borrow(ProtectedOperands, s.operands)
+    let o = rt.borrow(ProtectedOperands, call + rt.offset_of(ProtectedCall, ops))
     let origins = call + rt.offset_of(ProtectedCall, origins)
     let children = call + rt.offset_of(ProtectedCall, children)
     let mut answer = result(0, 0, 0)
@@ -405,7 +438,7 @@ fn protected_view(at: u64, data: u64, len: u64, cap: u64) -> u64 noalloc {
 fn protected_run(call: u64) -> bool noalloc {
     let s = rt.borrow(ProtectedCall, call)
     let k = rt.borrow(ProtectedKernel, s.kernel)
-    let o = rt.borrow(ProtectedOperands, s.operands)
+    let o = rt.borrow(ProtectedOperands, call + rt.offset_of(ProtectedCall, ops))
     let pins = call + rt.offset_of(ProtectedCall, pins)
     let lengths = call + rt.offset_of(ProtectedCall, lengths)
     let views = rt.stack_alloc(216, 8)
@@ -449,7 +482,7 @@ fn protected_publish(cfg: u64, call: u64) noalloc {
     rt.copy(s.out + 8 * s.outputs, stage + s.stage - k.disclosed, k.disclosed)
 }
 
-// Wipe the working block and every child that was not published.
+// Wipe the working block, snapshotted uses, and every child that was not published.
 @private_kernel
 fn protected_clear(call: u64) noalloc {
     let s = rt.borrow(ProtectedCall, call)
@@ -466,6 +499,11 @@ fn protected_clear(call: u64) noalloc {
     if s.work != 0 {
         rt.wipe(s.work, k.scratch + 7 + s.stage)
         c_void.hirsel_core_free(s.work, s.charge)
+    }
+    rt.wipe(call + rt.offset_of(ProtectedCall, uses_inline), 512)
+    if s.uses_alloc != 0 {
+        rt.wipe(s.uses_alloc, s.uses_alloc_len)
+        c_void.hirsel_core_free(s.uses_alloc, s.uses_alloc_len)
     }
 }
 
@@ -487,36 +525,41 @@ fn protected_invoke(ctx: u64, operand: u64, site: u64) -> Outcome noalloc {
         s.outputs = k.counts >> 32
         let slots = rt.stack_alloc(bytes[PolicySlots], 8)
         rt.zero(slots, bytes[PolicySlots])
-        if s.keys == 0 || s.operands == 0 || !protected_request(ctx, call, slots) {
+        if s.keys == 0 || s.operands == 0 {
             answer = result(0, 2, 0)
         } else {
-            let error = protected_pin(cfg, call, slots)
-            if error == 4 {
-                // SECRET-2: the counts state the limit and not the length.
-                answer = result(65537, 4, 65536)
-            } else if error != 0 {
-                answer = result(0, error, 0)
-            } else if call - rt.u64(k.depth) < rt.borrow(Context, ctx).stack_limit {
-                let _ = c.hirsel_core_stack_out(ctx, site)
-                answer = cancelled()
-            } else if c.hirsel_core_work_steps(ctx, k.steps - 1, 0, 0, site) != 0u8 {
-                answer = cancelled()
+            let req = protected_request(ctx, call, slots)
+            if req.error != 0 {
+                answer = req
             } else {
-                answer = protected_reserve(ctx, call)
-                if answer.error == 0 {
-                    let ran = c.hirsel_core_poll_cancel(ctx, site) == 0u8
-                        && protected_run(call)
-                        && c.hirsel_core_work_steps(ctx, s.steps, 0, 0, site) == 0u8
-                        && c.hirsel_core_poll_cancel(ctx, site) == 0u8
-                    if ran {
-                        protected_publish(cfg, call)
-                    } else {
-                        answer = cancelled()
+                let error = protected_pin(cfg, call, slots)
+                if error == 4 {
+                    // SECRET-2: the counts state the limit and not the length.
+                    answer = result(65537, 4, 65536)
+                } else if error != 0 {
+                    answer = result(0, error, 0)
+                } else if call - rt.u64(k.depth) < rt.borrow(Context, ctx).stack_limit {
+                    let _ = c.hirsel_core_stack_out(ctx, site)
+                    answer = cancelled()
+                } else if c.hirsel_core_work_steps(ctx, k.steps - 1, 0, 0, site) != 0u8 {
+                    answer = cancelled()
+                } else {
+                    answer = protected_reserve(ctx, call)
+                    if answer.error == 0 {
+                        let ran = c.hirsel_core_poll_cancel(ctx, site) == 0u8
+                            && protected_run(call)
+                            && c.hirsel_core_work_steps(ctx, s.steps, 0, 0, site) == 0u8
+                            && c.hirsel_core_poll_cancel(ctx, site) == 0u8
+                        if ran {
+                            protected_publish(cfg, call)
+                        } else {
+                            answer = cancelled()
+                        }
                     }
                 }
+                protected_unpin(cfg, call)
             }
             protected_clear(call)
-            protected_unpin(cfg, call)
         }
     }
     answer

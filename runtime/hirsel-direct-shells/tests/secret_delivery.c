@@ -269,7 +269,41 @@ static Word token(Word ctx, const char *uses) {
     return ids[0];
 }
 
+typedef struct {
+    char *uses_buf;
+    Word *req;
+} CaptureRace;
+
+static void *capture_race_mutator(void *arg) {
+    CaptureRace *r = arg;
+    struct timespec ts = {0, 20000000};
+    nanosleep(&ts, NULL);
+    // Overwrite live `uses` in-place (same 16B length) and mutate request after validation.
+    memcpy(r->uses_buf, "mac stdout_plain", 16);
+    r->req[2] = (Word)PLAIN;
+    r->req[3] = sizeof PLAIN - 1;
+    feed(TOKEN "\n");
+    return NULL;
+}
+
+static void capture_toctou(Word ctx) {
+    char uses_buf[17] = "kernel(t@1/m.s1)";
+    Word ids[2] = {0, 0};
+    Word req[8] = {0, 0, (Word)uses_buf, 16, (Word)ids, 0, 0, 0};
+    CaptureRace race = {uses_buf, req};
+    pthread_t th;
+    assert(!pthread_create(&th, NULL, capture_race_mutator, &race));
+    ok(OP(9, 7, req));
+    assert(!pthread_join(th, NULL));
+    assert(ids[0] != 0);
+    // Regression law (P1-9): mutating `uses` across await must never escalate to `stdout_plain`.
+    fails(deliver(ctx, 7, 5, ids[0]), DENIED);
+    waits_in(out, "");
+    hirsel_core_secret_drop(ctx, ids[0]);
+}
+
 static void sends(Word ctx, Word cfg) {
+    capture_toctou(ctx);
     Word both = token(ctx, PLAIN), mac = token(ctx, "mac");
     assert(!ok(deliver(ctx, 7, 5, both)));
     waits_in(out, "<<" TOKEN ">>");

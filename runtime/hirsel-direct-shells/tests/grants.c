@@ -151,12 +151,26 @@ static uint8_t queue_entry(Word ctx, Word cfg, Word out) {
     assert(!early.status && !early.error && early.value == 0);
     Outcome b = hirsel_core_host_io(ctx, 29, process, 0, 0, 2);
     assert(!a.status && !a.error && a.value && !b.status && !b.error && b.value);
+    // Regression law (P1-8): host stop handles are unique live tokens, never the fixed sentinel
+    // 0xe000000000000000, and bogus/duplicate drops cannot underflow or tear down active handlers.
+    assert(a.value != 0xe000000000000000UL && b.value != 0xe000000000000000UL && a.value != b.value);
+    assert(hirsel_core_host_io(ctx, 30, 0xe000000000000000UL, 0, 0, 11).error == 1);
+    Outcome bad_end = hirsel_core_host_io(ctx, 31, 0xe000000000000000UL, 0, 0, 12);
+    assert(bad_end.status != 0);
+    hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
+    hirsel_core_hostfile_drop(ctx, 0xe000000000000000UL);
+    hirsel_core_hostfile_drop(ctx, 0xe000000000000000UL);
     int signals[] = {SIGQUIT, SIGHUP, SIGTERM, SIGINT};
     for (unsigned i = 0; i < 4; ++i) {
         assert(!raise(signals[i]));
         assert(!raise(signals[i]));
     }
     hirsel_core_hostfile_drop(ctx, a.value);
+    // Double-dropping `a.value` must be a no-op and leave `b.value`'s active handlers intact.
+    hirsel_core_hostfile_drop(ctx, a.value);
+    assert(hirsel_core_host_io(ctx, 30, a.value, 0, 0, 13).error == 1);
+    assert(hirsel_core_host_io(ctx, 31, a.value, 0, 0, 14).status != 0);
+    hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
     for (unsigned i = 0; i < 4; ++i) {
         Outcome got = hirsel_core_host_io(ctx, 30, b.value, 0, 0, 3);
         assert(!got.status && !got.error && got.value == i);
@@ -260,6 +274,12 @@ static uint8_t marker(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_entry_grant(cfg, 19, 0) == 20);
     assert(!hirsel_core_entry_grant(cfg, 8, 0));
     assert(hirsel_core_host_io(ctx, 29, 9, 0, 0, 0).error);
+    // Regression law (P1-8): without Process grant, forged sentinel cannot read/terminate/drop stops.
+    assert(hirsel_core_host_io(ctx, 30, 0xe000000000000000UL, 0, 0, 15).error == 1);
+    assert(hirsel_core_host_io(ctx, 31, 0xe000000000000000UL, 0, 0, 16).status != 0);
+    hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
+    hirsel_core_hostfile_drop(ctx, 0xe000000000000000UL);
+    hirsel_core_hostfile_drop(ctx, 0xe000000000000002UL);
     Word dir = hirsel_core_entry_grant(cfg, 0, 0);
     assert(!dir || dir > 20);
     return 0;
