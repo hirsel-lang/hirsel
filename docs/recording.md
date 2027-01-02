@@ -1427,13 +1427,13 @@ changes no program observation ([Laws](#laws)). Its body is one of:
 | shared wake | the shared receive's ordinal among the run's shared receives ([NET-20](spec/net.md#net-20-shared-receives)): the scheduler published its note here. A pump take |
 | shared take | the shared receive's ordinal, the name the socket was added under, and what the take got: the bytes in full, the peer's end, or the failure's errno. An in-operation take; a take that found nothing writes none |
 | shared send | the shared receive's ordinal, the name the write half was lent under, and what it answered: a send's or commit's committed byte count, its terminal error, or the wake `shared_writable` returned with its count. An in-operation take; a send that would block and a `shared_writable` with no wake due write none, and neither does a served socket's member, whose server answers again on replay. The wake of a watched inbox or of reserved room is recorded the same way under its key; a replay makes no reservation and takes those wakes from here |
-| posted read | the reader handle's ordinal, the register's `(home_stream, home_reg_ord)`, the read kind (`Read` 0, `ReadIfNewerSome` 1, or `ReadIfNewerNone` 2), the observed version (`>= 1`), the `BLOB_STREAM` SHA-256 digest of the snapshot's `SharedPayload` (present for `Read` and `ReadIfNewerSome`, omitted for `ReadIfNewerNone`), an inline run-length `repeat_count` (`>= 1`, coalescing consecutive identical-version polls), and any nested handle receiver ordinals |
+| posted read | the reader handle's ordinal, the register's `(home_stream, home_reg_ord)`, the read kind (`Read` 0, `Item` 1, `Missed` 2, `Empty` 3, `Closed` 4, or `Start` 5 for a new reader), a number (`>= 1`: the count of values missed for `Missed`, the newest version for `Start`, the reader's position for `Empty` and `Closed`, otherwise the version read), the `BLOB_STREAM` SHA-256 digest of the value (present for `Read` and `Item` only), an inline run-length `repeat_count` (`>= 1`, coalescing consecutive identical answers), and any nested handle receiver ordinals |
 | posted release | the `Posted` root's home stream and its register ordinal there (64-byte root refund) |
 
 Each `TAKE` body starts with its arrival tag: item 0, close 1, seal answer 2, settlement 3,
 helper end 4, shared wake 5, last release 6, shared release 7, cancel 8, refund 9, shared
 take 10, shared send 11, posted read 12, posted release 13. A shared take's kind tag is bytes 0, ended 1, failed 2, and its
-bytes are never empty. A shared send's kind tag is committed 0, failed 1, woke 2. A posted read's kind tag is `Read` 0, `ReadIfNewerSome` 1, `ReadIfNewerNone` 2. A
+bytes are never empty. A shared send's kind tag is committed 0, failed 1, woke 2. A posted read's kind tag is `Read` 0, `Item` 1, `Missed` 2, `Empty` 3, `Closed` 4, `Start` 5. A
 settlement's outcome tag is `Accepted` 0, `Closed` 1, `Withdrawn` 2; a helper end's is a
 result 0, `Failed` 1, `Cancelled` 2. Any other tag is corrupt.
 

@@ -438,7 +438,17 @@ static void idle_slabs(Context *ctx) {
     free(ptrs);
 }
 
-static void live_stacks(Context *ctx) {
+static Word warm_stacks(void) {
+    Word warm = 0;
+    for (Word i = 0; i < Live; ++i) {
+        unsigned char page;
+        assert(!mincore((void *)(tops[i] - sysconf(_SC_PAGESIZE)), 1, &page));
+        warm += page & 1;
+    }
+    return warm;
+}
+
+static void burst(Context *ctx) {
     arrived = 0;
     HirselCoreTask *tasks[Live];
     HirselCoreValueLayout word = {8, 8, 8, NULL};
@@ -449,13 +459,16 @@ static void live_stacks(Context *ctx) {
         tasks[i] = s.task;
     }
     for (Word i = 0; i < Live; ++i) assert(join(ctx, tasks[i]) == i + 1);
-    Word warm = 0;
-    for (Word i = 0; i < Live; ++i) {
-        unsigned char page;
-        assert(!mincore((void *)(tops[i] - sysconf(_SC_PAGESIZE)), 1, &page));
-        warm += page & 1;
-    }
-    assert(warm <= 1024);
+}
+
+// One burst leaves at most 1,024 warm stacks. A burst that repeats may keep all it uses, and
+// what later tasks leave unused goes back while they run.
+static void live_stacks(Context *ctx) {
+    burst(ctx);
+    assert(warm_stacks() <= 1024);
+    burst(ctx);
+    for (Word i = 0; i < 12 * Live; ++i) assert(join(ctx, spawn(ctx, shallow, i)) == i);
+    assert(warm_stacks() <= 1024);
 }
 
 static uint8_t request(Context *ctx, void *result, void *input) {
@@ -1592,7 +1605,6 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     value_sizes(ctx);
     assert(join(ctx, spawn(ctx, tiny_slab_payers, 0)) == 1);
     freed_by_another_task(ctx);
-    live_stacks(ctx);
     live_stacks(ctx);
     return 0;
 }

@@ -178,7 +178,8 @@ fn stack_cached_count(bin: u64) -> u64 noalloc {
 type StackHeader {
     kept: u64,
     uses: u64,
-    padding: Inline[u64, 5],
+    passes: u64,
+    padding: Inline[u64, 4],
     link: u64
 }
 
@@ -223,6 +224,52 @@ fn stack_marked(header: u64, kept: u64) -> bool noalloc {
         at = at + 32
     }
     differs == 0
+}
+
+// Counts what stacks keep beyond 16 KiB, for `from` bytes that become `to`. False if `to` would
+// take the run over 16 MiB. Then nothing changes.
+@private_kernel
+fn count_warm(root: u64, from: u64, to: u64) -> bool noalloc {
+    let warm = stack_arenas(root) + rt.offset_of(StackArenas, warm)
+    let shallow = aligned(16384, guard_size())
+    let old = if from > shallow {
+        from
+    } else {
+        0
+    }
+    let new = if to > shallow {
+        to
+    } else {
+        0
+    }
+    if old == new {
+        true
+    } else {
+        let before = rt.atomic_fetch_add64(warm, new - old, Relaxed)
+        if new > old && before + new - old > 16777216 {
+            let undone = rt.atomic_fetch_add64(warm, old - new, Relaxed)
+            false
+        } else {
+            true
+        }
+    }
+}
+
+// What a stack keeps after a task went below `kept` bytes: first 16 KiB, then 128 KiB. From
+// there every eighth such task within `stack_uses` makes it four times as much, up to 2 MiB.
+// While 128 stacks are cached, each keeps 16 KiB at most.
+@private_kernel
+fn next_kept(kept: u64, passes: u64) -> u64 noalloc {
+    let shallow = aligned(16384, guard_size())
+    if kept < shallow {
+        shallow
+    } else if kept < 131072 {
+        131072
+    } else if kept < 2097152 && passes >= 8 {
+        kept * 4
+    } else {
+        kept
+    }
 }
 
 // How many tasks a stack serves before it gives back pages that no mark showed.
@@ -282,17 +329,24 @@ fn shed_stacks(root: u64, stack: u64) noalloc {
     let mut tail = rt.borrow_mut(StackHeader, stack_header(stack, reserve))
     let mut n = 1
     lock(bin)
-    let mut next = take_locked(root, 6, bin)
+    let low = rt.borrow(CacheState, bin).count
+    let mut next = if low == 0 {
+        0
+    } else {
+        take_locked(root, 6, bin)
+    }
     while next != 0 {
         tail.link = next
         tail = rt.borrow_mut(StackHeader, stack_header(next, reserve))
         n = n + 1
-        next = if n < 32 {
+        next = if n < 32 && rt.borrow(CacheState, bin).count != 0 {
             take_locked(root, 6, bin)
         } else {
             0
         }
     }
+    let d = rt.borrow_mut(CacheDemand, cache_demand(bin, 6))
+    d.gone = d.gone + rt.u32(n - 1)
     unlock(bin)
     discard_stacks(root, stack, n)
 }
@@ -461,6 +515,8 @@ fn trim_stacks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
     let mut stack = rt.load64(slots)
     rt.store64(slots, 0)
     rt.atomic_store64(bin + rt.offset_of(CacheState, count), 0, Relaxed)
+    let d = rt.borrow_mut(CacheDemand, cache_demand(bin, 6))
+    d.extra = 0u32
     unlock(bin)
     let mut idle = true
     while stack != 0 {
@@ -478,15 +534,20 @@ fn trim_stacks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
             }
             let given = reset_stack(stack + stack_guard(), reserve - kept)
             if kept != header.kept {
+                let counted = count_warm(root, header.kept, kept)
                 mark_stack(at, kept)
             }
             header.uses = 0
+            header.passes = 0
         }
         if !keep_mapping(root, 6, stack) {
             discard_stacks(root, stack, 1)
         }
         stack = next
     }
+    lock(bin)
+    d.gone = 0u32
+    unlock(bin)
     idle
 }
 
@@ -737,22 +798,31 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
         let at = stack_header(stack, reserve)
         let header = rt.borrow_mut(StackHeader, at)
         let shallow = aligned(16384, guard_size())
-        let most = if stack_cached_count(bin) < 128 {
-            131072
-        } else {
-            shallow
-        }
         let before = header.kept
         let depth = word & 31
-        let passed = depth == 31 || (depth << 12) >= before || !stack_marked(at, before)
-        let kept = if before > most || (passed && before >= shallow) {
-            most
-        } else if passed {
+        let passed = (depth == 31 && before <= 131072)
+            || (depth != 31 && (depth << 12) >= before)
+            || !stack_marked(at, before)
+        let uses = header.uses + 1
+        if passed && before >= 131072 {
+            header.passes = header.passes + 1
+        }
+        let crowded = stack_cached_count(bin) >= 128
+        let wanted = if crowded && (passed || before > shallow) {
             shallow
+        } else if passed {
+            next_kept(before, header.passes)
+        } else if uses >= stack_uses() && before > 131072 {
+            131072
         } else {
             before
         }
-        let uses = header.uses + 1
+        let kept = if wanted == before || !count_warm(root, before, wanted) {
+            before
+        } else {
+            header.passes = 0
+            wanted
+        }
         header.uses = uses
         if passed || kept != before || uses >= stack_uses() {
             let given = discard_cold(
@@ -761,11 +831,16 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
                 reserve - kept,
             )
             mark_stack(at, kept)
-            header.uses = 1
+            header.uses = if header.passes == 0 || uses >= stack_uses() {
+                1
+            } else {
+                uses
+            }
             if obs != 0 {
                 observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
             }
             if uses >= stack_uses() {
+                header.passes = 0
                 sweep_stacks(root)
             }
         }
@@ -788,8 +863,16 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
             if obs != 0 {
                 observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
             }
-        } else if kept > shallow || rt.atomic_load64(deep_stacks(bin), Relaxed) == 0 {
-            cache_activity(bin)
+        } else {
+            if kept > shallow || rt.atomic_load64(deep_stacks(bin), Relaxed) == 0 {
+                cache_activity(bin)
+            }
+            if surplus_due(bin + rt.offset_of(TaskStackCache, demand)) {
+                let surplus = take_surplus(root, 6, bin)
+                if surplus.second != 0 {
+                    discard_stacks(root, surplus.first, surplus.second)
+                }
+            }
         }
     }
 }

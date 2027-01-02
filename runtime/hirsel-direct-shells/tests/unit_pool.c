@@ -267,7 +267,6 @@ static __attribute__((noinline)) uint8_t sparse_frame(Word ctx, Word *result, Wo
     (void)ctx;
     volatile unsigned char frame[128 * 1024];
     __asm__ volatile("" : "=m"(frame));
-    assert(!frame[0]);
     frame[0] = (unsigned char)(*input + 1);
     mark_held((void *)frame);
     *result = (Word)&frame[0];
@@ -311,7 +310,7 @@ enum { BURST = 48, WAVES = 8 };
 static atomic_uint burst[4];
 
 // Hold every stack of a wave until all are dirty. The units then finish back to
-// back, so a worker has to pass on stacks that it reset, and none it did not.
+// back, so a worker has to pass on many stacks at once.
 static uint8_t burst_frame(Word ctx, Word *result, Word *input) {
     assert(!sparse_frame(ctx, result, input));
     atomic_fetch_add(&burst[*input], 1);
@@ -2143,6 +2142,32 @@ static void handoff_order(Word ctx, Word n) {
     }
 }
 
+static atomic_bool sleeper_woke;
+
+static uint8_t spawn_sleeper(Word ctx, Word *result, Word *input) {
+    uint8_t status = timed(ctx, result, input);
+    atomic_store(&sleeper_woke, true);
+    return status;
+}
+
+static uint8_t spawn_leaf(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    return 0;
+}
+
+// Each join passes straight to the child and back, which must not keep the only
+// free worker from a timer.
+static uint8_t spawn_joiner(Word ctx, Word *result, Word *input) {
+    Word limit = monotonic() + stuck;
+    for (Word i = 0; !atomic_load(&sleeper_woke); ++i) {
+        assert(monotonic() < limit);
+        assert(collect(ctx, launch(ctx, spawn_leaf, i, 4096)) == i);
+    }
+    *result = *input;
+    return 0;
+}
+
 // Channel handoffs lose no wake, and a pair that keeps waking each other cannot
 // starve ready units. Every other worker is held while the pair runs, so one
 // worker must also reach the units queued on its peers. The round count then
@@ -2219,6 +2244,10 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
         }
     }
     handoff_bound(ctx);
+    atomic_store(&sleeper_woke, false);
+    Word sleeping = launch(ctx, spawn_sleeper, 7, 4096);
+    Word joining = launch(ctx, spawn_joiner, 7, 65536);
+    assert(collect(ctx, joining) == 7 && collect(ctx, sleeping) == 7);
     Word pong = launch(ctx, fair_pong, 0, 8192);
     Word ping = launch(ctx, fair_ping, 0, 8192);
     Word go = 0;

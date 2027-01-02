@@ -496,7 +496,8 @@ Only its current holder can reach the item. Handles give access to pool operatio
 A one-item pool thus gives mutual exclusion, including across waits.
 
 There are no mutable statics or user atomics. A `Cell` ([MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells))
-is never `send`. `Latest` and `Posted` publish immutable counted values. A task cannot
+is never `send`. `Latest` publishes immutable counted values, and `Posted` publishes plain
+or `Shared` values that are never changed in place. A task cannot
 write through an `Arc` view ([OWN-12](ownership.md#own-12-assignment)).
 `arc.with_unique` writes only with a count of one ([MEM-15](memory.md#mem-15-arc)).
 Top-level `const` values are plain and immutable.
@@ -573,7 +574,7 @@ never changes what a reader holds: a version lives while any share of it does, a
 last release, in whichever task, frees it and refunds it to the limit that created it
 (CONC-11). Cleaning the last handle releases the root's share and refunds the root; a
 task's cleanup cleans the handles it owns, as it cleans every resource. Across units, the
-sibling over `Shared[T]` is the `posted` register ([CONC-15](#conc-15-units)).
+sibling is the `posted` register ([CONC-15](#conc-15-units)).
 
 ```hirsel
 type Config: shareable + send { routes: List[String] }
@@ -687,8 +688,8 @@ fn run() -> Result[u64, Wire] {
 ### CONC-15: Units
 
 A **unit** is a set of tasks that shares no mutable memory with any other unit, except through
-a `posted` register (`Publisher[T]` / `Reader[T]`), whose sole mutable root holds one
-`Shared[T]` holder and exposes no view of its storage. The run's
+a `posted` register (`Publisher[T]` / `Reader[T]`), which holds plain data or `Shared` values
+and exposes no view of its storage. The run's
 entry task is the root of the first unit, and `task.spawn` and `task.try_spawn` add the child
 to the spawner's unit, so a program that never starts a helper unit
 is one unit. A value reaches another unit only as input to a unit spawn, as a helper's result at its join, or
@@ -787,35 +788,55 @@ untaken forever. No time bound follows, and the refund has no order with anythin
 dropping unit sends. A unit can take a reader's item, or see its client cleaned, while an
 admission the refund would fund is still refused.
 
-A **`posted` register** (`Publisher[T]` and `Reader[T]`, for `T: shareable + cross`) holds one
-current `Shared[T]` holder and a monotonic `u64` version counter starting at `1`.
-`posted.new(take first)` admits a 64-byte root (`charge.posted()`,
-[MEM-24](budgets.md#mem-24-logical-charges)) from the current limit and returns its unique
-affine `Publisher[T]` and first `Reader[T]`; a refusal raises `Capacity` leaving `first`
-untouched. Both handles are mechanical `cross` resources, neither `shareable` nor region data,
-so neither can be placed inside `Shared[T]`, `Arc[T]` or `posted.Posted[T]`.
-`posted.reader(r)` clones a `Reader[T]`, admits nothing and cannot fail; a handle count past
-`2^64 − 1` stops the run with `PostedHandles`. `posted.publish(p, take v) -> u64` atomically
-installs `v`, increments the version (`PostedVersions` past `2^64 − 1`), releases the
-superseded `Shared[T]` holder directly in `publish` (refunding at the drop when in home), and
-returns the new version. `posted.read_if_newer(r, since) -> Option[posted.Posted[T]]` returns
-`None` (a poll) when the current version is at most `since`, and otherwise
-`Some(posted.Posted(version, value))` holding a new `Shared[T]` share; `posted.read(r)` is
-defined as `posted.read_if_newer(r, 0)` unwrapped. None of `reader`, `publish`, `read` or
-`read_if_newer` waits, admits or cancels, and all `posted` operations participate in a single
-sequentially consistent order across registers with no view handed out of the root's storage.
-Dropping `Publisher[T]` leaves the final snapshot readable until every `Reader[T]` is dropped.
-The creating unit is the root's **home**: the 64-byte root stays charged to its home limit (or
-is handed over to the owner when a helper home ends while any handle lives elsewhere) until
-the last handle drops, which releases the current `Shared[T]` holder and refunds the root to
-home.
+A **`posted` register** (`Publisher[T]` and `Reader[T]`, for `T: shareable + cross`) keeps the
+newest `cap` values its one publisher gave it, each with a `u64` version. `T` is plain data, which
+is copied in and out, or a `Shared[U]`, of which the register holds one share for each value kept.
+`posted.new(cap, take first)` keeps `first` as version 1, with a `cap` of 0 counting as 1. It admits
+`charge.posted(size of T, cap)` ([MEM-24](budgets.md#mem-24-logical-charges)) from the current limit
+and returns the register's unique affine `Publisher[T]` and a first `Reader[T]`. A refusal raises
+`Capacity` and leaves `first` untouched. Both handles are mechanical `cross` resources, neither
+`shareable` nor region data, so neither can be placed inside `Shared[T]`, `Arc[T]` or a register.
+`posted.reader(r)` returns another `Reader[T]` and admits 64 bytes, or raises `Capacity`; a handle
+count past `2^64 - 1` stops the run with `PostedHandles`. These two are the register's only
+admissions.
+
+`posted.publish(p, take v) -> u64` appends `v` and returns its version, one more than the last
+(`PostedVersions` past `2^64 - 1`). When `cap` values are kept it replaces the oldest. A replaced
+`Shared` loses the register's share in the same call, or as soon as a reader that is taking its own
+share of it has done so. `posted.read(r)` returns the newest value and its version as a
+`posted.Posted[T]`, and does not move the reader.
+
+Each reader has its own **position**, the version it has seen up to. A new reader's position is the
+newest version at its creation. `posted.try_next(mut r) -> posted.Next[T]` gives the first of these
+that holds:
+
+- `Missed(n)`: the `n` versions after the position are no longer kept. The position moves past
+  them, to just before the oldest value kept.
+- `Item(version, value)`: the version after the position. The position moves to it.
+- `Closed`: every value kept has been seen and the `Publisher[T]` has been dropped.
+- `Empty`: every value kept has been seen.
+
+So the items a reader is given and the numbers it is told it missed add up to the versions published
+after its creation, in order. `posted.next(mut r)` gives the same answers, but waits while the answer
+would be `Empty`. `posted.next_until(mut r, until)` also waits, and returns `Empty` at the deadline.
+Both are cancellation points ([CONC-7](#conc-7-cancellation-points)), and a cancelled call does not
+move the position. No other `posted` operation waits or cancels.
+
+All `posted` operations take part in a single sequentially consistent order across registers, and a
+value returned is exactly a value published. No view of the register's storage is handed out.
+Dropping the `Publisher[T]` leaves the kept values readable until every `Reader[T]` is dropped.
+The creating unit is the register's **home**: its charge stays with its home limit (or is handed
+over to the owner when a helper home ends while any handle lives elsewhere) until the last handle
+drops, which releases every `Shared` still kept and refunds the register to home. A further reader's
+64 bytes are refunded to the limit that admitted them when that reader drops.
 
 A unit's **entry** is its function `f`, its argument `x`, its root limit `n` and its root
 step bound or the absence of one; the first unit's entry is `main` with its grants, the run's
 root limit and the launch metadata ([launch](launch.md)). A unit's **inputs** are what
 reaches it from outside: the items and close of each inbox it holds and the outcome of each
-`conn.send` it issues (CONC-17), the version and snapshot observed by each `posted.read` or
-`posted.read_if_newer`, its place among the operations on each item pool that units share
+`conn.send` it issues (CONC-17), the version and value observed by each `posted.read`, the
+answer of each `posted.try_next`, `posted.next` and `posted.next_until` with its version, value or
+number missed, the newest version at each `posted.new` or `posted.reader`, its place among the operations on each item pool that units share
 (CONC-18), the end of each helper it owns, readiness arriving from another unit at any
 watched source, a cancellation request for
 its root, refunds sent to its limits by other units, and its providers' results. Two units
@@ -881,7 +902,7 @@ action in one unit becomes visible in another.
 
 **Deterministic cross-unit simulation (`hirsel test --all --sim`).** Because units share no mutable
 memory outside linearizable crossing primitives (`spawn_unit`, `join`/`try_join`/`cancel`/end,
-`conn`, `Shared` last-release refunds, `Posted` publish/read/release, and world-level simulated
+`conn`, `Shared` last-release refunds, `Posted` publish/read/next/release, and world-level simulated
 providers), `hirsel test --all --sim` executes all units cooperatively on a single simulated worker
 (`SimCoordinator`), yielding at every crossing point and interleaving held cross-unit arrival
 lanes under a seeded scheduler (`PCT-d`, uniform, or adversarial delay) with monotonic

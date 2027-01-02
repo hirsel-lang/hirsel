@@ -49,7 +49,8 @@ static byte body(HirselCoreContext *ctx, word *dst, word *src) {
     HirselCoreHostOutcome draw = hirsel_core_host_io(ctx,18,random_key,&buf,0,200+i);
     if (now.status || now.error.tag || draw.status || draw.error.tag || buf.len != 8) return 1;
     word value = run.random[i] ^ now.value ^ (diverge == 1 && i == 2);
-    *dst = hirsel_core_posted_publish(ctx,cell.publisher,shared(ctx,value));
+    void *node = shared(ctx,value);
+    *dst = hirsel_core_posted_publish(ctx,cell.publisher,&node);
     return 0;
 }
 
@@ -67,7 +68,8 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
     HirselCoreTask *tasks[4];
     clock_key = g[1];
     random_key = g[2];
-    cell = hirsel_core_posted_new(ctx,shared(ctx,0));
+    void *first = shared(ctx,0);
+    cell = hirsel_core_posted_new(ctx,2,&first,8<<1|1,8);
     assert(cell.publisher);
     Spawn entry = {body,0,{8,8,8,0},{8,8,8,0},{8,0,0,0,0,8}};
     for (word i=0;i<4;i++) {
@@ -95,10 +97,16 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
         HirselCoreJoin j = hirsel_core_join(ctx,extra[11-i],&result,60+i);
         assert(!j.kind && !j.status && result == 12-i);
     }
-    HirselCorePostedSnapshot last = hirsel_core_posted_read(cell.reader);
-    if (last.node) {
-        run.last = ((word *)last.node)[1];
-        hirsel_core_shared_release(ctx,last.node);
+    void *node;
+    word kept = 0, version = hirsel_core_posted_read(cell.reader,&node), missed = 0;
+    run.last = ((word *)node)[1];
+    hirsel_core_shared_release(ctx,node);
+    for (;;) {
+        HirselCorePostedNext next = hirsel_core_posted_try_next(cell.reader,&node);
+        if (next.code == 1) missed += next.number;
+        if (next.code > 1) break;
+        if (!next.code) hirsel_core_shared_release(ctx,node);
+        if (!next.code && !diverge) assert(next.number == version - 1 + kept++);
     }
     hirsel_core_posted_publisher_drop(ctx,cell.publisher);
     hirsel_core_posted_reader_drop(ctx,cell.reader);
@@ -110,7 +118,7 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
             mask |= 1UL << run.versions[i];
             if (run.versions[i] == 5) assert(run.last == (run.random[i] ^ run.clock[i]));
         }
-        assert(mask == 60 && last.version == 5);
+        assert(mask == 60 && version == 5 && missed == 2 && kept == 2);
     }
     return 0;
 }

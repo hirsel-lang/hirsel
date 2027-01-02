@@ -209,7 +209,7 @@ task bit. The head is followed by these fields in order:
 | 7 | shared release | home stream `u32`; node ordinal `varint` |
 | 8 | cancel | nothing |
 | 9 | refund | counted `u8`: 0 a plain refund, 1 the release of a counted charge, any other `Corrupt`; limit ordinal `varint`; amount `u64` |
-| 12 | posted read | nonzero reader ordinal `varint`; home stream `u32`; nonzero home register ordinal `varint`; kind `u8` (`Read` 0, `ReadIfNewerSome` 1, `ReadIfNewerNone` 2); nonzero `version` `varint`; `blob_digest` `[u8; 32]` (omitted for `ReadIfNewerNone`); nonzero `repeat_count` `varint`; nested handle count `varint` and receiver ordinals `varint` (omitted for `ReadIfNewerNone`) |
+| 12 | posted read | nonzero reader ordinal `varint`; home stream `u32`; nonzero home register ordinal `varint`; kind `u8` (`Read` 0, `Item` 1, `Missed` 2, `Empty` 3, `Closed` 4, `Start` 5); nonzero `number` `varint`: the count of values missed for `Missed`, the newest version for `Start`, the reader's position for `Empty` and `Closed`, otherwise the version read; `blob_digest` `[u8; 32]` of the value (`Read` and `Item` only); nonzero `repeat_count` `varint`; nested handle count `varint` and receiver ordinals `varint` (`Read` and `Item` only) |
 | 13 | posted release | home stream `u32`; nonzero home register ordinal `varint` |
 | 14 | pool turn | home stream `u32`, the stream of the unit that first shared the pool; nonzero pool ordinal `varint` in that stream; turn `varint`, counted from 0 for each pool; items or permits available after the turn `varint` |
 

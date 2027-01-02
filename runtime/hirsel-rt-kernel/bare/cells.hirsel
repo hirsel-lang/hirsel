@@ -46,69 +46,252 @@ fn release_shared_chain(ctx: u64, node: u64) noalloc {
     }
 }
 
+// The newest `kept` values follow this head, each `stride` bytes wide. `cell` is first: its
+// count, lock, version and tape words are those of every recorded cell.
+type PostedRing {
+    cell: ScheduledCell,
+    waiters: u64,
+    watch: u64,
+    kept: u64,
+    newest: u64,
+    stride: u64,
+    width: u64,
+    shared: u64,
+    closed: u64,
+    charge: u64,
+    spare: u64,
+}
+
+type PostedReader { root: u64, seen: u64 }
+
 @private_kernel
-pub fn hirsel_core_posted_new(ctx: u64, node: u64) -> Posted noalloc {
-    let r = hirsel_core_alloc(ctx, 0, 48, 8, 64, false, 0u8)
+fn posted_value(root: u64, version: u64) -> u64 noalloc {
+    let ring = rt.borrow(PostedRing, root)
+    let back = ring.cell.recipe_or_version - version
+    let at = if ring.newest >= back { ring.newest - back } else { ring.newest + ring.kept - back }
+    root + bytes[PostedRing] + at * ring.stride
+}
+
+@private_kernel
+fn posted_lend(root: u64, version: u64, dest: u64) noalloc {
+    let ring = rt.borrow(PostedRing, root)
+    rt.copy(dest, posted_value(root, version), ring.width)
+    if ring.shared != 0 { let held = hirsel_core_shared_share(rt.load64(dest)) }
+}
+
+// `shape` is the width of a value in bytes, doubled, plus one when it is a Shared node.
+// `item` is the logical size of a value.
+@private_kernel
+pub fn hirsel_core_posted_new(ctx: u64, cap: u64, first: u64, shape: u64, item: u64) -> Posted noalloc {
+    let kept = if cap == 0 { 1 } else { cap }
+    let width = shape >> 1
+    let stride = aligned(width, 8)
+    let mut answer = Posted(publisher: 0, reader: 0, available: 0)
+    if kept <= 0x3fffff
+        && !product_overflows(kept, item + 8, 192)
+        && !product_overflows(kept, stride, bytes[PostedRing]) {
+        let cell = hirsel_core_alloc(ctx, 0, bytes[PostedReader], 8, 64, false, 0u8)
+        answer.available = cell.available
+        if cell.ptr != 0 {
+            let size = bytes[PostedRing] + kept * stride
+            let charge = 128 + kept * (item + 8)
+            let r = hirsel_core_alloc(ctx, 0, size, 8, charge, false, 0u8)
+            if r.ptr == 0 {
+                hirsel_core_free(cell.ptr, 64)
+                answer.available = r.available + 64
+            } else {
+                rt.zero(r.ptr, size)
+                let ring = rt.borrow_mut(PostedRing, r.ptr)
+                ring.cell.references = 2
+                ring.cell.recipe_or_version = 1
+                ring.kept = kept
+                ring.stride = stride
+                ring.width = width
+                ring.shared = shape & 1
+                ring.charge = charge
+                rt.copy(posted_value(r.ptr, 1), first, width)
+                scheduled_ring_new(ctx, r.ptr, first, width, shape & 1)
+                let reader = rt.borrow_mut(PostedReader, cell.ptr)
+                reader.root = r.ptr
+                reader.seen = 1
+                answer = Posted(publisher: r.ptr, reader: cell.ptr, available: r.available)
+            }
+        }
+    }
+    answer
+}
+
+@private_kernel
+fn posted_edge(ctx: u64, root: u64, publishes: bool, data: u64, answer: u64) -> bool noalloc {
+    let ring = rt.borrow(PostedRing, root)
+    scheduled_ring_edge(ctx, root, publishes, data, ring.width, ring.shared, answer)
+}
+
+@private_kernel
+pub fn hirsel_core_posted_reader(ctx: u64, from: u64) -> Pair noalloc {
+    let r = hirsel_core_alloc(ctx, 0, bytes[PostedReader], 8, 64, false, 0u8)
     if r.ptr != 0 {
-        rt.store64(r.ptr, 2)
-        rt.store64(r.ptr + 8, 0)
-        rt.store64(r.ptr + 16, node)
-        rt.store64(r.ptr + 24, 1)
-        scheduled_cell_new(ctx, r.ptr, node)
+        let root = rt.borrow(PostedReader, from).root
+        let held = hirsel_core_shared_share(root)
+        let ready = scheduled_ring_lock(ctx, root)
+        let head = rt.borrow(PostedRing, root).cell.recipe_or_version
+        if ready { let sent = posted_edge(ctx, root, false, posted_value(root, head), head) }
+        scheduled_cell_unlock(ctx, root)
+        let reader = rt.borrow_mut(PostedReader, r.ptr)
+        reader.root = root
+        reader.seen = head
     }
-    Posted(publisher: r.ptr, reader: r.ptr, available: r.available)
+    Pair(first: r.ptr, second: r.available)
+}
+
+// The one place that reports a ready register to those who wait for it. A reader's `watch`
+// is reported here as well. The lock is held.
+@private_kernel
+fn wake_readers(root: u64) noalloc {
+    let waiters = root + rt.offset_of(PostedRing, waiters)
+    while rt.load64(waiters) != 0 { wake_first(waiters) }
 }
 
 @private_kernel
-pub fn hirsel_core_posted_reader(root: u64) -> u64 noalloc {
-    hirsel_core_shared_share(root)
-}
-
-@private_kernel
-pub fn hirsel_core_posted_publish(ctx: u64, root: u64, node: u64) -> u64 noalloc {
-    let ok = scheduled_cell_lock(ctx, root, node, 0)
-    let mut old = node
-    let mut version = 0
-    if ok {
-        old = rt.load64(root + 16)
-        version = rt.load64(root + 24) + 1
-        if version == 0 { stop(102) }
-        rt.store64(root + 16, node)
-        rt.store64(root + 24, version)
-    }
+pub fn hirsel_core_posted_publish(ctx: u64, root: u64, source: u64) -> u64 noalloc {
+    let ready = scheduled_ring_lock(ctx, root)
+    let ring = rt.borrow_mut(PostedRing, root)
+    let mut version = ring.cell.recipe_or_version + 1
+    if version == 0 { stop(102) }
+    let mut old = if ring.shared != 0 { rt.load64(source) } else { 0 }
+    if ready && posted_edge(ctx, root, true, source, version) {
+        let next = if ring.newest + 1 == ring.kept { 0 } else { ring.newest + 1 }
+        let slot = root + bytes[PostedRing] + next * ring.stride
+        if ring.shared != 0 { old = rt.load64(slot) }
+        rt.copy(slot, source, ring.width)
+        ring.newest = next
+        ring.cell.recipe_or_version = version
+        wake_readers(root)
+    } else { version = 0 }
     scheduled_cell_unlock(ctx, root)
-    hirsel_core_shared_release(ctx, old)
+    if old != 0 { hirsel_core_shared_release(ctx, old) }
     version
 }
 
 @private_kernel
-pub fn hirsel_core_posted_read_if_newer(root: u64, since: u64) -> Pair noalloc {
+pub fn hirsel_core_posted_read(from: u64, dest: u64) -> u64 noalloc {
     let ctx = rt.tls_get()
-    let ok = scheduled_cell_lock(ctx, root, 0, since)
-    let version = rt.load64(root + 24)
-    let result = if ok && version > since {
-        Pair(first: version, second: hirsel_core_shared_share(rt.load64(root + 16)))
-    } else { Pair(first: 0, second: 0) }
+    let root = rt.borrow(PostedReader, from).root
+    let ready = scheduled_ring_lock(ctx, root)
+    let version = rt.borrow(PostedRing, root).cell.recipe_or_version
+    posted_lend(root, version, dest)
+    if ready { let sent = posted_edge(ctx, root, false, dest, version) }
     scheduled_cell_unlock(ctx, root)
-    result
+    version
+}
+
+// Answers 0 and a version, 1 and the number of values missed, 2 for empty or 3 for closed.
+// A run that leaves its tape answers closed, so that nothing waits on it. The lock is held.
+@private_kernel
+fn posted_step(ctx: u64, from: u64, dest: u64, ready: bool) -> Pair noalloc {
+    let reader = rt.borrow_mut(PostedReader, from)
+    let root = reader.root
+    let ring = rt.borrow(PostedRing, root)
+    let head = ring.cell.recipe_or_version
+    let behind = head - reader.seen
+    let mut code = 2
+    let mut number = 0
+    if behind > ring.kept {
+        code = 1
+        number = behind - ring.kept
+    } else if behind != 0 {
+        code = 0
+        number = reader.seen + 1
+    } else if ring.closed != 0 { code = 3 }
+    if ready && posted_edge(ctx, root, false, posted_value(root, head), (number << 2) | code) {
+        if code == 0 {
+            posted_lend(root, number, dest)
+            reader.seen = number
+        } else if code == 1 { reader.seen = reader.seen + number }
+    } else {
+        code = 3
+        number = 0
+    }
+    Pair(first: code, second: number)
 }
 
 @private_kernel
-pub fn hirsel_core_posted_read(root: u64) -> Pair noalloc {
-    hirsel_core_posted_read_if_newer(root, 0)
+pub fn hirsel_core_posted_try_next(from: u64, dest: u64) -> Pair noalloc {
+    let ctx = rt.tls_get()
+    let root = rt.borrow(PostedReader, from).root
+    let ready = scheduled_ring_lock(ctx, root)
+    let answer = posted_step(ctx, from, dest, ready)
+    scheduled_cell_unlock(ctx, root)
+    answer
 }
 
 @private_kernel
-pub fn hirsel_core_posted_reader_drop(ctx: u64, root: u64) noalloc {
+pub fn hirsel_core_posted_next_until(
+    ctx: u64,
+    from: u64,
+    dest: u64,
+    present: u8,
+    clock: u64,
+    deadline: u64,
+    site: u64,
+) -> Pair noalloc {
+    let root = rt.borrow(PostedReader, from).root
+    let waiters = root + rt.offset_of(PostedRing, waiters)
+    let wait = rt.stack_alloc(bytes[ChannelWait], 8)
+    open_wait(wait, ctx, 0, present != 0u8, clock, deadline)
+    let mut answer = Pair(first: 256, second: 0)
+    let mut waiting = true
+    while waiting {
+        let cancelled = hirsel_core_check_cancel(ctx, site) != 0u8
+        let expired = wait_expired(wait)
+        let ready = scheduled_ring_lock(ctx, root)
+        if rt.borrow(ChannelWait, wait).next != 0 { unlink_wait(waiters, wait) }
+        answer = if cancelled { Pair(first: 256, second: 0) } else { posted_step(ctx, from, dest, ready) }
+        waiting = answer.first == 2 && !expired
+        let parked = waiting && ready_to_park(wait)
+        if parked { link_wait(waiters, wait) }
+        scheduled_cell_unlock(ctx, root)
+        if leave_wait(wait, parked, waiting, site) != 0u8 {
+            answer = Pair(first: 256, second: 0)
+            waiting = false
+        }
+    }
+    close_wait(wait)
+    answer
+}
+
+@private_kernel
+fn posted_root_drop(ctx: u64, root: u64) noalloc {
     if hirsel_core_arc_decrement_for_replay(root) {
-        hirsel_core_shared_release(ctx, rt.load64(root + 16))
-        hirsel_core_free(root, 64)
+        let ring = rt.borrow(PostedRing, root)
+        let mut at = 0
+        while ring.shared != 0 && at < ring.kept {
+            let node = rt.load64(root + bytes[PostedRing] + at * ring.stride)
+            if node != 0 { hirsel_core_shared_release(ctx, node) }
+            at = at + 1
+        }
+        hirsel_core_free(root, ring.charge)
     }
 }
 
 @private_kernel
+pub fn hirsel_core_posted_reader_drop(ctx: u64, reader: u64) noalloc {
+    let root = rt.borrow(PostedReader, reader).root
+    hirsel_core_free(reader, 64)
+    posted_root_drop(ctx, root)
+}
+
+@private_kernel
 pub fn hirsel_core_posted_publisher_drop(ctx: u64, root: u64) noalloc {
-    hirsel_core_posted_reader_drop(ctx, root)
+    let ready = scheduled_ring_lock(ctx, root)
+    let ring = rt.borrow_mut(PostedRing, root)
+    if ready {
+        let sent = posted_edge(ctx, root, true, posted_value(root, ring.cell.recipe_or_version), 0)
+    }
+    ring.closed = 1
+    wake_readers(root)
+    scheduled_cell_unlock(ctx, root)
+    posted_root_drop(ctx, root)
 }
 
 @private_kernel

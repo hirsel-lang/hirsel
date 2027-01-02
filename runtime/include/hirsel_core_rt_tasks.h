@@ -89,18 +89,25 @@ typedef struct { void *node; uint64_t available; } HirselCoreSharedNew;
 HirselCoreSharedNew hirsel_core_shared_new(HirselCoreContext *, const void *x, const void *cross, uint64_t charge);
 void *hirsel_core_shared_share(void *node);
 void hirsel_core_shared_release(HirselCoreContext *, void *node);
-/* CONC-15 Posted registers: one 64-byte root holding one Shared[T] holder and
-   a monotonic version counter. Split affine Publisher and cloneable Reader. */
+/* CONC-15 Posted registers: the newest cap values, one Publisher and any number of
+   Readers, each at its own position. A value is read from first or source and written
+   to destination. shape is its width in bytes doubled, plus one when it is a Shared
+   node, and item its logical size. A null publisher or reader is Capacity. Next answers
+   0 and a version, 1 and the number missed, 2 for empty or 3 for closed; the waiting
+   form answers the same as its kind, with 256 when cancelled. */
 typedef struct HirselCorePostedRoot HirselCorePostedRoot;
-typedef struct { HirselCorePostedRoot *publisher, *reader; uint64_t available; } HirselCorePostedNew;
-typedef struct { uint64_t version; void *node; } HirselCorePostedSnapshot;
-HirselCorePostedNew hirsel_core_posted_new(HirselCoreContext *, void *first);
-HirselCorePostedRoot *hirsel_core_posted_reader(HirselCorePostedRoot *);
-uint64_t hirsel_core_posted_publish(HirselCoreContext *, HirselCorePostedRoot *, void *node);
-HirselCorePostedSnapshot hirsel_core_posted_read(HirselCorePostedRoot *);
-HirselCorePostedSnapshot hirsel_core_posted_read_if_newer(HirselCorePostedRoot *, uint64_t since);
+typedef struct HirselCorePostedReader HirselCorePostedReader;
+typedef struct { HirselCorePostedRoot *publisher; HirselCorePostedReader *reader; uint64_t available; } HirselCorePostedNew;
+typedef struct { HirselCorePostedReader *reader; uint64_t available; } HirselCorePostedClone;
+typedef struct { uint64_t code, number; } HirselCorePostedNext;
+HirselCorePostedNew hirsel_core_posted_new(HirselCoreContext *, uint64_t cap, const void *first, uint64_t shape, uint64_t item);
+HirselCorePostedClone hirsel_core_posted_reader(HirselCoreContext *, HirselCorePostedReader *);
+uint64_t hirsel_core_posted_publish(HirselCoreContext *, HirselCorePostedRoot *, const void *source);
+uint64_t hirsel_core_posted_read(HirselCorePostedReader *, void *destination);
+HirselCorePostedNext hirsel_core_posted_try_next(HirselCorePostedReader *, void *destination);
+HirselCorePostedNext hirsel_core_posted_next_until(HirselCoreContext *, HirselCorePostedReader *, void *destination, uint8_t present, uint64_t clock, uint64_t deadline, uint64_t site);
 void hirsel_core_posted_publisher_drop(HirselCoreContext *, HirselCorePostedRoot *);
-void hirsel_core_posted_reader_drop(HirselCoreContext *, HirselCorePostedRoot *);
+void hirsel_core_posted_reader_drop(HirselCoreContext *, HirselCorePostedReader *);
 /* CAP-4 / CAP-7 / CONC-15 Cores budget handles and dedicated-shard unit spawn. */
 typedef struct HirselCoreCores HirselCoreCores;
 typedef struct { HirselCoreCores *cores; uint64_t requested; uint64_t available; } HirselCoreCoresSplit;

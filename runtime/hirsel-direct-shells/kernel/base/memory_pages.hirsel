@@ -15,6 +15,17 @@ type MappingList {
     head: u64
 }
 
+// What a run needs of the stacks it caches beyond the fixed limit. `gone` counts those
+// given back because the cache was full. Each time the empty cache is asked for one after that,
+// keeping it would have paid, and `extra` raises the limit by one. `low` is the fewest that
+// were cached over the last `turns` returns. Those were never used, so they go again.
+type CacheDemand {
+    extra: u32,
+    gone: u32,
+    low: u32,
+    turns: u32
+}
+
 type SlabPageCache {
     free: MappingList,
     next: u64,
@@ -35,7 +46,7 @@ type TaskStackCache {
     clean: MappingList,
     scrub: u64,
     deep: u64,
-    padding: Inline[u64, 2],
+    demand: CacheDemand,
     lent: u64
 }
 
@@ -44,7 +55,8 @@ type StackArenas {
     arenas: u64,
     cold: u64,
     empty: u64,
-    guards: u64
+    guards: u64,
+    warm: u64
 }
 
 // What a run knows of its freed blocks over 128 KiB, oldest first. A row is a
@@ -60,7 +72,8 @@ type LargeBlocks {
     proven: u64,
     cap: u64,
     leaving: u64,
-    padding: Inline[u64, 2],
+    batches: u64,
+    padding: u64,
     rows: Inline[u64, 128]
 }
 
@@ -228,9 +241,102 @@ fn lent_slot(bin: u64, index: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn cache_demand(bin: u64, index: u64) -> u64 noalloc {
+    if index == 6 {
+        bin + rt.offset_of(TaskStackCache, demand)
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn cache_extra(bin: u64, index: u64) -> u64 noalloc {
+    let at = cache_demand(bin, index)
+    if at == 0 {
+        0
+    } else {
+        rt.u64(rt.borrow(CacheDemand, at).extra)
+    }
+}
+
+// At most 48 MiB more of shallow stacks, and no more than the run keeps of large
+// blocks.
+@private_kernel
+fn most_extra(root: u64) -> u64 noalloc {
+    let n = rt.borrow(LargeBlocks, large_blocks(root)).cap >> 14
+    if n < 3072 {
+        n
+    } else {
+        3072
+    }
+}
+
+// The empty cache was asked for a stack.
+@private_kernel
+fn note_miss(root: u64, at: u64) noalloc {
+    let d = rt.borrow_mut(CacheDemand, at)
+    d.low = 0u32
+    if d.gone != 0u32 {
+        d.gone = d.gone - 1u32
+        if rt.u64(d.extra) < most_extra(root) {
+            d.extra = d.extra + 1u32
+            let stacks = task_stack_cache(root)
+            if rt.atomic_load64(deep_stacks(stacks), Relaxed) == 0 {
+                cache_activity(stacks)
+            }
+        }
+    }
+}
+
+// Set by `keep_locked` once enough returns have shown what a raised cache leaves unused.
+@private_kernel
+fn surplus_due(demand: u64) -> bool noalloc {
+    rt.borrow(CacheDemand, demand).turns == 0xffffffffu32
+}
+
+// Takes up to 32 stacks that the last returns left unused off a raised cache, and
+// lowers its limit by as many. They come linked, for the caller to give back.
+@private_kernel
+fn take_surplus(root: u64, index: u64, bin: u64) -> Pair noalloc {
+    let d = rt.borrow_mut(CacheDemand, cache_demand(bin, index))
+    let mut first = 0
+    let mut n = 0
+    lock(bin)
+    if d.turns == 0xffffffffu32 {
+        let low = d.low
+        let most = if d.extra < 32u32 {
+            d.extra
+        } else {
+            32u32
+        }
+        let count = rt.u64(
+            if low < most {
+                low
+            } else {
+                most
+            },
+        )
+        while n < count {
+            let p = take_locked(root, index, bin)
+            rt.store64(mapping_link(root, index, p), first)
+            first = p
+            n = n + 1
+        }
+        d.extra = d.extra - rt.u32(n)
+        d.low = low - rt.u32(n)
+        if n < 32 {
+            d.turns = 0u32
+            d.low = rt.u32(rt.borrow(CacheState, bin).count)
+        }
+    }
+    unlock(bin)
+    Pair(first: first, second: n)
+}
+
+@private_kernel
 fn shared_limit(bin: u64, index: u64) -> u64 noalloc {
     if index <= 6 {
-        page_bin_limit(index) - rt.load64(lent_slot(bin, index))
+        page_bin_limit(index) + cache_extra(bin, index) - rt.load64(lent_slot(bin, index))
     } else {
         page_bin_limit(index)
     }
@@ -274,13 +380,18 @@ fn refill_locked(root: u64, index: u64, bin: u64, local: u64) -> u64 noalloc {
             }
         }
         let state = rt.borrow(CacheState, bin)
-        let mut room = shared_limit(bin, index) - state.count
         let have = rt.atomic_load32(local, Relaxed)
         let mut n = 0
         while n < 3 && have + n < target && state.count != 0 {
             push_page(root, index, local, take_locked(root, index, bin))
-            room = room + 1
             n = n + 1
+        }
+        // Workers borrow from the fixed limit alone, which never sinks below what is lent.
+        let fixed = page_bin_limit(index) - rt.load64(lent_slot(bin, index))
+        let room = if state.count < fixed {
+            fixed - state.count
+        } else {
+            0
         }
         let limit = rt.u64(list.limit)
         if limit < target && room != 0 {
@@ -392,8 +503,20 @@ fn take_locked(root: u64, index: u64, bin: u64) -> u64 noalloc {
             let link = mapping_link(root, index, p)
             entries.head = rt.load64(link)
             rt.store64(link, 0)
+            let at = cache_demand(bin, index)
+            if at != 0 {
+                let d = rt.borrow_mut(CacheDemand, at)
+                if state.count < rt.u64(d.low) {
+                    d.low = rt.u32(state.count)
+                }
+            }
         } else {
             p = rt.load64(bin + rt.offset_of(ArrayPageBin, slots) + state.count * 8)
+        }
+    } else {
+        let at = cache_demand(bin, index)
+        if at != 0 {
+            note_miss(root, at)
         }
     }
     p
@@ -412,6 +535,21 @@ fn keep_locked(root: u64, index: u64, bin: u64, p: u64) -> bool noalloc {
             rt.store64(bin + rt.offset_of(ArrayPageBin, slots) + state.count * 8, p)
         }
         rt.atomic_store64(bin + rt.offset_of(CacheState, count), state.count + 1, Relaxed)
+    }
+    let at = cache_demand(bin, index)
+    if at != 0 {
+        let d = rt.borrow_mut(CacheDemand, at)
+        if kept {
+            if d.turns != 0xffffffffu32 {
+                d.turns = d.turns + 1u32
+                if d.extra != 0u32
+                    && rt.u64(d.turns) >= 4 * (page_bin_limit(index) + rt.u64(d.extra)) {
+                    d.turns = 0xffffffffu32
+                }
+            }
+        } else {
+            d.gone = d.gone + 1u32
+        }
     }
     kept
 }
@@ -547,6 +685,25 @@ fn grow_stacks(root: u64, bin: u64) noalloc {
     cache.cold = p
 }
 
+// Faults in the top pages of the next 32 cold stacks with one call. A run that needs this many
+// at once writes each of them next.
+@private_kernel
+fn touch_tops(root: u64, arena: u64) noalloc {
+    let v = rt.stack_alloc(512, 8)
+    let page = guard_size()
+    let top = mapping_size(root, 6) - page
+    let slots = arena
+        + rt.offset_of(StackArena, slots)
+        + (rt.borrow(StackArena, arena).count - 32) * 8
+    let mut i = 0
+    while i < 32 {
+        rt.store64(v + i * 16, rt.load64(slots + i * 8) + top)
+        rt.store64(v + i * 16 + 8, page)
+        i = i + 1
+    }
+    touch_pages(v, 32)
+}
+
 @private_kernel
 fn arena_stack(root: u64) -> u64 noalloc {
     let bin = stack_arenas(root)
@@ -559,6 +716,9 @@ fn arena_stack(root: u64) -> u64 noalloc {
     let mut stack = 0
     if p != 0 {
         let arena = rt.borrow_mut(StackArena, p)
+        if arena.count == 32 || arena.count == 64 {
+            touch_tops(root, p)
+        }
         arena.count = arena.count - 1
         stack = rt.load64(p + rt.offset_of(StackArena, slots) + arena.count * 8)
         if arena.count == 0 {
@@ -623,6 +783,8 @@ fn discard_stacks(root: u64, stack: u64, count: u64) noalloc {
     let mut cur = stack
     let mut i = 0
     while i < count {
+        let header = rt.borrow(StackHeader, stack_header(cur, reserve))
+        let counted = count_warm(root, header.kept, 0)
         rt.store64(v + i * 16, cur + stack_guard())
         rt.store64(v + i * 16 + 8, reserve)
         i = i + 1
@@ -1111,6 +1273,8 @@ fn fresh_batch(root: u64, bin: u64) -> u64 noalloc {
         if !spare {
             batch.next = p + 16384
             batch.end = p + size
+            let b = rt.borrow_mut(LargeBlocks, large_blocks(root))
+            b.batches = b.batches + 1
         }
         unlock(bin)
         if spare {
@@ -1147,7 +1311,17 @@ fn map_slab(root: u64, obs: u64) -> u64 noalloc {
     } else if batch.next != batch.end {
         p = batch.next
         batch.next = p + 16384
+        let ahead = (p & 131071) == 0
+            && batch.end - p >= 131072
+            && rt.borrow(LargeBlocks, large_blocks(root)).batches > 8
         unlock(bin)
+        // A run that used up eight batches will write these slabs too. Fault them in together.
+        if ahead {
+            let v = rt.stack_alloc(16, 8)
+            rt.store64(v, p)
+            rt.store64(v + 8, 131072)
+            touch_pages(v, 1)
+        }
     } else {
         unlock(bin)
         if obs != 0 {

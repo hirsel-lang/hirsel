@@ -4,14 +4,11 @@ type ServeCrossState {
     supervisor: Option[core.Client[WorkerEvent]],
     recycle: Option[Sender[FrontSlab]],
     pending: PrivateReplies,
-    released_reader: core.Reader[ReleaseWatermark],
-    last_released_ver: u64,
+    released_reader: core.Reader[Shared[ReleaseWatermark]],
     cached_watermark: ReleaseWatermark,
-    lifecycle_reader: core.Reader[ServeLifecycle],
-    last_lifecycle_ver: u64,
+    lifecycle_reader: core.Reader[Shared[ServeLifecycle]],
     cached_drain: Option[DrainWindow],
-    pub_round_reader: core.Reader[PubRoundState],
-    last_pub_round_ver: u64,
+    pub_round_reader: core.Reader[Shared[PubRoundState]],
     local_watermark: Latest[ReleaseWatermark],
     local_released: Latest[u64],
     local_orders: Latest[PlaceOrder],
@@ -37,9 +34,9 @@ type ServeCrossState {
 }
 
 fn new_serve_cross_state(
-    take released_reader: core.Reader[ReleaseWatermark],
-    take lifecycle_reader: core.Reader[ServeLifecycle],
-    take pub_round_reader: core.Reader[PubRoundState],
+    take released_reader: core.Reader[Shared[ReleaseWatermark]],
+    take lifecycle_reader: core.Reader[Shared[ServeLifecycle]],
+    take pub_round_reader: core.Reader[Shared[PubRoundState]],
     take initial_status: Shared[StatusImage],
     bound_addr: Option[Addr],
     has_local_front: bool,
@@ -58,7 +55,6 @@ fn new_serve_cross_state(
         owner_fence_epoch: first_w.value.owner_fence_epoch,
         halted: first_w.value.halted,
     )
-    let last_released_ver = first_w.version
     let _ = take first_w
     let first_l = posted.read(lifecycle_reader)
     let init_orders = place_order_from_wire(
@@ -73,15 +69,11 @@ fn new_serve_cross_state(
         None => None,
     }
     let init_phase = first_l.value.phase
-    let last_lifecycle_ver = first_l.version
     let _ = take first_l
     let mut init_status = status_of_image(initial_status)
-    if last_lifecycle_ver > 0u64 {
-        init_status.phase = init_phase
-    }
+    init_status.phase = init_phase
     let first_p = posted.read(pub_round_reader)
     let init_round = first_p.value.round
-    let last_pub_round_ver = first_p.version
     let _ = take first_p
     ServeCrossState(
         worker: None,
@@ -89,13 +81,10 @@ fn new_serve_cross_state(
         recycle: None,
         pending: private_replies(),
         released_reader: take released_reader,
-        last_released_ver,
         cached_watermark,
         lifecycle_reader: take lifecycle_reader,
-        last_lifecycle_ver,
         cached_drain: init_drain,
         pub_round_reader: take pub_round_reader,
-        last_pub_round_ver,
         local_watermark: latest.new(arc.new(cached_watermark)),
         local_released: latest.new(arc.new(cached_watermark.durable_version)),
         local_orders: latest.new(arc.new(init_orders)),
@@ -121,21 +110,28 @@ fn new_serve_cross_state(
     )
 }
 
+// The newest value of a one-value register that this reader has not taken.
+fn newest_unseen[T: shareable + cross](mut r: core.Reader[T]) -> Option[T] {
+    loop forever {
+        match posted.try_next(mut r) {
+            Item(_, take value) => return Some(take value),
+            Missed(_) => (),
+            Empty | Closed => return None,
+        }
+    }
+}
+
 fn sync_serve_posted_init(mut cross: ServeCrossState) {
-    if let Some(got) = posted.read_if_newer(cross.released_reader, cross.last_released_ver) {
+    if let Some(got) = newest_unseen(mut cross.released_reader) {
         let next = ReleaseWatermark(
-            durable_version: order.max(
-                cross.cached_watermark.durable_version,
-                got.value.durable_version,
-            ),
-            generation: got.value.generation,
+            durable_version: order.max(cross.cached_watermark.durable_version, got.durable_version),
+            generation: got.generation,
             owner_fence_epoch: order.max(
                 cross.cached_watermark.owner_fence_epoch,
-                got.value.owner_fence_epoch,
+                got.owner_fence_epoch,
             ),
-            halted: cross.cached_watermark.halted || got.value.halted,
+            halted: cross.cached_watermark.halted || got.halted,
         )
-        cross.last_released_ver = got.version
         let prev_v = cross.cached_watermark.durable_version
         cross.cached_watermark = next
         let _ = take got
@@ -148,20 +144,19 @@ fn sync_serve_posted_init(mut cross: ServeCrossState) {
             latest.publish(cross.local_rounds, arc.new(std.http.ReleaseRound(at: ROUND_HALTED)))
         }
     }
-    if let Some(got) = posted.read_if_newer(cross.lifecycle_reader, cross.last_lifecycle_ver) {
+    if let Some(got) = newest_unseen(mut cross.lifecycle_reader) {
         let next_orders = place_order_from_wire(
-            got.value.stage,
-            got.value.closed,
-            got.value.finish,
-            got.value.retire,
-            got.value.parks,
+            got.stage,
+            got.closed,
+            got.finish,
+            got.retire,
+            got.parks,
         )
-        let next_drain: Option[DrainWindow] = match got.value.drain {
+        let next_drain: Option[DrainWindow] = match got.drain {
             Some(CrossDrainWindow(admission, deadline)) => Some(DrainWindow(admission, deadline)),
             None => None,
         }
-        let next_phase = got.value.phase
-        cross.last_lifecycle_ver = got.version
+        let next_phase = got.phase
         cross.cached_drain = next_drain
         let _ = take got
         latest.publish(cross.local_orders, arc.new(next_orders))
@@ -173,9 +168,8 @@ fn sync_serve_posted_init(mut cross: ServeCrossState) {
             latest.publish(cross.local_status, arc.new(take updated))
         }
     }
-    if let Some(got) = posted.read_if_newer(cross.pub_round_reader, cross.last_pub_round_ver) {
-        let at = got.value.round
-        cross.last_pub_round_ver = got.version
+    if let Some(got) = newest_unseen(mut cross.pub_round_reader) {
+        let at = got.round
         let _ = take got
         if at == ROUND_HALTED {
             cross.pending = private_replies()
@@ -258,10 +252,7 @@ fn run_head_to_serve_relay(
     let _ = channel.send(serve_to, CrossHeadClosed)
 }
 
-fn run_root_to_serve_relay(
-    take from_root: Inbox[ServeControl],
-    take serve_to: Sender[ServeInput],
-) {
+fn run_root_to_serve_relay(take from_root: Inbox[ServeControl], take serve_to: Sender[ServeInput]) {
     while let Ok(take ctrl) = conn.receive(from_root) {
         if let Error(_) = channel.send(serve_to, CrossControlMsg(box.new(take ctrl))) {
             return
@@ -532,7 +523,7 @@ fn encode_pub_in_to_cross(take input: PubIn, worker: u64) -> Option[CrossPubIn] 
     match take input {
         Joined(Join(to: take to, first: take first, ..)) => {
             let row_id = wire_port_row_id(to)
-            let mut remote: Option[core.Publisher[RoomGrantSet]] = None
+            let mut remote: Option[core.Publisher[Shared[RoomGrantSet]]] = None
             let first_raw = match take first {
                 Some(mut f) => {
                     remote = take_room_publisher(mut f.input)
@@ -747,10 +738,7 @@ fn serve_unit_exit_to_result(take exit: ServeUnitExit) -> Result[u64, StartError
     }
 }
 
-fn forward_serve_first_write(
-    take from: Receiver[u64],
-    take to_root: core.Client[ServeLifeEvent],
-) {
+fn forward_serve_first_write(take from: Receiver[u64], take to_root: core.Client[ServeLifeEvent]) {
     if let Ok(at) = channel.receive(from) {
         // try_send-drop-ok: one-shot first-write telemetry event
         let _ = conn.try_send(to_root, LifeFirstWrite(at))
@@ -1304,10 +1292,7 @@ cold fn start_serve_infra(
     ))
 }
 
-cold fn abort_serve_tail(
-    take tail: ServeTeardownTail,
-    take problem: StartError,
-) -> ServeUnitExit {
+cold fn abort_serve_tail(take tail: ServeTeardownTail, take problem: StartError) -> ServeUnitExit {
     let ServeTeardownTail(
         limiter: take limiter,
         attached_sessions: take attached_sessions,
@@ -1938,9 +1923,7 @@ fn run_serve_in_root[G: send, H: shareable + inert + send, A: send](
     }
     let events_enabled = has_event_entries(registration)
     let allocator = wire_allocator(take registration, n_place)
-    let front_holds: scoped fn(
-        take FrontStep,
-    ) -> bool = fn(take asked: FrontStep) -> bool {
+    let front_holds: scoped fn(take FrontStep) -> bool = fn(take asked: FrontStep) -> bool {
         step_serve_http(mut app_tasks, take asked)
     }
     let served = run_serve_core(

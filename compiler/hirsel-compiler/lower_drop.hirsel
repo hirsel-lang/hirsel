@@ -748,7 +748,7 @@ fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u
     // A slot that a move cleared can lose its whole release, which a test here would keep.
     let tested = !slot_cleared(l, slot, n)
     if n > 2 {
-        let done = if tested {
+        let done = if tested || l.cleaning {
             skip_unowned(m, c, mut l, t, InSlots(slot))
         } else {
             None
@@ -1576,9 +1576,70 @@ fn release_word(mut l: Lower, at: ReleaseWords, k: u64) -> ir.ValueId {
     }
 }
 
-// Go past the release that comes next when the words of a `t` value show that it owns nothing.
-// Gives the block to rejoin after the release, or None where no test was made. Cleanup after a
-// failure runs too rarely to repay the code.
+// A release shared by normal and failing exits cannot see a trap still
+// held in the caller's frame. Expand only the enclosing by-value fields.
+fn contains_pool_lease(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || resource_of(m, c, t) != None {
+        return false
+    }
+    if let types.PoolLeaseOf(item) = c.tys[int.widen(t)] {
+        return item != types.UNIT
+    }
+    if let types.OptionViewOf(..) = c.tys[int.widen(t)] {
+        return false
+    }
+    let tags = if types.is_product(c.tys, t) {
+        1u32
+    } else {
+        types.tags(m, c.tys, t)
+    }
+    for k in 0u32 .. tags {
+        if let Some(fields) = reader_fields(m, c, t, k) {
+            for i in check.low(fields) .. check.high(fields) {
+                if !borrowed_slot(m, c, i) && contains_pool_lease(m, c, c.field_ty[i]) {
+                    return true
+                }
+            }
+            continue
+        }
+        for part in types.payload(m, c.tys, c.field_ty, t, k) {
+            if contains_pool_lease(m, c, part) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn unwind_pool_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    at: ReleaseWords,
+) -> bool {
+    if !l.program.tasks || !contains_pool_lease(m, c, t) {
+        return false
+    }
+    let address = match at {
+        AtHand(v) => {
+            drop_parts(m, c, mut l, t, v)
+            return true
+        }
+        InPlace(base: base, at: from) => aggregate_address(mut l, base, from),
+        InNode(
+            ptr: ptr,
+            offset: from,
+        ) => aggregate_address(mut l, ir.ValueBase(ptr), ir.narrow(from)),
+        InSlots(slot) => slot_address(mut l, slot),
+    }
+    let ptr = value(mut l)
+    emit(mut l, ir.Locate(result: ptr, address: address))
+    drop_from_ptr(m, c, mut l, t, ptr)
+}
+
+// Skip the following shared release when the value owns nothing or its
+// leases have already been unwound here. Rejoin at the returned block.
 fn skip_unowned(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1586,7 +1647,14 @@ fn skip_unowned(
     t: u32,
     at: ReleaseWords,
 ) -> Option[u32] {
-    if l.cur == None || l.cleaning {
+    if l.cur == None {
+        return None
+    }
+    if l.cleaning {
+        if unwind_pool_fields(m, c, mut l, t, at) {
+            // The fields are already released. Resume at rejoin.
+            return replace(mut l.cur, None)
+        }
         return None
     }
     let owns = if let Some(tags) = owning_tags(m, c, mut l, t) {
@@ -1736,6 +1804,63 @@ fn slot_cleared(l: Lower, slot: u32, n: u64) -> bool {
     false
 }
 
+fn pool_append(mut l: Lower, h: ir.ValueId, value: ir.ValueId) {
+    let link = constant(mut l, 8)
+    let slot = wrap(mut l, ir.Sub, value, link)
+    let zero = constant(mut l, 0)
+    store_word(mut l, slot, 0, zero)
+    let last = read_word(mut l, h, POOL_LAST)
+    let tail = block(mut l, 0)
+    let empty = block(mut l, 0)
+    let joined = block(mut l, 0)
+    branch(mut l, last, tail, empty)
+    l.cur = Some(tail)
+    store_word(mut l, last, 0, slot)
+    jump0(mut l, joined)
+    l.cur = Some(empty)
+    store_word(mut l, h, POOL_FIRST, slot)
+    jump0(mut l, joined)
+    l.cur = Some(joined)
+    store_word(mut l, h, POOL_LAST, slot)
+}
+
+fn pool_return(mut l: Lower, h: ir.ValueId, value: ir.ValueId, permits: bool, site: ir.ValueId) {
+    let live = block(mut l, 0)
+    let slow = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, h, live, done)
+    l.cur = Some(live)
+    let handles = read_word(mut l, h, POOL_HANDLES)
+    let check_waiters = block(mut l, 0)
+    branch(mut l, handles, check_waiters, slow)
+    l.cur = Some(check_waiters)
+    let takers = read_word(mut l, h, POOL_TAKERS)
+    let observers = read_word(mut l, h, POOL_OBSERVERS)
+    let watch = read_word(mut l, h, POOL_WATCH)
+    let waits = wrap(mut l, ir.BitOr, takers, observers)
+    let notify = wrap(mut l, ir.BitOr, waits, watch)
+    let fast = block(mut l, 0)
+    branch(mut l, notify, slow, fast)
+    l.cur = Some(fast)
+    let count = if permits {
+        value
+    } else {
+        pool_append(mut l, h, value)
+        constant(mut l, 1)
+    }
+    let available = read_word(mut l, h, POOL_AVAILABLE)
+    let held = read_word(mut l, h, POOL_HELD)
+    let back = wrap(mut l, ir.Add, available, count)
+    let left = wrap(mut l, ir.Sub, held, count)
+    store_word(mut l, h, POOL_AVAILABLE, back)
+    store_word(mut l, h, POOL_HELD, left)
+    jump0(mut l, done)
+    l.cur = Some(slow)
+    let _ = tls_io(mut l, "pool_io", 215, 9, h, value, site)
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
 // Release a value `v` of type `t`.
 fn drop_value(
     m: source.syntax.Module,
@@ -1816,8 +1941,20 @@ fn drop_words(
     if l.program.tasks {
         if let types.ItemPoolOf(_) | types.PoolLeaseOf(_) = c.tys[int.widen(t)] {
             let site = task_site(mut l)
-            if let types.PoolLeaseOf(_) = c.tys[int.widen(t)] {
-                let _ = tls_io(mut l, "pool_io", 215, 9, v[1], v[0], site)
+            if let types.PoolLeaseOf(item) = c.tys[int.widen(t)] {
+                // A checked trap can still be in the frame, before the task
+                // records its cause. Retire a stateful slot on that edge.
+                if l.cleaning && item != types.UNIT {
+                    let _ = tls_io(mut l, "pool_io", 215, 12, v[1], v[0], site)
+                } else if l.cleaning
+                    || l.program.source_base == 0
+                    || item != types.UNIT && needs_isolate(l) {
+                    // Shared drop helpers and calls from finalizers can run
+                    // with causes even on their own normal exits.
+                    let _ = tls_io(mut l, "pool_io", 215, 9, v[1], v[0], site)
+                } else {
+                    pool_return(mut l, v[1], v[0], item == types.UNIT, site)
+                }
             } else {
                 let zero = constant(mut l, 0)
                 let _ = tls_io(mut l, "pool_io", 215, 11, v[0], zero, site)
@@ -1920,7 +2057,7 @@ fn drop_words(
             return
         }
     }
-    let done = if tested {
+    let done = if tested || l.cleaning {
         skip_unowned(m, c, mut l, t, AtHand(ir.dup(v)))
     } else {
         None

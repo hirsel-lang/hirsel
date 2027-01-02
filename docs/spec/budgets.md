@@ -186,7 +186,7 @@ is the most any build charges for the allocation (MEM-28):
 | connection ([CONC-17](tasks.md#conc-17-connections)) | 64 + capacity × item size + its room, up to `2^22 − 1` slots and `2^40 − 1` bytes of room |
 | `ItemPool` ([CONC-18](tasks.md#conc-18-item-pools)) | 64 + capacity × item size. A permit has size zero. |
 | `Latest` root | 32 |
-| `Posted` root ([CONC-15](tasks.md#conc-15-units)) | 64 |
+| `posted` register ([CONC-15](tasks.md#conc-15-units)) | 192 + `cap` × (item size + 8), with `cap` at least 1, including its first `Reader`; each further `Reader` is 64 |
 | `Shared` node ([CONC-15](tasks.md#conc-15-units)) | the payload's size + 40, rounded up to 8; the buffers the payload holds keep their own charges |
 | `log.new` | its cell's node: 24, the `List[E]` carrier; its entries as `List[E]` storage |
 | `cell.new` node | `T`'s size, rounded up to 8, as a `Box[T]` node; the blocks `T` holds keep their own charges |
@@ -230,7 +230,7 @@ reserves all their room from the server's port at once, or fails with `Capacity`
 issued none. A narrowed `Exec` or `Unix` rule's storage is the logical size that
 [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) and
 [NET-12](net.md#net-12-unix-rules) define. Other resources admit their
-cells. `channel.sender`, `latest.handle` and `posted.reader` admit nothing.
+cells. `channel.sender` and `latest.handle` admit nothing.
 
 Sizes are logical, never an engine's: scalars are their widths, `bool` 1, `char` 4, `()` 0; a
 record or tuple is the sum of its fields; a variant type, plain or own, is 8 plus its largest
@@ -441,7 +441,7 @@ pub fn block(fields: u64, grant: u64) -> Option[u64]                   // a reso
 pub fn port(item: u64, capacity: u64) -> Option[u64]                   // a flow port
 pub fn pool(item: u64, capacity: u64) -> Option[u64]
 pub fn latest() -> Option[u64]                                       // a Latest root
-pub fn posted() -> Option[u64]                                       // a Posted register root
+pub fn posted(item: u64, capacity: u64) -> Option[u64]                 // 192 + max(capacity, 1) × (item + 8)
 ```
 
 A price is then the recipe applied to the type: `charge.channel(bytes[Ack], 3 * g + 3)`,

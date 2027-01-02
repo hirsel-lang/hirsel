@@ -1141,15 +1141,22 @@ fn share_node(
     )
 }
 
+const POSTED_NEXT: u8 = 190
+
 fn posted_op(name: String) -> Option[u8] {
     match name {
         "new" => Some(181),
         "reader" => Some(182),
         "publish" => Some(183),
         "read" => Some(184),
-        "read_if_newer" => Some(185),
+        "try_next" => Some(185),
+        "next" | "next_until" => Some(POSTED_NEXT),
         _ => None,
     }
+}
+
+fn posted_code(op: u8) -> bool {
+    op >= 181 && op <= 185 || op == POSTED_NEXT
 }
 
 fn posted_signature(
@@ -1158,52 +1165,62 @@ fn posted_signature(
     mut out: Bytes,
     mut p: Plan,
     op: u8,
-    node: Option[RowRef],
     item: Option[RowRef],
     token: Option[RowRef],
 ) -> Result[(), String] {
-    let taken = match op {
-        181 => require_task_row(node, "posted.new node")?,
-        182 => require_task_row(token, "posted.reader token")?,
-        183 => token_row(PublisherHandle, require_task_row(item, "posted.publish item")?)?,
-        _ => token_row(ReaderHandle, require_task_row(item, "posted.read item")?)?,
+    if op == 182 {
+        let end = pointee_ref(c, ids, mut p, require_task_row(token, "posted.reader token")?)?
+        ir.put_bytes2(mut out, 1u8, 3)
+        index_v14(mut out, end)
+        ir.put_bytes3(mut out, 1u8, 2, 1)
+        index_v14(mut out, end)
+        ir.put_bytes3(mut out, 0u8, 0, 9)
+        return Ok(())
     }
-    ir.put_bytes2(
+    let row = require_task_row(item, "posted item")?
+    if op == 181 {
+        ir.put_bytes(mut out, b"\x02\x00\x00\x09")
+    } else {
+        ir.put_bytes2(
+            mut out,
+            if op == POSTED_NEXT {
+                4u8
+            } else {
+                2u8
+            },
+            3,
+        )
+        let end = if op == 183 {
+            PublisherHandle
+        } else {
+            ReaderHandle
+        }
+        index_v14(mut out, pointee_ref(c, ids, mut p, token_row(end, row)?)?)
+        ir.put_byte(mut out, 1u8)
+    }
+    ir.put_bytes2(mut out, 1u8, 1)
+    ir.put_bytes(mut out, normal_shape(c, ids, mut p, row, false)?)
+    ir.put_byte(
         mut out,
-        if op == 183 || op == 185 {
+        if op == 181 || op == 183 {
             2u8
         } else {
-            1u8
+            0u8
         },
-        3,
     )
-    index_v14(mut out, pointee_ref(c, ids, mut p, taken)?)
-    ir.put_byte(mut out, 1u8)
-    if op == 183 {
-        let node_row = require_task_row(node, "posted.publish node")?
-        ir.put_byte(mut out, 2u8)
-        index_v14(mut out, pointee_ref(c, ids, mut p, node_row)?)
-    } else if op == 185 {
-        ir.put_bytes3(mut out, 0u8, 0, 9)
-    }
     if op == 181 {
-        let item_row = require_task_row(item, "posted.new item")?
         ir.put_bytes2(mut out, 3u8, 1)
-        index_v14(mut out, pointee_ref(c, ids, mut p, token_row(PublisherHandle, item_row)?)?)
+        index_v14(mut out, pointee_ref(c, ids, mut p, token_row(PublisherHandle, row)?)?)
         ir.put_byte(mut out, 1u8)
-        index_v14(mut out, pointee_ref(c, ids, mut p, token_row(ReaderHandle, item_row)?)?)
+        index_v14(mut out, pointee_ref(c, ids, mut p, token_row(ReaderHandle, row)?)?)
         ir.put_bytes3(mut out, 0u8, 0, 9)
-    } else if op == 182 {
-        let token_ref = require_task_row(token, "posted.reader token")?
-        ir.put_bytes2(mut out, 1u8, 1)
-        index_v14(mut out, pointee_ref(c, ids, mut p, token_ref)?)
-    } else if op == 183 {
-        ir.put_bytes4(mut out, 1u8, 0, 0, 9)
+    } else if op == POSTED_NEXT {
+        ir.put_bytes(mut out, b"\x00\x00\x59\x00\x00\x09")
+        ir.put_bytes(mut out, b"\x03\x00\x00\x06\x00\x00\x09\x00\x00\x09")
+    } else if op == 185 {
+        ir.put_bytes(mut out, b"\x02\x00\x00\x09\x00\x00\x09")
     } else {
-        let node_row = require_task_row(node, "posted.read node")?
-        ir.put_bytes4(mut out, 2u8, 0, 0, 9)
-        ir.put_byte(mut out, 1u8)
-        index_v14(mut out, pointee_ref(c, ids, mut p, node_row)?)
+        ir.put_bytes(mut out, b"\x01\x00\x00\x09")
     }
     Ok(())
 }
@@ -1218,177 +1235,271 @@ fn posted_call(
     output: u32,
     code: u8,
 ) -> Result[u32, Issue] {
-    let mark = list.len(w.owned_text)
-    let mut inputs: List[source.closed_ops.CallArg] = ir.empty_list()
-    let first = check.arg(m, args, 0).value
-    let held = operand_type(c, ids, first)
-    if code != 181 {
-        let base = borrowed_holder(m, c, ids, mut w, first)?
-        let token = handle_token(c, ids, held)?
-        ir.push(mut inputs, value_arg(holder_word_ref(mut w, base, token, false)))
+    if code == 181 {
+        return posted_new(m, c, ids, mut w, args, ty, output)
     }
-    let item = if let types.PublisherOf(x)
-        | types.ReaderOf(x)
-        | types.SharedOf(x) = c.tys[int.widen(held)] {
+    let mark = list.len(w.owned_text)
+    let first = check.arg(m, args, 0).value
+    let end_ty = c.types[int.widen(first.index)]
+    let item = if let types.PublisherOf(x) | types.ReaderOf(x) = c.tys[int.widen(end_ty)] {
         x
     } else {
-        return Error(Layout(held))
+        return Error(Layout(end_ty))
     }
-    let holder_ty = if code == 181 || code == 183 {
-        c.types[int.widen(m.args[check.high(args) - 1].value.index)]
-    } else if code == 184 {
-        layout_fields(m, c, ty, 0)[1]
-    } else if let types.OptionOf(some) = c.tys[int.widen(ty)] {
-        layout_fields(m, c, some, 0)[1]
-    } else {
-        check.NONE
-    }
-    let holder = if holder_ty == check.NONE {
-        None
-    } else {
-        declared(c, ids, holder_ty)
-    }
-    let node_ty = match holder {
-        Some(layout) => layout.row + 1,
-        None if holder_ty == check.NONE => check.NONE,
-        None => return Error(Layout(holder_ty)),
-    }
-    let row = node_payload_row(c, ids, item)
-    if code == 185 {
-        ir.push(mut inputs, value_arg(expression(m, c, ids, mut w, check.arg(m, args, 1).value)?))
-    }
-    let arc_mark = list.len(w.owned_text)
-    if code == 181 || code == 183 {
-        let arg = m.args[check.high(args) - 1].value
-        let source = borrowed_holder(m, c, ids, mut w, arg)?
-        metered_step(mut w)
-        ir.push(mut inputs, value_arg(holder_word(mut w, source, node_ty, code == 183)))
-    } else {
-        metered_step(mut w)
-    }
-    if code == 183 {
-        let version = register(mut w, types.U64)?
-        emit_task_call(
-            mut w,
-            code,
-            Some(LayoutRow(node_ty)),
-            Some(row),
-            None,
-            inputs,
-            [version],
-            None,
-        )
-        posted_moved(m, c, mut w, args, arc_mark)
-        release_text(mut w, mark)
-        return Ok(version)
-    }
-    let Some(layout) = declared(c, ids, ty) else {
-        return Error(Layout(ty))
+    let token = handle_token(c, ids, end_ty)?
+    let handle = lent_end(m, c, ids, mut w, first, token)?
+    if w.terminated {
+        return Ok(check.NONE)
     }
     if code == 182 {
-        let token = token_row_issue(ReaderHandle, row, item)?
+        metered_step(mut w)
         let next = pointer_ref(mut w, token)
-        emit_task_call(mut w, code, None, None, Some(token), inputs, [next], None)
-        release_text(mut w, mark)
-        return Ok(store_holder_ref(mut w, layout, output, token, next))
-    }
-    if code == 181 {
-        let (
-            writes,
-            reads,
-        ) = (
-            token_row_issue(PublisherHandle, row, item)?,
-            token_row_issue(ReaderHandle, row, item)?,
-        )
-        let publisher = pointer_ref(mut w, writes)
-        let reader = pointer_ref(mut w, reads)
         let available = register(mut w, types.U64)?
         emit_task_call(
             mut w,
             code,
-            Some(LayoutRow(node_ty)),
-            Some(row),
             None,
-            inputs,
-            [publisher, reader, available],
+            None,
+            Some(token),
+            [value_arg(handle)],
+            [next, available],
             None,
         )
-        let price = literal(mut w, types.U64, option.unwrap(charge.posted()))?
-        require_node_ref(mut w, writes, publisher, price, available)?
-        posted_moved(m, c, mut w, args, arc_mark)
+        let price = literal(mut w, types.U64, 64)?
+        require_node_ref(mut w, token, next, price, available)?
+        release_text(mut w, mark)
+        let Some(layout) = declared(c, ids, ty) else {
+            return Error(Layout(ty))
+        }
+        return Ok(store_holder_ref(mut w, layout, output, token, next))
+    }
+    let row = task_argument(m, c, ids, item)?
+    let size = posted_size(c, ids, item)
+    let buffer = declared_slot_ref(mut w, row, size)
+    let mut inputs: List[source.closed_ops.CallArg] = [value_arg(handle), place_arg(buffer)]
+    if code == 183 {
+        let before = list.len(w.owned_text)
+        posted_value(m, c, ids, mut w, check.arg(m, args, 1).value, item, buffer)?
+        metered_step(mut w)
+        let version = register(mut w, types.U64)?
+        emit_task_call(mut w, code, None, Some(row), None, inputs, [version], None)
+        posted_moved(c, mut w, check.arg(m, args, 1).value, before)
+        release_text(mut w, mark)
+        return Ok(version)
+    }
+    if code == POSTED_NEXT {
+        if args.len == 2 {
+            let until = check.arg(m, args, 1).value
+            let until_ty = c.types[int.widen(until.index)]
+            let Some(deadline) = declared(c, ids, until_ty) else {
+                return Error(Layout(until_ty))
+            }
+            let when = expression(m, c, ids, mut w, until)?
+            for v in until_words(c, ids, mut w, when, deadline.row)? {
+                ir.push(mut inputs, value_arg(v))
+            }
+        } else {
+            let none = literal(mut w, lane(source.recipe_operations.LIMIT), 0)?
+            let zero = literal(mut w, types.U64, 0)?
+            ir.push(mut inputs, value_arg(none))
+            ir.push(mut inputs, value_arg(zero))
+        }
+    }
+    metered_step(mut w)
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    if code == 184 {
+        let version = register(mut w, types.U64)?
+        emit_task_call(mut w, code, None, Some(row), None, inputs, [version], None)
         release_text(mut w, mark)
         let dst = if output == check.NONE {
             declared_slot(mut w, layout.row, layout.size)
         } else {
             output
         }
-        for (k, token, word) in [(0u64, writes, publisher), (1u64, reads, reader)] {
-            let at = pointer_field_ref(mut w, 2, dst, k, token)
-            write(mut w, at, word)
-        }
+        let count = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+        write(mut w, count, version)
+        posted_store(c, ids, mut w, dst, 0, buffer, item)?
         return Ok(address_of(mut w, dst, layout.row))
     }
-    let version = register(mut w, types.U64)?
-    let node = pointer(mut w, node_ty)
-    emit_task_call(
+    let timed = code == POSTED_NEXT
+    let status = register(
         mut w,
-        code,
-        Some(LayoutRow(node_ty)),
-        Some(row),
-        None,
-        inputs,
-        [version, node],
-        None,
-    )
+        if timed {
+            types.U8
+        } else {
+            types.U64
+        },
+    )?
+    let mut results: List[u32] = [status]
+    if timed {
+        ir.push(mut results, register(mut w, types.U64)?)
+    }
+    let number = register(mut w, types.U64)?
+    ir.push(mut results, number)
+    let fail = if timed {
+        failure(mut w)
+    } else {
+        None
+    }
+    emit_task_call(mut w, code, None, Some(row), None, inputs, results, fail)
     release_text(mut w, mark)
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
     } else {
         output
     }
-    let (snapshot, join) = if code == 185 {
-        let done = block(mut w)
-        let types.OptionOf(some) = c.tys[int.widen(ty)] else {
-            return Error(Layout(ty))
-        }
-        let newer = block(mut w)
-        let none = block(mut w)
-        let zero = literal(mut w, types.U64, 0)?
-        let advanced = binary(mut w, source.syntax.NE, types.U64, version, zero)?
-        split(mut w, advanced, newer, none)
-        start(mut w, none, 0)
-        set_case(mut w, dst, 0)
-        jump(mut w, done)
-        start(mut w, newer, 0)
-        set_case(mut w, dst, 1)
-        (field_place(c, ids, mut w, dst, 1, 0, some)?, Some(done))
+    let done = block(mut w)
+    let arms: List[u32] = [block(mut w), block(mut w), block(mut w), block(mut w)]
+    let key = if timed {
+        widen_unsigned(mut w, status, types.U8, types.U32)?
     } else {
-        (dst, None)
+        let word = register(mut w, types.U32)?
+        emit_inst(mut w, source.closed_ops.Convert(word, None, status, 1))
+        word
     }
-    let count = field_place(c, ids, mut w, snapshot, 0, 0, types.U64)?
-    write(mut w, count, version)
-    let at = pointer_field(mut w, 2, snapshot, 1, node_ty)
-    write(mut w, at, node)
-    if let Some(done) = join {
+    switch_to(mut w, key, [(0u32, arms[0]), (1u32, arms[1]), (2u32, arms[2])], arms[3])
+    for arm in 0u32 .. 4 {
+        start(mut w, arms[int.widen(arm)], 0)
+        set_case(mut w, dst, arm)
+        if arm < 2 {
+            let count = field_place(c, ids, mut w, dst, arm, 0, types.U64)?
+            write(mut w, count, number)
+        }
+        if arm == 0 {
+            posted_store(c, ids, mut w, dst, 0, buffer, item)?
+        }
         jump(mut w, done)
-        start(mut w, done, 0)
     }
+    start(mut w, done, 0)
     Ok(address_of(mut w, dst, layout.row))
 }
 
-// The runtime owns the node from here, so its caller no longer drops it.
-fn posted_moved(
+fn posted_size(c: check.Checked, ids: Indices, item: u32) -> u64 {
+    if let Some(inner) = declared(c, ids, item) {
+        inner.size
+    } else {
+        8u64
+    }
+}
+
+// The value stays with this scope until the runtime takes it.
+fn posted_value(
     m: source.syntax.Module,
     c: check.Checked,
+    ids: Indices,
     mut w: Writer,
-    args: source.syntax.Range,
-    mark: u64,
-) {
-    let at: u64 = int.widen(m.args[check.high(args) - 1].value.index)
+    x: source.syntax.ExprId,
+    item: u32,
+    buffer: u32,
+) -> Result[(), Issue] {
+    let v = operand(m, c, ids, mut w, x)?
+    if let Some(inner) = declared(c, ids, item) {
+        duplicate(mut w, buffer, v)
+        let ptr = address_of(mut w, buffer, inner.row)
+        hold_field(m, c, ids, mut w, x, item, ptr, buffer, inner.row)
+    } else if !empty_type(item) {
+        let at = task_address(mut w, 2, buffer, 0, item)?
+        write(mut w, at, v)
+    }
+    Ok(())
+}
+
+// The runtime owns the value from here, so its caller no longer drops it.
+fn posted_moved(c: check.Checked, mut w: Writer, x: source.syntax.ExprId, mark: u64) {
+    let at: u64 = int.widen(x.index)
     if c.kind[at] == check.LOCAL {
         clear_move_flag(mut w, c.target[at])
     }
     forget_parts(mut w, mark)
+}
+
+// Both a Posted and an Item hold the value in their second field.
+fn posted_store(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    arm: u32,
+    buffer: u32,
+    item: u32,
+) -> Result[(), Issue] {
+    if empty_type(item) {
+        return Ok(())
+    }
+    let field = field_place(c, ids, mut w, dst, arm, 1, item)?
+    if option.is_some(declared(c, ids, item)) {
+        transfer(mut w, field, buffer)
+    } else {
+        let at = task_address(mut w, 2, buffer, 0, item)?
+        let value = read(mut w, at, item)?
+        write(mut w, field, value)
+    }
+    Ok(())
+}
+
+fn posted_new(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.PublisherOf(item) = c.tys[int.widen(types.items(c.tys, ty)[0])] else {
+        return Error(Layout(ty))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return Error(Layout(item))
+    }
+    let row = task_argument(m, c, ids, item)?
+    let cap = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    let buffer = declared_slot_ref(mut w, row, posted_size(c, ids, item))
+    let mark = list.len(w.owned_text)
+    posted_value(m, c, ids, mut w, check.arg(m, args, 1).value, item, buffer)?
+    metered_step(mut w)
+    let (
+        writes,
+        reads,
+    ) = (token_row_issue(PublisherHandle, row, item)?, token_row_issue(ReaderHandle, row, item)?)
+    let publisher = pointer_ref(mut w, writes)
+    let reader = pointer_ref(mut w, reads)
+    let available = register(mut w, types.U64)?
+    emit_task_call(
+        mut w,
+        181u8,
+        None,
+        Some(row),
+        None,
+        [value_arg(cap), place_arg(buffer)],
+        [publisher, reader, available],
+        None,
+    )
+    let one = literal(mut w, types.U64, 1)?
+    let kept = combine(mut w, 11, types.U64, cap, one)?
+    let stride = literal(mut w, types.U64, size + 8)?
+    let header = literal(mut w, types.U64, 192)?
+    let (extent, large) = arithmetic(mut w, 2, kept, stride, true)?
+    let slots = saturated_price(mut w, extent, large)?
+    let (total, carry) = arithmetic(mut w, 0, slots, header, true)?
+    let requested = saturated_price(mut w, total, carry)?
+    require_node_ref(mut w, writes, publisher, requested, available)?
+    posted_moved(c, mut w, check.arg(m, args, 1).value, mark)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    for (k, token, word) in [(0u64, writes, publisher), (1u64, reads, reader)] {
+        let at = pointer_field_ref(mut w, 2, dst, k, token)
+        write(mut w, at, word)
+    }
+    Ok(address_of(mut w, dst, layout.row))
 }
 
 const STDIN_READ_ROW: u16 = 32

@@ -1,10 +1,10 @@
 # Target shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-[startup table](shell-abi.txt) selects 213 or 297 entries.
+[startup table](shell-abi.txt) selects 213 or 298 entries.
 
 For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
-checks the same 297 functions as Sim and an additional Exec binding.
+checks the same 298 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
 binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
 The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
@@ -685,11 +685,11 @@ It runs the same checks as `darwin-link` in the output directory.
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Network has
-213 slots. Sim and Exec share 297 ordered names. Exec uses the ABI header
+213 slots. Sim and Exec share 298 ordered names. Exec uses the ABI header
 `hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
 Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
-link into `__DATA_CONST,__const` outside the 297 slot exports.
+link into `__DATA_CONST,__const` outside the 298 slot exports.
 
 The cross-link checks the complete slot export list of each library and
 the libSystem, CoreFoundation and Security dependencies of each library and scoped HKDF
@@ -858,7 +858,7 @@ closes the newly opened descriptor, leaving an existing listener usable.
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
 slot 50 on Network and 77 on Sim and Exec. The export counts are
-213/297/297. Each non-null operand points to 8-byte-aligned little-endian
+213/298/298. Each non-null operand points to 8-byte-aligned little-endian
 u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 `[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
 blocks stay unchanged on refusal.

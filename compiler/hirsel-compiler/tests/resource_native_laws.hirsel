@@ -328,6 +328,74 @@ fn rn_copy(mut vm: RnVm, dst: u64, src: u64, n: u64) {
     }
 }
 
+fn rn_try_reserve(mut vm: RnVm, args: List[u64]) -> Option[List[u64]] {
+    let (l, stride, count) = (args[0], args[1], args[2])
+    let (logical, policy, out) = (args[3], args[4], args[5])
+    let data = rn_load(vm, l)
+    let len = rn_load(vm, l + 8)
+    let cap = rn_load(vm, l + 16)
+    if policy == int.widen(check.LIST_SHRINK_TO) {
+        let next = order.max(count, len)
+        if next < cap && !rn_inside(vm, l) {
+            if next == 0 {
+                rn_free(mut vm, data)
+                rn_store(mut vm, l, 0)
+            } else if let Some(base) = option.copied(map.get(vm.charges, data)) {
+                let payer = rn_payer(vm, rn_load(vm, base))
+                let charge = (next * logical + 7) / 8 * 8
+                let back = rn_load(vm, base + 8) - charge
+                rn_store(mut vm, payer, rn_load(vm, payer) - back)
+                rn_store(mut vm, base + 8, charge)
+            }
+            rn_store(mut vm, l + 16, next)
+        }
+        return Some([0])
+    }
+    if count <= cap - len {
+        return Some([0])
+    }
+    let exact = policy == int.widen(check.LIST_RESERVE_EXACT)
+    let need = int.saturating_add(len, count)
+    let next = if exact {
+        need
+    } else {
+        order.max(need, order.max(policy, int.saturating_mul(cap, 2)))
+    }
+    let limit = rn_state(vm, native.LIMIT)
+    let room = RN_NONE - rn_load(vm, limit)
+    let credit = match map.get(vm.charges, data) {
+        Some(base) if exact && rn_payer(vm, rn_load(vm, base)) == limit => rn_load(vm, base + 8),
+        None | Some(..) => 0,
+    }
+    let bad = count > RN_NONE - len
+        || (!exact && cap > RN_NONE / 2)
+        || (stride != 0 && next > RN_NONE / stride)
+        || (logical != 0 && next > (RN_NONE - 7) / logical)
+    let cost = if bad {
+        RN_NONE
+    } else {
+        (next * logical + 7) / 8 * 8 - credit
+    }
+    if bad || cost > room {
+        rn_store(mut vm, out, cost)
+        rn_store(mut vm, out + 8, room)
+        return Some([1])
+    }
+    let old = if credit != 0 {
+        rn_refund(mut vm, data)
+    } else {
+        data
+    }
+    let at = rn_charged(mut vm, next * stride, cost + credit)?[0]
+    rn_copy(mut vm, at, data, len * stride)
+    if !rn_inside(vm, l) {
+        rn_free(mut vm, old)
+    }
+    rn_store(mut vm, l, at)
+    rn_store(mut vm, l + 16, next)
+    Some([0])
+}
+
 // Takes a step from the counter. The one that empties it draws another window or stops the run.
 fn rn_tick(mut vm: RnVm, site: u64) -> Option[List[u64]] {
     let left = rn_load(vm, RN_STEPS)
@@ -567,6 +635,9 @@ fn rn_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[
             rn_store(mut vm, h + 8 * i, word)
         }
         return Some([h])
+    }
+    if ir.spelled(b, r, "task_list_try_reserve") {
+        return rn_try_reserve(mut vm, args)
     }
     if ir.spelled(b, r, "list_reserve") {
         assert(list.len(args) == 6)
@@ -3278,6 +3349,23 @@ fn native_try_reserve_preserves_length_and_contents() -> Result[(), ()] {
         #|    }
         #|}
     assert(rn_gave(source, 42, ""))
+    let resize =
+        #|fn main() -> u64 {
+        #|    let mut xs: List[u64] = list.with_capacity(4)
+        #|    list.push(mut xs, 42)
+        #|    assert(result.is_ok(list.try_reserve_exact(mut xs, 5)))
+        #|    let Error(c) = list.try_reserve_exact(mut xs, 6) else { fail("grew") }
+        #|    assert(c.requested == 8 && c.available == 0 && list.capacity(xs) == 6)
+        #|    list.shrink_to(mut xs, 0)
+        #|    assert(list.capacity(xs) == 1 && list.len(xs) == 1)
+        #|    let more: List[u64] = list.with_capacity(5)
+        #|    assert(list.capacity(more) == 5)
+        #|    xs[0]
+        #|}
+    let mut vm = rn_vm()
+    rn_store(mut vm, rn_state(vm, native.LIMIT), RN_NONE - 48)
+    let resized = rn_run_in(resize, take vm)
+    assert(resized.result == Some([42]) && resized.leaked == 0)
     let call =
         "fn f(mut xs: Bytes, n: u64) -> Result[(), Capacity] { list.try_reserve(mut xs, n) }\n"
     assert(twins(swap(call, "mut xs,", "xs,"), call, "expected a `mut` argument"))
