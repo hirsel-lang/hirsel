@@ -526,7 +526,10 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   copies of the plain `x`, growing once to at least `len + n`.
   `list.fill_within(mut xs, n, x)` appends `n` copies, `list.push_within(mut xs, x)`
   appends one, and `list.append_within(mut xs, ys)` copies all `len(ys)` plain elements
-  of a list or slice. Each checks spare capacity once. If all the elements fit, the
+  of a list or slice. `list.put_lanes_within(mut xs, v, k)` appends the first `k`
+  lanes of a SIMD packet directly into spare storage. It first raises `Bounds` if
+  `k` exceeds the lane count ([SEM-11](semantics.md#sem-11-vectors)).
+  Each checks spare capacity once. If all the elements fit, the
   call appends them and returns `true`. An empty append always succeeds. Otherwise the
   call returns `false` with `xs` unchanged. These operations never grow, admit nothing
   and are `noalloc` ([LANG-8](language.md#lang-8-signatures)). `string.push_within(mut s, t)`

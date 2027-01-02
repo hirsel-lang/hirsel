@@ -1058,6 +1058,11 @@ The float operation table gives the comparison result types.
   `k ≤ n` before reserve or raises `Bounds`. Growth follows
   [MEM-24](budgets.md#mem-24-logical-charges) for `len + k`; refusal preserves the
   old elements and length. When k is zero it accesses no lane storage.
+  `list.put_lanes_within(mut xs, v, k)` checks the same lane bound first, raising
+  `Bounds` if `k > n`. It appends the first k lanes and returns `true` if
+  `k ≤ capacity(xs) − len(xs)`. Otherwise it returns `false` without writing.
+  This operation is `noalloc`, preserves capacity and takes no traversal steps.
+  A zero count succeeds even on a full list without accessing lane storage.
 
 For every integer and floating packet, `simd.shuffle(a, b, indices)` takes one
 literal per output lane. The first n indices refer to lanes of a and the next n

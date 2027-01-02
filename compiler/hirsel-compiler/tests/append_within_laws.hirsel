@@ -77,6 +77,146 @@ fn bounded_word_and_slice_arguments_keep_their_bounds() {
 }
 
 @test
+fn bounded_lane_appends_keep_lane_type_and_exclusive_access() {
+    let call =
+        "fn put(mut xs: List[u32], v: Simd[u32, 8], n: u64) -> bool noalloc { list.put_lanes_within(mut xs, v, n) }\n"
+    assert(twins(swap(call, "mut xs,", "xs,"), call, "expected a `mut` argument"))
+    assert(twins(
+        swap(call, "List[u32]", "List[i32]"),
+        call,
+        "lane type differs from the element type",
+    ))
+    assert(twins(swap(call, "n: u64", "n: u32"), call, "expected u64, found u32"))
+    assert(twins(
+        swap(call, "noalloc", "nofail"),
+        call,
+        "`list.put_lanes_within` can fail with Bounds",
+    ))
+}
+
+fn packet_write_cost(b: ir.Body) -> (u64, u64) {
+    let Ok((take plan, _, take live)) = direct.native_selection(b) else {
+        fail("packet write selection")
+    }
+    if let Error(f) = direct_check.native_plan(b, plan) {
+        fail(direct_error.plan_fault_text(f, b, plan))
+    }
+    let branches = x86_cmp_and_branch_counts(plan).1
+    let code = result.unwrap(x86_64.encode_target(b, live, take plan, 0, false))
+    (list.len(code_of(code)), branches)
+}
+
+@test
+fn bounded_packet_writes_once_without_filling_or_growing() {
+    let source =
+        #|fn put(mut xs: List[u32], v: Simd[u32, 8]) -> bool noalloc {
+        #|    list.put_lanes_within(mut xs, v, 8)
+        #|}
+        #|fn fill(mut xs: List[u32], v: Simd[u32, 8]) -> bool noalloc {
+        #|    let at = list.len(xs)
+        #|    if !list.fill_within(mut xs, 8, 0) { return false }
+        #|    list.set_lanes(mut xs, at, v)
+        #|    true
+        #|}
+        #|
+    let bodies = cost_bodies(source)
+    let put = with_whole_vectors(clone(bodies[0]))
+    let fill = with_whole_vectors(clone(bodies[1]))
+    assert(!calls_runtime(put, "list_reserve") && !makes_a_list(put))
+    assert(count_ir_branches(put) == 1 && has_wrapping_sub_and_ule(put))
+    let mut packets = 0u64
+    for inst in put.insts {
+        if let ir.Store(address: a, value: v) = inst && machine.is_wide(put, v) {
+            if let ir.SlotBase(_) = put.addresses[int.widen(a.id)].base {
+                continue
+            }
+            packets += 1
+        }
+    }
+    assert(packets == 2 && data_stores(put) == 3)
+    let (before, checks) = packet_write_cost(fill)
+    let (after, branches) = packet_write_cost(put)
+    assert(branches == 1 && checks > branches)
+    assert(after < before, "put \(after) bytes, fill and set \(before)")
+}
+
+@test
+fn bounded_nine_bit_unpack_preserves_dirty_spare_storage_and_tails() {
+    let source =
+        #|fn unpack(mut out: List[u32], b: Bytes, count: u64) -> bool noalloc {
+        #|    let pick: Simd[u8, 32] = simd.from([
+        #|        0, 1, 128, 128, 1, 2, 128, 128, 2, 3, 128, 128, 3, 4, 128, 128,
+        #|        4, 5, 128, 128, 5, 6, 128, 128, 6, 7, 128, 128, 7, 8, 128, 128,
+        #|    ])
+        #|    let lift: Simd[u32, 8] = simd.from([128, 64, 32, 16, 8, 4, 2, 1])
+        #|    let mask: Simd[u32, 8] = simd.splat(511)
+        #|    let mut i = 0u64
+        #|    while i < count {
+        #|        let group: Simd[u8, 16] = list.lanes(b, i / 8 * 9)
+        #|        let spread: Simd[u32, 8] = simd.cast(simd.swizzle(group, pick))
+        #|        let v = (simd.wrapping_mul(spread, lift) >> 7) & mask
+        #|        if count - i < 8 { return list.put_lanes_within(mut out, v, count - i) }
+        #|        if !list.put_lanes_within(mut out, v, 8) { return false }
+        #|        i += 8
+        #|    }
+        #|    true
+        #|}
+        #|
+    let bodies = cost_bodies(source)
+    let mut input: Bytes = []
+    for i in 0u64 .. 40 {
+        list.push(mut input, int.truncate(29 + 53 * i))
+    }
+    for n in 0u64 .. 25 {
+        for spare in [0u64, 7u64, 8u64, 15u64, n, 25u64] {
+            let mut vm = vm_with_room(0)
+            let b = rn_bytes_at(mut vm, input)
+            let data = rn_alloc(mut vm, 128)
+            for i in 0u64 .. 16 {
+                rn_store(mut vm, data + i * 8, 0xdeadbeefdeadbeef)
+            }
+            let xs = loop_list(mut vm, data, 3)
+            let handle = rn_alloc(mut vm, 8)
+            rn_store(mut vm, handle, xs)
+            rn_store(mut vm, xs + 16, 3 + spare)
+            let got = rn_body(mut vm, bodies, 0, [handle, b, n])
+            let wrote = if n <= spare {
+                n
+            } else {
+                spare / 8 * 8
+            }
+            assert(
+                got
+                    == Some([
+                        if n <= spare {
+                            1u64
+                        } else {
+                            0u64
+                        },
+                    ])
+                    && vm.status == 0,
+            )
+            assert(vm.reserve_calls == 0 && rn_load(vm, native.LIMIT) == RN_NONE)
+            assert(rn_load(vm, handle) == xs && rn_load(vm, xs) == data)
+            assert(rn_load(vm, xs + 8) == 3 + wrote && rn_load(vm, xs + 16) == 3 + spare)
+            for i in 0u64 .. 32 {
+                let expected: u64 = if i >= 3 && i < 3 + wrote {
+                    let bit = (i - 3) * 9
+                    let word: u16 = list.word_le(input, bit / 8)
+                    int.widen((word >> int.narrow(bit % 8)) & 511)
+                } else {
+                    0xdeadbeefu64
+                }
+                assert(
+                    rn_read_bytes(vm, data + 4 * i, 4)
+                        == expected, "n \(n), spare \(spare), lane \(i)",
+                )
+            }
+        }
+    }
+}
+
+@test
 fn bounded_word_stores_have_one_check_and_never_reserve() {
     for w in [1u8, 2u8, 4u8, 8u8] {
         for prefix in ["u", "i"] {
@@ -186,21 +326,24 @@ fn closed_bounded_writes_prove_their_storage_to_admission() -> Result[(), String
         #|    take b
         #|}
         #|fn write(mut out: Bytes, src: Bytes, count: u64) -> bool noalloc {
+        #|    let packet: Simd[u8, 16] = simd.splat(90)
         #|    list.push_within(mut out, 1u8)
+        #|        && list.put_lanes_within(mut out, packet, count)
         #|        && list.put_word_le_within(mut out, 2u16)
         #|        && list.put_word_be_within(mut out, 3u64)
         #|        && list.append_within(mut out, src)
         #|        && list.fill_within(mut out, count, 4u8)
         #|}
         #|fn append(mut out: List[u32], src: List[u32]) -> bool noalloc {
-        #|    list.append_within(mut out, src)
+        #|    let packet: Simd[u32, 8] = simd.splat(9)
+        #|    list.append_within(mut out, src) && list.put_lanes_within(mut out, packet, 8)
         #|}
         #|pub fn main() -> Result[(), Exit] {
         #|    let Ok(take src) = new_check_scratch() else { return Error(Exit(status: 1)) }
         #|    let mut out = zero_bytes(8192)
         #|    list.clear(mut out)
         #|    assert(write(mut out, src, 2))
-        #|    let mut words: List[u32] = list.with_capacity(2)
+        #|    let mut words: List[u32] = list.with_capacity(10)
         #|    assert(append(mut words, [1u32, 2u32]))
         #|    Ok(())
         #|}
@@ -240,6 +383,76 @@ fn closed_bounded_writes_prove_their_storage_to_admission() -> Result[(), String
         assert(map.contains(verified, name))
     }
     Ok(())
+}
+
+@test
+fn bounded_lane_prefixes_commit_only_on_success_and_check_bounds_first() {
+    let put =
+        #|fn put(mut xs: List[u32], n: u64) -> bool noalloc {
+        #|    let v: Simd[u32, 4] = simd.splat(7)
+        #|    list.put_lanes_within(mut xs, v, n)
+        #|}
+        #|
+    let bodies = cost_bodies(put)
+    for n in [0u64, 1u64, 4u64, 5u64, int.U64_MAX] {
+        let mut vm = vm_with_room(0)
+        let xs = loop_list(mut vm, 0, 0)
+        let handle = rn_alloc(mut vm, 8)
+        rn_store(mut vm, handle, xs)
+        let got = rn_body(mut vm, bodies, 0, [handle, n])
+        if n > 4 {
+            assert(got == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+        } else {
+            assert(
+                got
+                    == Some([
+                        if n == 0 {
+                            1u64
+                        } else {
+                            0u64
+                        },
+                    ])
+                    && vm.status == 0,
+            )
+        }
+        assert(rn_load(vm, xs) == 0 && rn_load(vm, xs + 8) == 0 && rn_load(vm, xs + 16) == 0)
+        assert(vm.reserve_calls == 0 && rn_load(vm, native.LIMIT) == RN_NONE)
+    }
+    let source =
+        #|pub fn run(input: Bytes) -> Bytes {
+        #|    let n: u64 = int.widen(input[0])
+        #|    let v: Simd[u32, 4] = simd.from([41, 52, 63, 74])
+        #|    let mut xs: List[u32] = list.with_capacity(4)
+        #|    list.fill(mut xs, 4, 17)
+        #|    list.truncate(mut xs, 1)
+        #|    let done = list.put_lanes_within(mut xs, v, n)
+        #|    let mut out: Bytes = list.with_capacity(4)
+        #|    for x in xs { list.push(mut out, int.narrow(x)) }
+        #|    let tail: Simd[u8, 16] = simd.splat(111)
+        #|    assert(!list.put_lanes_within(mut out, tail, 4))
+        #|    assert(list.put_lanes_within(mut out, tail, 0))
+        #|    if !done { assert(list.put_lanes_within(mut out, tail, 1)) }
+        #|    assert(list.capacity(out) == 4 && list.capacity(xs) == 4)
+        #|    take out
+        #|}
+        #|
+    let ops = match compiled_guest(source) {
+        Ok(take code) => take code,
+        Error(issue) => {
+            let mut m = inc_read_units([("app", clone(source))])
+            let c = result.unwrap(check.check(mut m))
+            fail(closed.normal_issue(m, c, issue))
+        }
+    }
+    let Ok(take g) = evaluator.hook_ops.guest(take ops) else {
+        fail("open bounded lanes")
+    }
+    for (n, expected) in [(0u8, b"\x11"), (2u8, b"\x11)4"), (3u8, b"\x11)4?"), (4u8, b"\x11o")] {
+        let run = evaluator.hook_ops.evaluate(g, [n], 100000, 1048576)
+        assert(run.outcome == Ok(clone(expected)))
+    }
+    let bad = evaluator.hook_ops.evaluate(g, [5u8], 100000, 1048576)
+    assert(bad.outcome == Error(Failed) && bad.causes == ["Bounds"])
 }
 
 @test
