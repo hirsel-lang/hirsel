@@ -1,0 +1,488 @@
+type IterationLoop: plain {
+    head: u64,
+    test: u64,
+    step: u64,
+    exit: u64,
+    back: u64,
+    bound: u64,
+    predicate: u64
+}
+
+fn iteration_shape(b: ir.Body, f: PrFlow, q: Turning) -> Option[IterationLoop] {
+    if b.task_base != 0
+        || b.blocks[q.head].params.len != 1
+        || list.len(q.into) != 1
+        || list.len(q.back) != 1
+        || loop_size(b, q) > SPLIT_INSTS {
+        return None
+    }
+    let mut head = PR_NONE
+    for t in q.blocks {
+        if t != q.head && f.headers[t] {
+            if head != PR_NONE {
+                return None
+            }
+            head = t
+        }
+    }
+    if head == PR_NONE || b.blocks[head].params.len < 2 || !natural_loop(f, q) {
+        return None
+    }
+    let ir.Branch(condition: bound, yes: check, no: leave) = b.blocks[head].term else {
+        return None
+    }
+    let test = lane_target(b, check)
+    let exit = lane_target(b, leave)
+    let ir.Branch(condition: predicate, yes: advance, no: stop) = b.blocks[test].term else {
+        return None
+    }
+    let step = lane_target(b, advance)
+    let ir.Jump(back) = b.blocks[step].term else {
+        return None
+    }
+    if lane_target(b, stop) != exit
+        || lane_target(b, back) != head
+        || !q.inside[test]
+        || !q.inside[step]
+        || !q.inside[exit]
+        || b.blocks[test].params.len != 0
+        || b.blocks[step].params.len != 0
+        || b.blocks[exit].params.len != 0 {
+        return None
+    }
+    Some(IterationLoop(
+        head: head,
+        test: test,
+        step: step,
+        exit: exit,
+        back: int.widen(back.id),
+        bound: ir.value_name(bound),
+        predicate: ir.value_name(predicate),
+    ))
+}
+
+type IterationMap {
+    nodes: List[LaneNode],
+    seeds: u64,
+    test: u64,
+    next: List[u64],
+    limit: u64,
+    output: LaneStream
+}
+
+fn iteration_math(b: ir.Body, k: u64) -> bool {
+    if let Some((op, false)) = machine.inline_float(b, k) {
+        return op == machine.FAdd || op == machine.FSub || op == machine.FMul || op == machine.FDiv
+    }
+    false
+}
+
+fn iteration_map(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    inner: IterationLoop,
+    entry: u64,
+    output: LaneStream,
+    stored: u64,
+    reads: List[u64],
+) -> Option[IterationMap] {
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U32,
+        left: k,
+        right: cap,
+        ..,
+    ) = lane_def(b, u, inner.bound)? else {
+        return None
+    }
+    let limit = ir.value_name(cap)
+    if ir.value_name(k) != stored || !steady(b, s, u, g, limit, LOOP_DEPTH) {
+        return None
+    }
+    let mut nodes: List[LaneNode] = []
+    let mut states: List[u64] = []
+    let mut increment = PR_NONE
+    for i in 0u64 .. int.widen(b.blocks[inner.head].params.len) {
+        let param = ir.param(b, inner.head, i)
+        let start = arg_of(b, entry, i)
+        let again = arg_of(b, inner.back, i)
+        if param == k {
+            if !word_is(words_of(s), start, 0) {
+                return None
+            }
+            increment = def_in(u, again)
+            if increment == PR_NONE || !adds_one(s, b.insts[increment], stored) {
+                return None
+            }
+            let ir.Binary(ty: ir.U32, ..) = b.insts[increment] else {
+                return None
+            }
+        } else {
+            let seed = lane_tree(b, s, u, c, g, 4, true, start, TREE_DEPTH, mut nodes)?
+            ir.push(mut states, again)
+            ir.push(mut nodes, LaneNode(value: ir.value_name(param), made: PriorLane(seed, 0)))
+        }
+    }
+    if increment == PR_NONE {
+        return None
+    }
+    for t in [inner.head, inner.test, inner.step] {
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            if i == increment && t == inner.step
+                || i == def_in(u, inner.bound)
+                || i == def_in(u, inner.predicate)
+                || iteration_math(b, i) {
+                continue
+            }
+            let ir.Const(..) = b.insts[i] else {
+                return None
+            }
+        }
+    }
+    let seeds = list.len(nodes)
+    let test = map_predicate(b, s, u, c, g, 4, inner.predicate, TREE_DEPTH, mut nodes)?
+    let ComparedLane(float: true, ..) = nodes[test].made else {
+        return None
+    }
+    let mut next: List[u64] = []
+    for value in states {
+        let node = lane_tree(b, s, u, c, g, 4, true, value, TREE_DEPTH, mut nodes)?
+        ir.push(mut next, node)
+    }
+    let mut loaded = 0u64
+    for node in nodes {
+        if let LoadedLane(src) = node.made {
+            if !map_simple(src, 4) || src.offset != 0 || !listed_in(reads, node.value) {
+                return None
+            }
+            loaded += 1
+        } else if let HeldLane
+            | PriorLane(..)
+            | ComparedLane(float: true, ..)
+            | LaneMath(math: FloatMap(..), checked: false, ..) = node.made {
+            continue
+        } else {
+            return None
+        }
+    }
+    if loaded == 0 || loaded != list.len(reads) || loaded > TREE_LOADS {
+        return None
+    }
+    Some(IterationMap(
+        nodes: take nodes,
+        seeds: seeds,
+        test: test,
+        next: take next,
+        limit: limit,
+        output: output,
+    ))
+}
+
+fn iteration_path(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    inner: IterationLoop,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[IterationMap] {
+    let mut settled: List[Option[bool]] = []
+    ir.fill(mut settled, list.len(b.insts), None)
+    let mut reads: List[u64] = []
+    let mut output: Option[LaneStream] = None
+    let mut stored = PR_NONE
+    let mut entry = PR_NONE
+    let mut edge = PR_NONE
+    let mut t = q.head
+    let mut left = list.len(q.blocks)
+    loop {
+        if !q.inside[t] || left == 0 {
+            return None
+        }
+        if t == inner.head {
+            if entry != PR_NONE || left < 3 {
+                return None
+            }
+            entry = edge
+            t = inner.exit
+            left -= 3
+            continue
+        }
+        if t != q.head && b.blocks[t].params.len != 0 {
+            return None
+        }
+        left -= 1
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            let inst = b.insts[i]
+            if step_access(b, inst) {
+                return None
+            }
+            if let ir.Binary(
+                result: r,
+                fail: Some(_),
+                ..,
+            ) = inst && t != q.head {
+                if steady_arithmetic(b, s, u, c, mut g, mut w, ir.value_name(r)) {
+                    continue
+                }
+            }
+            if !lead(b, s, q, u, c, t, i, true, mut settled, mut g, mut w)
+                || ir.fail_of(b, inst) != None && settled[i] != Some(true) {
+                return None
+            }
+            match inst {
+                ir.Read(result: r, ..) => {
+                    if g.moved[ir.value_name(r)] == PR_NONE {
+                        if t == q.head || entry != PR_NONE {
+                            return None
+                        }
+                        ir.push(mut reads, ir.value_name(r))
+                    }
+                }
+                ir.Store(address: a, value: v) => {
+                    if entry == PR_NONE || stored != PR_NONE {
+                        return None
+                    }
+                    let Ok(dst) = lane_source(b, s, u, c, g, a) else {
+                        return None
+                    }
+                    if dst.width != 4 {
+                        return None
+                    }
+                    output = Some(dst)
+                    stored = ir.value_name(v)
+                }
+                ir.Binary(op: op, ..) => {
+                    if op != ir.Mul && op != ir.Add && op != ir.Sub {
+                        return None
+                    }
+                }
+                ir.Call(..) => {
+                    if !iteration_math(b, i) {
+                        return None
+                    }
+                }
+                ir.Const(..) | ir.Compare(..) | ir.Place(..) => {}
+                ir.Drop(..) | ir.Tick(..) | ir.Locate(..) | ir.Literal(..) => return None,
+            }
+        }
+        if t == q.head {
+            if !start_count(b, s, q, u, c, mut g, mut w) {
+                return None
+            }
+            edge = c.stay
+        } else {
+            edge = sure_edge(b, u, settled, t)?
+        }
+        if edge == q.back[0] {
+            break
+        }
+        t = int.widen(b.edges[edge].target.id)
+    }
+    if left != 0 || entry == PR_NONE {
+        return None
+    }
+    iteration_map(b, s, u, c, g, inner, entry, output?, stored, reads)
+}
+
+fn iteration_prefix(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    inner: IterationLoop,
+    mut w: ir.Body,
+) -> bool {
+    if c.wraps || c.lead != 1 || list.len(u.stores) != 1 || !leaves_alone(b, f, q, u) {
+        return false
+    }
+    let ir.Compare(ty: ir.U64, ..) = b.insts[head_test(b, q, u)] else {
+        return false
+    }
+    let mut g = fresh_front(b, q)
+    let known = reached(b, f, s, f.src[q.into[0]], mut g.held)
+    g.known = take known
+    g.params = [fresh_value(mut w)]
+    g.opening = pk_pool(mut w, g.params)
+    let entry = list.len(w.blocks)
+    let Some(plan) = iteration_path(b, s, q, u, c, inner, mut g, mut w) else {
+        return false
+    }
+    test_due(b, s, u, c, false, mut g, mut w)
+    let count = ir.value_name(g.params[0])
+    front_group(mut w, mut g, count, 8)
+    let stride = front_constant(mut w, mut g, 4)
+    let dst = lane_base(b, s, u, plan.output, stride, 0, mut g, mut w)
+    let mut sources: List[u64] = []
+    for node in plan.nodes {
+        if let LoadedLane(src) = node.made {
+            let base = lane_base(b, s, u, src, stride, 0, mut g, mut w)
+            ir.push(mut sources, base)
+        }
+    }
+    lanes_apart(mut w, mut g, count, stride, 4, dst, sources, 1, None)
+    let limit = carry(b, s, u, mut g, mut w, plan.limit)
+    let top = front_constant(mut w, mut g, 0xffffffff)
+    front_require(mut w, mut g, limit, top)
+    iteration_groups(b, s, u, plan, dst, sources, limit, mut g, mut w)
+    w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(entry))
+    true
+}
+
+fn iteration_carry(
+    mut w: ir.Body,
+    mut params: List[ir.ValueId],
+    mut start: List[ir.ValueId],
+    seed: LanePair,
+) -> LanePair {
+    let pair = lane_pair(mut w)
+    ir.push(mut params, pair.lo)
+    ir.push(mut params, pair.hi)
+    ir.push(mut start, seed.lo)
+    ir.push(mut start, seed.hi)
+    pair
+}
+
+fn iteration_values(
+    mut w: ir.Body,
+    mut g: Front,
+    nodes: List[LaneNode],
+    first: u64,
+    end: u64,
+    mut data: List[LanePair],
+) {
+    for i in first .. end {
+        let made = nodes[i].made
+        if let LaneMath(..) | ComparedLane(..) = made {
+            for j in 0u64 .. 2 {
+                let pair = lane_expression(mut w, mut g, made, 4, data, 2, j)
+                data[2 * i + j] = pair
+            }
+        }
+    }
+}
+
+fn iteration_groups(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    plan: IterationMap,
+    dst: u64,
+    sources: List[u64],
+    limit: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let zero = front_constant(mut w, mut g, 0)
+    let one = front_constant(mut w, mut g, 1)
+    let step = front_constant(mut w, mut g, 8)
+    let tail = front_constant(mut w, mut g, 7)
+    let through = g.last
+    let last = front_word(mut w, mut g, ir.Sub, through, tail)
+    let empty = lane_op2(mut w, mut g, "zero", [])
+    let all = lane_op2(mut w, mut g, "ones", [])
+    let mut data: List[LanePair] = []
+    for node in plan.nodes {
+        let pair = if let HeldLane = node.made {
+            let word = carry(b, s, u, mut g, mut w, node.value)
+            lane_broadcast(mut w, mut g, word, 4)
+        } else {
+            empty
+        }
+        ir.push(mut data, pair)
+        ir.push(mut data, pair)
+    }
+    let group = list.len(w.blocks) + 1
+    let begin = fresh_edge(mut w, group, g.params)
+    close_block(mut w, mut g, ir.Jump(begin))
+    let index = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [index])
+    let mut loaded = 0u64
+    for i in 0u64 .. list.len(plan.nodes) {
+        if let LoadedLane(src) = plan.nodes[i].made {
+            let base = map_pointer(mut w, mut g, sources[loaded], ir.value_name(index), src)
+            for j in 0u64 .. 2 {
+                let pair = lane_pair(mut w)
+                lane_memory(mut w, mut g, base, ir.narrow(16 * j), pair, false)
+                data[2 * i + j] = pair
+            }
+            loaded += 1
+        }
+    }
+    iteration_values(mut w, mut g, plan.nodes, 0, plan.seeds, mut data)
+    let rounds = fresh_value(mut w)
+    let mut params: List[ir.ValueId] = [rounds]
+    let mut start: List[ir.ValueId] = [value_of(zero)]
+    for i in 0u64 .. plan.seeds {
+        if let PriorLane(seed, _) = plan.nodes[i].made {
+            for j in 0u64 .. 2 {
+                let pair = iteration_carry(mut w, mut params, mut start, data[2 * seed + j])
+                data[2 * i + j] = pair
+            }
+        }
+    }
+    let mut counts: List[LanePair] = []
+    let mut live: List[LanePair] = []
+    for _ in 0u64 .. 2 {
+        ir.push(mut counts, iteration_carry(mut w, mut params, mut start, empty))
+        ir.push(mut live, iteration_carry(mut w, mut params, mut start, all))
+    }
+    let head = group + 1
+    let enter = fresh_edge(mut w, head, start)
+    close_block(mut w, mut g, ir.Jump(enter))
+    g.opening = pk_pool(mut w, params)
+    let mut more = PR_NONE
+    front_below(mut w, mut g, ir.value_name(rounds), limit, mut more)
+    let check = fresh_edge(mut w, head + 1, [])
+    let end = fresh_edge(mut w, head + 3, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: check, no: end))
+    iteration_values(mut w, mut g, plan.nodes, plan.seeds, plan.test + 1, mut data)
+    for j in 0u64 .. 2 {
+        live[j] = lane_binary(mut w, mut g, "and", live[j], data[2 * plan.test + j])
+    }
+    let mask = lane_binary(mut w, mut g, "or", live[0], live[1])
+    let name = intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, "mask_i32"))
+    let active = fresh_value(mut w)
+    ir.push(mut g.insts, pk_call(mut w, name, [mask.lo, mask.hi], active))
+    let advance = fresh_edge(mut w, head + 2, [])
+    let stop = fresh_edge(mut w, head + 3, [])
+    close_block(mut w, mut g, ir.Branch(condition: active, yes: advance, no: stop))
+    iteration_values(mut w, mut g, plan.nodes, plan.test + 1, list.len(plan.nodes), mut data)
+    let next = front_word(mut w, mut g, ir.Add, ir.value_name(rounds), one)
+    let mut args: List[ir.ValueId] = [value_of(next)]
+    for i in plan.next {
+        for j in 0u64 .. 2 {
+            let pair = data[2 * i + j]
+            ir.push(mut args, pair.lo)
+            ir.push(mut args, pair.hi)
+        }
+    }
+    for j in 0u64 .. 2 {
+        let pair = lane_binary(mut w, mut g, "sub_i32", counts[j], live[j])
+        ir.push(mut args, pair.lo)
+        ir.push(mut args, pair.hi)
+        ir.push(mut args, live[j].lo)
+        ir.push(mut args, live[j].hi)
+    }
+    let again = fresh_edge(mut w, head, args)
+    close_block(mut w, mut g, ir.Jump(again))
+    let base = map_pointer(mut w, mut g, dst, ir.value_name(index), plan.output)
+    for j in 0u64 .. 2 {
+        lane_memory(mut w, mut g, base, ir.narrow(16 * j), counts[j], true)
+    }
+    let cursor = front_word(mut w, mut g, ir.Add, ir.value_name(index), step)
+    let mut full = PR_NONE
+    front_less(mut w, mut g, cursor, last, mut full)
+    let fresh = fresh_edge(mut w, group, [value_of(cursor)])
+    let resume = fresh_edge(mut w, g.home, [value_of(cursor)])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(full), yes: fresh, no: resume))
+}

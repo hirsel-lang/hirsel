@@ -7785,3 +7785,178 @@ fn joined_word_choices_preserve_range_edges_tails_and_sum_overflow() {
         }
     }
 }
+
+const INDEPENDENT_COUNTS: String =
+    #|fn scalar(mut rows: List[u32], xs: List[f32], h: u64, iters: u32) nowait noalloc {
+    #|    let w = list.len(xs)
+    #|    let dy = 2.0f32 / (float.from_int(h) : f32)
+    #|    for j in 0u64 .. h {
+    #|        let cy = -1.0f32 + (float.from_int(j) : f32) * dy
+    #|        for i in 0u64 .. w {
+    #|            let cx = xs[i]
+    #|            let mut zr = cx
+    #|            let mut zi = cy
+    #|            let mut k = 0u32
+    #|            while k < iters && zr * zr + zi * zi <= 4.0f32 {
+    #|                let t = zr * zr - zi * zi + cx
+    #|                zi = 2.0f32 * zr * zi + cy
+    #|                zr = t
+    #|                k += 1
+    #|            }
+    #|            rows[j * w + i] = k
+    #|        }
+    #|    }
+    #|}
+
+const REFLECT_COUNTS: String =
+    #|fn reflect(mut out: List[u32], levels: List[f32], at: u64, rounds: u32) nowait noalloc {
+    #|    for i in 0u64 .. list.len(levels) {
+    #|        let mut level = levels[i]
+    #|        let mut k = 0u32
+    #|        while k < rounds && level < 3.75f32 {
+    #|            level = 1.0f32 - 2.0f32 * level
+    #|            k += 1
+    #|        }
+    #|        out[at + i] = k
+    #|    }
+    #|}
+
+fn iteration_run(
+    link: layout.Link,
+    n: u64,
+    room: u64,
+    gap: u64,
+    offset: u64,
+    rounds: u64,
+) -> MapRun {
+    let base = STACK_TOP - 8192
+    let header: List[u64] = [HEAP + 8, base + gap, room, base, n]
+    let mut c = cpu(
+        link.image,
+        header,
+        [],
+        link.starts[0],
+        [HEAP, HEAP + 24, offset, rounds],
+        1000,
+        2048,
+    )
+    let inputs: List[
+        u32,
+    ] = [
+        0x7f800000,
+        0x40800000,
+        0x80000000,
+        0x3eaaaaab,
+        0xc0000000,
+        0xbf800000,
+        0x3f800000,
+        0x00000001,
+        0x7fc00000,
+        0xff800000,
+        0xc0200000,
+        0x3e800000,
+        0x7f7fffff,
+        0x80000001,
+    ]
+    for i in 0u64 .. 96 {
+        store_at(mut c, base + gap + i * 4, 4, 0xdeadbeef)
+    }
+    for i in 0u64 .. n {
+        store_at(mut c, base + i * 4, 4, int.widen(inputs[i % list.len(inputs)]))
+    }
+    block_memory(link, mut c, 1121)
+}
+
+fn iteration_body(raw: ir.Body, expected: bool) -> ir.Body {
+    let b = auto_body(raw)
+    let Ok((take made, take notes)) = lower.noted_body(raw) else {
+        fail("invalid iteration map")
+    }
+    assert(graph.print(b) == graph.print(option.unwrap_or(take made, clone(raw))))
+    let mut packed = false
+    for d in notes.decisions {
+        if d.kind == "direct_vectorize" && d.reason == "masked_iterations" {
+            assert(d.outcome == "applied" && d.pass == "loops" && d.place != 0)
+            packed = true
+        }
+    }
+    assert(packed == expected && (b.packed.len != 0) == expected, graph.print(b))
+    b
+}
+
+@test
+fn independent_iterations_keep_lane_stops_and_first_faults() {
+    for source in [INDEPENDENT_COUNTS, REFLECT_COUNTS] {
+        let raw = placed_loops(source)
+        let b = iteration_body(raw[0], true)
+        assert(packs(b, machine.PackSubI32) == 2)
+        let slow = lane_image(raw[0])
+        let fast = lane_target_image(b, true)
+        for n in 0u64 .. 26 {
+            let need = if source == INDEPENDENT_COUNTS {
+                2 * n
+            } else {
+                n + 2
+            }
+            let short = if need == 0 {
+                0u64
+            } else {
+                need - 1
+            }
+            for (
+                room,
+                gap,
+            ) in [(need, 256u64), (need, 0u64), (need, 4u64), (need / 2, 256u64), (short, 256u64)] {
+                for rounds in [0u64, 1u64, 15u64] {
+                    let want = iteration_run(slow, n, room, gap, 2, rounds)
+                    let got = iteration_run(fast, n, room, gap, 2, rounds)
+                    compare_block_run(
+                        want,
+                        got, "\(n) \(room) \(gap) \(rounds)",
+                        n == 0 || room == need,
+                    )
+                }
+            }
+        }
+        if source == REFLECT_COUNTS {
+            let want = iteration_run(slow, 17, 19, 256, int.U64_MAX, 8)
+            let got = iteration_run(fast, 17, 19, 256, int.U64_MAX, 8)
+            compare_block_run(want, got, "bounds before index overflow", false)
+        }
+    }
+    for (
+        before,
+        after,
+    ) in [
+        ("k += 1", "k += 2"),
+        ("k += 1", "k += 1\nout[0] = k"),
+        ("k < rounds", "k <= rounds"),
+        ("k += 1", "k += 1\nif k == 3 { return }"),
+        ("out[at + i]", "out[at]"),
+    ] {
+        let raw = placed_loops(swap(REFLECT_COUNTS, before, after))
+        let original = lane_image(raw[0])
+        let actual = lane_image(iteration_body(raw[0], false))
+        for room in [9u64, 35u64] {
+            let want = iteration_run(original, 33, room, 256, 2, 15)
+            assert(iteration_run(actual, 33, room, 256, 2, 15) == want, after)
+        }
+    }
+    let text = swap(REFLECT_COUNTS, "k += 1", "k += rounds + 1")
+    let raw = placed_loops(text)
+    let want = iteration_run(lane_image(raw[0]), 16, 16, 256, 0, 0xffffffff)
+    let got = iteration_run(lane_image(iteration_body(raw[0], false)), 16, 16, 256, 0, 0xffffffff)
+    assert(want.words[33] == 0 && want.words[34] == 0xdeadbeefdeadbeef)
+    compare_block_run(want, got, "overflow after two writes", false)
+    let task =
+        #|fn main(tasks: Tasks) -> u64 {
+        #|    let _ = tasks
+        #|    let mut out: List[u32] = [0]
+        #|    reflect(mut out, [1.0f32], 0, 7)
+        #|    int.widen(out[0])
+        #|}
+    let metered = cost_bodies("\(REFLECT_COUNTS)\n\(task)\n")
+    assert(metered[0].task_base != 0 && count_task_ticks(metered[0]) > 0)
+    let kept = iteration_body(metered[0], false)
+    assert(kept.task_base == metered[0].task_base && count_task_ticks(kept) != 0)
+}
