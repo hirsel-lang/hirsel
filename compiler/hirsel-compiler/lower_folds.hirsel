@@ -4338,3 +4338,354 @@ fn fold_rows(
     w.edges[row.into[0]].target = ir.BlockId(id: ir.narrow(entry))
     Some(true)
 }
+
+fn ordered_products(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    first: LaneStream,
+    x: u64,
+    second: LaneStream,
+    y: u64,
+) -> Option[(LaneStream, LaneWork)] {
+    let pos = 1 - c.at
+    let acc = ir.value_name(ir.param(b, q.head, pos))
+    let out = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + pos])
+    let ir.Call(call: a) = lane_def(b, u, out)? else {
+        return None
+    }
+    if machine.inline_float(b, def_in(u, out)) != Some((machine.FAdd, true)) {
+        return None
+    }
+    let add = b.calls[int.widen(a.id)]
+    let l = pk_arg(b, add, 0)
+    let r = pk_arg(b, add, 1)
+    let term = if l == acc { r } else if r == acc { l } else { return None }
+    let ir.Call(call: m) = lane_def(b, u, term)? else {
+        return None
+    }
+    if machine.inline_float(b, def_in(u, term)) != Some((machine.FMul, true)) {
+        return None
+    }
+    let mul = b.calls[int.widen(m.id)]
+    let left = pk_arg(b, mul, 0)
+    let right = pk_arg(b, mul, 1)
+    let (a_stream, b_stream) = if left == x && right == y {
+        (first, second)
+    } else if left == y && right == x {
+        (second, first)
+    } else {
+        return None
+    }
+    Some((a_stream, OrderedProducts(right: b_stream, mul: mul.callee, add: add.callee, reversed: r == acc)))
+}
+
+fn ordered_term(
+    mul: ir.Callee,
+    add: ir.Callee,
+    reversed: bool,
+    x: ir.ValueId,
+    y: ir.ValueId,
+    acc: ir.ValueId,
+    mut g: Front,
+    mut w: ir.Body,
+) -> ir.ValueId {
+    let product = fresh_value(mut w)
+    ir.push(mut g.insts, pk_call(mut w, mul, [x, y], product))
+    let sum = fresh_value(mut w)
+    let args: List[ir.ValueId] = if reversed { [product, acc] } else { [acc, product] }
+    ir.push(mut g.insts, pk_call(mut w, add, args, sum))
+    sum
+}
+
+fn ordered_prefix(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    left: LaneStream,
+    right: LaneStream,
+    mul: ir.Callee,
+    add: ir.Callee,
+    reversed: bool,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let count = ir.value_name(g.params[c.at])
+    let span = 8u64
+    front_group(mut w, mut g, count, span)
+    let stride = front_constant(mut w, mut g, 8)
+    let l = lane_base(b, s, u, left, stride, c.at, mut g, mut w)
+    let r = lane_base(b, s, u, right, stride, c.at, mut g, mut w)
+    let size = front_constant(mut w, mut g, span)
+    let short = front_constant(mut w, mut g, span - 1)
+    let last = g.last
+    let stop = front_word(mut w, mut g, ir.Sub, last, short)
+    let turn = list.len(w.blocks) + 1
+    let first = fresh_edge(mut w, turn, [value_of(count), g.params[1 - c.at]])
+    close_block(mut w, mut g, ir.Jump(first))
+    let index = fresh_value(mut w)
+    let mut acc = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [index, acc])
+    let i = ir.value_name(index)
+    let offset = front_word(mut w, mut g, ir.Mul, i, stride)
+    let lhs = front_word(mut w, mut g, ir.Add, l, offset)
+    let rhs = front_word(mut w, mut g, ir.Add, r, offset)
+    for k in 0u64 .. span {
+        let y = value_of(fresh_read(mut w, rhs, 8 * k, mut g.insts))
+        let x = value_of(fresh_read(mut w, lhs, 8 * k, mut g.insts))
+        acc = ordered_term(mul, add, reversed, x, y, acc, mut g, mut w)
+    }
+    let next = front_word(mut w, mut g, ir.Add, i, size)
+    let mut more = PR_NONE
+    front_less(mut w, mut g, next, stop, mut more)
+    let again = fresh_edge(mut w, turn, [value_of(next), acc])
+    let mut left_over = clone(g.params)
+    left_over[c.at] = value_of(next)
+    left_over[1 - c.at] = acc
+    let tail = fresh_edge(mut w, g.home, left_over)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: tail))
+}
+
+type OrderedRows: plain {
+    head: u64,
+    entry: u64,
+    back: u64,
+    start: u64,
+    length: u64,
+    flipped: bool
+}
+
+fn ordered_header(b: ir.Body, defs: List[u64], value: u64, offset: u64) -> Option[u64] {
+    if value >= int.widen(b.values) || defs[value] == PR_NONE { return None }
+    let ir.Read(address: a, ..) = b.insts[defs[value]] else { return None }
+    let (ptr, at, 8, false) = addr_access_step(b, a)? else { return None }
+    if at != offset { return None }
+    Some(ptr)
+}
+
+fn ordered_input(
+    b: ir.Body,
+    defs: List[u64],
+    row: Turned,
+    stream: LaneStream,
+) -> Option[(u64, u64)] {
+    let mut base = stream.base
+    let mut shift = stream.shift
+    if base >= int.widen(b.values) || shift != PR_NONE && shift >= int.widen(b.values) {
+        return None
+    }
+    if shift == PR_NONE && made_in(row, base) {
+        if let Some(
+            ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: x, right: y, ..),
+        ) = lane_def(b, row, base) {
+            for (p, off) in [(x, y), (y, x)] {
+                let v = ir.value_name(off)
+                if let Some((index, 8)) = peel_scaled_idx_raw(b, defs, v) {
+                    let ir.Binary(ty: ir.I64 | ir.U64, ..) = b.insts[defs[v]] else { continue }
+                    base = ir.value_name(p)
+                    shift = index
+                    break
+                }
+            }
+        }
+    }
+    let header = ordered_header(b, defs, base, 0)
+    if let Some(ptr) = header && !made_in(row, ptr) {
+        return Some((ptr, shift))
+    }
+    if made_in(row, base) { return None }
+    Some((PR_NONE, shift))
+}
+
+fn ordered_rows(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    left: LaneStream,
+    right: LaneStream,
+    g: Front,
+) -> Option[OrderedRows] {
+    if c.at != 0 || list.len(q.into) != 1 || left.other != PR_NONE || right.other != PR_NONE
+        || !word_is(words_of(s), block_arg(b, q.into[0], 0), 0)
+        || s.root[block_arg(b, q.into[0], 1)] != PR_NONE {
+        return None
+    }
+    let loops = turning_loops(b, f, s, false, false)
+    let row = view loops[block_parent(loops, q.head)?]
+    let mut outer = empty_turn()
+    scan_turn(b, row, None, mut outer)
+    let axis = block_axis(b, f, s, row, outer)?
+    if made_in(outer, c.limit) || !pr_dominates(f.idom, q.head, f.src[row.back[0]]) {
+        return None
+    }
+    for t in row.blocks {
+        if t != row.head && t != q.head && f.headers[t] {
+            return None
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Store(..) | ir.Drop(..) | ir.Tick(..) = b.insts[i] { return None }
+            if let ir.Call(..) = b.insts[i] && !lane_call(b, i) && machine.fixed_words(b, i) == None {
+                return None
+            }
+        }
+    }
+    let defs = all_value_defs(b)
+    let l = ordered_input(b, defs, outer, left)?
+    let r = ordered_input(b, defs, outer, right)?
+    for flipped in [false, true] {
+        let ((_, fixed), (base, start)) = if flipped { (r, l) } else { (l, r) }
+        if fixed != PR_NONE && made_in(outer, fixed)
+            || start == PR_NONE || made_in(u, start) || base == PR_NONE || !s.list[base] {
+            continue
+        }
+        let Some(ir.Binary(op: ir.Mul, ty: ir.U64, left: x, right: y, ..)) =
+            lane_def(b, outer, start) else { continue }
+        if !(ir.value_name(x) == axis.count && ir.value_name(y) == c.limit
+            || ir.value_name(y) == axis.count && ir.value_name(x) == c.limit) {
+            continue
+        }
+        for bound in g.tested {
+            let line = bound.line
+            if line.from != start || line.other != PR_NONE || line.scale != 1 || line.offset != 1
+                || line.right != 0 || line.cursor != PR_NONE || line.loose || bound.limit == PR_NONE {
+                continue
+            }
+            let length = front_name(u, g, bound.limit)
+            let mut proven = ordered_header(b, defs, length, 8) == Some(base)
+            for at in g.held {
+                if at.value == length && at.root == base && at.offset == 8
+                    && at.width == 8 && at.index == PR_NONE {
+                    proven = true
+                }
+            }
+            if proven {
+                return Some(OrderedRows(
+                    head: row.head,
+                    entry: row.into[0],
+                    back: row.back[0],
+                    start,
+                    length,
+                    flipped,
+                ))
+            }
+        }
+    }
+    None
+}
+
+fn ordered_extra(mut w: ir.Body, r: ir.Range, x: ir.ValueId, y: ir.ValueId) -> ir.Range {
+    let a = pr_append(mut w, r, Some(x))
+    pr_append(mut w, a, Some(y))
+}
+
+fn ordered_pair(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    left: LaneStream,
+    right: LaneStream,
+    mul: ir.Callee,
+    add: ir.Callee,
+    reversed: bool,
+    rows: OrderedRows,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let (head, entry, back, flipped) = (rows.head, rows.entry, rows.back, rows.flipped)
+    let span = 8u64
+    front_group(mut w, mut g, ir.value_name(g.params[0]), span)
+    let (fixed, moving) = if flipped { (right, left) } else { (left, right) }
+    let stride = front_constant(mut w, mut g, 8)
+    let a = lane_base(b, s, u, fixed, stride, c.at, mut g, mut w)
+    let d = lane_base(b, s, u, moving, stride, c.at, mut g, mut w)
+    let n = c.limit
+    let zero = value_of(block_arg(b, q.into[0], 0))
+    let ready = fresh_value(mut w)
+    let saved = fresh_value(mut w)
+    let pending = fresh_value(mut w)
+    let second = fresh_value(mut w)
+    let cached = fresh_edge(mut w, q.head, [value_of(n), saved, zero, zero])
+    let start = fresh_edge(mut w, list.len(w.blocks) + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: ready, yes: cached, no: start))
+    let after = front_word(mut w, mut g, ir.Add, rows.start, n)
+    let room = front_word(mut w, mut g, ir.Sub, rows.length, after)
+    front_require(mut w, mut g, n, room)
+    let top = front_constant(mut w, mut g, int.U64_MAX / 8)
+    front_require(mut w, mut g, n, top)
+    let max_start = front_word(mut w, mut g, ir.Sub, top, n)
+    front_require(mut w, mut g, after, max_start)
+    let row_bytes = front_word(mut w, mut g, ir.Mul, n, stride)
+    let next_base = front_word(mut w, mut g, ir.Add, d, row_bytes)
+    let one = front_constant(mut w, mut g, 1)
+    let first = value_of(block_arg(b, entry, 0))
+    let enter_args = ordered_extra(mut w, b.edges[entry].args, first, first)
+    let back_args = ordered_extra(mut w, b.edges[back].args, pending, second)
+    let row_args = ordered_extra(mut w, b.blocks[head].params, ready, saved)
+    let dot_args = ordered_extra(mut w, b.blocks[q.head].params, pending, second)
+    w.edges[entry].args = enter_args
+    w.edges[back].args = back_args
+    w.blocks[head].params = row_args
+    w.blocks[q.head].params = dot_args
+    for i in 0u64 .. list.len(w.edges) {
+        let edge = w.edges[i]
+        if int.widen(edge.target.id) == q.head && i != q.into[0] && edge.args.len == 2 {
+            let extended = ordered_extra(mut w, edge.args, zero, zero)
+            w.edges[i].args = extended
+        }
+    }
+    let mut args: List[ir.ValueId] = [zero, g.params[1], g.params[1]]
+    let mask = front_constant(mut w, mut g, int.wrapping_sub(0u64, span))
+    let groups = front_word(mut w, mut g, ir.BitAnd, n, mask)
+    for batch in [span, 1u64] {
+        let turn = list.len(w.blocks) + 1
+        let into = fresh_edge(mut w, turn, args)
+        if batch == 1 {
+            let done = fresh_edge(mut w, q.head, [value_of(n), args[1], value_of(one), args[2]])
+            let mut remains = PR_NONE
+            front_below(mut w, mut g, groups, n, mut remains)
+            close_block(mut w, mut g, ir.Branch(condition: value_of(remains), yes: into, no: done))
+        } else {
+            close_block(mut w, mut g, ir.Jump(into))
+        }
+        let index = fresh_value(mut w)
+        let x = fresh_value(mut w)
+        let y = fresh_value(mut w)
+        g.opening = pk_pool(mut w, [index, x, y])
+        let i = ir.value_name(index)
+        let offset = front_word(mut w, mut g, ir.Mul, i, stride)
+        let common = front_word(mut w, mut g, ir.Add, a, offset)
+        let first = front_word(mut w, mut g, ir.Add, d, offset)
+        let second = front_word(mut w, mut g, ir.Add, next_base, offset)
+        let mut totals = [x, y]
+        for k in 0u64 .. batch {
+            let word = value_of(fresh_read(mut w, common, 8 * k, mut g.insts))
+            for j in 0u64 .. 2 {
+                let ptr = if j == 0 { first } else { second }
+                let other = value_of(fresh_read(mut w, ptr, 8 * k, mut g.insts))
+                let (l, r) = if flipped { (other, word) } else { (word, other) }
+                let acc = totals[j]
+                totals[j] = ordered_term(mul, add, reversed, l, r, acc, mut g, mut w)
+            }
+        }
+        let step = front_constant(mut w, mut g, batch)
+        let next = front_word(mut w, mut g, ir.Add, i, step)
+        let mut more = PR_NONE
+        let limit = if batch == 1 { n } else { groups }
+        front_below(mut w, mut g, next, limit, mut more)
+        args = [value_of(next), totals[0], totals[1]]
+        let again = fresh_edge(mut w, turn, args)
+        let done = if batch == 1 {
+            fresh_edge(mut w, q.head, [value_of(n), totals[0], value_of(one), totals[1]])
+        } else {
+            fresh_edge(mut w, turn + 1, [])
+        }
+        close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
+    }
+}

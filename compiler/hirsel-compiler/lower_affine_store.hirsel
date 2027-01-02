@@ -1,0 +1,173 @@
+type AffineStore: plain {
+    at: u64,
+    scale: u64,
+    bias: u64,
+    narrow: bool,
+    shift: u64,
+}
+
+fn affine_store(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    dst: LaneStream,
+    stored: u64,
+) -> Option[AffineStore] {
+    if dst.width > 4 || !list.is_empty(g.rising) || list.len(g.params) != g.unchanged + 2 {
+        return None
+    }
+    let mut at = PR_NONE
+    for i in 0u64 .. list.len(g.params) {
+        if i != c.at && g.moved[ir.value_name(ir.param(b, q.head, i))] == PR_NONE {
+            at = i
+        }
+    }
+    if at == PR_NONE {
+        return None
+    }
+    let word = ir.value_name(ir.param(b, q.head, at))
+    let next = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + at])
+    let mut raw = next
+    if let Some(
+        ir.Binary(op: ir.BitAnd, left: x, right: mask, ty: ir.I64 | ir.U64, fail: None, ..),
+    ) = lane_def(b, u, next) && word_is(words_of(s), ir.value_name(mask), LOW_WORD) {
+        raw = ir.value_name(x)
+    }
+    let (scale, bias, mult) = if raw != next && s.root[raw] != PR_NONE {
+        let root = s.root[raw]
+        let product = option.unwrap_or(lane_narrowing(b, s, u, root, 4), root)
+        let (a, d, k) = affine_turn(b, s, u, word, product)?
+        (a, int.wrapping_add(d, s.offset[raw]), k)
+    } else {
+        affine_turn(b, s, u, word, raw)?
+    }
+    let ir.Binary(ty: ir.I64 | ir.U64, ..) = b.insts[mult] else {
+        return None
+    }
+    let mut value = option.unwrap_or(lane_narrowing(b, s, u, stored, dst.width), stored)
+    let mut shift = 0u64
+    if let Some(
+        ir.Binary(op: ir.Shr, ty: ty, left: x, right: amount, fail: None, ..),
+    ) = lane_def(b, u, value) {
+        let n = ir.value_name(amount)
+        if s.root[n] != PR_NONE || s.offset[n] > 32 - dst.width * 8 || rw_width(ty) < 32 {
+            return None
+        }
+        shift = s.offset[n]
+        value = ir.value_name(x)
+    }
+    if value != next && value != raw {
+        return None
+    }
+    Some(AffineStore(at: at, scale: scale, bias: bias, narrow: raw != next, shift: shift))
+}
+
+fn affine_coefficients(mut w: ir.Body, mut g: Front, words: Inline[u64, 4]) -> LanePair {
+    lane_table(mut w, mut g, words[0] | (words[1] << 32), words[2] | (words[3] << 32))
+}
+
+fn affine_lanes(mut w: ir.Body, mut g: Front, x: LanePair, a: LanePair, d: LanePair) -> LanePair {
+    let product = lane_binary(mut w, mut g, "mul_i32", x, a)
+    lane_binary(mut w, mut g, "add_i32", product, d)
+}
+
+fn affine_prefix(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    stream: LaneStream,
+    plan: AffineStore,
+    mut g: Front,
+    mut w: ir.Body,
+) {
+    let count = ir.value_name(g.params[c.at])
+    let seed = ir.value_name(g.params[plan.at])
+    let span = 16 / stream.width
+    front_group(mut w, mut g, count, span)
+    let stride = front_constant(mut w, mut g, stream.width)
+    let base = lane_base(b, s, u, stream, stride, c.at, mut g, mut w)
+    let size = front_constant(mut w, mut g, span)
+    let short = front_constant(mut w, mut g, span - 1)
+    let last = g.last
+    let stop = front_word(mut w, mut g, ir.Sub, last, short)
+    let start = lane_broadcast(mut w, mut g, seed, 4)
+    let mut args: List[ir.ValueId] = [value_of(count), value_of(seed)]
+    let mut params: List[ir.ValueId] = [fresh_value(mut w), fresh_value(mut w)]
+    let mut states: List[LanePair] = []
+    let mut scale = 1u64
+    let mut bias = 0u64
+    for _ in 0u64 .. span / 4 {
+        let mut scales: Inline[u64, 4] = [0; 4]
+        let mut biases: Inline[u64, 4] = [0; 4]
+        for j in 0u64 .. 4 {
+            scale = int.wrapping_mul(scale, plan.scale)
+            bias = int.wrapping_add(int.wrapping_mul(bias, plan.scale), plan.bias)
+            scales[j] = scale & LOW_WORD
+            biases[j] = bias & LOW_WORD
+        }
+        let a = affine_coefficients(mut w, mut g, scales)
+        let d = affine_coefficients(mut w, mut g, biases)
+        let group = affine_lanes(mut w, mut g, start, a, d)
+        ir.push(mut args, group.lo)
+        ir.push(mut args, group.hi)
+        let pair = lane_pair(mut w)
+        ir.push(mut params, pair.lo)
+        ir.push(mut params, pair.hi)
+        ir.push(mut states, pair)
+    }
+    let a = front_constant(mut w, mut g, scale)
+    let d = front_constant(mut w, mut g, bias)
+    let step = lane_broadcast(mut w, mut g, a, 4)
+    let offset = lane_broadcast(mut w, mut g, d, 4)
+    let bits = stream.width * 8
+    let mask = width_splat(mut w, mut g, LOW_WORD >> ir.narrow(32 - bits))
+    let turn = list.len(w.blocks) + 1
+    let first = fresh_edge(mut w, turn, args)
+    close_block(mut w, mut g, ir.Jump(first))
+    g.opening = pk_pool(mut w, params)
+    let i = ir.value_name(params[0])
+    let x = ir.value_name(params[1])
+    let mut results: List[LanePair] = []
+    for state in states {
+        let value = if plan.shift == 0 {
+            state
+        } else {
+            width_shifted(mut w, mut g, "shr_i32", state, plan.shift)
+        }
+        let kept = if plan.shift + bits < 32 {
+            lane_binary(mut w, mut g, "and", value, mask)
+        } else {
+            value
+        }
+        ir.push(mut results, kept)
+    }
+    let packed = width_pack(mut w, mut g, take results, 4, stream.width, stream.width == 1, false)
+    let delta = front_word(mut w, mut g, ir.Mul, i, stride)
+    let addr = front_word(mut w, mut g, ir.Add, base, delta)
+    lane_memory(mut w, mut g, addr, 0, packed[0], true)
+    let next = front_word(mut w, mut g, ir.Add, i, size)
+    let product = front_word(mut w, mut g, ir.Mul, x, a)
+    let mut updated = front_word(mut w, mut g, ir.Add, product, d)
+    if plan.narrow {
+        let low = front_constant(mut w, mut g, LOW_WORD)
+        updated = front_word(mut w, mut g, ir.BitAnd, updated, low)
+    }
+    let mut back: List[ir.ValueId] = [value_of(next), value_of(updated)]
+    for state in states {
+        let pair = affine_lanes(mut w, mut g, state, step, offset)
+        ir.push(mut back, pair.lo)
+        ir.push(mut back, pair.hi)
+    }
+    let mut more = PR_NONE
+    front_less(mut w, mut g, next, stop, mut more)
+    let again = fresh_edge(mut w, turn, back)
+    let mut left = clone(g.params)
+    left[c.at] = value_of(next)
+    left[plan.at] = value_of(updated)
+    let tail = fresh_edge(mut w, g.home, left)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: tail))
+}
