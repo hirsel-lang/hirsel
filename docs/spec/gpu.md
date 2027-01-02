@@ -60,7 +60,7 @@ hirsel build . --gpu post.gpu.json --emit native -o post_gpu.hirsel
 hirsel dev . --gpu post.gpu.json --emit native -o post_gpu.hirsel --json
 ```
 
-Both the default and the selected product must be valid for the stage. A graphics pair accepts `web` and `web-immediate`. A single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. Either accepts `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
+Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
 
 ### Source, cache and profiling
 
@@ -124,7 +124,7 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 | `spirv` | A single binary Vulkan shader module |
 | `wgsl` | A single WebGPU module with storage-backed parameters |
 | `wgsl-immediate` | A single WebGPU module for a device supporting immediate data |
-| `web` or `web-immediate` | A linked graphics pair as JSON with separate WGSL modules and ordered host fields, using storage or immediate data |
+| `web` or `web-immediate` | JSON with one WGSL module per stage, host fields, resource uses and source maps, using storage or immediate data |
 
 Push fields follow declaration order after the stage input. Each uses one 32-bit word. Scalar types are u32, i32 and f32. Texture, sampler, read, write and atomic resources have distinct argument types. Packers reject insufficient spare space and overlapping writable buffer slots before appending. Callers must still establish buffer sizes, resource ownership, usage and texture compatibility. In particular `gpu.load`, `load3` and `load4` use explicit word offsets. The tool does not prove arbitrary offset expressions safe. General source indexing is refused. In WGSL resource bindings use their push word index in group zero. Storage-backed parameters use group one, binding zero. The host chooses the immediate profile only when supported. WGSL has no explicit guarantee equivalent to SPIR-V NoContraction.
 
@@ -136,11 +136,49 @@ The source profile accepts unlabeled `while`, `break` and `continue`. Ensure pro
 
 The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. Request raw SPIR-V or WGSL per stage. A single-target request only generates the requested target. For a `gpu.compact8` kernel, pass the generated `compact_ENTRY()` descriptor and packed push words to the Gfx command encoder with the actual zero-based output and indirect capacities. Check the returned handle before recording dependent draws. Reset, dispatch or a possible storage write invalidates an earlier handle. Use the Gfx graph to validate device ownership, usage and input ranges.
 
+### Packed half precision
+
+The shader compiler supports `f16` locals, literals, helper parameters and results. Push fields and storage access still use whole words. Use `int.truncate` from u32 to u16 and `int.widen` back to u32 to unpack and pack the words explicitly. The high bits of a u16 are always zero. The compiler accepts bitwise operations and wrapping addition, subtraction and multiplication on u16. A u32 shift needs a proven count below 32.
+
+```hirsel
+pub fn sum_halves(i: u32, table: gpu.Read) -> u32 {
+    let pair = gpu.load(table, i)
+    let low: u16 = int.truncate(pair)
+    let high: u16 = int.truncate(pair >> 16u32)
+    let sum = float.from_bits16(low) + float.from_bits16(high)
+    int.widen(float.to_bits16(sum))
+}
+```
+
+For example, save the entry in `sum.hirsel` and use this `sum.gpu.json` plan.
+
+```json
+{"stage":"map","entry":"sum_halves","workgroup":[64,1,1],"product":"web","sources":["sum.hirsel"]}
+```
+
+This map reads two values from one word and returns one half in the low bits. Use `float.narrow16` to round an f32 to f16 and `float.widen16` for the reverse. Supported operations include unary minus, `float.abs`, `float.eq`, ordered comparisons and addition, subtraction and multiplication. Each arithmetic result rounds to nearest with ties to even. Finite values include subnormals, zero retains its sign and a half NaN encodes as `0x7e00`. Dynamic half division, square root, fused multiply-add and direct f64 conversion are outside this profile.
+
+The portable lowering represents the exact f32 widening as bits and handles rounding and special values explicitly. It requires no optional device half feature. Packing reduces bytes transferred when both ends use packed words. Explicit rounding adds instructions. Measure the complete workload before selecting this representation.
+
 ### Linked browser products
 
-The graphics plan checks both stages together. A `web` or `web-immediate` document carries `product`, `edition`, `interface`, `inputs`, `vertex` and `fragment`. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together. Each stage has its own `entry`, WGSL `source`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses`, `push_bytes` and a source map. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
+A `web` or `web-immediate` document carries `product`, `edition`, `interface` and `inputs`. Graphics plans have both `vertex` and `fragment`. Maps and compute plans have a single `compute` object. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together. Each stage has its own `entry`, WGSL `source`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses`, `push_bytes` and a source map. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
 
-The interface digest is SHA-256 over three UTF-8 lines with no final newline. The lines contain the product name, then the vertex and fragment shape objects as compact JSON. Preserve this order of keys in each object — `entry`, `fields`, `ports`, `uses`, `push_bytes`. A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
+The interface digest is SHA-256 over UTF-8 lines with no final newline. Use the product name followed by one compact JSON shape per stage, vertex before fragment for graphics. Preserve the key order `entry`, `fields`, `ports`, `uses`, `push_bytes`. For compute, append `stage` (`map` or `compute`) and `workgroup` (the three dimensions). A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
+
+The Gfx WebGPU backend takes the parsed product directly. For the map above, pass a read-only table and a separate output buffer. Provide at least four bytes per active lane in each. Gfx checks the output capacity and device limits. The application establishes the input extent.
+
+```sh
+hirsel build . --gpu sum.gpu.json --emit web -o sum.json
+```
+
+```js
+const linked = await (await fetch('sum.json')).json();
+const map = await createDirectPipeline(device, { linked });
+await map.dispatch({ table, map_output: output, map_count: count });
+```
+
+A map supplies its lane count in `map_count`. A general compute dispatch takes three explicit group counts in `kernel.dispatch(args, [x, y, z])`. A zero dimension skips submission. On reload, a change to the workgroup or stage invalidates the interface.
 
 ### Mapping a device diagnostic
 

@@ -409,6 +409,123 @@ fn web_body_and_location_edits_keep_layout_while_field_swaps_invalidate_it() -> 
 }
 
 @test
+fn web_kernels_reflect_the_dispatch_and_preserve_source_locations() -> Result[(), String] {
+    let prefix = "// café 🌿\r\n"
+    for stage in ["map", "compute"] {
+        let (edition, layout, source, site) = web_kernel(stage, "web", [8, 1, 1], "")?
+        let (moved, same, code, offset) = web_kernel(stage, "web", [8, 1, 1], prefix)?
+        assert(edition != moved && layout == same && source == code)
+        assert(offset == site + string.byte_len(prefix))
+        let (_, immediate, other, _) = web_kernel(stage, "web-immediate", [8, 1, 1], "")?
+        assert(immediate != layout && other != source)
+        let size: Inline[u32, 3] = if stage == "map" {
+            [16, 1, 1]
+        } else {
+            [8, 2, 3]
+        }
+        let (_, resized, wider, _) = web_kernel(stage, "web", size, "")?
+        assert(resized != layout && wider != source)
+    }
+    Ok(())
+}
+
+fn web_kernel(
+    stage: String,
+    product: String,
+    size: Inline[u32, 3],
+    prefix: String,
+) -> Result[(String, String, String, u64), String] {
+    let group = "[\(size[0]),\(size[1]),\(size[2])]"
+    let raw = "{\"product\":\"\(product)\",\"stage\":\"\(stage)\",\"entry\":\"gather\",\"workgroup\":\(group),\"sources\":[\"g.hirsel\"]}"
+    let mut plan = driver.gpu_plan(string.as_bytes(raw))?
+    let input = "\(prefix)pub fn gather(i: u32, base: u32, src: gpu.Read)"
+    let load = "gpu.load(src, int.wrapping_add(i, base))"
+    let text = if stage == "map" {
+        "\(input) -> u32 { \(load) }"
+    } else {
+        "\(input) { let _ = \(load) }"
+    }
+    let fields = if stage == "map" {
+        #|{"entry":"gather","fields":[["base","u32"],["src","ReadBuffer"],["map_output","WriteBuffer"],["map_count","u32"]],"ports":[["in","grid","u32",3]],"uses":[[1,"read"],[2,"write"]],"push_bytes":16,"stage":"map"
+    } else {
+        #|{"entry":"gather","fields":[["base","u32"],["src","ReadBuffer"]],"ports":[["in","grid","u32",3]],"uses":[[1,"read"]],"push_bytes":8,"stage":"compute"
+    }
+    let descriptor = "\(fields),\"workgroup\":\(group)"
+    let job = driver.gpu_job(plan, [clone(string.as_bytes(text))])?
+    let json = string.from_utf8(compile_job(job)?) ?=> |_| "invalid web product bytes"
+    let immediate = product == "web-immediate"
+    plan.product = if immediate {
+        "wgsl-immediate"
+    } else {
+        "wgsl"
+    }
+    let raw_wgsl = compile_job(driver.gpu_job(plan, [clone(string.as_bytes(text))])?)?
+    region r {
+        let doc = std.json.parse(r, json) ?=> |_| "invalid web product JSON"
+        let edition = result.unwrap(std.json.text_field(doc, "edition"))
+        let layout = result.unwrap(std.json.text_field(doc, "interface"))
+        assert(edition == std.sha256.hex(job))
+        assert(layout == std.sha256.hex(string.as_bytes("\(product)\n\(descriptor)}")))
+        assert(string.contains(json, "\"compute\":\(descriptor),\"frames\":"))
+        let kernel = option.unwrap(std.json.field(doc, "compute"))
+        let code = result.unwrap(std.json.text_field(kernel, "source"))
+        assert(raw_wgsl == string.as_bytes("\(code)\n"))
+        assert(string.contains(
+            code, "@compute @workgroup_size(\(size[0]), \(size[1]), \(size[2]))",
+        ))
+        assert(string.contains(code, "var<immediate> hPush") == immediate)
+        assert(string.contains(code, "@group(1) @binding(0) var<storage, read> hPush") != immediate)
+        assert(!string.contains(code, "@group(0) @binding(0)"))
+        assert(string.contains(code, "@group(0) @binding(1) var<storage, read> hRes1"))
+        assert(
+            string.contains(code, "@group(0) @binding(2) var<storage, read_write> hRes2")
+                == (stage == "map"),
+        )
+        let frames = result.unwrap(std.json.array_field(kernel, "frames"))
+        let sites = result.unwrap(std.json.array_field(kernel, "sites"))
+        let std.json.Arr(rows) = result.unwrap(std.json.array_field(kernel, "origins")) else {
+            return Error("missing WGSL origins")
+        }
+        let files: List[String] = [take text]
+        assert(sliced_site(cell(cell(frames, 0), 2), 0, files) == "gather")
+        let mut read: Option[u64] = None
+        let mut stored = false
+        for row in rows {
+            let statement = string.slice(code, number(row, 0), number(row, 1))
+            let site = cell(sites, number(row, 2))
+            let source = sliced_site(site, 1, files)
+            let generated = option.unwrap(std.json.as_bool(cell(site, 6)))
+            if string.contains(statement, "hRes1[") {
+                assert(!generated && source == load)
+                read = Some(number(site, 2))
+            }
+            if string.contains(statement, "hRes2[") {
+                assert(generated && source == "gather")
+                stored = true
+            }
+        }
+        assert(stored == (stage == "map"))
+        Ok((clone(edition), clone(layout), clone(code), option.unwrap(read)))
+    }
+}
+
+@test
+fn web_kernel_wgsl_failure_points_to_the_captured_entry() -> Result[(), String] {
+    for product in ["web", "web-immediate"] {
+        let raw = "{\"product\":\"\(product)\",\"stage\":\"map\",\"entry\":\"clamp\",\"workgroup\":[8,1,1],\"sources\":[\"k.hirsel\"]}"
+        let plan = driver.gpu_plan(string.as_bytes(raw))?
+        let job = driver.gpu_job(plan, [b"pub fn clamp(i: u32) -> u32 { i }"])?
+        let Error(why) = compile_job(job) else {
+            return Error("accepted a reserved WGSL entry name")
+        }
+        let fault = option.unwrap(driver.gpu_fault(why))
+        assert(fault.primary == driver.GpuSite(path: "k.hirsel", start: 7, end: 12))
+        assert(fault.message == "clamp at k.hirsel:1:8 invalid shader entry name at instruction 0")
+    }
+    Ok(())
+}
+
+@test
 fn entry_intrinsics_refuse_illegal_stages_and_implicit_samples_after_discard() -> Result[
     (),
     String,
