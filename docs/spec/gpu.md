@@ -147,6 +147,45 @@ The source profile accepts unlabeled `while`, `break` and `continue`. Ensure pro
 
 The native graphics library accepts a validated artifact for dynamic compute and a precompiled module plus generated geometry for offline compute. Frame graphs can derive accesses from the artifact and command words. Retirement needs the actual completion token. The Metal backend currently uses conservative limits. Native compute replacement checks layout compatibility and returns the previous pipeline for retirement. Failed compilation or incompatible bindings preserve the active pipeline. The WebGPU adapter’s `createDirectPipeline` takes separate modules and an explicit binding layout. Select storage or immediate data before compilation. Request raw SPIR-V or WGSL per stage. A single-target request only generates the requested target. For a `gpu.compact8` kernel, pass the generated `compact_ENTRY()` descriptor and packed push words to the Gfx command encoder with the actual zero-based output and indirect capacities. Check the returned handle before recording dependent draws. Reset, dispatch or a possible storage write invalidates an earlier handle. Use the Gfx graph to validate device ownership, usage and input ranges.
 
+### Writing a compute entry
+
+A `compute` entry receives global x as its first argument. `gpu.grid_y()` and `gpu.grid_z()` give the other two global coordinates. `gpu.local_index()` counts invocations within a workgroup, with x varying fastest. The compiler shares one grid input across calls, including calls inside helpers and branches.
+
+`gpu.store(buffer, word, value)` writes a u32 to a `gpu.Write` buffer. `gpu.atomic_add(buffer, word, delta)` adds to a u32 in a `gpu.Atomic` buffer and returns the previous word. Addition wraps modulo 2³². A discarded result still updates the counter. This operation orders updates to that word. It supplies no barrier for unrelated memory. The order of invocations is unspecified.
+
+For example, save this in `bins.hirsel`.
+
+```hirsel
+pub fn histogram(
+    x: u32,
+    data: gpu.Read,
+    tickets: gpu.Write,
+    bins: gpu.Atomic,
+    width: u32,
+    height: u32,
+    depth: u32,
+) {
+    let y = gpu.grid_y()
+    let z = gpu.grid_z()
+    if x < width && y < height && z < depth {
+        let i = (z *% height +% y) *% width +% x
+        let bucket = gpu.load(data, i) & 15u32
+        let previous = gpu.atomic_add(bins, bucket, 1u32)
+        gpu.store(tickets, i, previous)
+    }
+}
+```
+
+Save the plan as `bins.gpu.json`.
+
+```json
+{"product":"web","stage":"compute","entry":"histogram","workgroup":[8,4,2],"sources":["bins.hirsel"]}
+```
+
+Run `hirsel build . --gpu bins.gpu.json -o bins.json`. Use `--emit native` to build the Hirsel host module with the same argument types and workgroup size. This example needs three distinct buffers. Zero 16 counter words and allocate one input and ticket word per cell. Check the product of the dimensions in wider arithmetic before dispatch. It must fit the buffers, the u32 index range and device limits. Round up each dimension by its corresponding tile size to get the workgroup counts. The guard excludes tail lanes. Within each bucket the returned tickets are a permutation starting at zero.
+
+Choose a map for one output per x with a generated tail guard. Only general compute accepts the other two grid coordinates and explicit stores and atomic updates. The compiler checks the stage and resource classes. The host packer rejects aliased writable slots. The author of a general compute entry must also prove the accessed words are in range and that ordinary stores from different invocations are disjoint. The compiler cannot infer those facts for arbitrary address expressions.
+
 ### Packed half precision
 
 The shader compiler supports `f16` locals, literals, helper parameters and results. Push fields and storage access still use whole words. Use `int.truncate` from u32 to u16 and `int.widen` back to u32 to unpack and pack the words explicitly. The high bits of a u16 are always zero. The compiler accepts bitwise operations and wrapping addition, subtraction and multiplication on u16. A u32 shift needs a proven count below 32.

@@ -73,6 +73,154 @@ fn refuses_scene(text: String, path: String, why: String) -> Result[(), String] 
     Ok(())
 }
 
+fn histogram_program() -> shader.Program {
+    let mut p = shader.strict(shader.program("histogram", Compute(x: 8, y: 4, z: 2), 6))
+    let grid = shader.input(GridId, shader.U3, mut p)
+    let x = shader.lane(grid, 0, mut p)
+    let width = shader.push(0, mut p)
+    let height = shader.push(1, mut p)
+    let depth = shader.push(2, mut p)
+    let data = shader.push(3, mut p)
+    let bins = shader.push(4, mut p)
+    let ranks = shader.push(5, mut p)
+    shader.begin_if(shader.binary(Lt, x, width, mut p), mut p)
+    shader.begin_if(shader.binary(Lt, shader.lane(grid, 1, mut p), height, mut p), mut p)
+    shader.begin_if(shader.binary(Lt, shader.lane(grid, 2, mut p), depth, mut p), mut p)
+    let plane = shader.binary(Mul, shader.lane(grid, 2, mut p), height, mut p)
+    let row = shader.binary(Add, plane, shader.lane(grid, 1, mut p), mut p)
+    let i = shader.binary(Add, shader.binary(Mul, row, width, mut p), x, mut p)
+    let bin = shader.binary(BitAnd, shader.load(data, i, mut p), shader.uint(255, mut p), mut p)
+    let rank = shader.atomic_add(bins, bin, shader.uint(1, mut p), mut p)
+    shader.store(ranks, i, rank, mut p)
+    let _ = shader.atomic_add(bins, shader.uint(256, mut p), shader.uint(1, mut p), mut p)
+    shader.end(mut p)
+    shader.end(mut p)
+    shader.end(mut p)
+    take p
+}
+
+@test
+fn histogram_shares_grid_and_preserves_returned_and_ignored_atomics() -> Result[(), String] {
+    let text =
+        #|fn voxel(x: u32, width: u32, height: u32) -> u32 {
+        #|    let row = gpu.grid_z() *% height +% gpu.grid_y()
+        #|    row *% width +% x
+        #|}
+        #|pub fn histogram(x: u32, width: u32, height: u32, depth: u32,
+        #|                 data: gpu.Read, bins: gpu.Atomic, ranks: gpu.Write) {
+        #|    if x < width {
+        #|        if gpu.grid_y() < height {
+        #|            if gpu.grid_z() < depth {
+        #|                let i = voxel(x, width, height)
+        #|                let bin = gpu.load(data, i) & 255u32
+        #|                let rank = gpu.atomic_add(bins, bin, 1u32)
+        #|                gpu.store(ranks, i, rank)
+        #|                let _ = gpu.atomic_add(bins, 256u32, 1u32)
+        #|            }
+        #|        }
+        #|    }
+        #|}
+    let e = lower(text, "histogram", shader.Compute(x: 8, y: 4, z: 2))?
+    let p = histogram_program()
+    let reference = result.unwrap(shader.artifact(p))
+    assert(e.layout.local_size == [8, 4, 2] && e.layout.push_bytes == 24)
+    assert(e.layout.uses == shader.layout(reference).uses)
+    for product in ["spirv", "msl", "wgsl", "wgsl-immediate"] {
+        let mut payload: Bytes = []
+        emit(e, product, mut payload)?
+        if product == "spirv" {
+            assert(payload == shader.spirv_bytes(reference))
+        } else {
+            let code = if product == "msl" {
+                shader.msl(reference)
+            } else {
+                result.unwrap(shader.wgsl(p, product == "wgsl-immediate"))
+            }
+            assert(payload == string.as_bytes("\(code)\n"))
+        }
+    }
+    let mut out: Bytes = []
+    emit(e, "native", mut out)?
+    let host = option.unwrap(string.view_utf8(out))
+    assert(string.contains(host, "bins: AtomicBuffer_histogram"))
+    assert(string.contains(host, "ranks: WriteBuffer_histogram"))
+    let write = option.unwrap(string.find(host, 0, "list.put_word_le_within"))
+    for (a, b) in [("bins", "data"), ("ranks", "data"), ("ranks", "bins")] {
+        let guard = "if args.\(a).slot == args.\(b).slot { return false }"
+        assert(option.unwrap(string.find(host, 0, guard)) < write)
+    }
+    Ok(())
+}
+
+@test
+fn compute_intrinsics_refuse_graphics_and_map_at_the_source() -> Result[(), String] {
+    for call in [
+        "gpu.grid_y()",
+        "gpu.grid_z()",
+        "gpu.store(dst, 0u32, 1u32)",
+        "gpu.atomic_add(bins, 0u32, 1u32)",
+    ] {
+        let helper = "fn update(dst: gpu.Write, bins: gpu.Atomic) { let _ = \(call) }"
+        for (stage, ty) in [(shader.Vertex, "u32"), (shader.Fragment, "gpu.F2")] {
+            let text = "\(helper)\npub fn run(i: \(ty), dst: gpu.Write, bins: gpu.Atomic) -> gpu.F4 {\n    update(dst, bins)\n    gpu.vec4(0.0f32, 0.0f32, 0.0f32, 1.0f32)\n}"
+            let Error(message) = lower(text, "run", stage) else {
+                return Error("accepted \(call) in graphics")
+            }
+            let fault = option.unwrap(driver.gpu_fault(message))
+            assert(string.contains(fault.message, "run -> update at scene.hirsel:1:"))
+            assert(string.slice(text, fault.primary.start, fault.primary.end) == call)
+            let caller = view fault.related[0].site
+            assert(string.slice(text, caller.start, caller.end) == "update(dst, bins)")
+        }
+    }
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    for call in ["gpu.grid_y()", "gpu.grid_z()"] {
+        let text = "fn row() -> u32 { \(call) }\npub fn run(i: u32) -> u32 { row() }"
+        let Error(message) = lower_scene(read_scene(text)?, "run", stage, true) else {
+            return Error("accepted \(call) in a map")
+        }
+        let fault = option.unwrap(driver.gpu_fault(message))
+        assert(string.contains(fault.message, "requires a compute entry"))
+        assert(string.slice(text, fault.primary.start, fault.primary.end) == call)
+    }
+    for (ty, call) in [("Write", "gpu.store(b, i, i)"), ("Atomic", "gpu.atomic_add(b, i, i)")] {
+        let text = "pub fn run(i: u32, b: gpu.\(ty)) -> u32 { let _ = \(call); i }"
+        let Error(message) = lower_scene(read_scene(text)?, "run", stage, true) else {
+            return Error("accepted \(call) in a map")
+        }
+        assert(string.contains(message, "read-only inputs"))
+    }
+    Ok(())
+}
+
+@test
+fn compute_buffers_require_distinct_direct_resource_classes() -> Result[(), String] {
+    for (
+        ty,
+        call,
+        expected,
+    ) in [
+        ("Read", "gpu.store(b, i, i)", "Write"),
+        ("Atomic", "gpu.store(b, i, i)", "Write"),
+        ("Write", "gpu.atomic_add(b, i, i)", "Atomic"),
+        ("Read", "gpu.atomic_add(b, i, i)", "Atomic"),
+        ("Atomic", "gpu.load(b, i)", "Read"),
+        ("Write", "gpu.load(b, i)", "Read"),
+    ] {
+        let text = "pub fn run(i: u32, b: gpu.\(ty)) { let _ = \(call) }"
+        refuses_scene(text, "scene.hirsel:", "expected gpu/\(expected)")?
+    }
+    for (ty, call) in [("Write", "gpu.store(b, i, i)"), ("Atomic", "gpu.atomic_add(b, i, i)")] {
+        let text = "pub fn run(i: u32, x: gpu.\(ty), y: gpu.\(ty)) { let b = if i == 0u32 { x } else { y }; let _ = \(call) }"
+        refuses_scene(text, "scene.hirsel:", "indirect resource")?
+    }
+    for call in ["gpu.store(dst, i, i)", "gpu.atomic_add(bins, i, 1u32)"] {
+        let text = "pub fn run(i: u32, dst: gpu.Write, bins: gpu.Atomic, n: u32) {\n    gpu.compact8(dst, bins, n, i < n, 1u32, 3u32, i, i, i, i, i, i, i, i)\n    let _ = \(call)\n}"
+        refuses_scene(text, "scene.hirsel:3:", "invalid shader resource or workgroup layout")?
+    }
+    Ok(())
+}
+
 @test
 fn half_map_keeps_rounding_boundaries_and_word_bindings() -> Result[(), String] {
     let text =
