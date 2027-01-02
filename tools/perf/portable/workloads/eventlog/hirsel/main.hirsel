@@ -1,0 +1,333 @@
+type Event {
+    id: u64,
+    ts: u64,
+    service: String,
+    region: String,
+    user: String,
+    kind: String,
+    latency_us: u64,
+    status: u32,
+    payload_bytes: u64,
+}
+
+type ServiceMeta {
+    service: String,
+    owner: String,
+    tier: u32,
+    sla_us: u64,
+}
+
+type GroupAgg {
+    service: String,
+    region: String,
+    count: u64,
+    errors: u64,
+    total_latency: u64,
+    max_latency: u64,
+    total_bytes: u64,
+    latencies: List[u64],
+}
+
+type ReportRow {
+    key: String,
+    owner: String,
+    tier: u32,
+    count: u64,
+    err_bp: u64,
+    p95_us: u64,
+    avg_us: u64,
+    breaches: u64,
+    total_bytes: u64,
+}
+
+fn next(mut s: u64) -> u64 {
+    s = s *% 6364136223846793005 +% 1442695040888963407
+    s >> 33
+}
+
+fn fnv1a(s: String) -> u64 {
+    let b = string.as_bytes(s)
+    let mut h = 14695981039346656037u64
+    let mut i = 0u64
+    while i < list.len(b) {
+        h = (h ^ int.widen(b[i])) *% 1099511628211u64
+        i += 1
+    }
+    h ^ list.len(b)
+}
+
+fn gen_events_text(n: u64) -> String {
+    let mut s = 20270102u64
+    let regions: List[String] = ["us-e", "us-w", "eu-c", "ap-s"]
+    let kinds: List[String] = ["read", "write", "query", "auth"]
+    let mut out = string.new()
+    for i in 0 .. n {
+        let r1 = next(mut s)
+        let r2 = next(mut s)
+        let r3 = next(mut s)
+        let svc = r1 % 48
+        let reg = regions[r2 % 4]
+        let usr = r3 % 800
+        let kind = kinds[(r1 >> 6) % 4]
+        let base_lat = (r2 % 2400) + 120
+        let spike = if r3 % 19 == 0 {
+            (r1 % 9000) + 2000
+        } else {
+            0u64
+        }
+        let lat = base_lat + spike
+        let status = if r2 % 25 == 0 {
+            503u64
+        } else if r2 % 17 == 0 {
+            429u64
+        } else {
+            200u64
+        }
+        let sz = ((r1 % 64) + 1) * 128 + (r3 % 512)
+        let ts = 1700000000u64 + i * 3
+        string.push(
+            mut out, "\(i) \(ts) svc-\(svc) \(reg) u\(usr) \(kind) \(lat) \(status) \(sz)\n",
+        )
+    }
+    take out
+}
+
+fn gen_services() -> List[ServiceMeta] {
+    let owners: List[String] = ["core", "edge", "data", "billing", "search", "auth"]
+    let mut out: List[ServiceMeta] = []
+    for i in 0u64 .. 48 {
+        let tier: u32 = int.truncate((i % 3) + 1)
+        let sla = if i % 3 == 0 {
+            1800u64
+        } else if i % 3 == 1 {
+            2600u64
+        } else {
+            4000u64
+        }
+        list.push(
+            mut out,
+            ServiceMeta(service: "svc-\(i)", owner: clone(owners[i % 6]), tier: tier, sla_us: sla),
+        )
+    }
+    take out
+}
+
+fn parse_event(line: String) -> Option[Event] {
+    let parts = std.string.split_owned(line, " ")
+    if list.len(parts) != 9 {
+        return None
+    }
+    let Ok(id) = std.int.parse_uint(parts[0], 10) else {
+        return None
+    }
+    let Ok(ts) = std.int.parse_uint(parts[1], 10) else {
+        return None
+    }
+    let Ok(lat) = std.int.parse_uint(parts[6], 10) else {
+        return None
+    }
+    let Ok(st) = std.int.parse_uint(parts[7], 10) else {
+        return None
+    }
+    let Ok(sz) = std.int.parse_uint(parts[8], 10) else {
+        return None
+    }
+    Some(Event(
+        id: id,
+        ts: ts,
+        service: clone(parts[2]),
+        region: clone(parts[3]),
+        user: clone(parts[4]),
+        kind: clone(parts[5]),
+        latency_us: lat,
+        status: int.truncate(st),
+        payload_bytes: sz,
+    ))
+}
+
+fn run_pipeline(raw_text: String, services: List[ServiceMeta]) -> u64 {
+    let lines = std.string.lines(raw_text)
+    let mut events: List[Event] = []
+    for line in lines {
+        if let Some(take ev) = parse_event(line) {
+            list.push(mut events, take ev)
+        }
+    }
+
+    let mut meta_map: Map[String, ServiceMeta] = map.new()
+    for m in services {
+        map.insert(mut meta_map, clone(m.service), clone(m))
+    }
+
+    let mut groups: Map[String, GroupAgg] = map.new()
+    let mut by_user: Map[String, u64] = map.new()
+    let mut total_bytes_all = 0u64
+
+    for ev in events {
+        total_bytes_all += ev.payload_bytes
+        let key = "\(ev.service)|\(ev.region)"
+        let err = if ev.status >= 500 {
+            1u64
+        } else {
+            0u64
+        }
+        let hit = map.update(
+            mut groups,
+            key,
+            fn(mut g: GroupAgg) {
+                g.count += 1
+                g.errors += err
+                g.total_latency += ev.latency_us
+                if ev.latency_us > g.max_latency {
+                    g.max_latency = ev.latency_us
+                }
+                g.total_bytes += ev.payload_bytes
+                list.push(mut g.latencies, ev.latency_us)
+            },
+        )
+        if let None = hit {
+            let mut lats: List[u64] = []
+            list.push(mut lats, ev.latency_us)
+            map.insert(
+                mut groups,
+                take key,
+                GroupAgg(
+                    service: clone(ev.service),
+                    region: clone(ev.region),
+                    count: 1,
+                    errors: err,
+                    total_latency: ev.latency_us,
+                    max_latency: ev.latency_us,
+                    total_bytes: ev.payload_bytes,
+                    latencies: take lats,
+                ),
+            )
+        }
+        let uhit = map.update(
+            mut by_user,
+            ev.user,
+            fn(mut b: u64) {
+                b += ev.payload_bytes
+            },
+        )
+        if let None = uhit {
+            map.insert(mut by_user, clone(ev.user), ev.payload_bytes)
+        }
+    }
+
+    let mut rows: List[ReportRow] = []
+    for (k, g) in groups {
+        let mut lats = clone(g.latencies)
+        list.sort_ordered(mut lats)
+        let n = list.len(lats)
+        let p95_idx = (n * 95) / 100
+        let p95 = if n > 0 {
+            lats[
+                if p95_idx < n {
+                    p95_idx
+                } else {
+                    n - 1
+                }
+            ]
+        } else {
+            0
+        }
+        let (owner, tier, sla) = match map.get(meta_map, g.service) {
+            Some(m) => (clone(m.owner), m.tier, m.sla_us),
+            None => ("unknown", 9u32, 3000u64),
+        }
+        let mut breaches = 0u64
+        for lat in lats {
+            if lat > sla {
+                breaches += 1
+            }
+        }
+        let avg = if g.count > 0 {
+            g.total_latency / g.count
+        } else {
+            0
+        }
+        let err_bp = if g.count > 0 {
+            (g.errors * 10000) / g.count
+        } else {
+            0
+        }
+        list.push(
+            mut rows,
+            ReportRow(
+                key: clone(k),
+                owner: take owner,
+                tier: tier,
+                count: g.count,
+                err_bp: err_bp,
+                p95_us: p95,
+                avg_us: avg,
+                breaches: breaches,
+                total_bytes: g.total_bytes,
+            ),
+        )
+    }
+
+    std.list.sort(
+        mut rows,
+        fn(a, b) {
+            std.order.then(
+                std.order.compare(b.breaches, a.breaches),
+                std.order.then(
+                    std.order.compare(b.total_bytes, a.total_bytes),
+                    std.order.compare(a.key, b.key),
+                ),
+            )
+        },
+    )
+
+    let mut users: List[(String, u64)] = []
+    for (u, b) in by_user {
+        list.push(mut users, (clone(u), b))
+    }
+    std.list.sort(
+        mut users,
+        fn(a, b) {
+            std.order.then(std.order.compare(b.1, a.1), std.order.compare(a.0, b.0))
+        },
+    )
+
+    let mut report = string.new()
+    string.push(mut report, "EVENTS=\(list.len(events)) BYTES=\(total_bytes_all)\n")
+    for r in rows {
+        string.push(
+            mut report, "\(r.key) owner=\(r.owner) t=\(r.tier) n=\(r.count) err=\(r.err_bp) p95=\(r.p95_us) avg=\(r.avg_us) br=\(r.breaches) b=\(r.total_bytes)\n",
+        )
+    }
+    let mut top = 0u64
+    while top < 20 && top < list.len(users) {
+        let pair = users[top]
+        string.push(mut report, "TOP \(pair.0) \(pair.1)\n")
+        top += 1
+    }
+    fnv1a(report) +% total_bytes_all
+}
+
+pub fn main(out: Stdout, argv: Args, time: Clock) -> Result[(), String] {
+    let mode = match args.get(argv, 0) {
+        Some(m) => clone(m),
+        None => "default"
+    }
+    let reps = if mode == "single" {
+        1u64
+    } else {
+        5u64
+    }
+    let raw = gen_events_text(200000)
+    let services = gen_services()
+    let start = host.mono_ns(time)
+    let mut digest = 0u64
+    for _ in 0 .. reps {
+        digest = digest +% run_pipeline(raw, services)
+    }
+    let ns = host.mono_ns(time) - start
+    let _ = stdout.write(
+        out, "{\"mode\":\"\(mode)\",\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+    Ok(())
+}

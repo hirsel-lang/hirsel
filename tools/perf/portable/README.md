@@ -360,6 +360,12 @@ same logical visit count as a runtime-bound loop.
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
+| [`natural`](workloads/natural/README.md) | Three ordinary whole programs (weblog aggregation, expression AST, inverted index) against Rust (std and FxHash) |
+| [`json-tree`](workloads/json-tree/README.md) | Ordinary JSON tree parse, transform and print against Rust (std and FxHash) |
+| [`interp`](workloads/interp/README.md) | Ordinary lexically scoped AST interpreter against Rust (std and FxHash) |
+| [`eventlog`](workloads/eventlog/README.md) | Ordinary structured event-log aggregation pipeline against Rust (std and FxHash) |
+| [`graph-paths`](workloads/graph-paths/README.md) | Ordinary zone-weighted graph analysis and Dijkstra shortest paths against Rust (std and FxHash) |
+| [`pretty`](workloads/pretty/README.md) | Ordinary Wadler-style document pretty printer against Rust (std and FxHash) |
 
 In `runtime`, the engines of these rows are variants of one loop or fan-out, so they take turns:
 
