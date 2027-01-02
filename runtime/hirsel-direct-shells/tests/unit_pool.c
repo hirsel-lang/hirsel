@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -838,6 +839,29 @@ static uint8_t wait_channel(Word ctx, Word *result, Word *input) {
         assert(!r.kind && value == index);
     }
     *result = index;
+    return 0;
+}
+
+static uint8_t short_deadlines(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    int saved = prctl(PR_GET_TIMERSLACK), fds[2];
+    assert(saved > 0 && !pipe(fds));
+    const int slack[] = {1, 73000};
+    const Word delays[] = {0, 10000, 25000, 100000, 250000};
+    for (unsigned i = 0; i < sizeof slack / sizeof *slack; ++i) {
+        assert(!prctl(PR_SET_TIMERSLACK, (unsigned long)slack[i]));
+        for (unsigned j = 0; j < sizeof delays / sizeof *delays; ++j) {
+            Word at = monotonic() + delays[j];
+            Outcome r = hirsel_core_host_wait_until(ctx, 3, at, 0);
+            assert(!r.error && !r.status && monotonic() >= at);
+            assert(prctl(PR_GET_TIMERSLACK) == slack[i]);
+            at = monotonic() + delays[j];
+            assert(!hirsel_core_io_wait(ctx, fds[0], 1, 0, at, 0, false));
+            assert(monotonic() >= at && prctl(PR_GET_TIMERSLACK) == slack[i]);
+        }
+    }
+    assert(!prctl(PR_SET_TIMERSLACK, (unsigned long)saved));
+    assert(!close(fds[0]) && !close(fds[1]));
     return 0;
 }
 
@@ -2308,6 +2332,7 @@ int main(void) {
     input[0] = 67108864;
     cache_teardown(input);
     input[35] = 0;
+    assert(!hirsel_core_os_run_with_units(input, 0, 0, short_deadlines, false));
     assert(!hirsel_core_os_run_with_units(input, 0, 0, one_deadline, false));
     assert(!hirsel_core_os_run_with_units(input, 0, 0, many_deadlines, false));
     input[0] = 1048576;
