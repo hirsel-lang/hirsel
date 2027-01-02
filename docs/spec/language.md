@@ -756,8 +756,8 @@ the body with a fresh member type under the declared structural bounds, even
 when no call requests an instance. A closed instance uses direct projections,
 calls, patterns and constructors. A recursive call shares the instance already
 requested for its type arguments. For a structural function of one type
-parameter, a direct self-call on a member of its record, sum, tuple or collection
-follows the existing type graph. Such steps do not consume the limit on
+parameter and any region parameters, a direct self-call on a member of its record,
+sum, tuple or collection follows the existing type graph. Such steps do not consume the limit on
 recursive changes of type arguments. Constructing a new type such as `List[T]`
 still does. As in any `for`, `continue` skips the rest
 of the current iteration and `break` exits this iteration construct. Runtime
