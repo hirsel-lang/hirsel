@@ -555,6 +555,41 @@ fn copy_tail(b: ir.Body, f: Flow, consts: Consts, t: u64) -> bool {
     false
 }
 
+// The scalar loop that finishes a vector loop is also where each guard of the vector loop goes
+// when it fails. Charging half the traffic at each guard leaves the vector loop seldom run, and
+// its counter without a register. Empty blocks on the way to such a loop count as that way.
+fn vector_rests(b: ir.Body, f: Flow, inner: List[u64]) -> List[bool] {
+    let mut rests: List[bool] = []
+    list.fill(mut rests, list.len(b.blocks), false)
+    let mut any = false
+    for t in f.order {
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        if inner[t] != t {
+            continue
+        }
+        let to: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+        let exit: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+        if to == t && exit != t && f.at[exit] != UNSEEN && inner[exit] == exit
+            && guarded_entry(b, f, t, exit) {
+            rests[exit] = true
+            any = true
+        }
+    }
+    if any {
+        for t in f.order {
+            if let ir.Jump(e) = b.blocks[t].term && b.blocks[t].insts.len == 0 {
+                let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                if inner[to] == to && rests[to] && inner[t] != to {
+                    rests[t] = true
+                }
+            }
+        }
+    }
+    take rests
+}
+
 // In a task the exit first writes back the steps it used and the common
 // entry can be a preheader. Follow only forward jumps to a sibling loop.
 fn checked_loops(b: ir.Body, f: Flow, inner: List[u64], around: List[u64], mut rare: List[bool]) {
@@ -651,9 +686,14 @@ fn weights_in(
         }
     }
     prefer_dispatch(b, depth, mut tests)
+    let rests = if f.loops && b.packed.len != 0 {
+        vector_rests(b, f, inner)
+    } else {
+        []
+    }
     let mut kept: List[u64] = ir.empty_list()
     ir.fill(mut kept, n, WHOLE)
-    let (take first, take gone) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, rare)
+    let (take first, take gone) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, rare, rests)
     if save_layout {
         ir.extend(mut layout, first)
         ir.extend(mut rare_out, rare)
@@ -683,13 +723,23 @@ fn weights_in(
             let (
                 take w,
                 take l,
-            ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, rare)
+            ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, rare, rests)
             weight = take w
             left = take l
         }
         deep -= 1
     }
     take weight
+}
+
+// Whether `t` stands before a vector loop and goes to `s` where that loop can't run.
+fn passes_over(rests: List[bool], depth: List[u64], inner: List[u64], t: u64, s: u64) -> bool {
+    !list.is_empty(rests) && rests[s] && !rests[t]
+        && if inner[s] == s {
+            depth[t] < depth[s]
+        } else {
+            depth[t] == depth[s] && inner[t] != t
+        }
 }
 
 // How often each block runs and how much leaves each loop, by its first block. `kept` is the
@@ -705,6 +755,7 @@ fn weigh(
     consts: Consts,
     tests: List[Option[Equality]],
     rare: List[bool],
+    rests: List[bool],
 ) -> (List[u64], List[u64]) {
     let n = list.len(b.blocks)
     let mut left: List[u64] = ir.empty_list()
@@ -733,7 +784,8 @@ fn weigh(
         ir.successors(b, t, mut out)
         let mut ways = 0u64
         for s in out {
-            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !rare[s] {
+            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !rare[s]
+                && !passes_over(rests, depth, inner, t, s) {
                 ways += 1
             }
         }
@@ -750,7 +802,7 @@ fn weigh(
                 continue
             }
             let mut share = weight[t]
-            if ways > 0 && rare[s] {
+            if ways > 0 && (rare[s] || passes_over(rests, depth, inner, t, s)) {
                 share = share / RARE
             } else if depth[s] >= depth[t] {
                 if let Some(e) = equal {
