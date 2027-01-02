@@ -479,21 +479,15 @@ fn com_frame_close(plan: u64, frame: u64) noalloc {
 @private_kernel
 fn com_frame(p: u64) -> u64 noalloc {
     let s = rt.borrow(ComShell, p).state
-    let mut got = 0
-    let mut i = 0
-    while i < 64 && got == 0 {
-        let row = s + rt.offset_of(State, frames) + bytes[StateFrame] * i
-        if rt.atomic_load64(row, Acquire) == 0 && rt.atomic_cas64(row, 0, 1, SeqCst) == 0 {
-            if rt.load64(row + 16) == 0 { rt.store64(row + 16, com_frame_open(rt.borrow(ComShell, p).plan)) }
-            if rt.load64(row + 16) != 0 { got = row }
-            else {
-                rt.atomic_store64(row, 0, Release)
-                i = 64
-            }
+    let mut row = state_frame(s)
+    if row != 0 {
+        if rt.load64(row + 16) == 0 { rt.store64(row + 16, com_frame_open(rt.borrow(ComShell, p).plan)) }
+        if rt.load64(row + 16) == 0 {
+            state_unframe(s, row)
+            row = 0
         }
-        i = i + 1
     }
-    got
+    row
 }
 
 @private_kernel
@@ -624,9 +618,11 @@ fn com_external(held: u64, words: u64, span: u64) -> u64 noalloc {
             rt.store64(v, 0)
             if tag == 0xffffffff {
                 let func = rt.borrow(ComShell, p).resolve_fn
-                if func != 0 && rt.borrow(ComShell, p).window != 0 {
+                // One load, because the owner may close the window meanwhile.
+                let window = rt.atomic_load64(p + rt.offset_of(ComShell, window), Acquire)
+                if func != 0 && window != 0 {
                     let w = rt.stack_alloc(32, 8)
-                    rt.store64(w, rt.borrow(ComShell, p).window)
+                    rt.store64(w, window)
                     rt.store64(w + 8, v)
                     rc = win_bridge(func, w, 2) & 0xffffffff
                 }
@@ -697,12 +693,16 @@ fn com_span(held: u64, data: u64, n: u64, span: u64) -> bool noalloc {
     ok
 }
 
+// An event with room reserved in the ring, or 0.
 @private_kernel
 fn com_event(held: u64, kind: u64, words: u64, count: u64, span: u64) -> u64 noalloc {
     let call = rt.borrow(ComCall, held)
     let n = rt.borrow(StateSpan, span).size
-    let event = if ring_room(call.state, 128 + n) { sys_alloc(1, 128 + n) } else { 0 }
-    if event != 0 {
+    let room = ring_reserve(call.state, 128 + n)
+    let event = if room { sys_alloc(1, 128 + n) } else { 0 }
+    if event == 0 {
+        if room { ring_free(call.state, 128 + n) }
+    } else {
         rt.store32(event + 8, kind)
         rt.store32(event + 12, call.slot)
         rt.store32(event + 16, call.life)
@@ -731,12 +731,15 @@ fn com_install(held: u64, edit: u64, span: u64) -> u64 noalloc {
         if rc != 0 { state_undo(s) }
         else {
             state_commit(s)
-            let placed = ring_put(s, event, 128 + rt.borrow(StateSpan, span).size)
+            ring_put(s, event)
             let state = rt.borrow_mut(State, s)
             state.unread = state.unread + 1
         }
     }
-    if rc != 0 { sys_dealloc(event) }
+    if rc != 0 && event != 0 {
+        ring_free(s, 128 + rt.borrow(StateSpan, span).size)
+        sys_dealloc(event)
+    }
     if rc == 0 { 0 } else if rc == 22 { 0x80004005 } else { 0x8007000e }
 }
 
@@ -782,11 +785,7 @@ fn com_reply(held: u64, reply: u64, size: u64) -> u64 noalloc {
                 if tag == 6 {
                     let event = com_event(held, 2, out, 16, text)
                     rc = 0
-                    if event == 0 { rc = 0x8007000e }
-                    else if !ring_put(call.state, event, 128 + rt.borrow(StateSpan, text).size) {
-                        sys_dealloc(event)
-                        rc = 0x8007000e
-                    }
+                    if event == 0 { rc = 0x8007000e } else { ring_put(call.state, event) }
                 } else {
                     rc = com_outputs(held, out, text, false)
                     if rc == 0 && tag == 3 {
@@ -1024,8 +1023,7 @@ fn com_decide(object: u64, method: u64, args: u64) -> u64 noalloc {
                 call.frame = rt.load64(pin + 16)
                 let row = state_row(s.state, call.version, o.slot)
                 if row != 0 && rt.borrow(StateRow, row).life == o.life { rc = com_step(held) }
-                rt.atomic_store64(pin + 8, 0, SeqCst)
-                rt.atomic_store64(pin, 0, Release)
+                state_unframe(s.state, pin)
             }
         }
         com_leave(p)
@@ -1298,7 +1296,7 @@ fn com_pump(p: u64, plan: u64) -> u64 noalloc {
     if client != 0 && root != 0 {
         let slot = rt.load64(rt.load64(plan + 40) + 120)
         rc = com_invoke(client, slot, root + bytes[ComObject],
-            rt.borrow(State, rt.borrow(ComShell, p).state).tail, 0)
+            rt.atomic_load64(rt.borrow(ComShell, p).state + rt.offset_of(State, tail), Acquire), 0)
     }
     let w = rt.stack_alloc(40, 8)
     let m = rt.stack_alloc(bytes[WinMessage], 8)

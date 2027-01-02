@@ -25,7 +25,8 @@ type StateRow {
 }
 
 type StateFrame {
-    busy: u64,
+    // Its bit in `busy`.
+    bit: u64,
     pin: u64,
     frame: u64,
 }
@@ -42,8 +43,11 @@ type State {
     limit: u64,
     head: u64,
     tail: u64,
+    // The events in the ring in the high 16 bits and their bytes in the others.
     queued: u64,
     unread: u64,
+    // A bit for each frame in use.
+    busy: u64,
     frames: Inline[u64, 192],
     ring: Inline[u64, 2048],
     pages: Inline[u64, 4096],
@@ -536,38 +540,71 @@ fn state_pin(s: u64, row: u64) -> u64 noalloc {
     version
 }
 
-// Events wait in a ring of 1,024. Any thread adds and the owner takes.
+// Takes a free frame. Its row, or 0 when all 64 are in use.
+@private_kernel
+fn state_frame(s: u64) -> u64 noalloc {
+    let at = s + rt.offset_of(State, busy)
+    let mut row = 0
+    let mut busy = rt.atomic_load64(at, Acquire)
+    while row == 0 && busy != 0xffffffffffffffff {
+        let mut i = 0
+        while ((busy >> i) & 1) != 0 {
+            i = i + 1
+        }
+        let was = rt.atomic_cas64(at, busy, busy | (1 << i), SeqCst)
+        if was == busy {
+            row = s + rt.offset_of(State, frames) + bytes[StateFrame] * i
+            rt.store64(row, 1 << i)
+        } else {
+            busy = was
+        }
+    }
+    row
+}
+
+@private_kernel
+fn state_unframe(s: u64, row: u64) noalloc {
+    rt.atomic_store64(row + 8, 0, SeqCst)
+    let was = rt.atomic_fetch_sub64(s + rt.offset_of(State, busy), rt.load64(row), SeqCst)
+}
+
+// Events wait in a ring of 1,024. Any thread adds and the owner takes. An event reserves its place
+// and its bytes in one step, so a refusal is exact and a reserved event always fits.
 @private_kernel
 fn ring_cell(s: u64, at: u64) -> u64 noalloc {
     s + rt.offset_of(State, ring) + 16 * (at & 1023)
 }
 
 @private_kernel
-fn ring_room(s: u64, size: u64) -> bool noalloc {
-    let state = rt.borrow(State, s)
-    let at = rt.atomic_load64(s + rt.offset_of(State, tail), Acquire)
-    rt.atomic_load64(ring_cell(s, at), Acquire) == at
-        && rt.atomic_load64(s + rt.offset_of(State, queued), Acquire) + size
-            <= state.limit + 1048576
+fn ring_reserve(s: u64, size: u64) -> bool noalloc {
+    let at = s + rt.offset_of(State, queued)
+    let limit = rt.borrow(State, s).limit + 1048576
+    let mut held = false
+    let mut queued = rt.atomic_load64(at, SeqCst)
+    while !held && (queued >> 48) < 1024 && (queued & 0xffffffffffff) + size <= limit {
+        let was = rt.atomic_cas64(at, queued, queued + 0x1000000000000 + size, SeqCst)
+        if was == queued {
+            held = true
+        } else {
+            queued = was
+        }
+    }
+    held
 }
 
 @private_kernel
-fn ring_put(s: u64, event: u64, size: u64) -> bool noalloc {
-    let tail = s + rt.offset_of(State, tail)
-    let mut placed = false
-    while !placed && ring_room(s, size) {
-        let at = rt.atomic_load64(tail, Acquire)
-        let cell = ring_cell(s, at)
-        if rt.atomic_load64(cell, Acquire) == at
-            && rt.atomic_cas64(tail, at, at + 1, SeqCst) == at {
-            let all = rt.atomic_fetch_add64(s + rt.offset_of(State, queued), size, SeqCst)
-            rt.store64(event, at + 1)
-            rt.store64(cell + 8, event)
-            rt.atomic_store64(cell, at + 1, Release)
-            placed = true
-        }
-    }
-    placed
+fn ring_free(s: u64, size: u64) noalloc {
+    let was = rt.atomic_fetch_sub64(s + rt.offset_of(State, queued), 0x1000000000000 + size, SeqCst)
+}
+
+// Adds an event that `ring_reserve` made room for.
+@private_kernel
+fn ring_put(s: u64, event: u64) noalloc {
+    let at = rt.atomic_fetch_add64(s + rt.offset_of(State, tail), 1, SeqCst)
+    let cell = ring_cell(s, at)
+    rt.store64(event, at + 1)
+    rt.store64(cell + 8, event)
+    rt.atomic_store64(cell, at + 1, Release)
 }
 
 @private_kernel
@@ -584,11 +621,8 @@ fn ring_peek(s: u64) -> u64 noalloc {
 @private_kernel
 fn ring_take(s: u64, size: u64) noalloc {
     let state = rt.borrow_mut(State, s)
-    let cell = ring_cell(s, state.head)
-    rt.store64(cell + 8, 0)
-    rt.atomic_store64(cell, state.head + 1024, Release)
     state.head = state.head + 1
-    let all = rt.atomic_fetch_sub64(s + rt.offset_of(State, queued), size, SeqCst)
+    ring_free(s, size)
 }
 
 @private_kernel
@@ -598,11 +632,6 @@ fn state_open(limit: u64) -> u64 noalloc {
         let state = rt.borrow_mut(State, s)
         state.version = 1
         state.limit = limit
-        let mut i = 0
-        while i < 1024 {
-            rt.store64(ring_cell(s, i), i)
-            i = i + 1
-        }
     }
     s
 }

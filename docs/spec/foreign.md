@@ -860,8 +860,10 @@ it through the decision. Refusal returns a failing HRESULT. `answer` permits Ans
 permits Install under the second token, `call` permits Answer, Call or Defer and `post` permits
 only Post besides refusal. Install replaces the receiver's words and `cut` bytes at `at` of its
 body. It checks the outputs and the event space before it commits the edit, one new version and one
-event. Post queues one event without a change. Malformed results or decision failures return
-E_FAIL and commit nothing.
+event. Post queues one event without a change. Any number of threads may post at once. A call gets
+E_OUTOFMEMORY when 1,024 events wait, when their bytes would pass the limit of `com.open` by more
+than 1 MiB, when 64 other calls are running or when memory runs out. Malformed results or decision
+failures return E_FAIL and commit nothing.
 
 Each argument of a method selects one projection. Indices start at zero and positions refer to
 arguments after the receiver. `in:w` and `double:w` fill one or two words starting at w, and

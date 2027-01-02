@@ -14,28 +14,66 @@ static const GUID invoke={0x54fcb24b,0xe18e,0x47a2,{0xb4,0xd3,0xec,0xcb,0xe7,0x7
 enum { Readers=4 };
 static HANDLE threads[Readers],ready[Readers];
 static IRawElementProviderSimple *provider;
+static IRawElementProviderFragment *leaves[Readers];
+static IInvokeProvider *buttons[Readers];
 static DWORD owner;
 static LONG busy,peak,done;
 static unsigned rounds;
 
-static void post_action(void) {
-    IRawElementProviderFragment *root=NULL,*leaf=NULL;
-    IRawElementProviderSimple *item=NULL;
-    IUnknown *pattern=NULL;
-    IInvokeProvider *button=NULL;
-    OK(IRawElementProviderSimple_QueryInterface(provider,&frag,(void **)&root));
-    OK(IRawElementProviderFragment_Navigate(root,NavigateDirection_FirstChild,&leaf));
-    CHECK(leaf!=NULL);
-    OK(IRawElementProviderFragment_QueryInterface(leaf,&simple,(void **)&item));
-    OK(IRawElementProviderSimple_GetPatternProvider(item,10000,&pattern));
-    CHECK(pattern!=NULL);
-    OK(IUnknown_QueryInterface(pattern,&invoke,(void **)&button));
-    OK(IInvokeProvider_Invoke(button));
-    IInvokeProvider_Release(button);
-    IUnknown_Release(pattern);
-    IRawElementProviderSimple_Release(item);
-    IRawElementProviderFragment_Release(leaf);
-    IRawElementProviderFragment_Release(root);
+// The `stress` case. Every thread invokes its own button, and the app publishes how many actions of
+// each button it has received as the left edge of that button.
+enum { Post, Fill, Quiet, Room=1024 };
+static LONG phase=Post,tickets,taken,refused,attempts,accepted[Readers],counted[Readers];
+
+static void find_buttons(void) {
+    IRawElementProviderFragment *at=NULL,*next=NULL;
+    OK(IRawElementProviderSimple_QueryInterface(provider,&frag,(void **)&at));
+    for(unsigned j=0;j<Readers;j++) {
+        IRawElementProviderSimple *item=NULL;
+        IUnknown *pattern=NULL;
+        OK(IRawElementProviderFragment_Navigate(at,j?NavigateDirection_NextSibling:NavigateDirection_FirstChild,&next));
+        CHECK(next!=NULL);
+        if(!j) IRawElementProviderFragment_Release(at);
+        leaves[j]=at=next;
+        OK(IRawElementProviderFragment_QueryInterface(at,&simple,(void **)&item));
+        OK(IRawElementProviderSimple_GetPatternProvider(item,10000,&pattern));
+        CHECK(pattern!=NULL);
+        OK(IUnknown_QueryInterface(pattern,&invoke,(void **)&buttons[j]));
+        IUnknown_Release(pattern);
+        IRawElementProviderSimple_Release(item);
+    }
+}
+
+static int post_action(unsigned who) {
+    HRESULT hr=IInvokeProvider_Invoke(buttons[who]);
+    if(hr==(HRESULT)0x8007000e) return 0;
+    OK(hr);
+    InterlockedIncrement(&accepted[who]);
+    return 1;
+}
+
+// A ticket keeps the actions that may be waiting below 1,000, so the queue always has room.
+static void post_with_room(unsigned who) {
+    for(unsigned k=0;k<8;k++) {
+        if(InterlockedIncrement(&tickets)-InterlockedCompareExchange(&taken,0,0)>1000) InterlockedDecrement(&tickets);
+        else {
+            InterlockedIncrement(&attempts);
+            if(!post_action(who)) { InterlockedIncrement(&refused); InterlockedDecrement(&tickets); }
+        }
+    }
+}
+
+// Returns when every thread has seen the new phase, and in `Fill` has been refused.
+static void turn(LONG to) {
+    for(unsigned j=0;j<Readers;j++) ResetEvent(ready[j]);
+    InterlockedExchange(&phase,to);
+    CHECK(WaitForMultipleObjects(Readers,ready,TRUE,5000)==WAIT_OBJECT_0);
+}
+
+static LONG total(const LONG *all) {
+    LONG n=0;
+    for(unsigned j=0;j<Readers;j++) n+=all[j];
+    return n;
 }
 
 static DWORD WINAPI read_versions(void *arg) {
@@ -44,6 +82,7 @@ static DWORD WINAPI read_versions(void *arg) {
     CHECK(tid!=owner);
     OK(CoInitializeEx(NULL,COINIT_MULTITHREADED));
     unsigned reads=0,versions=0;
+    LONG seen=-1;
     for (;;) {
         VARIANT v;
         VariantInit(&v);
@@ -59,10 +98,14 @@ static DWORD WINAPI read_versions(void *arg) {
         for(unsigned j=0;j<256;j++) CHECK(data[j]==data[j%2]);
         versions|=1u<<(data[0]-'A');
         VariantClear(&v);
-        if(!reads++) {
-            if(who==0) post_action();
+        reads++;
+        LONG now=InterlockedCompareExchange(&phase,0,0);
+        if(now!=seen) {
+            if(now==Fill) while(post_action(who));
+            seen=now;
             SetEvent(ready[who]);
         }
+        if(now==Post) post_with_room(who);
     }
     CHECK(versions && (versions & (versions-1)));
     for(unsigned i=0;i<32;i++) {
@@ -314,6 +357,7 @@ static HRESULT inspect(IUnknown *object, ULONG64 revision) {
     if(!rounds++) {
         owner=GetCurrentThreadId();
         OK(IUnknown_QueryInterface(object,&simple,(void **)&provider));
+        find_buttons();
         for(unsigned j=0;j<Readers;j++){
             IRawElementProviderSimple_AddRef(provider);
             ready[j]=CreateEventW(NULL,TRUE,FALSE,NULL);
@@ -321,10 +365,27 @@ static HRESULT inspect(IUnknown *object, ULONG64 revision) {
             CHECK(ready[j] && threads[j]);
         }
         CHECK(WaitForMultipleObjects(Readers,ready,TRUE,5000)==WAIT_OBJECT_0);
-    } else CHECK(owner==GetCurrentThreadId() && revision==1);
+    } else CHECK(owner==GetCurrentThreadId());
+    for(unsigned j=0;j<Readers;j++) {
+        struct UiaRect box;
+        OK(IRawElementProviderFragment_get_BoundingRectangle(leaves[j],&box));
+        counted[j]=(LONG)box.left;
+    }
+    InterlockedExchange(&taken,total(counted));
+    if(rounds==3000) {
+        turn(Quiet);
+        turn(Fill);
+        LONG waiting=total(accepted)-taken;
+        printf("actions with room=%ld refused=%ld, waiting when full=%ld\n",attempts,refused,waiting);
+        CHECK(attempts>10000 && refused==0 && waiting==Room);
+    }
+    if(rounds==3001 || rounds==4000) for(unsigned j=0;j<Readers;j++) CHECK(accepted[j]==counted[j]);
+    if(rounds==3001) { attempts=0; tickets=taken; turn(Post); }
+    if(rounds==3990) turn(Quiet);
     if(rounds==4000) {
         CHECK(done==0 && InterlockedCompareExchange(&busy,0,0)>0);
-        printf("closing owner=%lu in_calls=%ld revision=%llu\n",owner,busy,revision);
+        CHECK(attempts>1000 && refused==0 && revision==(ULONG64)taken);
+        printf("closing owner=%lu in_calls=%ld actions=%ld\n",owner,busy,taken);
     }
     return S_OK;
 }
@@ -333,7 +394,12 @@ static void disconnected(void) {
     if(!provider) return;
     CHECK(rounds==4000 && GetCurrentThreadId()==owner);
     CHECK(WaitForMultipleObjects(Readers,threads,TRUE,5000)==WAIT_OBJECT_0);
-    for(unsigned j=0;j<Readers;j++){ CloseHandle(threads[j]); CloseHandle(ready[j]); }
+    for(unsigned j=0;j<Readers;j++){
+        CloseHandle(threads[j]);
+        CloseHandle(ready[j]);
+        IInvokeProvider_Release(buttons[j]);
+        IRawElementProviderFragment_Release(leaves[j]);
+    }
     CHECK(done==Readers && peak>=2);
     ULONG n=IRawElementProviderSimple_Release(provider);
     printf("joined=%ld peak=%ld final Release=%lu\n",done,peak,n);
