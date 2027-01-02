@@ -747,12 +747,31 @@ fn parts_for(
     let mut tags: Map[(u64, SiteStatus), u64] = map.new()
     let mut neg1s: List[ArmNeg1Stub] = ir.empty_list()
     let mut nans: List[ArmNanStub] = ir.empty_list()
+    let mut targeted: List[bool] = ir.empty_list()
+    ir.fill(mut targeted, list.len(p.blocks), false)
+    for bi in 0u64 .. list.len(p.blocks) {
+        for op in view p.blocks[bi].ops {
+            if let Goto(to: to, ..) | TaskGuard(to: to, ..) = op && to < list.len(targeted) {
+                targeted[to] = true
+            }
+        }
+    }
+    // Track NZCV liveness per block (0 = unset, 1 = live, 2 = clobbered after set or CanonFloat).
+    // Real plans (`!list.is_empty(p.params)`) reject reading unset flags too; synthetic encoder
+    // tests (`params: []`) still reject any clobbered-flag read.
+    let strict_flags = !list.is_empty(p.params)
+    let mut flags_state = 0u8
     for i in 0u64 .. list.len(p.blocks) {
         if let Some((_, _, label)) = ready && labels[i] == label {
+            flags_state = 0
             continue
         }
         if a.labels[labels[i]] != None {
+            flags_state = 0
             continue
+        }
+        if i == 0 || targeted[i] {
+            flags_state = 0
         }
         placed(aarch64.bind(mut a, labels[i]), i, 0)?
         let blk = view p.blocks[i]
@@ -775,6 +794,7 @@ fn parts_for(
                     for insn in narrow_to_int(ty, prec) {
                         placed(aarch64.emit(mut a, insn), i, j)?
                     }
+                    flags_state = 0
                     resume = end
                     continue
                 }
@@ -782,6 +802,7 @@ fn parts_for(
                     for insn in i64_to_int() {
                         placed(aarch64.emit(mut a, insn), i, j)?
                     }
+                    flags_state = 0
                     resume = end
                     continue
                 }
@@ -832,9 +853,33 @@ fn parts_for(
                             back: back_label,
                         ),
                     )
+                    flags_state = 0
                     resume = j + 6
                     continue
                 }
+            }
+            let op = blk.ops[j]
+            if reads_flags(op) && (flags_state == 2 || strict_flags && flags_state == 0) {
+                return Error(Shape(block: i, op: j))
+            }
+            flags_state = if sets_flags(op) {
+                1
+            } else if keeps_flags(op) {
+                flags_state
+            } else if let Do(
+                aarch64.BranchCond(..) | aarch64.CompareBranch(..) | aarch64.TestBranch(..),
+            )
+                | Goto(
+                    toward: aarch64.IfCond(..) | aarch64.IfZero(..) | aarch64.IfBit(..),
+                    ..,
+                ) = op {
+                flags_state
+            } else if let CanonFloat(..) = op {
+                2
+            } else if flags_state == 1 {
+                2
+            } else {
+                0
             }
             let at = list.len(a.words) * 4
             match blk.ops[j] {
@@ -2094,21 +2139,27 @@ fn select_inline_target(
     }
     let mut at = k + 1
     while at < end {
-        // An unchecked word add, subtract, or xor preserves NZCV. No intervening
-        // comparison can consume it while we scan for this select.
-        if let ir.Const(..)
-            | ir.Literal(..)
-            | ir.Binary(
-                op: ir.Add | ir.Sub | ir.BitXor,
-                ty: ir.I64 | ir.U64,
-                fail: None,
-                ..,
-            ) = b.insts[at] {
+        // An unchecked word add, subtract, or xor preserves NZCV only when none of its
+        // inputs need exit-canonicalization (`CanonFloat` emits `FCMP`).
+        if let ir.Const(..) | ir.Literal(..) = b.insts[at] {
             at += 1
             continue
-        } else {
-            break
         }
+        if let ir.Binary(
+            op: ir.Add | ir.Sub | ir.BitXor,
+            ty: ir.I64 | ir.U64,
+            left: l,
+            right: r,
+            fail: None,
+            ..,
+        ) = b.insts[
+            at
+        ] && arm_exit_canon(s, ir.value_name(l)) == direct.CANON_NONE
+            && arm_exit_canon(s, ir.value_name(r)) == direct.CANON_NONE {
+            at += 1
+            continue
+        }
+        break
     }
     if at >= end || !machine.inline_select(b, at) {
         return None
@@ -2134,7 +2185,21 @@ fn select_inline_target(
     }
 }
 
-fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch64.Cond) {
+fn emit_select_test(mut ops: List[Op], s: Sel, test_val: Option[u64]) {
+    if let Some(cv) = test_val {
+        let test = operand(mut ops, s, T0, cv)
+        emit(mut ops, cmp_imm(test, 0))
+    }
+}
+
+fn emit_select_inline(
+    mut ops: List[Op],
+    b: ir.Body,
+    s: Sel,
+    k: u64,
+    cond: aarch64.Cond,
+    test_val: Option[u64],
+) {
     let ir.Call(call: c) = b.insts[k] else {
         return
     }
@@ -2151,6 +2216,8 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
     let nn = ir.value_name(n)
     let res = ir.value_name(b.pool[int.widen(row.results.start)])
     let dst = destination(s, res)
+    // Materialize every needed arm (including any `CanonFloat`) BEFORE emitting
+    // `cmp test, #0` so no flag-writing load can sit between the compare and `CSEL`.
     match (constant_of(s, yn), constant_of(s, nn)) {
         (Some(0), Some(0)) => {
             emit(
@@ -2158,38 +2225,45 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
                 aarch64.MoveWide(op: aarch64.Movz, width: aarch64.X64, rd: dst, imm: 0, shift: 0),
             )
         }
-        (Some(1), Some(0)) => emit(mut ops, cset(dst, cond)),
-        (Some(0), Some(1)) => emit(mut ops, cset(dst, invert(cond))),
-        (
-            Some(0xFFFFFFFFFFFFFFFF),
-            Some(0)
-        ) => emit(
-            mut ops,
-            aarch64.Select(
-                op: aarch64.Csinv,
-                width: aarch64.X64,
-                cond: invert(cond),
-                rd: dst,
-                rn: aarch64.ZR,
-                rm: aarch64.ZR,
-            ),
-        ),
-        (
-            Some(0),
-            Some(0xFFFFFFFFFFFFFFFF)
-        ) => emit(
-            mut ops,
-            aarch64.Select(
-                op: aarch64.Csinv,
-                width: aarch64.X64,
-                cond: cond,
-                rd: dst,
-                rn: aarch64.ZR,
-                rm: aarch64.ZR,
-            ),
-        ),
+        (Some(1), Some(0)) => {
+            emit_select_test(mut ops, s, test_val)
+            emit(mut ops, cset(dst, cond))
+        }
+        (Some(0), Some(1)) => {
+            emit_select_test(mut ops, s, test_val)
+            emit(mut ops, cset(dst, invert(cond)))
+        }
+        (Some(0xFFFFFFFFFFFFFFFF), Some(0)) => {
+            emit_select_test(mut ops, s, test_val)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinv,
+                    width: aarch64.X64,
+                    cond: invert(cond),
+                    rd: dst,
+                    rn: aarch64.ZR,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (Some(0), Some(0xFFFFFFFFFFFFFFFF)) => {
+            emit_select_test(mut ops, s, test_val)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinv,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: aarch64.ZR,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
         (_, Some(0)) => {
             let yes = operand(mut ops, s, T1, yn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
@@ -2204,6 +2278,7 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
         }
         (_, Some(1)) => {
             let yes = operand(mut ops, s, T1, yn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
@@ -2218,6 +2293,7 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
         }
         (_, Some(0xFFFFFFFFFFFFFFFF)) => {
             let yes = operand(mut ops, s, T1, yn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
@@ -2232,6 +2308,7 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
         }
         (Some(0), _) => {
             let no = operand(mut ops, s, T2, nn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
@@ -2246,6 +2323,7 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
         }
         (Some(1), _) => {
             let no = operand(mut ops, s, T2, nn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
@@ -2260,6 +2338,7 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
         }
         (Some(0xFFFFFFFFFFFFFFFF), _) => {
             let no = operand(mut ops, s, T2, nn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
@@ -2275,6 +2354,7 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
         (None | Some(_), None | Some(_)) => {
             let yes = operand(mut ops, s, T1, yn)
             let no = operand(mut ops, s, T2, nn)
+            emit_select_test(mut ops, s, test_val)
             emit(
                 mut ops,
                 aarch64.Select(
