@@ -226,13 +226,13 @@ fn trade_input(mut held: Arc[Bytes], take input: Bytes) -> Bytes {
 }
 
 // Reads the next of the requests that arrived together where it is. None needs a receive.
-fn read_waiting(wire: WireBody, mut h: http1.Head, start: u64, cfg: Config) -> Option[HeadResult] {
+fn read_waiting(wire: WireBody, mut held: HeadBox, start: u64, cfg: Config) -> Option[HeadResult] {
     let mut cur = http1.cursor_at(wire.input_at)
-    match scan_head(wire.input, mut h, mut cur, cfg.head_max, cfg.fields_max) {
+    match scan_received(wire.input, mut held, mut cur, cfg) {
         HeadComplete => Some(Ready(start)),
         HeadRefused(status) => Some(Rejected(status)),
         HeadNeeds => {
-            h.count = 0
+            held.head.count = 0
             None
         },
     }
@@ -1566,59 +1566,85 @@ type IdleJob[S: send]: send {
 // A request's head stays in one block for the whole connection.
 type HeadBox: send {
     head: http1.Head,
-    wire: Inline[u8, 128],
-    remembered: bool
+    wire: Inline[u8, 256],
+    remembered: u64
 }
 
-fn take_head(take saved: Option[Box[HeadBox]], fresh: bool) -> Box[HeadBox] {
+fn take_head(take saved: Option[Box[HeadBox]]) -> Box[HeadBox] {
     let mut held = match take saved {
         Some(take h) => take h,
-        None => return box.new(HeadBox(head: http1.head(), wire: [0; 128], remembered: false)),
+        None => return box.new(HeadBox(head: http1.head(), wire: [0; 256], remembered: 0)),
     }
-    if !fresh || !held.remembered {
-        held.remembered = false
+    if held.remembered == 0 {
         held.head.count = 0
     }
     take held
 }
 
-// Only a complete head starting at offset zero can reuse all its spans. Include the
-// terminator in the comparison and leave any body or following head to the decoder.
+fn move_span(mut span: http1.Span, old: u64, start: u64) noalloc {
+    span.start = span.start - old + start
+    span.end = span.end - old + start
+}
+
+fn move_head(mut h: http1.Head, old: u64, start: u64) noalloc {
+    move_span(mut h.method, old, start)
+    move_span(mut h.target, old, start)
+    for i in 0u64 .. order.min(h.count, 64) {
+        move_span(mut h.fields[i].name, old, start)
+        move_span(mut h.fields[i].value, old, start)
+    }
+    if h.rules.host.end != 0 {
+        move_span(mut h.rules.host, old, start)
+    }
+    if h.rules.framing.lengths != 0 {
+        move_span(mut h.rules.framing.length, old, start)
+    }
+    h.end = h.end - old + start
+}
+
+// Compare the entire head including its terminator. Only spans move between
+// pipelined copies. The decoder always reads the current request's body.
 fn scan_received(
     b: Bytes,
     mut held: HeadBox,
     mut cur: http1.Cursor,
     cfg: Config,
 ) -> HeadScan noalloc {
-    if held.remembered {
-        let n = held.head.end
-        if list.len(b) >= n && list.slice(b, 0, n) == bytebuf.view_inline(held.wire, 0, n) {
+    let n = held.remembered
+    let start = cur.start
+    if n != 0 {
+        if list.len(b) - start >= n
+            && list.slice(b, start, start + n) == bytebuf.view_inline(held.wire, 0, n) {
+            let old = held.head.end - n
+            if old != start {
+                move_head(mut held.head, old, start)
+            }
             return HeadComplete
         }
-        held.remembered = false
+        held.remembered = 0
         held.head.count = 0
     }
     let scanned = scan_head(b, mut held.head, mut cur, cfg.head_max, cfg.fields_max)
     if scanned == HeadComplete {
-        remember_head(mut held, b)
+        remember_head(mut held, b, start)
     }
     scanned
 }
 
-fn remember_head(mut held: HeadBox, b: Bytes) noalloc {
-    let n = held.head.end
-    if n < 16 || n > 128 {
+fn remember_head(mut held: HeadBox, b: Bytes, start: u64) noalloc {
+    let n = held.head.end - start
+    if n < 16 || n > 256 {
         return
     }
     let mut at = 0u64
     while at < n - 16 {
-        let block: Simd[u8, 16] = list.lanes(b, at)
+        let block: Simd[u8, 16] = list.lanes(b, start + at)
         inline.set_lanes(mut held.wire, at, block)
         at += 16
     }
-    let tail: Simd[u8, 16] = list.lanes(b, n - 16)
+    let tail: Simd[u8, 16] = list.lanes(b, held.head.end - 16)
     inline.set_lanes(mut held.wire, n - 16, tail)
-    held.remembered = true
+    held.remembered = n
 }
 
 type MatchedRoute: key = MatchedSegments(u64) | MatchedDirect(u64)
