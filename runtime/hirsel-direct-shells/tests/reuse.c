@@ -924,12 +924,15 @@ static uint8_t ring_beside(Context *ctx, void *result, void *input) {
 }
 
 static uint8_t await_bell(Context *ctx, void *result, void *input) {
-    return !hirsel_core_receive(ctx, (Channel *)*(Word *)input, result, 0).transferred;
+    Word *wait = (Word *)*(Word *)input;
+    assert(check_guard() == wait[0]);
+    return !hirsel_core_receive(ctx, (Channel *)wait[1], result, 0).transferred;
 }
 
 static uint8_t hold_child(Context *ctx, void *result, void *input) {
     Word value = 0;
-    HirselCoreTask *child = spawn_limited(ctx, await_bell, *(Word *)input, 4096);
+    Word wait[] = {check_guard(), *(Word *)input};
+    HirselCoreTask *child = spawn_limited(ctx, await_bell, (Word)wait, 4096);
     HirselCoreJoin j = hirsel_core_join(ctx, child, &value, 0);
     assert(j.status == 1 && !j.causes);
     assert(!hirsel_core_task_drop(ctx, child));
@@ -951,8 +954,8 @@ static uint8_t cancel_joiner(Context *ctx, void *result, void *input) {
 
 // A chain of joins parks on its last task and comes back one task at a time
 // beside a running sibling. Each keeps its frames and has a whole stack below
-// it, so the child of a wide frame gets another mapping. A joiner that can
-// still be cancelled must wake while its child stays parked.
+// it, so the child of a wide frame gets another mapping. Cancelling a joiner
+// must reach the parked child sharing its stack before the joiner can return.
 static void shared_joins(Context *ctx) {
     HirselCoreValueLayout word = {8, 8, 8, NULL};
     bell[0] = hirsel_core_channel_new(ctx, 1, word, 0);

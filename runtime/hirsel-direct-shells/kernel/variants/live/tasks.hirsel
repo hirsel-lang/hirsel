@@ -424,7 +424,7 @@ fn new_sibling(a: u64, t: u64) -> bool noalloc {
 }
 
 // A task that is not a unit keeps three facts in its unused unit queue: the
-// context that spawned it, whether its join is final, and the steps its turn
+// context that spawned it, the child running below it, and the steps its turn
 // began with.
 @private_kernel
 fn spawned_by(t: u64) -> u64 noalloc {
@@ -432,7 +432,7 @@ fn spawned_by(t: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn final_join(t: u64) -> u64 noalloc {
+fn nested_child(t: u64) -> u64 noalloc {
     t + rt.offset_of(DirectTask, unit_queue) + rt.offset_of(TaskQueue, tail)
 }
 
@@ -452,32 +452,33 @@ fn turn_used(ctx: u64, window: u64) -> u64 noalloc {
     }
 }
 
-// Runs a new child below its joiner's frames. Only the child's end can wake
-// the joiner: every join from here to the main task is final, so no one is
-// left who could cancel any of them. The child has a whole stack beneath it
-// or is refused. While it is suspended the tasks above it are on no queue.
+// A local task handle cannot cross a unit. The dispatcher alone installs,
+// cancels through and removes this edge. The joiner stays off every queue
+// until its child returns, even if the child itself suspends. A unit root
+// has its own queue here and can be cancelled by a different dispatcher.
 @private_kernel
 fn run_joined(ctx: u64, q: u64, t: u64) -> bool noalloc {
     let base = rt.stack_alloc(160, 16) + 160
     let cx = rt.borrow(DirectContext, ctx)
     let state = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
     if ctx == cx.unit_root
-        || rt.load64(final_join(t)) == 0
         || (state.front | state.compute_head) != 0
         || (state.spent & 0x7fffffffffffffff) >= 16384
         || rt.atomic_load64(child_notices(cx.unit_root), Acquire) != 0 {
         false
     } else {
         let jv = rt.borrow_mut(DirectTask, cx.task)
-        let low = jv.stack - (jv.stack & 4095) + stack_guard()
-        if (jv.stack & 64) != 0 || base - low < 16777216 {
+        let small = (jv.stack & 64) != 0
+        let low = jv.stack - (jv.stack & 4095) + if small { 4096 } else { stack_guard() }
+        let need = if small { entry_need(t) } else { 0 }
+        if base - low < (if need == 0 { 16777216 } else { need + 16384 }) {
             false
         } else {
             let tv = rt.borrow_mut(DirectTask, t)
             let child = tv.child
             let cc = rt.borrow_mut(DirectContext, child)
             let blocked = trace_stop(ctx, 2, 3)
-            wait_for(ctx, t + rt.offset_of(DirectTask, completion_state), 0, 0)
+            wait_for(ctx, t + rt.offset_of(DirectTask, completion_state), 0, 6)
             if cx.step_account != 0 {
                 flush_steps(ctx)
             }
@@ -486,7 +487,12 @@ fn run_joined(ctx: u64, q: u64, t: u64) -> bool noalloc {
             tv.virtual_next = 0
             cc.stack_limit = base - 7864320
             tv.sp = base
-            tv.stack = deepen(jv.stack, (stack_top(cx.task) - base) >> 12)
+            tv.stack = if small {
+                jv.stack
+            } else {
+                deepen(jv.stack, (stack_top(cx.task) - base) >> 12)
+            }
+            rt.store64(nested_child(cx.task), child)
             rt.tls_set(child)
             hirsel_core_refunds_drain(child)
             rt.store64(turn_window(t), cc.step_window + cc.step_tail)
@@ -495,6 +501,7 @@ fn run_joined(ctx: u64, q: u64, t: u64) -> bool noalloc {
             if cc.step_account != 0 {
                 flush_steps(child)
             }
+            rt.store64(nested_child(cx.task), 0)
             jv.stack = tv.stack
             rt.tls_set(ctx)
             complete_task(t, 0)
@@ -1206,7 +1213,27 @@ pub fn hirsel_core_cancel(ctx: u64, t: u64) noalloc {
             discard(p)
         }
     }
-    cancel_task(child)
+    if rt.borrow(DirectContext, child).unit_root == child {
+        cancel_task(child)
+    } else {
+        // The join is a cancellation point. Leave the request on each
+        // joiner for its own poll and cleanup, and wake only the leaf.
+        let mut current = child
+        let mut next = rt.load64(nested_child(t))
+        while next != 0 {
+            rt.atomic_store8(current + rt.offset_of(DirectContext, cancel_flag), 1, Release)
+            if hirsel_core_cancel_visible(current) != 0u8 {
+                current = next
+                next = rt.load64(nested_child(rt.borrow(DirectContext, current).task))
+            } else {
+                current = 0
+                next = 0
+            }
+        }
+        if current != 0 {
+            cancel_task(current)
+        }
+    }
 }
 
 @private_kernel
@@ -1289,24 +1316,19 @@ pub fn hirsel_core_join(ctx: u64, t: u64, dest: u64, site: u64) -> Join noalloc 
     let tv = rt.borrow(DirectTask, t)
     let q = queue(ctx)
     let local = indexed_queue(ctx) && queue(tv.child) == q
-    if local {
-        let cx = rt.borrow(DirectContext, ctx)
-        if (ctx == cx.root || (ctx != cx.unit_root && rt.load64(final_join(cx.task)) != 0))
-            && rt.atomic_load8(tv.child + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0 {
-            rt.store64(final_join(t), 1)
-        }
-    }
     while rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0
         && hirsel_core_cancel_visible(ctx) == 0u8 {
         let fresh = local && tv.sp == 0 && tv.prev != 0
-        if !fresh || !run_joined(ctx, q, t) {
+        // A join with other direct handles must be free to unwind and
+        // cancel them before waiting for this child's cleanup (CONC-8).
+        if !fresh || site >> 63 != 0 || !run_joined(ctx, q, t) {
             if fresh && ctx != rt.borrow(DirectContext, ctx).unit_root {
                 prefer_join(q, ctx, t)
             }
             suspend_wait(ctx, 0xffffffffffffffff, t)
         }
     }
-    if hirsel_core_poll_cancel(ctx, site) != 0u8 {
+    if hirsel_core_poll_cancel(ctx, site & 0x7fffffffffffffff) != 0u8 {
         Join(kind: 0u8, causes: 0, status: 1u8)
     } else {
         consume(ctx, t, dest, false)

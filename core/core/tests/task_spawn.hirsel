@@ -2064,12 +2064,39 @@ fn unshielded_sleeper(c: Clock, take tx: Sender[u64]) {
     result.unwrap(channel.try_send(tx, 99))
 }
 
-type OrdinaryWait: key = Join | JoinUntil | SetNext
+resource type ShieldedJoin {
+    child: Option[Task[()]],
+} drop(s) {
+    if let Some(take child) = replace(mut s.child, None) {
+        result.unwrap(task.join(take child))
+    }
+}
+
+fn join_sleeper(tasks: Tasks, c: Clock, take tx: Sender[u64]) {
+    let child = task.spawn(tasks, bytes 4096, c, take tx, unshielded_sleeper)
+    result.unwrap(task.join(take child))
+}
+
+fn wait_in_cleanup(c: Clock) {
+    let _park = result.unwrap(ShieldedPark(c: c, until: 50))
+}
+
+fn join_beside_sleeper(tasks: Tasks, c: Clock, take tx: Sender[u64]) {
+    let _other = task.spawn(tasks, bytes 4096, c, take tx, unshielded_sleeper)
+    let child = task.spawn(tasks, bytes 4096, c, wait_in_cleanup)
+    result.unwrap(task.join(take child))
+}
+
+type OrdinaryWait: key = Join | JoinUntil | SetNext | JoinTwice | InFinalizer
 
 fn waiting_join_or_next(tasks: Tasks, c: Clock, take tx: Sender[u64], op: OrdinaryWait) {
-    let child = task.spawn(tasks, bytes 4096, c, take tx, unshielded_sleeper)
+    let child = if op == JoinTwice || op == InFinalizer {
+        task.spawn(tasks, bytes 16384, tasks, c, take tx, join_sleeper)
+    } else {
+        task.spawn(tasks, bytes 4096, c, take tx, unshielded_sleeper)
+    }
     match op {
-        Join => {
+        Join | JoinTwice => {
             let _ = task.join(take child)
         },
         JoinUntil => {
@@ -2080,12 +2107,18 @@ fn waiting_join_or_next(tasks: Tasks, c: Clock, take tx: Sender[u64], op: Ordina
             let _ = task.add(mut s, take child)
             let _ = task.next(mut s, Never)
         },
+        InFinalizer => {
+            let guard = result.unwrap(ShieldedJoin(child: Some(take child)))
+            drop(take guard)
+            task.check_cancel()
+            fail("shield lost the pending cancellation")
+        },
     }
 }
 
 @test
 fn cancelled_owner_ordinary_join_and_next_still_interrupt(tasks: Tasks) {
-    for op in [Join, JoinUntil, SetNext] {
+    for op in [Join, JoinUntil, SetNext, JoinTwice, InFinalizer] {
         let (c, h) = provide.clock(0, 0)
         let mut hand = take h
         let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
@@ -2097,6 +2130,11 @@ fn cancelled_owner_ordinary_join_and_next_still_interrupt(tasks: Tasks) {
         }
         assert(clock.idle(mut hand) == Some(expected_idle))
         task.cancel(mut parent)
+        if op == InFinalizer {
+            assert(clock.idle(mut hand) == Some(100))
+            clock.advance_to(mut hand, 100)
+            assert(result.unwrap(channel.receive(rx)) == 99)
+        }
         assert(clock.idle(mut hand) == None)
         let Error(Cancelled(chain)) = task.join(take parent) else {
             fail("ordinary join/join_until/next was not interrupted by cancellation")
@@ -2113,6 +2151,19 @@ fn cancelled_owner_ordinary_join_and_next_still_interrupt(tasks: Tasks) {
             fail("child ran past cancellation")
         }
     }
+    // CONC-8 requires cancellation of the sibling before waiting for
+    // the joined child's shielded cleanup. Observe it before advancing.
+    let (c, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let mut parent = task.spawn(tasks, bytes 65536, tasks, c, take tx, join_beside_sleeper)
+    assert(clock.idle(mut hand) == Some(50))
+    task.cancel(mut parent)
+    assert(clock.idle(mut hand) == Some(50))
+    let closed = channel.try_receive(rx)
+    clock.advance_to(mut hand, 50)
+    let Error(Cancelled(_)) = task.join(take parent) else { fail("join ignored cancellation") }
+    let Error(Closed) = take closed else { fail("sibling still waiting") }
 }
 
 fn cancelled_with_completed_failing_result(tasks: Tasks, c: Clock, grouped: bool) {
