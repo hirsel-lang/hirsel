@@ -895,7 +895,7 @@ pub fn hirsel_core_receiver_close(p: u64) noalloc {
             owed = signal_shared_wait_deferred(rt.borrow(InboxWatch, watched).unit, 0)
         }
         owed = owed | wake_room(p)
-    } else {
+    } else if rt.borrow(PlainChannel, p).senders != 0 {
         owed = channel_wake(p, true, true, 0)
     }
     if connection {
@@ -952,7 +952,12 @@ fn receiver_recipe() -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_receiver_drop(ctx: u64, p: u64) -> u8 noalloc {
-    if drain(ctx, 0, p, receiver_recipe(), 0, 0) {
+    let common = rt.borrow(ChannelCommon, p)
+    if common.rows == 0 && common.depth == 0 {
+        hirsel_core_receiver_close(p)
+        release_plain(p)
+        0u8
+    } else if drain(ctx, 0, p, receiver_recipe(), 0, 0) {
         1u8
     } else {
         0u8
@@ -994,6 +999,32 @@ fn channel_retry(
     )
 }
 
+// Moves an item of any size. The caller saw the item or the free slot, and no cancellation.
+@private_kernel
+fn move_ready(ctx: u64, p: u64, data: u64, n: u64, send: bool) noalloc {
+    let size = rt.borrow(ChannelCommon, p).stride
+    let mut from = data
+    let mut to = data
+    let mut left = n
+    if send {
+        to = ring_step(p, p + rt.offset_of(PlainChannel, tail), bytes[PlainChannel])
+        left = n + 1
+    } else {
+        from = ring_step(p, channel_head(p), bytes[PlainChannel])
+        left = n - 1
+    }
+    if !copy_short_item(to, from, size) {
+        copy_other_item(to, from, size)
+    }
+    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), left, Release)
+    if activity_watchers(ctx) != 0 {
+        publish_progress(ctx)
+    }
+    if pending_plain(p) {
+        notify_owed(wake_plain(p, send, rt.borrow(DirectContext, ctx).unit_root))
+    }
+}
+
 // A set cancellation flag, including in a shielded scope, takes the full
 // channel_wait path. A ready word with a clear flag needs no park or retry.
 @private_kernel
@@ -1011,6 +1042,11 @@ pub fn hirsel_core_send(ctx: u64, p: u64, data: u64, site: u64) -> Transfer noal
         if pending_plain(p) {
             notify_owed(wake_plain(p, true, rt.borrow(DirectContext, ctx).unit_root))
         }
+        Transfer(transferred: true, status: 0u8)
+    } else if ready
+        && n < rt.borrow(ChannelCommon, p).capacity
+        && rt.borrow(ChannelCommon, p).open != 0 {
+        move_ready(ctx, p, data, n, true)
         Transfer(transferred: true, status: 0u8)
     } else {
         let result = channel_wait(ctx, p, true, data, 0, 0xffffffffffffffff)
@@ -1034,6 +1070,9 @@ pub fn hirsel_core_receive(ctx: u64, p: u64, data: u64, site: u64) -> Transfer n
         if pending_plain(p) {
             notify_owed(wake_plain(p, false, rt.borrow(DirectContext, ctx).unit_root))
         }
+        Transfer(transferred: true, status: 0u8)
+    } else if ready && n != 0 {
+        move_ready(ctx, p, data, n, false)
         Transfer(transferred: true, status: 0u8)
     } else {
         let result = channel_wait(ctx, p, false, data, 0, 0xffffffffffffffff)
@@ -1180,7 +1219,8 @@ pub fn hirsel_core_conn_send(
                     publish_progress(ctx)
                 }
                 let front = conn.ring.receivers
-                if n == 0 && front != 0
+                if n == 0
+                    && front != 0
                     && takes_item(front, rt.borrow(DirectContext, ctx).unit_root) {
                     deliver_copy(ctx, p, data, front)
                 } else {
@@ -1207,10 +1247,7 @@ pub fn hirsel_core_conn_send(
                 && depth < conn.common.capacity
                 && (
                     !wait
-                        || rt.atomic_load8(
-                            ctx + rt.offset_of(DirectContext, cancel_flag),
-                            Acquire,
-                        )
+                        || rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire)
                             == 0
                         || hirsel_core_cancel_visible(ctx) == 0u8
                 )
