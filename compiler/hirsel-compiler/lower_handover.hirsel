@@ -1,0 +1,1564 @@
+// A clone whose original nothing reads again before this body releases it takes the storage of the
+// original, which is left owning nothing.
+
+// The place of a typed address by the slot or the value its path starts from.
+type Spot: send {
+    root: u64,
+    steps: List[source.closed_ops.AddrStep],
+}
+
+// What one index of an emptied place says about the places emptied so far. They come in the order
+// of their indices, so an index that only grew leaves each of them behind it.
+const TURN_PAST: u8 = 0
+
+const TURN_HERE: u8 = 1
+
+const TURN_LOST: u8 = 2
+
+const MAX_TURNS: u64 = 8
+
+// How a place lies to the emptied one: Within also stands for places that may overlap it.
+type Meeting: plain + key = Apart | Around(bool) | Within
+
+type Handover {
+    spots: List[Option[Spot]],
+    named: List[u32],
+    constants: Map[u32, u64],
+    after: Map[u32, u32],
+    released: Map[u64, bool],
+    borrowed: Map[u64, bool],
+    kinds: Map[u32, bool],
+}
+
+type Acts {
+    reads: List[u32],
+    writes: List[u32],
+    uses: List[u32],
+    makes: List[u32],
+}
+
+fn slot_root(slot: u32) -> u64 {
+    int.widen::[u32, u64](slot) * 2
+}
+
+fn value_root(v: u32) -> u64 {
+    int.widen::[u32, u64](v) * 2 + 1
+}
+
+// Whether a value is as small as a copy of it would be.
+const FITTED: u8 = 56
+
+fn hands_over(p: Program) -> bool {
+    !p.tasks && p.addressing != NamedRoom && p.component_headers == None
+}
+
+// Whether a `t` owns only blocks that nothing else can name, count or refuse to copy.
+fn sole_storage(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut kinds: Map[u32, bool],
+) -> bool {
+    if let Some(known) = ir.map_get(kinds, t) {
+        return known
+    }
+    let mut open: List[u32] = ir.empty_list()
+    let sole = sole_type(m, c, t, mut open)
+    ir.map_insert(mut kinds, t, sole)
+    if sole {
+        for x in open {
+            ir.map_insert(mut kinds, x, true)
+        }
+    }
+    sole
+}
+
+// Whether a `t` is one count of a block that others may hold as well.
+fn counted_handle(c: check.Checked, t: u32) -> bool {
+    if let types.RcOf(_) | types.ArcOf(_) = c.tys[int.widen(t)] {
+        true
+    } else {
+        false
+    }
+}
+
+fn sole_type(m: source.syntax.Module, c: check.Checked, t: u32, mut open: List[u32]) -> bool {
+    if t == types.NO_TYPE {
+        return false
+    }
+    if types.plain(m, c.tys, c.field_ty, t) || t == types.STRING {
+        return types.shown_type(c.tys, t) == t && !compact(c, t) && !borrows_temp(m, c.tys, t)
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE || types.is_held(t) {
+        return false
+    }
+    if position(open, t) != None {
+        return true
+    }
+    ir.push(mut open, t)
+    sole_parts(m, c, t, mut open)
+}
+
+fn sole_parts(m: source.syntax.Module, c: check.Checked, t: u32, mut open: List[u32]) -> bool {
+    if resource_of(m, c, t) != None || holds_view(m, c, t) {
+        return false
+    }
+    let arms = match c.tys[int.widen(t)] {
+        types.ListOf(el) => return sole_type(m, c, el, mut open),
+        types.BoxOf(el) => return sole_type(m, c, el, mut open),
+        types.InlineOf(element: el, ..) => return sole_type(m, c, el, mut open),
+        types.MapOf(k: k, v: v) => {
+            return sole_type(m, c, k, mut open) && sole_type(m, c, v, mut open)
+        },
+        types.RecordOf(r) => {
+            if m.records[int.widen(r)].is_scoped {
+                return false
+            }
+            1u32
+        },
+        types.TupleOf(..) => 1u32,
+        types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) => types.tags(m, c.tys, t),
+        types.Fixed
+            | types.Formal(..)
+            | types.Applied(..)
+            | types.SecretOf(..)
+            | types.ServedOf(..)
+            | types.CallOf(..)
+            | types.StaticFnOf(..)
+            | types.CodeOf(..)
+            | types.ViewParamOf(..)
+            | types.SenderOf(..)
+            | types.ReceiverOf(..)
+            | types.SharedOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.CellOf(..)
+            | types.ArcOf(..)
+            | types.RcOf(..)
+            | types.ClientOf(..)
+            | types.InboxOf(..)
+            | types.TaskOf(..)
+            | types.TaskSetOf(..)
+            | types.ItemPoolOf(..)
+            | types.PoolLeaseOf(..)
+            | types.LatestOf(..)
+            | types.PublisherOf(..)
+            | types.ReaderOf(..)
+            | types.FrozenBuffer
+            | types.ColumnsOf(..)
+            | types.SimdOf(..)
+            | types.OptionViewOf(..)
+            | types.CallableOf(..) => return false,
+    }
+    for k in 0u32 .. arms {
+        for part in types.payload(m, c.tys, c.field_ty, t, k) {
+            if !sole_type(m, c, part, mut open) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn copies_out(
+    m: source.syntax.Module,
+    c: check.Checked,
+    inst: source.closed_ops.Inst,
+) -> Option[(u32, u32)] {
+    let Call(PrimitiveCall(code, _), site, args, _, _) = inst else {
+        return None
+    }
+    let explicit = code == closed.NATIVE_MEMBER
+        && site != check.NONE
+        && (
+            c.kind[int.widen(site)] == check.CLONE
+                || c.kind[int.widen(site)] == check.HANDLE_CALL && check.payload_clone(m, site)
+        )
+    if !explicit && code != closed.NATIVE_CLONE {
+        return None
+    }
+    if list.len(args) != 2 || !args[0].is_place || !args[1].is_place {
+        return None
+    }
+    Some((args[0].id, args[1].id))
+}
+
+// The names one instruction reads and makes. None for one this pass does not follow.
+fn acts_of(inst: source.closed_ops.Inst) -> Option[Acts] {
+    let mut a = Acts(reads: [], writes: [], uses: [], makes: [])
+    match inst {
+        Const(d, _) | Static(d, _) | Function(d, _) | Descriptor(d, _) => ir.push(mut a.makes, d),
+        Unary(d, _, x, _) | ScalarUnary(d, _, x) | MaskBit(d, x, _, _) => {
+            ir.push(mut a.makes, d)
+            ir.push(mut a.uses, x)
+        },
+        Binary(d, _, x, y, _) | Compare(d, _, x, y) => {
+            ir.push(mut a.makes, d)
+            ir.push(mut a.uses, x)
+            ir.push(mut a.uses, y)
+        },
+        Convert(d, flag, x, _) => {
+            ir.push(mut a.makes, d)
+            if let Some(f) = flag {
+                ir.push(mut a.makes, f)
+            }
+            ir.push(mut a.uses, x)
+        },
+        IntOp(d, flag, _, _, x, y) => {
+            ir.push(mut a.makes, d)
+            if let Some(f) = flag {
+                ir.push(mut a.makes, f)
+            }
+            ir.push(mut a.uses, x)
+            ir.push(mut a.uses, y)
+        },
+        FloatFma(d, x, y, z) => {
+            ir.push(mut a.makes, d)
+            ir.push(mut a.uses, x)
+            ir.push(mut a.uses, y)
+            ir.push(mut a.uses, z)
+        },
+        Load(d, at, _) => {
+            ir.push(mut a.makes, d)
+            ir.push(mut a.reads, at)
+        },
+        Store(at, x) => {
+            ir.push(mut a.writes, at)
+            ir.push(mut a.uses, x)
+        },
+        Copy(to, from, CopyWhole, _, _) => {
+            ir.push(mut a.writes, to)
+            ir.push(mut a.reads, from)
+        },
+        Call(callee, _, args, results, _) => {
+            match callee {
+                DirectCall(_) | PrimitiveCall(..) => {},
+                IndirectCall(v) => ir.push(mut a.uses, v),
+                ClosureCall(at) => ir.push(mut a.reads, at),
+            }
+            for x in args {
+                if x.id == check.NONE {
+                    continue
+                }
+                if x.is_place {
+                    ir.push(mut a.reads, x.id)
+                } else {
+                    ir.push(mut a.uses, x.id)
+                }
+            }
+            ir.extend(mut a.makes, results)
+        },
+        TagWrite(at, _) => ir.push(mut a.reads, at),
+        Step(_) | Point(_) | Count(..) => {},
+        source.closed_ops.Const(..)
+            | source.closed_ops.Static(..)
+            | source.closed_ops.Function(..)
+            | source.closed_ops.Descriptor(..)
+            | source.closed_ops.Unary(..)
+            | source.closed_ops.Binary(..)
+            | source.closed_ops.Compare(..)
+            | source.closed_ops.Convert(..)
+            | source.closed_ops.IntOp(..)
+            | source.closed_ops.FloatFma(..)
+            | source.closed_ops.ScalarUnary(..)
+            | source.closed_ops.Locate(..)
+            | source.closed_ops.Load(..)
+            | source.closed_ops.Store(..)
+            | source.closed_ops.SlotLive(..)
+            | source.closed_ops.SlotDead(..)
+            | source.closed_ops.MaskBit(..)
+            | source.closed_ops.Call(..)
+            | source.closed_ops.Address(..)
+            | source.closed_ops.Create(..)
+            | source.closed_ops.Discard(..)
+            | source.closed_ops.ChargeEnter(..)
+            | source.closed_ops.ChargeLive(..)
+            | source.closed_ops.ChargeRefund(..)
+            | source.closed_ops.Copy(..)
+            | source.closed_ops.Grow(..)
+            | source.closed_ops.TagRead(..)
+            | source.closed_ops.TagWrite(..)
+            | source.closed_ops.RegionOpen(..)
+            | source.closed_ops.RegionClose(..)
+            | source.closed_ops.RegionTrim(..)
+            | source.closed_ops.Drop(..)
+            | source.closed_ops.Share(..)
+            | source.closed_ops.Release(..)
+            | source.closed_ops.Unique(..)
+            | source.closed_ops.Step(..)
+            | source.closed_ops.Promote(..)
+            | source.closed_ops.VecWidth(..)
+            | source.closed_ops.VecOp(..)
+            | source.closed_ops.VecTernary(..)
+            | source.closed_ops.VecShuffle(..)
+            | source.closed_ops.VecGetLane(..)
+            | source.closed_ops.VecPutLane(..)
+            | source.closed_ops.Invariant(..)
+            | source.closed_ops.Point(..)
+            | source.closed_ops.ClosureInit(..)
+            | source.closed_ops.CarrierInit(..)
+            | source.closed_ops.SeqItem(..)
+            | source.closed_ops.SeqTruncate(..)
+            | source.closed_ops.Exchange(..)
+            | source.closed_ops.BoundBytesEnter(..)
+            | source.closed_ops.BoundBytesLeave
+            | source.closed_ops.BoundStepsEnter(..)
+            | source.closed_ops.BoundStepsLeave(..)
+            | source.closed_ops.IsolateEnter(..)
+            | source.closed_ops.IsolateLeave
+            | source.closed_ops.IsolateCatchCauses(..)
+            | source.closed_ops.IsolateFailCauses(..)
+            | source.closed_ops.IsolateCauseItem(..)
+            | source.closed_ops.IsolateCauseNext(..)
+            | source.closed_ops.Refuse(..)
+            | source.closed_ops.Count(..)
+            | source.closed_ops.Ended(..)
+            | source.closed_ops.Moved(..) => return None,
+    }
+    Some(take a)
+}
+
+fn made_by(inst: source.closed_ops.Inst) -> List[u32] {
+    if let Address(v, _) | TagRead(v, _) = inst {
+        return [v]
+    }
+    match acts_of(inst) {
+        Some(a) => clone(a.makes),
+        None => [],
+    }
+}
+
+fn step_index(step: source.closed_ops.AddrStep) -> Option[u32] {
+    if let IndexStep(v) | ElemStep(v) = step {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn spot_of(f: source.closed_ops.TypedBody, mut h: Handover, at: u32, depth: u64) -> Option[Spot] {
+    let k: u64 = int.widen(at)
+    if let Some(known) = h.spots[k] {
+        return Some(clone(known))
+    }
+    if depth > list.len(f.addresses) {
+        return None
+    }
+    let spec = view f.addresses[k]
+    let base = if spec.base_kind == 2 {
+        Some(spec.base_id)
+    } else if spec.base_kind == 1 && h.named[int.widen(spec.base_id)] != check.NONE {
+        Some(h.named[int.widen(spec.base_id)])
+    } else {
+        None
+    }
+    let mut spot = if let Some(under) = base {
+        spot_of(f, mut h, under, depth + 1)?
+    } else if spec.base_kind == 1 {
+        Spot(root: value_root(spec.base_id), steps: [])
+    } else {
+        Spot(root: slot_root(spec.base_id), steps: [])
+    }
+    ir.extend(mut spot.steps, spec.steps)
+    h.spots[k] = Some(clone(spot))
+    Some(take spot)
+}
+
+fn handover_facts(f: source.closed_ops.TypedBody) -> Handover {
+    let mut h = Handover(
+        spots: list.new(),
+        named: ir.empty_list(),
+        constants: map.new(),
+        after: map.new(),
+        released: map.new(),
+        borrowed: map.new(),
+        kinds: map.new(),
+    )
+    ir.fill(mut h.named, list.len(f.values), check.NONE)
+    for _ in f.addresses {
+        list.push(mut h.spots, None)
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if let Address(v, at) = inst {
+                h.named[int.widen(v)] = at
+            } else if let Const(v, bits) = inst {
+                ir.map_insert(mut h.constants, v, bits)
+            }
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if let Drop(at, _, _) = inst {
+                if let Some(q) = spot_of(f, mut h, at, 0) {
+                    ir.map_insert(mut h.released, q.root, true)
+                }
+            } else if let IntOp(sum, None, 0, 0, x, y) = inst {
+                if ir.map_get(h.constants, y) == Some(1u64) {
+                    ir.map_insert(mut h.after, sum, x)
+                }
+            }
+        }
+    }
+    take h
+}
+
+fn same_index(h: Handover, a: u32, b: u32) -> bool {
+    a == b
+        || option.is_some(ir.map_get(h.constants, a))
+            && ir.map_get(h.constants, a) == ir.map_get(h.constants, b)
+}
+
+fn other_index(h: Handover, a: u32, b: u32) -> bool {
+    option.is_some(ir.map_get(h.constants, a))
+        && option.is_some(ir.map_get(h.constants, b))
+        && ir.map_get(h.constants, a) != ir.map_get(h.constants, b)
+}
+
+// How `q` lies to the emptied place `p`, whose indices have turned as `turns` says.
+fn meet(h: Handover, p: Spot, q: Spot, turns: List[u8]) -> Meeting {
+    if p.root != q.root {
+        return Apart
+    }
+    let n = list.len(p.steps)
+    let mut sure = true
+    let mut ahead = true
+    let mut at = 0u64
+    for k in 0u64 .. list.len(q.steps) {
+        if k == n {
+            return Within
+        }
+        let a = p.steps[k]
+        let b = q.steps[k]
+        if let Some(i) = step_index(a) {
+            let Some(j) = step_index(b) else {
+                return Within
+            }
+            let turn = turns[at]
+            at += 1
+            if other_index(h, i, j) {
+                return Apart
+            }
+            if !same_index(h, i, j) {
+                sure = false
+                ahead = false
+            } else if turn == TURN_PAST && ahead {
+                return Apart
+            } else if turn != TURN_HERE {
+                sure = false
+                ahead = false
+            }
+            continue
+        }
+        if a == b {
+            continue
+        }
+        if let (FieldStep(_), FieldStep(_)) = (a, b) {
+            return Apart
+        }
+        if let (VariantFieldStep(x, _), VariantFieldStep(y, _)) = (a, b) && x == y {
+            return Apart
+        }
+        if let (DerefStep, HeaderStep(word)) = (a, b) && word != 0 {
+            return Apart
+        }
+        return Within
+    }
+    Around(sure)
+}
+
+fn keeps_loans(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: source.closed_ops.TypedBody,
+    rows: List[u32],
+    mut h: Handover,
+    root: u64,
+) -> bool {
+    if root % 2 == 1 {
+        return true
+    }
+    match f.slots[root / 2] {
+        ValueSlot(ScalarVal(_) | VectorVal(_)) => false,
+        ValueSlot(PointerVal(_)) => true,
+        LayoutSlot(row) => {
+            let t = rows[int.widen(row)]
+            if t != types.NO_TYPE && types.plain(m, c.tys, c.field_ty, t) {
+                return borrows_temp(m, c.tys, t)
+            }
+            !(ir.map_contains(h.released, root) && sole_storage(m, c, t, mut h.kinds))
+        },
+    }
+}
+
+fn plain_result(m: source.syntax.Module, c: check.Checked, inst: source.closed_ops.Inst) -> bool {
+    let Call(callee, site, _, _, _) = inst else {
+        return true
+    }
+    if let PrimitiveCall(code, _) = callee {
+        if code == closed.NATIVE_TRUTH
+            || code == closed.NATIVE_COMPARE
+            || code == closed.NATIVE_TEXT_TEST
+            || code == closed.NATIVE_ROW
+            || code == closed.NATIVE_ORDER_TEST {
+            return true
+        }
+    }
+    site != check.NONE
+        && int.widen(site) < list.len(c.types)
+        && types.plain(m, c.tys, c.field_ty, c.types[int.widen(site)])
+}
+
+// Whether what `inst` makes from a name of storage is that storage, another name of it or a plain
+// answer about it. Nothing else done with such a name is followed.
+fn keeps_track(inst: source.closed_ops.Inst) -> bool {
+    if let Load(..) | Store(..) | Copy(..) | Call(..) | Compare(..) | TagWrite(..) = inst {
+        true
+    } else {
+        false
+    }
+}
+
+// Collect what can still name storage of `p` in `h.borrowed`. False when something outside the
+// frame could.
+fn note_loans(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: source.closed_ops.TypedBody,
+    rows: List[u32],
+    mut h: Handover,
+    p: Spot,
+) -> bool {
+    h.borrowed = map.new()
+    let mut turns: List[u8] = list.new()
+    for _ in p.steps {
+        ir.push(mut turns, TURN_LOST)
+    }
+    let mut more = true
+    while more {
+        more = false
+        for b in f.blocks {
+            for inst in b.insts {
+                if option.is_some(copies_out(m, c, inst)) {
+                    continue
+                }
+                if let Drop(..)
+                    | Locate(..)
+                    | TagRead(..)
+                    | SlotLive(_)
+                    | SlotDead(_)
+                    | Address(..) = inst {
+                    continue
+                }
+                let Some(a) = acts_of(inst) else {
+                    return false
+                }
+                let mut met = false
+                for at in a.reads {
+                    met = met || touches(f, mut h, p, at, turns)
+                }
+                for v in a.uses {
+                    met = met || names(f, mut h, p, v, turns)
+                }
+                if !met {
+                    continue
+                }
+                if !keeps_track(inst) {
+                    return false
+                }
+                let plain = if let Load(_, at, _) = inst {
+                    let t = typed_type(rows, f.addresses[int.widen(at)].ty)
+                    t == types.NO_TYPE || types.plain(m, c.tys, c.field_ty, t)
+                } else {
+                    plain_result(m, c, inst)
+                }
+                for v in a.makes {
+                    let lends = if let ScalarVal(_) = f.values[int.widen(v)] {
+                        !plain
+                    } else {
+                        true
+                    }
+                    if lends && !ir.map_contains(h.borrowed, value_root(v)) {
+                        ir.map_insert(mut h.borrowed, value_root(v), true)
+                        more = true
+                    }
+                }
+                for at in a.writes {
+                    match lend_slot(m, c, f, rows, mut h, p, at) {
+                        None => return false,
+                        Some(grew) => {
+                            more = more || grew
+                        },
+                    }
+                }
+                if let Call(..) = inst {
+                    for at in a.reads {
+                        more = option.unwrap_or(lend_slot(m, c, f, rows, mut h, p, at), false)
+                            || more
+                    }
+                }
+            }
+            match b.term {
+                Jump(e) => {
+                    more = lend_edge(f, mut h, p, turns, e) || more
+                },
+                Branch(_, yes, no) => {
+                    more = lend_edge(f, mut h, p, turns, yes) || more
+                    more = lend_edge(f, mut h, p, turns, no) || more
+                },
+                Switch(_, arms, other) => {
+                    for arm in arms {
+                        more = lend_edge(f, mut h, p, turns, arm.edge) || more
+                    }
+                    more = lend_edge(f, mut h, p, turns, other) || more
+                },
+                Return(_) | Unreachable | Raise(..) | Propagate => {},
+            }
+        }
+    }
+    true
+}
+
+// Let the slot of the place `at` lend from `p`. None when the place lies outside the frame.
+fn lend_slot(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: source.closed_ops.TypedBody,
+    rows: List[u32],
+    mut h: Handover,
+    p: Spot,
+    at: u32,
+) -> Option[bool] {
+    let q = spot_of(f, mut h, at, 0)?
+    if q.root == p.root
+        || ir.map_contains(h.borrowed, q.root)
+        || !keeps_loans(m, c, f, rows, mut h, q.root) {
+        return Some(false)
+    }
+    if q.root % 2 == 1 {
+        return None
+    }
+    ir.map_insert(mut h.borrowed, q.root, true)
+    Some(true)
+}
+
+fn lend_edge(
+    f: source.closed_ops.TypedBody,
+    mut h: Handover,
+    p: Spot,
+    turns: List[u8],
+    e: source.closed_ops.Edge,
+) -> bool {
+    let mut more = false
+    for k in 0u64 .. list.len(e.args) {
+        let param = f.blocks[int.widen(e.target)].params[k]
+        if names(f, mut h, p, e.args[k], turns) && !ir.map_contains(h.borrowed, value_root(param)) {
+            ir.map_insert(mut h.borrowed, value_root(param), true)
+            more = true
+        }
+    }
+    more
+}
+
+fn touches(
+    f: source.closed_ops.TypedBody,
+    mut h: Handover,
+    p: Spot,
+    at: u32,
+    turns: List[u8],
+) -> bool {
+    let Some(q) = spot_of(f, mut h, at, 0) else {
+        return true
+    }
+    ir.map_contains(h.borrowed, q.root) || meet(h, p, q, turns) != Apart
+}
+
+fn names(
+    f: source.closed_ops.TypedBody,
+    mut h: Handover,
+    p: Spot,
+    v: u32,
+    turns: List[u8],
+) -> bool {
+    if ir.map_contains(h.borrowed, value_root(v)) {
+        return true
+    }
+    let at = h.named[int.widen(v)]
+    at != check.NONE && touches(f, mut h, p, at, turns)
+}
+
+fn turn_indices(p: Spot) -> List[u32] {
+    let mut out: List[u32] = ir.empty_list()
+    for s in p.steps {
+        if let Some(v) = step_index(s) {
+            ir.push(mut out, v)
+        }
+    }
+    take out
+}
+
+// The turns after following `e`. The value `v` of an index only grows when the edge passes what
+// comes after it.
+fn turn_edge(
+    f: source.closed_ops.TypedBody,
+    h: Handover,
+    indices: List[u32],
+    turns: List[u8],
+    e: source.closed_ops.Edge,
+) -> List[u8] {
+    let mut out = clone(turns)
+    let params = view f.blocks[int.widen(e.target)].params
+    for k in 0u64 .. list.len(indices) {
+        for j in 0u64 .. list.len(params) {
+            if params[j] != indices[k] || e.args[j] == indices[k] {
+                continue
+            }
+            let grows = ir.map_get(h.after, e.args[j]) == Some(indices[k])
+            out[k] = if grows && turns[k] != TURN_LOST {
+                TURN_PAST
+            } else {
+                TURN_LOST
+            }
+        }
+    }
+    take out
+}
+
+// Whether `root` is storage of this frame, which nothing outside it can read.
+fn ends_with_frame(f: source.closed_ops.TypedBody, root: u64) -> bool {
+    if root % 2 == 1 {
+        return false
+    }
+    match f.slots[root / 2] {
+        LayoutSlot(_) => true,
+        ValueSlot(_) => false,
+    }
+}
+
+type HandoverPath {
+    block: u32,
+    first: u64,
+    turns: List[u8],
+}
+
+// Whether `inst` can neither read a count nor change one.
+fn leaves_counts(inst: source.closed_ops.Inst) -> bool {
+    if let Const(..)
+        | Compare(..)
+        | Locate(..)
+        | Address(..)
+        | Load(..)
+        | Store(..)
+        | TagRead(..)
+        | TagWrite(..)
+        | SlotLive(_)
+        | SlotDead(_)
+        | Copy(..) = inst {
+        closed.native_fail_edge(inst) == None
+    } else {
+        false
+    }
+}
+
+// Whether every path after the clone at `at` of `block` releases `p` before anything reads it. A
+// counted handle needs paths on which nothing could tell one count from two.
+fn dies_unread(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: source.closed_ops.TypedBody,
+    rows: List[u32],
+    mut h: Handover,
+    p: Spot,
+    block: u64,
+    at: u64,
+    counted: bool,
+) -> bool {
+    let indices = turn_indices(p)
+    if list.len(indices) > MAX_TURNS {
+        return false
+    }
+    let mut here: List[u8] = list.new()
+    for _ in indices {
+        ir.push(mut here, TURN_HERE)
+    }
+    let mut seen: Map[u64, bool] = map.new()
+    let mut paths: List[HandoverPath] = list.new()
+    list.push(mut paths, HandoverPath(block: ir.narrow(block), first: at + 1, turns: take here))
+    let mut ends = false
+    let local = ends_with_frame(f, p.root)
+    while let Some(take path) = list.pop(mut paths) {
+        let b = view f.blocks[int.widen(path.block)]
+        let mut turns = clone(path.turns)
+        let mut open = true
+        for k in path.first .. list.len(b.insts) {
+            let inst = view b.insts[k]
+            match step_past(m, c, f, rows, mut h, p, inst, turns, counted) {
+                HandoverRead => return false,
+                HandoverEnds(released) => {
+                    ends = ends || released
+                    open = false
+                    break
+                },
+                HandoverGoes => if counted && !leaves_counts(inst) {
+                    return false
+                },
+            }
+            if let Some(fail) = closed.native_fail_edge(inst) {
+                follow(mut seen, mut paths, fail, clone(turns))
+            }
+            for v in made_by(inst) {
+                for i in 0u64 .. list.len(indices) {
+                    if indices[i] == v {
+                        turns[i] = TURN_LOST
+                    }
+                }
+            }
+        }
+        if !open {
+            continue
+        }
+        match b.term {
+            Jump(e) => {
+                if !pass_edge(f, mut h, p, indices, turns, e, mut seen, mut paths) {
+                    return false
+                }
+            },
+            Branch(_, yes, no) => {
+                if !pass_edge(f, mut h, p, indices, turns, yes, mut seen, mut paths)
+                    || !pass_edge(f, mut h, p, indices, turns, no, mut seen, mut paths) {
+                    return false
+                }
+            },
+            Switch(_, arms, other) => {
+                for arm in arms {
+                    if !pass_edge(f, mut h, p, indices, turns, arm.edge, mut seen, mut paths) {
+                        return false
+                    }
+                }
+                if !pass_edge(f, mut h, p, indices, turns, other, mut seen, mut paths) {
+                    return false
+                }
+            },
+            Raise(cause, fail) => {
+                let no_value: Option[u32] = None
+                let (x, y) = match cause {
+                    RaiseUnwrap(x) => (x, no_value),
+                    RaiseAssert(x) => (Some(x), no_value),
+                    RaiseCompare(x, y, _) => (Some(x), Some(y)),
+                    RaiseBounds | RaiseCapacity(..) => (no_value, no_value),
+                }
+                for a in [x, y] {
+                    if let Some(at) = a {
+                        if touches(f, mut h, p, at, turns) {
+                            return false
+                        }
+                    }
+                }
+                let Some(target) = fail else {
+                    return false
+                }
+                follow(mut seen, mut paths, target, take turns)
+            },
+            Unreachable => {},
+            Return(vs) => {
+                if !local {
+                    return false
+                }
+                for v in vs {
+                    if names(f, mut h, p, v, turns) {
+                        return false
+                    }
+                }
+                ends = true
+            },
+            Propagate => {
+                if !local {
+                    return false
+                }
+                ends = true
+            },
+        }
+    }
+    ends
+}
+
+type HandoverStep: plain = HandoverRead | HandoverEnds(bool) | HandoverGoes
+
+fn step_past(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: source.closed_ops.TypedBody,
+    rows: List[u32],
+    mut h: Handover,
+    p: Spot,
+    inst: source.closed_ops.Inst,
+    turns: List[u8],
+    counted: bool,
+) -> HandoverStep {
+    match inst {
+        SlotLive(s) | SlotDead(s) => {
+            return if slot_root(s) == p.root {
+                HandoverEnds(false)
+            } else {
+                HandoverGoes
+            }
+        },
+        Drop(at, _, _) => {
+            let Some(q) = spot_of(f, mut h, at, 0) else {
+                return HandoverRead
+            }
+            if ir.map_contains(h.borrowed, q.root) {
+                return HandoverRead
+            }
+            if meet(h, p, q, turns) == Around(true) {
+                let t = typed_type(rows, f.addresses[int.widen(at)].ty)
+                return if sole_storage(m, c, t, mut h.kinds) || counted && counted_handle(c, t) {
+                    HandoverEnds(true)
+                } else {
+                    HandoverRead
+                }
+            }
+            return if meet(h, p, q, turns) == Within {
+                HandoverRead
+            } else {
+                HandoverGoes
+            }
+        },
+        TagRead(_, at) => {
+            let Some(q) = spot_of(f, mut h, at, 0) else {
+                return HandoverRead
+            }
+            let apart = match meet(h, p, q, turns) {
+                Apart => true,
+                Around(_) => list.len(q.steps) < list.len(p.steps),
+                Within => false,
+            }
+            return if apart && !ir.map_contains(h.borrowed, q.root) {
+                HandoverGoes
+            } else {
+                HandoverRead
+            }
+        },
+        Locate(at, _) | Address(_, at) => {
+            let Some(q) = spot_of(f, mut h, at, 0) else {
+                return HandoverRead
+            }
+            return if ir.map_contains(h.borrowed, q.root) || meet(h, p, q, turns) == Within {
+                HandoverRead
+            } else {
+                HandoverGoes
+            }
+        },
+        Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_ROW => {
+            let Some(q) = spot_of(f, mut h, args[0].id, 0) else {
+                return HandoverRead
+            }
+            return if ir.map_contains(h.borrowed, q.root) || meet(h, p, q, turns) == Within {
+                HandoverRead
+            } else {
+                HandoverGoes
+            }
+        },
+        source.closed_ops.Const(..)
+            | source.closed_ops.Static(..)
+            | source.closed_ops.Function(..)
+            | source.closed_ops.Descriptor(..)
+            | source.closed_ops.Unary(..)
+            | source.closed_ops.Binary(..)
+            | source.closed_ops.Compare(..)
+            | source.closed_ops.Convert(..)
+            | source.closed_ops.IntOp(..)
+            | source.closed_ops.FloatFma(..)
+            | source.closed_ops.ScalarUnary(..)
+            | source.closed_ops.Load(..)
+            | source.closed_ops.Store(..)
+            | source.closed_ops.MaskBit(..)
+            | source.closed_ops.Call(..)
+            | source.closed_ops.Create(..)
+            | source.closed_ops.Discard(..)
+            | source.closed_ops.ChargeEnter(..)
+            | source.closed_ops.ChargeLive(..)
+            | source.closed_ops.ChargeRefund(..)
+            | source.closed_ops.Copy(..)
+            | source.closed_ops.Grow(..)
+            | source.closed_ops.TagWrite(..)
+            | source.closed_ops.RegionOpen(..)
+            | source.closed_ops.RegionClose(..)
+            | source.closed_ops.RegionTrim(..)
+            | source.closed_ops.Share(..)
+            | source.closed_ops.Release(..)
+            | source.closed_ops.Unique(..)
+            | source.closed_ops.Step(..)
+            | source.closed_ops.Promote(..)
+            | source.closed_ops.VecWidth(..)
+            | source.closed_ops.VecOp(..)
+            | source.closed_ops.VecTernary(..)
+            | source.closed_ops.VecShuffle(..)
+            | source.closed_ops.VecGetLane(..)
+            | source.closed_ops.VecPutLane(..)
+            | source.closed_ops.Invariant(..)
+            | source.closed_ops.Point(..)
+            | source.closed_ops.ClosureInit(..)
+            | source.closed_ops.CarrierInit(..)
+            | source.closed_ops.SeqItem(..)
+            | source.closed_ops.SeqTruncate(..)
+            | source.closed_ops.Exchange(..)
+            | source.closed_ops.BoundBytesEnter(..)
+            | source.closed_ops.BoundBytesLeave
+            | source.closed_ops.BoundStepsEnter(..)
+            | source.closed_ops.BoundStepsLeave(..)
+            | source.closed_ops.IsolateEnter(..)
+            | source.closed_ops.IsolateLeave
+            | source.closed_ops.IsolateCatchCauses(..)
+            | source.closed_ops.IsolateFailCauses(..)
+            | source.closed_ops.IsolateCauseItem(..)
+            | source.closed_ops.IsolateCauseNext(..)
+            | source.closed_ops.Refuse(..)
+            | source.closed_ops.Count(..)
+            | source.closed_ops.Ended(..)
+            | source.closed_ops.Moved(..) => {},
+    }
+    let Some(a) = acts_of(inst) else {
+        return HandoverRead
+    }
+    for at in a.reads {
+        if touches(f, mut h, p, at, turns) {
+            return HandoverRead
+        }
+    }
+    for v in a.uses {
+        if names(f, mut h, p, v, turns) {
+            return HandoverRead
+        }
+    }
+    for at in a.writes {
+        let Some(q) = spot_of(f, mut h, at, 0) else {
+            return HandoverRead
+        }
+        match meet(h, p, q, turns) {
+            Around(true) => return HandoverEnds(false),
+            Within => return HandoverRead,
+            Apart | Around(false) => {},
+        }
+    }
+    HandoverGoes
+}
+
+fn follow(
+    mut seen: Map[u64, bool],
+    mut paths: List[HandoverPath],
+    block: u32,
+    take turns: List[u8],
+) {
+    let mut turns = take turns
+    let mut state: u64 = int.widen(block)
+    let mut turned = false
+    for k in 0u64 .. list.len(turns) {
+        // An index says nothing once one before it has turned.
+        if turned {
+            turns[k] = TURN_LOST
+        }
+        turned = turned || turns[k] != TURN_HERE
+        state = state * 4 + int.widen(turns[k])
+    }
+    if !ir.map_contains(seen, state) {
+        ir.map_insert(mut seen, state, true)
+        list.push(mut paths, HandoverPath(block: block, first: 0, turns: take turns))
+    }
+}
+
+fn pass_edge(
+    f: source.closed_ops.TypedBody,
+    mut h: Handover,
+    p: Spot,
+    indices: List[u32],
+    turns: List[u8],
+    e: source.closed_ops.Edge,
+    mut seen: Map[u64, bool],
+    mut paths: List[HandoverPath],
+) -> bool {
+    for v in e.args {
+        if names(f, mut h, p, v, turns) {
+            return false
+        }
+    }
+    let next = turn_edge(f, h, indices, turns, e)
+    follow(mut seen, mut paths, e.target, take next)
+    true
+}
+
+// The type a clone of a `t` into a `want` reads once it has gone through the boxes on the way.
+fn boxed(c: check.Checked, t: u32, want: u32) -> u32 {
+    let mut at = t
+    while at != want {
+        let types.BoxOf(item) = c.tys[int.widen(at)] else {
+            return types.NO_TYPE
+        }
+        at = item
+    }
+    at
+}
+
+// Mark the clones of `native` that take over the storage of their original.
+fn hand_over(m: source.syntax.Module, c: check.Checked, mut native: closed.NativeBody) {
+    let mut found: List[(u64, u64)] = list.new()
+    for k in 0u64 .. list.len(native.body.blocks) {
+        for j in 0u64 .. list.len(native.body.blocks[k].insts) {
+            if option.is_some(copies_out(m, c, native.body.blocks[k].insts[j])) {
+                list.push(mut found, (k, j))
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return
+    }
+    let mut h = handover_facts(native.body)
+    let mut taken: List[(u64, u64)] = list.new()
+    for (k, j) in found {
+        let f = view native.body
+        let Some((from, to)) = copies_out(m, c, f.blocks[k].insts[j]) else {
+            continue
+        }
+        let Some(p) = spot_of(f, mut h, from, 0) else {
+            continue
+        }
+        let Some(q) = spot_of(f, mut h, to, 0) else {
+            continue
+        }
+        let t = boxed(
+            c,
+            typed_type(native.rows, f.addresses[int.widen(from)].ty),
+            typed_type(native.rows, f.addresses[int.widen(to)].ty),
+        )
+        let counted = t != types.NO_TYPE && counted_handle(c, t)
+        if p.root == q.root
+            || !ir.map_contains(h.released, p.root)
+            || t == types.NO_TYPE
+            || types.plain(m, c.tys, c.field_ty, t)
+            || !counted && (!sole_storage(m, c, t, mut h.kinds) || packs_anew(m, c, t)) {
+            continue
+        }
+        h.borrowed = map.new()
+        if dies_unread(m, c, f, native.rows, mut h, p, k, j, counted)
+            && note_loans(m, c, f, native.rows, mut h, p)
+            && (
+                map.len(h.borrowed) == 0
+                    || dies_unread(m, c, f, native.rows, mut h, p, k, j, counted)
+            ) {
+            list.push(mut taken, (k, j))
+            if list.is_empty(p.steps) {
+                list.push(mut native.given, from)
+            }
+        }
+    }
+    for (k, j) in taken {
+        if let Call(mut callee, _, _, _, _) = native.body.blocks[k].insts[j] {
+            callee = source.closed_ops.PrimitiveCall(closed.NATIVE_HANDOVER, [])
+        }
+    }
+}
+
+// One payer is charged for every block in reach while no other thread runs and no `bound bytes`
+// is open around older blocks. Then a block charged like a copy of it can change its owner.
+fn one_payer(mut l: Lower) -> ir.ValueId {
+    let bound = state_address(mut l, native.BOUND)
+    let bounded = read_word(mut l, bound, 0)
+    let flag = state_address(mut l, native.MT_FLAG)
+    let shared = read_word(mut l, flag, 0)
+    let any = wrap(mut l, ir.BitOr, bounded, shared)
+    let zero = constant(mut l, 0)
+    compare(mut l, ir.Eq, types.U64, any, zero)
+}
+
+// How many runs of values the check of one value may leave open. One that needs more is copied.
+const FITTED_OPEN: u64 = 64
+
+// The runs of values still to be looked through: which entry of `kinds` they have, where the
+// next one lies and how many are left.
+type FitRuns {
+    kinds: List[(u32, bool)],
+    base: ir.ValueId,
+    no: u32,
+}
+
+// Whether a copy of a `t` lays storage out in another way than the original may have it.
+fn packs_anew(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    let mut open: List[u32] = ir.empty_list()
+    let _ = sole_type(m, c, t, mut open)
+    for t in open {
+        if let types.MapOf(..) = c.tys[int.widen(t)] {
+            return true
+        }
+        if deque_element(m, c, t) != None {
+            return true
+        }
+    }
+    false
+}
+
+fn holds_lists(m: source.syntax.Module, c: check.Checked, t: u32, mut open: List[u32]) -> bool {
+    if t == types.STRING {
+        return true
+    }
+    if types.plain(m, c.tys, c.field_ty, t) || position(open, t) != None {
+        return false
+    }
+    ir.push(mut open, t)
+    if let types.BoxOf(el) = c.tys[int.widen(t)] {
+        return holds_lists(m, c, el, mut open)
+    }
+    if let Some((el, _)) = types.inline_parts(c.tys, t) {
+        return holds_lists(m, c, el, mut open)
+    }
+    if let types.ListOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    let arms = if types.is_product(c.tys, t) {
+        1u32
+    } else {
+        types.tags(m, c.tys, t)
+    }
+    for k in 0u32 .. arms {
+        for part in types.payload(m, c.tys, c.field_ty, t, k) {
+            if holds_lists(m, c, part, mut open) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Goes to `no` unless list `h` is charged what a copy of it would be. Room within that charge is
+// given up here, since a copy's capacity is its length.
+fn fit_list(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    h: ir.ValueId,
+    el: u32,
+    no: u32,
+) {
+    let len = read_word(mut l, h, 1)
+    let cap = read_word(mut l, h, 2)
+    let full = compare(mut l, ir.Eq, types.U64, len, cap)
+    let loose = block(mut l, 0)
+    let fitted = block(mut l, 0)
+    branch(mut l, full, fitted, loose)
+    l.cur = Some(loose)
+    let width = option.unwrap_or(types.logical_size(m, c.tys, c.field_ty, el), 0)
+    if width == 0 || width >= 8 {
+        jump0(mut l, no)
+    } else {
+        let trim = block(mut l, 0)
+        let size = constant(mut l, width)
+        let round = constant(mut l, 7)
+        let three = constant(mut l, 3)
+        let mut charges: List[ir.ValueId] = ir.empty_list()
+        for n in [len, cap] {
+            let used = wrap(mut l, ir.Mul, n, size)
+            let over = wrap(mut l, ir.Add, used, round)
+            ir.push(mut charges, wrap(mut l, ir.Shr, over, three))
+        }
+        let same = compare(mut l, ir.Eq, types.U64, charges[0], charges[1])
+        branch(mut l, same, trim, no)
+        l.cur = Some(trim)
+        store_word(mut l, h, 2, len)
+        jump0(mut l, fitted)
+    }
+    l.cur = Some(fitted)
+}
+
+// Leaves `count` values of `el` at `data` to be looked through, and gives the new number of runs.
+fn leave_run(
+    mut l: Lower,
+    mut runs: FitRuns,
+    kind: (u32, bool),
+    data: ir.ValueId,
+    count: ir.ValueId,
+    open: ir.ValueId,
+) -> ir.ValueId {
+    let mut k = 0u64
+    while k < list.len(runs.kinds) && runs.kinds[k] != kind {
+        k += 1
+    }
+    if k == list.len(runs.kinds) {
+        list.push(mut runs.kinds, kind)
+    }
+    let some = block(mut l, 0)
+    let room = block(mut l, 0)
+    let done = block(mut l, 1)
+    let zero = constant(mut l, 0)
+    let none = compare(mut l, ir.Eq, types.U64, count, zero)
+    let skipped = edge(mut l, done, [open])
+    let taken = edge(mut l, some, [])
+    close(mut l, ir.Branch(condition: none, yes: skipped, no: taken))
+    l.cur = Some(some)
+    let most = constant(mut l, FITTED_OPEN)
+    let fits = compare(mut l, ir.Lt, types.U64, open, most)
+    branch(mut l, fits, room, runs.no)
+    l.cur = Some(room)
+    let at = element_from_data(mut l, runs.base, open, 24)
+    let code = constant(mut l, k)
+    store_word(mut l, at, 0, code)
+    store_word(mut l, at, 1, data)
+    store_word(mut l, at, 2, count)
+    let unit = constant(mut l, 1)
+    let more = wrap(mut l, ir.Add, open, unit)
+    jump1(mut l, done, more)
+    l.cur = Some(done)
+    params_of(l, done)[0]
+}
+
+// Goes to `runs.no` unless each list in the `t` at word `at` of `ptr` is charged like a copy of
+// it. What lies behind a list or a box is left for later. Gives the new number of runs.
+fn fit_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    mut runs: FitRuns,
+    t: u32,
+    ptr: ir.ValueId,
+    at: u32,
+    open: ir.ValueId,
+) -> ir.ValueId {
+    let mut met: List[u32] = ir.empty_list()
+    if !holds_lists(m, c, t, mut met) {
+        return open
+    }
+    if let Some(el) = list_element(c, t) {
+        let h = read_word(mut l, ptr, at)
+        fit_list(m, c, mut l, h, el, runs.no)
+        met = ir.empty_list()
+        if types.plain(m, c.tys, c.field_ty, el) || !holds_lists(m, c, el, mut met) {
+            return open
+        }
+        let data = read_word(mut l, h, 0)
+        let count = read_word(mut l, h, 1)
+        let packed = option.is_some(data_schema.list_packing(m, c, el))
+        return leave_run(mut l, mut runs, (el, packed), data, count, open)
+    }
+    if let types.BoxOf(el) = c.tys[int.widen(t)] {
+        let node = read_word(mut l, ptr, at)
+        let unit = constant(mut l, 1)
+        return leave_run(mut l, mut runs, (el, false), node, unit, open)
+    }
+    if let Some((el, n)) = types.inline_parts(c.tys, t) {
+        let head = block(mut l, 2)
+        let body = block(mut l, 0)
+        let done = block(mut l, 0)
+        let zero = constant(mut l, 0)
+        let count = constant(mut l, n)
+        let skip = constant(mut l, 8 * int.widen::[u32, u64](at))
+        let data = wrap(mut l, ir.Add, ptr, skip)
+        jump2(mut l, head, zero, open)
+        l.cur = Some(head)
+        let turn = params_of(l, head)
+        let more = compare(mut l, ir.Lt, types.U64, turn[0], count)
+        branch(mut l, more, body, done)
+        l.cur = Some(body)
+        let item = element_from_data(mut l, data, turn[0], 8 * words(m, c, el))
+        let left = fit_part(m, c, mut l, mut runs, el, item, 0, turn[1])
+        let unit = constant(mut l, 1)
+        let next = wrap(mut l, ir.Add, turn[0], unit)
+        jump2(mut l, head, next, left)
+        l.cur = Some(done)
+        return turn[1]
+    }
+    if types.is_product(c.tys, t) {
+        let mut k = at
+        let mut left = open
+        for part in types.payload(m, c.tys, c.field_ty, t, 0) {
+            left = fit_part(m, c, mut l, mut runs, part, ptr, k, left)
+            k += ir.narrow(words(m, c, part))
+        }
+        return left
+    }
+    let tag = read_word(mut l, ptr, at)
+    let done = block(mut l, 1)
+    for arm in 0u32 .. types.tags(m, c.tys, t) {
+        let key = constant(mut l, int.widen(arm))
+        let is = compare(mut l, ir.Eq, types.U64, tag, key)
+        let yes = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, is, yes, next)
+        l.cur = Some(yes)
+        let mut k = at + 1
+        let mut left = open
+        for part in types.payload(m, c.tys, c.field_ty, t, arm) {
+            left = fit_part(m, c, mut l, mut runs, part, ptr, k, left)
+            k += ir.narrow(words(m, c, part))
+        }
+        jump1(mut l, done, left)
+        l.cur = Some(next)
+    }
+    jump1(mut l, done, open)
+    l.cur = Some(done)
+    params_of(l, done)[0]
+}
+
+// Whether each list in the `t` at an address is charged like a copy of it. A run is closed before
+// its last value is looked into, so a chain of boxes of any length leaves one run open.
+fn fitted_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.BOOL, replace(mut p, blank()))
+    let entry = block(mut l, 1)
+    l.cur = Some(entry)
+    let whole = params_of(l, entry)[0]
+    let head = block(mut l, 1)
+    let look = block(mut l, 0)
+    let yes = block(mut l, 0)
+    let no = block(mut l, 0)
+    let base = scratch_words(mut l, 3 * FITTED_OPEN)
+    let mut runs = FitRuns(kinds: [], base: base, no: no)
+    let zero = constant(mut l, 0)
+    let first = fit_part(m, c, mut l, mut runs, t, whole, 0, zero)
+    jump1(mut l, head, first)
+    l.cur = Some(head)
+    let open = params_of(l, head)[0]
+    let over = compare(mut l, ir.Eq, types.U64, open, zero)
+    branch(mut l, over, yes, look)
+    l.cur = Some(look)
+    let unit = constant(mut l, 1)
+    let under = wrap(mut l, ir.Sub, open, unit)
+    let top = element_from_data(mut l, base, under, 24)
+    let code = read_word(mut l, top, 0)
+    let at = read_word(mut l, top, 1)
+    let count = read_word(mut l, top, 2)
+    let rest = wrap(mut l, ir.Sub, count, unit)
+    let mut k = 0u64
+    while k < list.len(runs.kinds) {
+        let (el, packed) = runs.kinds[k]
+        let key = constant(mut l, k)
+        let is = compare(mut l, ir.Eq, types.U64, code, key)
+        let here = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, is, here, next)
+        l.cur = Some(here)
+        let keep = block(mut l, 0)
+        let item = block(mut l, 1)
+        let last = compare(mut l, ir.Eq, types.U64, rest, zero)
+        let closed = edge(mut l, item, [under])
+        let kept = edge(mut l, keep, [])
+        close(mut l, ir.Branch(condition: last, yes: closed, no: kept))
+        l.cur = Some(keep)
+        let stride = if packed {
+            element_size(m, c, el)
+        } else {
+            8 * words(m, c, el)
+        }
+        let size = constant(mut l, stride)
+        let after = wrap(mut l, ir.Add, at, size)
+        store_word(mut l, top, 1, after)
+        store_word(mut l, top, 2, rest)
+        jump1(mut l, item, open)
+        l.cur = Some(item)
+        let ptr = if packed {
+            let values = element(m, c, mut l, el, at)
+            spilled(mut l, values)
+        } else {
+            at
+        }
+        let depth = params_of(l, item)[0]
+        let left = fit_part(m, c, mut l, mut runs, el, ptr, 0, depth)
+        jump1(mut l, head, left)
+        l.cur = Some(next)
+        k += 1
+    }
+    jump0(mut l, no)
+    for (to, answer) in [(yes, 1u64), (no, 0u64)] {
+        l.cur = Some(to)
+        let fits = constant(mut l, answer)
+        ret(m, c, mut l, [fits])
+    }
+    assemble(take l, mut p)
+}
+
+fn typed_handover(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    src: TypedPlace,
+    dst: TypedPlace,
+) -> Result[(), String] {
+    let width = words(m, c, dst.ty)
+    let mut src = src
+    if src.ty != dst.ty {
+        typed_deref(c, mut l, mut src, dst.ty)?
+    }
+    let counted = counted_handle(c, dst.ty)
+    let mut join: Option[u32] = None
+    let loaded = match src.row {
+        Some(row) => row.home != None,
+        None => true,
+    }
+    if loaded
+        && option.is_none(src.loan)
+        && option.is_none(src.handle)
+        && src.packed == types.NO_TYPE {
+        if !counted {
+            let free = one_payer(mut l)
+            let yes = block(mut l, 0)
+            let no = block(mut l, 0)
+            branch(mut l, free, yes, no)
+            l.cur = Some(yes)
+            fit_place(m, c, mut l, src, no)
+            join = Some(no)
+        }
+        let values = typed_words(mut l, src, width)
+        store_aggregate(mut l, dst.base, int.widen(dst.at), values)
+        vacate(mut l, src, width)
+        typed_repack(m, c, mut l, src)?
+        let Some(no) = join else {
+            return Ok(())
+        }
+        let done = block(mut l, 0)
+        jump0(mut l, done)
+        l.cur = Some(no)
+        join = Some(done)
+    }
+    let values = typed_words(mut l, src, width)
+    let out = copy_out(m, c, mut l, e, dst.ty, values)?
+    store_aggregate(mut l, dst.base, int.widen(dst.at), out)
+    if let Some(done) = join {
+        jump0(mut l, done)
+        l.cur = Some(done)
+    }
+    Ok(())
+}
+
+// Goes to `no` unless the value at `src` is charged like a copy of it.
+fn fit_place(m: source.syntax.Module, c: check.Checked, mut l: Lower, src: TypedPlace, no: u32) {
+    if let Some(el) = list_element(c, src.ty) && types.plain(m, c.tys, c.field_ty, el) {
+        let h = typed_words(mut l, src, 1)
+        fit_list(m, c, mut l, h[0], el, no)
+        return
+    }
+    let mut open: List[u32] = ir.empty_list()
+    if holds_lists(m, c, src.ty, mut open) {
+        let at = typed_pointer(mut l, src)
+        let target = helper(mut l, FITTED, src.ty)
+        let fits = one(call_to(mut l, target, [ir.ByValue(at)], 1, None))
+        let yes = block(mut l, 0)
+        branch(mut l, fits, yes, no)
+        l.cur = Some(yes)
+    }
+}
+
+fn vacate(mut l: Lower, place: TypedPlace, width: u64) {
+    if width >= WIDE {
+        let ptr = typed_pointer(mut l, place)
+        clear_words(mut l, ptr, width)
+        return
+    }
+    let zero = constant(mut l, 0)
+    for k in 0u64 .. width {
+        let at = aggregate_address(mut l, place.base, place.at + ir.narrow(k))
+        emit(mut l, ir.Store(address: at, value: zero))
+    }
+}
