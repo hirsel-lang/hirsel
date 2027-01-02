@@ -2638,43 +2638,64 @@ fn selected_maps(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let WithLoops(take loops, _) = take input else { return None }
     let Some(f) = view known.flow else { return None }
     let mut s = body_sums(follow_word_sums(b, f), call_memory(b))
+    let mut any = false
+    let mut owned: Option[ir.Body] = None
     let mut u = empty_turn()
     for q in view loops {
-        if b.blocks[q.head].params.len != 1 || loop_size(b, q) > SPLIT_INSTS || !strict_turn(b, f, s, q) {
+        if b.blocks[q.head].params.len != 1 || loop_size(b, q) > SPLIT_INSTS {
             continue
         }
         scan_turn(b, q, Some(view s), mut u)
-        if list.len(u.stores) != 1 { continue }
+        if list.is_empty(u.stores) { continue }
         let Some(c) = counted(b, s, q, u) else { continue }
         let FixedStep(1) = c.step else { continue }
         if c.wraps || c.lead != 1 { continue }
-        let Some((at, test, add)) = selected_offset(b, q, u, c) else { continue }
+        if list.len(u.stores) == 2 {
+            if let Some(plan) = offset_push(b, s, q, u, c) {
+                if option.is_none(view owned) { owned = Some(ir.dup(b)) }
+                if let Some(mut w) = owned {
+                    let from = body_sizes(w)
+                    if offset_prefix(b, s, q, u, c, plan, mut w) {
+                        any = true
+                    } else {
+                        discard_front(mut w, from)
+                    }
+                }
+            }
+            continue
+        }
+        if list.len(u.stores) != 1 || !strict_turn(b, f, s, q) { continue }
+        let Some((at, test, add)) = selected_offset(b, q, u, c.count) else { continue }
         if !leaves_alone(b, f, q, u) { continue }
         if option.is_none(view s.bounds) { prepare_split(b, f, mut s) }
         let Some(bounds) = view s.bounds else { continue }
         let mut path = ir.dup(b)
         path.insts[at] = add
-        let mut w = ir.dup(b)
-        let mut notes: Option[Asker] = None
-        let from = body_sizes(w)
-        let entry = try_split(
-            path, f, s, bounds, q, u, c, None, false, SkipRows, from, test, mut w, mut notes,
-        )
-        if entry != PR_NONE {
-            return Some(take w)
+        if option.is_none(view owned) { owned = Some(ir.dup(b)) }
+        if let Some(mut w) = owned {
+            let mut notes: Option[Asker] = None
+            let from = body_sizes(w)
+            let entry = try_split(
+                path, f, s, bounds, q, u, c, None, false, SkipRows, from, test, mut w, mut notes,
+            )
+            if entry != PR_NONE {
+                any = true
+            } else {
+                discard_front(mut w, from)
+            }
         }
     }
-    None
+    if any { take owned } else { None }
 }
 
-fn selected_offset(b: ir.Body, q: Turning, u: Turned, c: Counted) -> Option[(u64, u64, ir.Inst)] {
+fn selected_offset(b: ir.Body, q: Turning, u: Turned, count: u64) -> Option[(u64, u64, ir.Inst)] {
     for t in q.blocks {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let Some((flag, yes, _)) = rw_select(b, i) else { continue }
             let test = def_in(u, ir.value_name(flag))
             if test == PR_NONE { continue }
             let ir.Compare(op: ir.Lt, ty: ir.U64, left: index, ..) = b.insts[test] else { continue }
-            if ir.value_name(index) != c.count { continue }
+            if ir.value_name(index) != count { continue }
             let Some(ir.Binary(op: ir.Add, ty: ir.I64, left: x, right: y, fail: None, ..)) =
                 lane_def(b, u, ir.value_name(yes)) else { continue }
             if x != index && y != index { continue }
@@ -2731,13 +2752,184 @@ fn guard_map_slots(
     front_require(mut w, mut g, output.0, output.1)
     let width = front_constant(mut w, mut g, 8)
     for slot in slots {
-        let place = fresh_slot_base_address(mut w, slot)
-        let value = fresh_value(mut w)
-        ir.push(mut g.insts, ir.Place(address: place, fail: None))
-        ir.push(mut g.insts, ir.Locate(result: value, address: place))
-        let start = ir.value_name(value)
-        let end = front_word(mut w, mut g, ir.Add, start, width)
-        map_independent(mut w, mut g, output, (start, end))
+        let span = slot_span(mut w, mut g, slot, width)
+        map_independent(mut w, mut g, output, span)
     }
+    true
+}
+
+type OffsetPush: plain {
+    length: u32,
+    start: u32,
+    handle: u32,
+    source: u64
+}
+
+fn read_local_slot(b: ir.Body, u: Turned, v: u64) -> Option[u32] {
+    let ir.Read(address: a, ..) = lane_def(b, u, v)? else { return None }
+    addr_slot(b, a)
+}
+
+fn offset_push(b: ir.Body, s: Sums, q: Turning, u: Turned, c: Counted) -> Option[OffsetPush] {
+    if b.source == 0 || made_in(u, c.limit) || b.blocks[q.head].insts.len != 1
+        || option.is_some(turns_miss(b, q, u, c, q.head)) { return None }
+    let ir.Compare(op: ir.Lt, left: i, right: end, ..) = b.insts[head_test(b, q, u)] else {
+        return None
+    }
+    if ir.value_name(i) != c.count || ir.value_name(end) != c.limit { return None }
+    let test: u64 = int.widen(b.edges[c.stay].target.id)
+    let ir.Branch(condition: flag, no: fit, ..) = b.blocks[test].term else { return None }
+    let ir.Compare(op: ir.Eq, ty: ir.U64, left: n, right: cap, ..) =
+        lane_def(b, u, ir.value_name(flag))? else { return None }
+    let len = ir.value_name(n)
+    let length = read_local_slot(b, u, len)?
+    let header = column_field(b, u, ir.value_name(cap), 1)?
+    let handle = read_local_slot(b, u, header)?
+    let (pick, cond, add) = selected_offset(b, q, u, len)?
+    let ir.Compare(right: cut, ..) = b.insts[cond] else { return None }
+    let ir.Binary(op: ir.Sub, ty: ir.I64, left: size, right: shift, fail: None, ..) =
+        lane_def(b, u, ir.value_name(cut))? else { return None }
+    let ir.Binary(result: index, left: x, right: y, ..) = add else { return None }
+    if (if x == n { y } else { x }) != shift { return None }
+    let start = read_local_slot(b, u, ir.value_name(shift))?
+    let backing = column_field(b, u, ir.value_name(size), 1)?
+    if read_local_slot(b, u, backing)? != handle || length == start || length == handle { return None }
+    let mut t = test
+    let mut reads: List[u64] = []
+    let mut source = PR_NONE
+    let mut done = false
+    for _ in q.blocks {
+        if t == q.head { break }
+        if !q.inside[t] || b.blocks[t].params.len != 0 { return None }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ins = b.insts[i]
+            if ir.fail_of(b, ins) != None { return None }
+            match ins {
+                ir.Read(result: r, ..) if source == PR_NONE => ir.push(mut reads, ir.value_name(r)),
+                ir.Store(address: a, value: v) if source == PR_NONE && t != test => {
+                    let ptr = mask_field(b, a, 0)?
+                    let (dst, data) = column_index(b, s, u, ptr, ir.value_name(index), 8)?
+                    if dst != backing { return None }
+                    let value = ir.value_name(v)
+                    let cell = column_field(b, u, value, 0)?
+                    let (src, input) = column_index(b, s, u, cell, c.count, 8)?
+                    if src == PR_NONE || made_in(u, src) || defining_block(b, q, u, v) != test {
+                        return None
+                    }
+                    source = src
+                    let allowed: List[u64] = [
+                        len, header, ir.value_name(cap), ir.value_name(shift), backing, ir.value_name(size),
+                        data, input, value,
+                    ]
+                    for r in reads {
+                        if !listed_in(allowed, r) { return None }
+                    }
+                }
+                ir.Store(address: a, value: v) if !done && source != PR_NONE => {
+                    let next = lane_def(b, u, ir.value_name(v))?
+                    let ir.Binary(ty: ir.I64 | ir.U64, fail: None, ..) = next else { return None }
+                    if addr_slot(b, a) != Some(length) || !adds_one(s, next, len) { return None }
+                    done = true
+                }
+                ir.Call(..) if i == pick => {}
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return None,
+                ir.Const(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..) => {}
+                ir.Literal(..) | ir.Call(..) | ir.Read(..) | ir.Store(..) | ir.Drop(..)
+                    | ir.Tick(..) | ir.Locate(..) => return None,
+            }
+        }
+        if t == test {
+            t = lane_target(b, fit)
+        } else {
+            let ir.Jump(e) = b.blocks[t].term else { return None }
+            t = lane_target(b, e)
+        }
+    }
+    if t != q.head || !done { return None }
+    Some(OffsetPush(length: length, start: start, handle: handle, source: source))
+}
+
+fn slot_span(mut w: ir.Body, mut g: Front, slot: ir.SlotId, width: u64) -> (u64, u64) {
+    let place = fresh_slot_base_address(mut w, slot)
+    let value = fresh_value(mut w)
+    ir.push(mut g.insts, ir.Place(address: place, fail: None))
+    ir.push(mut g.insts, ir.Locate(result: value, address: place))
+    let start = ir.value_name(value)
+    (start, front_word(mut w, mut g, ir.Add, start, width))
+}
+
+fn outside_span(mut w: ir.Body, mut g: Front, addr: u64, len: u64, base: u64, span: u64) {
+    let extra = front_constant(mut w, mut g, len - 1)
+    let from = front_word(mut w, mut g, ir.Sub, addr, base)
+    let last = front_word(mut w, mut g, ir.Add, from, extra)
+    let stop = front_word(mut w, mut g, ir.Add, span, extra)
+    front_require(mut w, mut g, stop, last)
+}
+
+fn offset_prefix(
+    b: ir.Body, s: Sums, q: Turning, u: Turned, c: Counted, plan: OffsetPush, mut w: ir.Body,
+) -> bool {
+    let entry = list.len(w.blocks)
+    let mut g = fresh_front(b, q)
+    let first = fresh_value(mut w)
+    let count = ir.value_name(first)
+    g.params = [first]
+    g.opening = pk_pool(mut w, g.params)
+    if !start_count(b, s, q, u, c, mut g, mut w) { return false }
+    let src = fresh_read(mut w, plan.source, 0, mut g.insts)
+    let length = fresh_slot_read(mut w, int.widen(plan.length), mut g.insts)
+    let header = fresh_slot_read(mut w, int.widen(plan.handle), mut g.insts)
+    let cap = fresh_read(mut w, header, 8, mut g.insts)
+    let group = front_constant(mut w, mut g, 4)
+    front_require(mut w, mut g, length, cap)
+    let spare = front_word(mut w, mut g, ir.Sub, cap, length)
+    front_require(mut w, mut g, group, spare)
+    let shift = fresh_slot_read(mut w, int.widen(plan.start), mut g.insts)
+    front_require(mut w, mut g, shift, spare)
+    let room = front_word(mut w, mut g, ir.Sub, spare, shift)
+    front_require(mut w, mut g, group, room)
+    let left = front_word(mut w, mut g, ir.Sub, c.limit, count)
+    let many = front_least(mut w, mut g, left, room)
+    let end = front_word(mut w, mut g, ir.Add, count, many)
+    let top = front_constant(mut w, mut g, int.U64_MAX / 8 - 1)
+    front_require(mut w, mut g, many, top)
+    let data = fresh_read(mut w, header, 0, mut g.insts)
+    let width = front_constant(mut w, mut g, 8)
+    let start = front_word(mut w, mut g, ir.Add, length, shift)
+    let input = unit_stream(src, PR_NONE, 8)
+    let output = unit_stream(data, PR_NONE, 8)
+    let from = map_pointer(mut w, mut g, src, count, input)
+    let to = map_pointer(mut w, mut g, data, start, output)
+    let total = front_word(mut w, mut g, ir.Mul, many, width)
+    let max = front_constant(mut w, mut g, int.U64_MAX)
+    let limit = front_word(mut w, mut g, ir.Sub, max, total)
+    front_require(mut w, mut g, from, limit)
+    front_require(mut w, mut g, to, limit)
+    let size = slot_span(mut w, mut g, ir.SlotId(id: plan.length), width)
+    outside_span(mut w, mut g, plan.source, 8, to, total)
+    outside_span(mut w, mut g, header, 16, to, total)
+    outside_span(mut w, mut g, size.0, 8, to, total)
+    outside_span(mut w, mut g, plan.source, 8, size.0, width)
+    outside_span(mut w, mut g, header, 16, size.0, width)
+    outside_span(mut w, mut g, size.0, 8, from, total)
+    for slot in [plan.start, plan.handle] {
+        let span = slot_span(mut w, mut g, ir.SlotId(id: slot), width)
+        outside_span(mut w, mut g, span.0, 8, to, total)
+    }
+    let distance = front_word(mut w, mut g, ir.Sub, to, from)
+    front_require(mut w, mut g, total, distance)
+    let reverse = front_word(mut w, mut g, ir.Sub, from, to)
+    front_require(mut w, mut g, total, reverse)
+    let move_words = intrinsic_name(mut w, "move_bytes")
+    let args: List[ir.ValueId] = [value_of(to), value_of(from), value_of(total)]
+    ir.push(mut g.insts, intrinsic_call(mut w, move_words, args, []))
+    let longer = front_word(mut w, mut g, ir.Add, length, many)
+    let place = fresh_slot_base_address(mut w, ir.SlotId(id: plan.length))
+    ir.push(mut g.insts, ir.Place(address: place, fail: None))
+    ir.push(mut g.insts, ir.Store(address: place, value: value_of(longer)))
+    let resume = fresh_edge(mut w, q.head, [value_of(end)])
+    close_block(mut w, mut g, ir.Jump(resume))
+    for e in q.into { w.edges[e].target = ir.BlockId(id: ir.narrow(entry)) }
+    w.edges[q.back[0]].target = ir.BlockId(id: ir.narrow(entry))
     true
 }
