@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -760,7 +761,21 @@ func benchTcpSmallWrites(rounds uint64) benchResult {
 }
 
 func benchTcpSlowReader(rounds uint64) benchResult {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	bufCtrl := func(network, address string, c syscall.RawConn) error {
+		var sockErr error
+		if err := c.Control(func(fd uintptr) {
+			if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 16384); err != nil {
+				sockErr = err
+				return
+			}
+			sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 16384)
+		}); err != nil {
+			return err
+		}
+		return sockErr
+	}
+	lc := net.ListenConfig{Control: bufCtrl}
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	must(err)
 	defer ln.Close()
 	ch := make(chan uint64, 1)
@@ -769,10 +784,6 @@ func benchTcpSlowReader(rounds uint64) benchResult {
 		must(err)
 		defer conn.Close()
 		setNoDelay(conn)
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetReadBuffer(16384)
-			_ = tc.SetWriteBuffer(16384)
-		}
 		buf := make([]byte, 512)
 		var totalBytes, byteSum uint64
 		for {
@@ -790,13 +801,10 @@ func benchTcpSlowReader(rounds uint64) benchResult {
 		}
 		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
 	}()
-	conn, err := net.Dial("tcp", ln.Addr().String())
+	dialer := net.Dialer{Control: bufCtrl}
+	conn, err := dialer.Dial("tcp", ln.Addr().String())
 	must(err)
 	setNoDelay(conn)
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetReadBuffer(16384)
-		_ = tc.SetWriteBuffer(16384)
-	}
 	chunk := make([]byte, 4096)
 	fillPattern(chunk, 23)
 	for range rounds {
