@@ -128,7 +128,7 @@ pub fn stop_deadline(signal: Option[DrainSignal]) -> Option[u64] noalloc {
 
 // The end of a wait inside a request, whether a stop sets it, and whether it is the last look.
 // No signal wakes a parked wait, so while the server can still be stopped the wait looks again.
-fn stop_wait(signal: Option[DrainSignal], deadline: u64, now: u64) -> (u64, bool, bool) noalloc {
+fn stop_wait(signal: Option[DrainSignal], deadline: u64, c: Clock) -> (u64, bool, bool) noalloc {
     let Some(s) = signal else {
         return (deadline, false, true)
     }
@@ -138,7 +138,7 @@ fn stop_wait(signal: Option[DrainSignal], deadline: u64, now: u64) -> (u64, bool
         }
         return (deadline, false, true)
     }
-    let look = clock.deadline_after_ms(now, STOP_ANSWER_MS)
+    let look = clock.deadline_after_ms(host.mono_ns(c), STOP_ANSWER_MS)
     (order.min(look, deadline), false, deadline <= look)
 }
 
@@ -1672,8 +1672,7 @@ type HandlerWork[S: send, E: send]: send {
     head: Box[HeadBox],
     job: Box[Job[S]],
     state: E,
-    allowance: u64,
-    holding: bool
+    allowance: u64
 }
 
 type HandlerWorker[S: send, E: send] {
@@ -1713,14 +1712,9 @@ fn handle_in_child[S: send, E: send](
             job: take job,
             state: take state,
             allowance,
-            holding,
         ) = take work
         let mut held = take job
         let answer = if option.is_some(jobs) {
-            if holding {
-                // try_send-drop-ok: a queued wake already gives the connection its turn
-                let _ = channel.try_send(ends.requests, Ask(HandlerDone))
-            }
             result.unwrap(
                 bound bytes allowance {
                     (invoke.run)(mut held, head, state, ask, ends.replies)
@@ -1752,9 +1746,6 @@ fn handle_in_child[S: send, E: send](
     }
 }
 
-// A handler's task asks once at a time. The second slot takes its result behind a wake.
-const MAIL_SLOTS: u64 = 2
-
 fn start_handler[S: send, E: send](
     tasks: Tasks,
     take work: HandlerWork[S, E],
@@ -1763,7 +1754,7 @@ fn start_handler[S: send, E: send](
     keep: bool,
 ) -> Result[HandlerWorker[S, E], http_diagnostics.FailureNote] {
     let allowance = work.allowance
-    let (requests, commands): (Sender[Mail[S, E]], Receiver[Mail[S, E]]) = channel.new(MAIL_SLOTS)
+    let (requests, commands): (Sender[Mail[S, E]], Receiver[Mail[S, E]]) = channel.new(1)
     let (answers, replies): (Sender[Pull], Receiver[Pull]) = channel.new(1)
     let ends = WorkerEnds(requests: take requests, replies: take replies)
     let (submit, jobs): (
@@ -1813,6 +1804,9 @@ fn start_handler[S: send, E: send](
         Error((cap, _)) => Error(WorkerAdmission(cap)),
     }
 }
+
+// How long held replies wait for the next handler. They go out before a longer wait.
+const HELD_WAIT_NS: u64 = 20000
 
 // The result of a handler's task that ended after it posted one.
 fn posted_result[S: send, E: send](commands: Receiver[Mail[S, E]]) -> ChildDone[S, E] {
@@ -2323,6 +2317,9 @@ fn direct_reply[S: send, E: send](
     }
 }
 
+// What a whole batch of direct requests adds to its connection's turn.
+const DIRECT_BATCH_HEADS: u64 = 3
+
 // A running task gives way to the others at least this often (MEM-30).
 const TURN_STEPS: u64 = 65536
 
@@ -2791,11 +2788,15 @@ fn handle[S: send, E: send, P: shareable + send](
         }
         let decision = settle(mut b, take prepared, cfg, entry, mut note)
         if let Keep(..) = decision {
-            // A buffered handler skips the task handoff. Keep pipelined heads together
-            // but give other sockets a turn before this peer can send another batch.
-            if let DirectIfBuffered(..) = entry.route.handler
-                && b.input_at == list.len(b.input) {
-                heads = HEADS_PER_TURN
+            // An inline handler skips the task handoff. Keep pipelined heads together
+            // but give other sockets a turn before this peer sends many more batches.
+            if b.input_at == list.len(b.input) {
+                let weight = if let DirectIfBuffered(..) = entry.route.handler {
+                    HEADS_PER_TURN
+                } else {
+                    DIRECT_BATCH_HEADS
+                }
+                heads = order.min(HEADS_PER_TURN, heads + weight)
             }
             if cache_direct {
                 pool.matched = Some(MatchedDirect(index))
@@ -2847,7 +2848,6 @@ fn handle[S: send, E: send, P: shareable + send](
         job: take job,
         state: take worker_state,
         allowance: bytes_left,
-        holding: scratch_has_held(b.scratch),
     )
     let started = if let Some(take kept) = replace(mut worker, None) {
         let mut active = take kept
@@ -2890,25 +2890,28 @@ fn handle[S: send, E: send, P: shareable + send](
     loop {
         let mut stopped = false
         let mut last = true
-        let mut next = if option.is_some(rendered) {
+        let next = if option.is_some(rendered) {
             channel.receive_until(active.commands, Never)
         } else {
             let (
                 end,
                 by_stop,
                 final_look,
-            ) = stop_wait(b.stop, b.exchange.handler_deadline, host.mono_ns(b.clock))
+            ) = stop_wait(b.stop, b.exchange.handler_deadline, b.clock)
             stopped = by_stop
             last = final_look
-            channel.receive_until(active.commands, At(b.clock, end))
+            let mut until = end
+            if scratch_has_held(b.scratch) {
+                let soon = int.saturating_add(host.mono_ns(b.clock), HELD_WAIT_NS)
+                if soon < end {
+                    until = soon
+                    last = false
+                }
+            }
+            channel.receive_until(active.commands, At(b.clock, until))
         }
         if let Ok(Ask(HandlerDone)) = next {
-            if !kept {
-                break
-            }
-            if let Ok(take more) = channel.try_receive(active.commands) {
-                next = Ok(take more)
-            }
+            break
         }
         let asked = match take next {
             Ok(Ask(take demand)) => Ok(take demand),
@@ -2970,7 +2973,7 @@ fn handle[S: send, E: send, P: shareable + send](
                         loan_end,
                         by_stop,
                         final_look,
-                    ) = stop_wait(loan_stop, loan_deadline, host.mono_ns(loan_clock))
+                    ) = stop_wait(loan_stop, loan_deadline, loan_clock)
                     loan_stopped = by_stop
                     let got = channel.receive_until(restored, At(loan_clock, loan_end))
                     if final_look {

@@ -878,6 +878,149 @@ fn http_handler_deadline_cancels_waiting_handler(tasks: Tasks) {
     assert(std.string.contains(text, "GET /slow knob=handler_ms limit=50 amount="))
 }
 
+fn steady_handler_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    _clock: Clock,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    std.http.empty_reply(204, false)
+}
+
+fn pausing_handler_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    clock: Clock,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 20))
+    std.http.empty_reply(200, false)
+}
+
+fn trapping_handler_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    clock: Clock,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 1))
+    fail("handler trap")
+}
+
+fn reply_statuses(wire: Bytes) -> List[u16] {
+    let mut found: List[u16] = list.new()
+    let mut at = 0u64
+    while at < list.len(wire) {
+        let mut head = std.http1.head()
+        assert(std.http1.response(list.slice(wire, at, list.len(wire)), mut head) == Complete)
+        list.push(mut found, head.status)
+        at += head.end
+    }
+    take found
+}
+
+// Only a server that nothing can stop holds replies back to send them together.
+fn serve_unstopped_http(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+    take cfg: std.http.Config,
+    take routes: std.router.Router[Clock],
+) {
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    result
+        .unwrap(std.http.serve(
+        Listeners(take listeners, None),
+        c,
+        tasks,
+        errors,
+        take cfg,
+        take routes,
+        c,
+    ))
+}
+
+// The replies before a handler that waits arrive while it waits, and each later request gets
+// its own reply.
+fn check_waiting_batch(n: Net, c: Clock, addr: Addr) {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take r
+    let mut output = take w
+    let sent = host.mono_ns(c)
+    let batch =
+        b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\nGET /ok HTTP/1.1\r\nHost: a\r\n\r\nGET /pause HTTP/1.1\r\nHost: a\r\n\r\nGET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    result.unwrap(std.net.send_all(mut output, batch, b"", until))
+    let mut received: Bytes = list.with_capacity(1024)
+    while list.len(reply_statuses(received)) < 2 {
+        assert(result.unwrap(host.recv_bounded(mut input, mut received, 512, until)) != 0)
+    }
+    assert(host.mono_ns(c) - sent < 20000000)
+    assert(reply_statuses(received) == [204, 204])
+    while result.unwrap(host.recv_bounded(mut input, mut received, 512, until)) != 0 {}
+    assert(reply_statuses(received) == [204, 204, 200, 204])
+}
+
+@test
+fn http_ended_handlers_leave_the_next_request_its_own_reply(tasks: Tasks) {
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_timeout_world)
+    let net_task = task.spawn(tasks, bytes 4194304, take port, c, tasks, n, sim_net_worker)
+    let (errors, collector) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let mut cfg = ingress_config()
+    cfg.refuse_max = 0
+    cfg.handler_ms = 50
+    let mut routes: std.router.Builder[Clock] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/ok", std.router.raw(steady_handler_route)))
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/pause", std.router.raw(pausing_handler_route)))
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/trap", std.router.raw(trapping_handler_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/slow", std.router.raw(slow_handler_route)))
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        take listener,
+        c,
+        tasks,
+        errors,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        serve_unstopped_http,
+    )
+    check_waiting_batch(n, c, addr)
+    let trapped = read_all_response(
+        n,
+        c,
+        addr,
+        b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\nGET /trap HTTP/1.1\r\nHost: a\r\n\r\n",
+    )
+    assert(reply_statuses(trapped) == [204, 500])
+    check_waiting_batch(n, c, addr)
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut output = take w
+    result.unwrap(std.net.send_all(
+        mut output,
+        b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\nGET /slow HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"",
+        Never,
+    ))
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 5))
+    drop(take output)
+    drop(take r)
+    check_waiting_batch(n, c, addr)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 100))
+    check_waiting_batch(n, c, addr)
+    let _ = std.task.cancel_join(take server)
+    let _ = std.task.cancel_join(take net_task)
+    let _ = std.task.cancel_join(take driver)
+    let _ = task.join(take collector)
+}
+
 fn continue_echo_route(
     _req: std.http.Request,
     _scratch: Region,
