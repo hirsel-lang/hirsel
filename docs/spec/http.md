@@ -1112,7 +1112,7 @@ charge from the calculation construction admits, so funding exactly that amount 
 pool and one byte less gives `Budget` with that amount requested. With `N = conns_max`,
 `Q = waiters_max` and `r = round8(len(roots))`, or 0 for `System`, the charge is
 `T(W) + ch(max(Q, 1), ask) + ch(N, return)`, where
-`W = N × (2 × HEAD_MAX + 24576 + round8(request.head_max) + 2r) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
+`W = N × (2 × HEAD_MAX + 24576 + round8(request.head_max) + 2r + boxed(bytes[Connection])) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
 in MEM-24's recipes over the pool's item and entry sizes. For `pool_with_tls_proxy`,
 add the separately rounded length of its proxy roots to `r`. Each HTTPS proxy slot
 also reserves 65536 bytes for the inner TLS session. No other limit enters it.

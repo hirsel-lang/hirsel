@@ -492,7 +492,7 @@ fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, siz
   response's connection is closed.
 - **Charging.** `pool` takes ownership of its trust value and admits, under the limit
   current at the call, exactly [`pool_bytes(trust, cfg)`](#pool-memory): its coordinator
-  task with a reservation of `conns_max` × (2 × `http1.HEAD_MAX` + 24576 + round8(`request.head_max`) + 2r) + 8192
+  task with a reservation of `conns_max` × (2 × `http1.HEAD_MAX` + 24576 + round8(`request.head_max`) + 2r + `charge.boxed(bytes[Connection])`) + 8192
   bytes, where r is the length of the trust value's roots rounded up to 8, plus its
   channels and tables. `Error(c)` makes nothing. That reservation pays for
   every connection: its two `http1.HEAD_MAX` buffers for wire data and the response
