@@ -1470,14 +1470,13 @@ The functions, by module:
 **The value.** Every constant, manifest or computed, has a **static type**:
 - a number, `bool`, `char`, `()` or `Capacity`;
 - `String` or `FrozenBytes`;
+- a vector ([SEM-11](semantics.md#sem-11-vectors)), under **Vectors in constants** below;
 - a tuple, an `Inline` array, or a record that is neither a resource nor scoped, whose every
   part has a static type;
 - a type with cases, `Option` and `Result` included, whose every field has a static type, as in
   `Option[String]`.
 
-A vector ([SEM-11](semantics.md#sem-11-vectors)) is no static type of its own, but a tuple, a
-record, an `Inline` array or a type with cases may have vectors among its parts, under the rules of
-**Vectors in constants** below. Any other type is refused here, at the type, and the refusal names
+Any other type is refused here, at the type, and the refusal names
 the part that is not static: a function value (an `fn` type or `StaticFn`), a `List`, a `Map`, a
 view or a resource. A type with cases is refused for a field of any case, whichever case the value
 is. `Bytes` is a `List[u8]`, and no `List` is static ([core](core.md)), so the static byte type is
@@ -1487,9 +1486,8 @@ constant, computed or manifest, has a type that holds a capability at any depth,
 `Option[Dir]` or `(u64, Clock)`: it is refused at the type as
 [CAP-1](capabilities.md#cap-1-authority-is-explicit), before its initialiser is checked.
 
-**Vectors in constants.** A constant holds a vector only as a part, `Inline[Simd[T, n], k]`
-included, and never alone: `const K: Simd[u32, 4] = ..` is refused at the type. A constant whose type
-holds a vector is always a manifest constant.
+**Vectors in constants.** A vector may be the whole value or any part of it, including an
+element of `Inline[Simd[T, n], k]`. A constant whose type holds a vector is always manifest.
 - **Making one.** Each vector in the initialiser is `simd.splat(x)`, where `x` is a manifest
   constant expression, or is read from another constant that holds one, by name or by field. This
   `simd.splat` is the one call a manifest constant expression may make. Every other expression that
@@ -1498,8 +1496,6 @@ holds a vector is always a manifest constant.
 - **Reading one.** A body reads any part of the constant at run time. A constant that holds a
   vector itself may read it by name or by field. Any other constant may read any part of it, or
   call a function that does, as long as its own value holds no vector.
-
-To name one vector, wrap it in a record, or call `simd.splat` where the vector is used.
 
 **Static values.** Each `String` and `FrozenBytes` in a constant, at any depth, is a **static
 value**. The toolchain stores its bytes once, in read-only static storage, the carrier a
@@ -1693,12 +1689,11 @@ fn size() -> u64 { SIZE::[u32] }                          // refused: LANG-20, o
 const DEPTH[T]: u64 = DEPTH::[Option[T]]                  // refused: LANG-20, DEPTH needs itself
 ```
 ```hirsel
+const THREES: Simd[u32, 4] = simd.splat(3)
 type Lanes { v: Simd[u32, 4], n: u64 }
-const THREES: Lanes = Lanes(v: simd.splat(3), n: 4)       // a vector as a part
-fn threes() -> Simd[u32, 4] { THREES.v }
-```
-```hirsel
-const ALONE: Simd[u32, 4] = simd.splat(3)                 // refused: LANG-20, `Simd[u32, 4]` is not static
+const ROW: Lanes = Lanes(v: THREES, n: 4)
+const AGAIN: Simd[u32, 4] = ROW.v
+fn threes() -> Simd[u32, 4] { AGAIN }
 ```
 ```hirsel
 type Lanes { v: Simd[u32, 4], n: u64 }

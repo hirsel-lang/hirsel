@@ -1081,6 +1081,10 @@ among them, and it is `codec`. It is neither `key` nor `ordered`, whatever `T` i
 operator compares two vectors, and a comparison of lanes gives a mask, not a `bool`. Any
 other `T` or `n` is refused at the type.
 
+The lane type must be concrete. A bound such as `T: integer` leaves its size open and
+cannot establish the width of `Simd[T, 4]`. A generic function can instead take the whole
+vector as a type argument and pass it to a function that knows the concrete shape.
+
 **Positions.** A vector type is admitted wherever a plain type is: as the type of a local, a
 parameter, a result or an expression; as a field of a record or of a variant, a tuple
 component and an `Inline` element; as a type argument of a built-in type, a declared type or
