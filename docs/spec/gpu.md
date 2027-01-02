@@ -110,11 +110,21 @@ The native graphics library accepts a validated artifact for dynamic compute and
 
 ### Linked browser products
 
-The graphics plan checks both stages together. A `web` or `web-immediate` document carries `product`, `edition`, `interface`, `inputs`, `vertex` and `fragment`. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together. Each stage has its own `entry`, WGSL `source`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses`, `push_bytes` and `origins`. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
+The graphics plan checks both stages together. A `web` or `web-immediate` document carries `product`, `edition`, `interface`, `inputs`, `vertex` and `fragment`. Each input is a triple giving the member-relative path, module and SHA-256 of the exact source bytes in plan order. If several plans in the same member share a path, check that its digest agrees across the replacements before swapping them together. Each stage has its own `entry`, WGSL `source`, `fields` array of `[name, type]` pairs in push word order, `ports`, `uses`, `push_bytes` and a source map. Field types are `u32`, `i32`, `f32`, `Texture`, `Sampler`, `ReadBuffer`, `WriteBuffer` and `AtomicBuffer`. The stage input is excluded. Create separate modules for the stages. A shared push prefix must match in name, order and type, including same-class fields.
 
 The interface digest is SHA-256 over three UTF-8 lines with no final newline. The lines contain the product name, then the vertex and fragment shape objects as compact JSON. Preserve this order of keys in each object — `entry`, `fields`, `ports`, `uses`, `push_bytes`. A port records direction, semantic, scalar type and width. A use records the push word and operation. Both arrays are sorted by their compact JSON spelling. Source text and locations are absent from this digest. A body-only edit may reuse a device layout, while a changed access or swapped field invalidates it.
 
-Each `origins` triple is a half-open UTF-8 byte interval in WGSL followed by a Hirsel location and inlined helper path. Generated declarations or glue can have no entry. WebGPU diagnostic offsets are UTF-16 code units. Convert to byte offsets before intersecting intervals. Treat unmapped output as generated code. The underlying compiler preserves file-relative byte spans and one-based source lines and scalar columns. A link mismatch identifies both source entries.
+### Mapping a device diagnostic
+
+Each stage has three tables. Indices start at zero. Byte intervals are half-open in the exact UTF-8 bytes of the input or target. Source lines and Unicode scalar columns start at one.
+
+| Table | Row | Meaning |
+|---|---|---|
+| `frames` | `[stack, parent, declaration, call]` | The entry has a null parent and call. Each inlined helper points to an earlier frame and the invocation in its caller. The stack is a display name. |
+| `sites` | `[frame, input, start, end, line, column, generated]` | A source expression or the source position responsible for a generated operation. The input index identifies a path, module and digest in the enclosing product. |
+| `origins` | `[start, end, site]` | A nonempty interval in the emitted WGSL and the index of its source site. Intervals are disjoint and ordered by start. |
+
+A declaration or call is `[input, start, end, line, column]`. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset. Use the first overlapping interval, follow its site, and walk the parent frames to recover the call sites. An unmapped message belongs to generated code. Do not assign it to the previous expression. For a mapped site with `generated` set, label the operation as generated. Use the input digest to avoid highlighting a range in a newer file. A link mismatch identifies both source entries.
 
 ## Example of GPU-assisted source indexing
 

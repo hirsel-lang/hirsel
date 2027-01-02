@@ -211,28 +211,117 @@ fn web_pair_keeps_both_modules_and_their_typed_fields() -> Result[(), String] {
             )
             assert(std.json.array_len(option.unwrap(std.json.field(v, "fields"))) == Some(0))
             assert(std.json.array_len(option.unwrap(std.json.field(f, "fields"))) == Some(2))
+            for name in ["frames", "sites", "origins"] {
+                assert(
+                    option.unwrap(std.json.array_len(result.unwrap(std.json.array_field(v, name))))
+                        > 0,
+                )
+                assert(
+                    option.unwrap(std.json.array_len(result.unwrap(std.json.array_field(f, name))))
+                        > 0,
+                )
+            }
         }
         assert(string.contains(text, "[[\"color\",\"Texture\"],[\"linear\",\"Sampler\"]]"))
     }
     Ok(())
 }
 
+fn cell(row: std.json.Json, i: u64) -> View[std.json.Json] in row {
+    option.unwrap(std.json.array_get(row, i))
+}
+
+fn number(row: std.json.Json, i: u64) -> u64 {
+    option.unwrap(std.json.as_u64(cell(row, i)))
+}
+
+fn sliced_site(row: std.json.Json, skip: u64, files: List[String]) -> View[String] in files {
+    let text = view files[number(row, skip)]
+    let start = number(row, skip + 1)
+    let end = number(row, skip + 2)
+    assert(start < end && end <= string.byte_len(text))
+    let before = string.slice(text, 0, start)
+    let last = if let Some(newline) = std.string.rfind(before, "\n") {
+        newline + 1
+    } else {
+        0u64
+    }
+    assert(
+        number(row, skip + 3) == 1 + std.list.count_byte(string.as_bytes(before), 0, start, b'\n'),
+    )
+    assert(number(row, skip + 4) == 1 + string.scalar_count(string.slice(text, last, start)))
+    string.slice(text, start, end)
+}
+
+fn check_web_calls(stage: std.json.Json, files: List[String], factor: String) -> u64 {
+    let frames = result.unwrap(std.json.array_field(stage, "frames"))
+    let sites = result.unwrap(std.json.array_field(stage, "sites"))
+    let std.json.Arr(rows) = result.unwrap(std.json.array_field(stage, "origins")) else {
+        fail("missing WGSL origins")
+    }
+    let code = result.unwrap(std.json.text_field(stage, "source"))
+    let root = cell(frames, 0)
+    let (std.json.Null, std.json.Null) = (cell(root, 1), cell(root, 3)) else {
+        fail("root frame has a caller")
+    }
+    assert(sliced_site(cell(root, 2), 0, files) == "grade")
+    let expected: List[String] = ["color.warm(uv.y)", "color.warm(uv.x)"]
+    let mut calls = 0u64
+    let mut start = 0u64
+    let mut last = 0u64
+    let mut generated = false
+    for row in rows {
+        assert(std.json.array_len(row) == Some(3))
+        let at = number(row, 0)
+        let end = number(row, 1)
+        assert(last <= at && at < end && end <= string.byte_len(code))
+        last = end
+        let site = cell(sites, number(row, 2))
+        assert(std.json.array_len(site) == Some(7))
+        let source = sliced_site(site, 1, files)
+        let synthetic = option.unwrap(std.json.as_bool(cell(site, 6)))
+        generated = generated || synthetic
+        if !string.contains(string.slice(code, at, end), "exp(") {
+            continue
+        }
+        assert(!synthetic && source == "gpu.exp(x * \(factor)f32)")
+        assert(number(site, 1) == 1)
+        start = number(site, 2)
+        let leaf = cell(frames, number(site, 0))
+        assert(std.json.array_len(leaf) == Some(4))
+        assert(
+            option.unwrap(std.json.as_text(cell(leaf, 0))) == "grade -> color.warm -> color.raise",
+        )
+        assert(sliced_site(cell(leaf, 2), 0, files) == "raise")
+        assert(sliced_site(cell(leaf, 3), 0, files) == "raise(x)")
+        let parent = cell(frames, number(leaf, 1))
+        assert(number(parent, 1) == 0)
+        assert(sliced_site(cell(parent, 2), 0, files) == "warm")
+        assert(sliced_site(cell(parent, 3), 0, files) == expected[calls])
+        calls += 1
+    }
+    assert(generated && calls == list.len(expected))
+    start
+}
+
 fn web_edition(
+    product: String,
     fields: String,
     prefix: String,
     factor: String,
-) -> Result[(String, String, String, String), String] {
+) -> Result[(String, String, String, u64), String] {
     let doc =
         #|{"stage":"graphics","product":"web","entry":"screen","fragment":"grade",
         #| "sources":["post.hirsel",["color/grade.hirsel","color"]]}
-    let plan = driver.gpu_plan(string.as_bytes(doc))?
-    let helper = "\(prefix)pub fn warm(x: f32) -> f32 {\n    gpu.exp(x * \(factor)f32)\n}"
-    let main_source = "pub fn screen(id: u32) -> gpu.F4 {\n    gpu.uv_out(gpu.vec2(0.0f32, 1.0f32))\n    gpu.vec4(gpu.to_float(gpu.instance_id()), gpu.to_float(id), 0.0f32, 1.0f32)\n}\npub fn grade(uv: gpu.F2, \(fields)) -> gpu.F4 {\n    if uv.x < 0.0f32 { gpu.discard() }\n    gpu.vec4(color.warm(uv.y), a, b, 1.0f32)\n}"
+    let mut plan = driver.gpu_plan(string.as_bytes(doc))?
+    plan.product = clone(product)
+    let helper = "\(prefix)pub fn warm(x: f32) -> f32 {\n    raise(x)\n}\nfn raise(x: f32) -> f32 {\n    gpu.exp(x * \(factor)f32)\n}"
+    let main_source = "pub fn screen(id: u32) -> gpu.F4 {\n    gpu.uv_out(gpu.vec2(0.0f32, 1.0f32))\n    gpu.vec4(gpu.to_float(gpu.instance_id()), gpu.to_float(id), 0.0f32, 1.0f32)\n}\npub fn grade(uv: gpu.F2, \(fields)) -> gpu.F4 {\n    if uv.x < 0.0f32 { gpu.discard() }\n    gpu.vec4(color.warm(uv.y), a, b, color.warm(uv.x))\n}"
     let main_digest = std.sha256.hex(string.as_bytes(main_source))
     let helper_digest = std.sha256.hex(string.as_bytes(helper))
     let job = driver.gpu_job(
         plan,
-        [string.into_bytes(take main_source), string.into_bytes(take helper)],
+        [clone(string.as_bytes(main_source)), clone(string.as_bytes(helper))],
     )?
     let json = string.from_utf8(compile_job(job)?) ?=> |_| "invalid web product bytes"
     region r {
@@ -253,37 +342,25 @@ fn web_edition(
             string.contains(code, "discard")
                 && std.json.as_u64(option.unwrap(std.json.field(fs, "push_bytes"))) == Some(8),
         )
-        let std.json.Arr(rows) = result.unwrap(std.json.array_field(fs, "origins")) else {
-            return Error("missing WGSL origins")
-        }
-        let mut origin = ""
-        let mut last = 0u64
-        for row in rows {
-            let at = option.unwrap(std.json.as_u64(option.unwrap(std.json.array_get(row, 0))))
-            let end = option.unwrap(std.json.as_u64(option.unwrap(std.json.array_get(row, 1))))
-            assert(last <= at && at < end && end <= string.byte_len(code))
-            if string.contains(string.slice(code, at, end), "exp(") {
-                origin = clone(option
-                    .unwrap(std.json.as_text(option.unwrap(std.json.array_get(row, 2)))))
-            }
-            last = end
-        }
-        Ok((clone(edition), clone(layout), clone(code), take origin))
+        let site = check_web_calls(fs, [take main_source, take helper], factor)
+        Ok((clone(edition), clone(layout), clone(code), site))
     }
 }
 
 @test
 fn web_body_and_location_edits_keep_layout_while_field_swaps_invalidate_it() -> Result[(), String] {
     let fields = "a: f32, b: f32"
-    let (a, abi, source_a, site) = web_edition(fields, "", "2.0")?
-    assert(string.contains(site, "grade -> color.warm at color/grade.hirsel:2:5"))
-    let (b, moved_abi, source_b, moved_site) = web_edition(fields, "// 🌿\n", "2.0")?
-    assert(a != b && moved_abi == abi && source_a == source_b)
-    assert(string.contains(moved_site, "grade -> color.warm at color/grade.hirsel:3:5"))
-    let (c, changed_abi, source_c, _) = web_edition(fields, "", "3.0")?
-    assert(a != c && changed_abi == abi && source_a != source_c)
-    let (d, swapped, _, _) = web_edition("b: f32, a: f32", "", "2.0")?
-    assert(a != d && swapped != abi)
+    let prefix = "// 🌿\r\n// café\n"
+    for product in ["web", "web-immediate"] {
+        let (a, abi, source_a, site) = web_edition(product, fields, "", "2.0")?
+        let (b, moved_abi, source_b, moved_site) = web_edition(product, fields, prefix, "2.0")?
+        assert(a != b && moved_abi == abi && source_a == source_b)
+        assert(moved_site == site + string.byte_len(prefix))
+        let (c, changed_abi, source_c, _) = web_edition(product, fields, "", "3.0")?
+        assert(a != c && changed_abi == abi && source_a != source_c)
+        let (d, swapped, _, _) = web_edition(product, "b: f32, a: f32", "", "2.0")?
+        assert(a != d && swapped != abi)
+    }
     Ok(())
 }
 
