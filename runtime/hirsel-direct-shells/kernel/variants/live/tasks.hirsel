@@ -374,18 +374,54 @@ fn clock_generation(ctx: u64) -> u64 noalloc {
 }
 
 // A nested join can follow its dependency down and back up while its
-// ancestors sleep. Each handoff spends the normal wake budget. Leave
-// existing wake and compute tiers in place for take_turn.
+// ancestors sleep. `first` to `t` is a run of ready tasks that moves to the
+// head in its order. Each of them spends the normal wake budget, which the
+// tiers behind it share. Leave a compute tier in place for take_turn.
 @private_kernel
 fn prefer_join(q: u64, ctx: u64, t: u64) noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
-    let state = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
-    if (state.front | state.compute_head) == 0 && rt.borrow(TaskQueue, q).head != t {
-        unlink_child(q, t)
-        splice_after(q, 0, t)
-        state.front = t
-        state.spent = state.spent + 32
+    let state = rt.borrow_mut(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root))
+    if state.compute_head == 0 && (state.spent & 0x7fffffffffffffff) < 16384 {
+        let mut first = t
+        let mut leads = state.front == t
+        let mut count = 1
+        let mut prev = rt.borrow(DirectTask, t).prev
+        while prev != q && rt.borrow(DirectTask, t).sp == 0 && new_sibling(prev, t) {
+            first = prev
+            leads = leads || state.front == first
+            count = count + 1
+            prev = rt.borrow(DirectTask, first).prev
+        }
+        if prev != q {
+            let pv = rt.borrow_mut(DirectTask, prev)
+            let qv = rt.borrow_mut(TaskQueue, q)
+            let tv = rt.borrow_mut(DirectTask, t)
+            let next = tv.next
+            pv.next = next
+            if next == 0 {
+                qv.tail = prev
+            } else {
+                let nv = rt.borrow_mut(DirectTask, next)
+                nv.prev = prev
+            }
+            let head = rt.borrow_mut(DirectTask, qv.head)
+            head.prev = t
+            tv.next = qv.head
+            qv.head = first
+            let fv = rt.borrow_mut(DirectTask, first)
+            fv.prev = q
+            if leads {
+                state.front = prev
+            } else if state.front == 0 {
+                state.front = t
+            }
+            state.spent = state.spent + 32 * count
+        }
     }
+}
+
+@private_kernel
+fn new_sibling(a: u64, t: u64) -> bool noalloc {
+    rt.borrow(DirectTask, a).sp == 0 && rt.load64(spawned_by(a)) == rt.load64(spawned_by(t))
 }
 
 // A task that is not a unit keeps three facts in its unused unit queue: the
@@ -1263,18 +1299,9 @@ pub fn hirsel_core_join(ctx: u64, t: u64, dest: u64, site: u64) -> Join noalloc 
     }
     while rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0
         && hirsel_core_cancel_visible(ctx) == 0u8 {
-        // Preserve the order of a run of new siblings. Only its first
-        // member can move forward.
-        let first = local
-            && tv.sp == 0
-            && tv.prev != 0
-            && (
-                tv.prev == q
-                    || rt.borrow(DirectTask, tv.prev).sp != 0
-                    || rt.load64(spawned_by(tv.prev)) != rt.load64(spawned_by(t))
-            )
-        if !first || !run_joined(ctx, q, t) {
-            if first && ctx != rt.borrow(DirectContext, ctx).unit_root {
+        let fresh = local && tv.sp == 0 && tv.prev != 0
+        if !fresh || !run_joined(ctx, q, t) {
+            if fresh && ctx != rt.borrow(DirectContext, ctx).unit_root {
                 prefer_join(q, ctx, t)
             }
             suspend_wait(ctx, 0xffffffffffffffff, t)
