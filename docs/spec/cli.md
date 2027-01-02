@@ -3662,6 +3662,8 @@ in the command that measures them.
 A request that no checker answers is compiled by the command itself, with the
 same result. `HIRSEL_RESIDENT_TRACE=1` says on standard error which happened:
 `hirsel: resident pid N`, or `hirsel: no resident answered: ` and the reason.
+Without it, the command still says so when a checker took the request and
+stopped before it answered.
 
 With or without resident workspace checkers, a build hands what it saves to a
 publisher daemon, and saves it before it ends if no publisher takes it.
