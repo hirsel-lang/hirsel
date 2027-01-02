@@ -28,9 +28,18 @@ is refused. `int.rotate_left(x, n)` and
 `int.swap_bytes(x)` reverses their byte order, so it is `x` on an 8-bit type; none fails. These are all of core's bit operations
 besides the operators of [LANG-21](language.md#lang-21-operators).
 
+The width rule must hold for every type a generic parameter admits. A value of
+`I: integer` may be only 8 bits wide, so `int.truncate` cannot convert it to `u64`.
+To convert a generic integer to `u64`, use `int.try_narrow` to reject negative
+values or `int.wrapping_u64` to take the value modulo 2^64. For example, the
+offset from the least value of a column fits in `u64` even for the full range of `i64`.
+
 ```hirsel
 fn add[I: integer](x: I) -> I { int.wrapping_add(x, 100) }
 fn same_width[I: integer](x: I) -> I { int.widen(x) }
+fn offset[I: integer](x: I, least: I) -> u64 {
+    int.wrapping_sub(int.wrapping_u64(x), int.wrapping_u64(least))
+}
 ```
 ```hirsel
 fn grow(x: u8) -> u32 { int.truncate(x) }                // refused: SEM-1, u32 is wider than u8

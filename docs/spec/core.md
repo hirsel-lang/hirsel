@@ -752,8 +752,12 @@ Outcome: success.
 - **Integers.** The `integer` and `float` bounds ([OWN-4](ownership.md#own-4-bounds)) say
   which numeric types a core parameter ranges over. `int.widen` is accepted only where
   every `T` fits in `U`, and `int.truncate` only where `U` is no wider than `T`
-  ([SEM-1](semantics.md#sem-1-integers)); `int.narrow` fails with `Overflow`; `int.truncate` keeps
-  the low bits of the destination's width. `wrapping_neg` and `wrapping_shl` work modulo 2^width, `wrapping_shl` taking
+  ([SEM-1](semantics.md#sem-1-integers)). `int.narrow` fails with `Overflow` when the value
+  does not fit. `int.truncate` keeps the low bits of the destination's width.
+  `int.wrapping_u64(x)` accepts any `T: integer` and returns the value modulo 2^64.
+  It sign-extends signed inputs and zero-extends unsigned inputs, so `-1i8` gives
+  `int.U64_MAX` and `255u8` gives `255u64`.
+  `wrapping_neg` and `wrapping_shl` work modulo 2^width, `wrapping_shl` taking
   its count modulo the width. `int.rotate_left(x, n)` and `int.rotate_right(x, n)` rotate the
   width's bits of `x` (a signed `x` by its two's-complement bits) by the `u32` count `n` modulo
   the width, and `int.swap_bytes(x)` reverses the bytes of `x`, so it returns `x` on an 8-bit type.
