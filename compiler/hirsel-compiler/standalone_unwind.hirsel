@@ -511,10 +511,56 @@ fn x86_names(code: Bytes, i: direct_check.Insn, pc: u64, rex: u8) -> u64 {
     bits
 }
 
+// The native allocator puts its preserved words in register order at the bottom of the
+// frame. A cold path can save and restore its word away from the prologue and epilogue.
+fn x86_leaf_move(code: Bytes, i: direct_check.Insn) -> Option[(u64, u64)] {
+    let a = i.at
+    if i.len != 4
+        || code[a] & 0xFB != 0x48
+        || code[a + 1] != 0x89 && code[a + 1] != 0x8B
+        || code[a + 2] & 0xC7 != 0x45
+        || code[a + 3] & 0x87 != 0x80 {
+        return None
+    }
+    let reg: u64 = int.widen((code[a + 2] >> 3 & 7) | ((code[a] & 4) << 1))
+    Some((reg, 256 - int.widen(code[a + 3])))
+}
+
+fn x86_leaf_saves(code: Bytes, insns: List[direct_check.Insn], frame: u64, mut words: List[u64]) {
+    let mut stores: Inline[u64, 16] = [0; 16]
+    let mut loads: Inline[u64, 16] = [0; 16]
+    for i in view insns {
+        if let Some((r, depth)) = x86_leaf_move(code, i) {
+            let bit = 1u64 << (depth / 8)
+            if code[i.at + 1] == 0x89 {
+                stores[r] = stores[r] | bit
+            } else {
+                loads[r] = loads[r] | bit
+            }
+        }
+    }
+    let regs: Inline[u64, 5] = [3, 12, 13, 14, 15]
+    let mut limit = frame
+    for j in 0u64 .. 5 {
+        let r = regs[j]
+        // A dead save leaves its slot unused. No earlier register can leave more than one gap.
+        let mut depth = limit
+        while depth > 0 && depth + j * 8 >= frame {
+            if stores[r] & loads[r] & (1u64 << (depth / 8)) != 0 {
+                words[r] = 16 + depth
+                limit = depth - 8
+                break
+            }
+            depth -= 8
+        }
+    }
+}
+
 // Follow one instruction. `None` where it puts the caller's frame out of reach.
 fn x86_step(
     code: Bytes,
     i: direct_check.Insn,
+    below: bool,
     mut s: X86Frame,
     mut words: List[u64],
 ) -> Option[()] {
@@ -552,6 +598,10 @@ fn x86_step(
                 s.named = s.named & ~(1 << r)
                 if r == X86_RBP {
                     s.fp = 0
+                    if below {
+                        // A return that never overwrote a register can omit its reload.
+                        s.kept = 0
+                    }
                 }
             } else {
                 // A word pushed later brings back the routine's own value. The caller's stays put.
@@ -563,6 +613,16 @@ fn x86_step(
             s.sp = x86_moved(s, false, 8)?
         }
         return Some(())
+    }
+    if below && s.fp == 16 {
+        if let Some((r, depth)) = x86_leaf_move(code, i) && words[r] == 16 + depth {
+            if op == 0x89 {
+                s.kept = s.kept | 1 << r
+            } else {
+                s.kept = s.kept & ~(1 << r)
+            }
+            return Some(())
+        }
     }
     let before = s.named
     s.named = before | x86_names(code, i, pc, rex)
@@ -735,10 +795,11 @@ fn start_frame_program(code: Bytes, e: member.Exec, arm: bool) -> Bytes {
     take prog
 }
 
-// The call frame program of a routine without the standard frame. A task's callback stands
-// inside the code that starts the task, entered only by the runtime.
+// Follow branches when register saves can move into the body or a task's callback
+// stands inside the code that starts the task, entered only by the runtime.
 pkg fn x86_walked_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
-    if e.entry != 0 || list.is_empty(e.returns) || list.is_empty(code) {
+    let below = direct_check.x86_prologue(code, e.entry, e.frame) == Ok(true)
+    if e.entry != 0 || !below && list.is_empty(e.returns) || list.is_empty(code) {
         return None
     }
     let Ok(insns) = direct_check.decode(code) else {
@@ -751,6 +812,9 @@ pkg fn x86_walked_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
     list.fill(mut frames, n, None)
     let mut words: List[u64] = ir.empty_list()
     list.fill(mut words, 16, 0)
+    if below {
+        x86_leaf_saves(code, insns, e.frame, mut words)
+    }
     let mut index: List[u64] = ir.empty_list()
     list.fill(mut index, list.len(code), n)
     let mut work: List[u64] = ir.empty_list()
@@ -768,7 +832,7 @@ pkg fn x86_walked_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
             return None
         }
         let mut s = from
-        x86_step(code, insns[k], mut s, mut words)?
+        x86_step(code, insns[k], below, mut s, mut words)?
         let (
             to,
             falls,
