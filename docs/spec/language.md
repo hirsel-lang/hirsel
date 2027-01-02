@@ -817,6 +817,8 @@ fn compare[T: readable](before: T, after: T) {
   case by zero-based index. An unknown index or inapplicable shape executes
   no body. In the ordered form `s.make(expr)` evaluates `expr` once per field
   in declaration order with `s.Type` and the field metadata in scope.
+  There `s.default()` is the declared default, of type `s.Type`. For a field
+  without one it is a failure.
   In the keyed form the caller may visit `s.fields()` repeatedly, compare
   keys or indices, and call `f.put(expr)` on the selected field. A full slot
   reports `f.filled`. Two unconditional puts in the same block are refused.
