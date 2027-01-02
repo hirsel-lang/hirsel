@@ -2668,9 +2668,19 @@ static WIN uint32_t dir_nt_set_info(
         }
         return 0;
     }
-    if (info_class == 13) { // FileDispositionInformation
-        CHECK(buf_len >= 1 && ((const uint8_t *)buf)[0] == 1 && !dir_slots[fd].is_link);
+    // Every other deletion meets a file system that only knows the older class, which keeps
+    // the name for as long as any other handle is open.
+    static unsigned deletions;
+    static uint64_t refused;
+    if (info_class == 64 && deletions++ % 2) { refused = h; return 0xC000000D; }
+    if (info_class == 64 || info_class == 13) { // FileDispositionInformation(Ex)
+        uint32_t flags = ((const uint8_t *)buf)[0];
+        if (info_class == 64) { CHECK(buf_len == 4); memcpy(&flags, buf, 4); }
+        else CHECK(buf_len == 1 && refused == h);
+        refused = 0;
+        CHECK(flags == (info_class == 64 ? 3 : 1) && !dir_slots[fd].is_link);
         int rc = dir_slots[fd].is_dir ? rmdir(dir_slots[fd].path) : unlink(dir_slots[fd].path);
+        if (rc < 0) refused = h;
         if (rc < 0) return errno_to_ntstatus(errno);
         return 0;
     }

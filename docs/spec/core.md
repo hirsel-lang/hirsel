@@ -924,7 +924,10 @@ Outcome: success.
   without unlinking it. Use `host.remove(d, p)` to delete a regular file, symbolic link, or
   empty directory. `host.remove_tree(d, name)` removes such a directory without
   following symbolic links; on an error it may have removed part of the tree, and nothing
-  removed is restored. `host.rename(d, from, to)` gives the regular file or symbolic link
+  removed is restored. A name that `remove`, `remove_empty_dir` or `remove_tree` removed is
+  free when the call returns, even while another handle keeps the file or directory open. A
+  Windows volume without POSIX deletion (FAT, some network shares) keeps the name until the
+  last of those handles closes. `host.rename(d, from, to)` gives the regular file or symbolic link
   `from` the name `to`, both in the one `Dir` `d`, replacing an absent name, regular file or
   symbolic link at `to`. The link itself is moved or replaced, and its target is never
   followed, opened or changed. Moving a symbolic link as `from` requires the `CreateLink`
