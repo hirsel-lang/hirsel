@@ -255,6 +255,10 @@ Save the entry in `prefix.hirsel` and use this `prefix.gpu.json` plan.
 
 Dispatch one workgroup per 64 input words, rounding up. The wrapping subtraction makes a missing predecessor read zero. All exchanges reuse one shared word per invocation. Each exchange synchronizes this shared storage. Other buffers still require their own ordering, and workgroups cannot exchange values within a dispatch. To scan the full input, combine the group totals in subsequent dispatches.
 
+### Float words
+
+Use `float.to_bits32` to store an f32 result as a word. Both signs of zero and infinity retain their bits. All NaNs produce `0x7fc00000` as specified by [SEM-2](semantics.md#sem-2-floats). Keep data in a u32 if every bit must survive, including a NaN payload.
+
 ### Packed half precision
 
 The shader compiler supports `f16` locals, literals, helper parameters and results. Push fields and storage access still use whole words. Use `int.truncate` from u32 to u16 and `int.widen` back to u32 to unpack and pack the words explicitly. The high bits of a u16 are always zero. The compiler accepts bitwise operations and wrapping addition, subtraction and multiplication on u16. A u32 shift needs a proven count below 32.
