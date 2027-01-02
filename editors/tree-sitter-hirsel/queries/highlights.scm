@@ -27,6 +27,8 @@
   "steps"
   "via"
   "nowait"
+  "noalloc"
+  "nofail"
   "was"
   (steps_mode)
 ] @keyword
@@ -51,12 +53,11 @@
   "return"
 ] @keyword.return
 
-[
-  (attribute)
-] @attribute
+(attribute) @attribute
 
 ((identifier) @type.builtin
-  (#any-of? @type.builtin "u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f8e4m3" "f8e5m2" "bf16" "f16" "f32" "f64" "bool"))
+  (#any-of? @type.builtin
+    "u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f8e4m3" "f8e5m2" "bf16" "f16" "f32" "f64" "bool"))
 
 (bound_term
   [
@@ -68,10 +69,14 @@
     "ordered"
     "integer"
     "float"
+    "byte_array"
     "packed"
     "streamable"
+    "readable"
+    "buildable"
     "codec"
     "inert"
+    "noalloc_drop"
   ] @type.builtin)
 
 (callable_bounds
@@ -84,10 +89,14 @@
     "ordered"
     "integer"
     "float"
+    "byte_array"
     "packed"
     "streamable"
+    "readable"
+    "buildable"
     "codec"
     "inert"
+    "noalloc_drop"
   ] @type.builtin)
 
 (type_path
@@ -135,6 +144,9 @@
 
 (record_move_update
   "with" @keyword)
+
+(parts
+  "parts" @keyword)
 
 (line_comment) @comment
 
@@ -207,6 +219,7 @@
   ">>="
   "=>"
   "->"
+  "::"
 ] @operator
 
 [

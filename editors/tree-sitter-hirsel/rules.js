@@ -6,10 +6,11 @@ const keywords = [
   'scoped', 'region', 'pub', 'opaque', 'const', 'where', 'true',
   'false', 'bytes',
 ];
-const bounds = [
+const aliasBounds = [
   'plain', 'shareable', 'send', 'cross', 'key', 'ordered', 'integer', 'float',
   'byte_array', 'packed', 'streamable', 'codec', 'inert', 'noalloc_drop',
 ];
+const bounds = [...aliasBounds, 'readable', 'buildable'];
 const digits = /[0-9](_?[0-9])*/;
 const hex = /[0-9a-fA-F]/;
 const simpleEscape = /[\\'"nrt0]/;
@@ -95,7 +96,7 @@ module.exports = (name, entry, data = false) => grammar({
     $._expression_newline, $._entry_newline, $._exit_newline, $._trivia_newline,
     $._item_newline, $.steps_mode, $._projection_dot, $._error_recovery, $._bytes_mode,
     $.raw_line, $._raw_line_break,
-    ...(data ? [] : [$._statement_type_arguments, $._nested_type_arguments, $._call_type_close]),
+    ...(data ? [] : [$._statement_type_arguments, $._nested_type_arguments, $._call_type_close, $._nested_call_type_close]),
   ],
 
   conflicts: $ => [
@@ -111,7 +112,7 @@ module.exports = (name, entry, data = false) => grammar({
       $.constant_definition, $.clone_definition, $.bound_alias,
     ),
     bound_alias: $ => seq(optional($.visibility), 'bound', field('name', $.identifier), '=',
-      choice(...bounds), repeat(seq('+', choice(...bounds)))),
+      choice(...aliasBounds), repeat(seq('+', choice(...aliasBounds)))),
     visibility: _ => choice('pub', 'pkg'),
     attribute: $ => seq('@', choice('test', 'codec_value', ...(data ? [] : ['private_kernel',
       seq(choice('sim', 'rule', 'prove'), optional(seq('(', field('generator', $.type_path), optional(seq(',', field('config', $.type_path))), ')')))]),
@@ -138,8 +139,10 @@ module.exports = (name, entry, data = false) => grammar({
     // The one selector is `source`, which stays an ordinary name everywhere else.
     origin_anchor: $ => seq('in', field('selector', $.identifier), '(', field('parameter', $.identifier), ')'),
     parameters: $ => seq('(', commaList($.parameter), ')'),
-    parameter: $ => seq(optional($._mode), field('name', choice($.identifier, '_')), ':', field('type', $.type)),
-    _mode: $ => choice('take', 'mut', 'bytes', $.steps_mode),
+    parameter: $ => seq(optional($._mode), field('name', choice($.identifier, '_')), ':', field('type', $.type), optional($.parameter_parts)),
+    parameter_parts: $ => seq('{', nonempty($.part_access), '}'),
+    part_access: $ => seq(optional('mut'), $.part_member),
+    _mode: $ => choice('take', 'mut', 'view', 'bytes', $.steps_mode),
     where_clause: $ => seq('where', $.outlives, repeat(seq(',', $.outlives))),
     outlives: $ => seq($.type_path, ':', $.type_path),
     generic_parameters: $ => seq('[', nonempty($.generic_parameter), ']'),
@@ -149,10 +152,11 @@ module.exports = (name, entry, data = false) => grammar({
     _bound: _ => choice(...bounds),
     constant_definition: $ => seq(
       repeat($.attribute), choice(
-        seq(optional($.visibility), 'const', field('name', $.identifier)),
+        seq(optional($.visibility), 'const', field('name', $.identifier), optional($.generic_parameters)),
         seq('const', field('name', '_')),
       ),
       ':', field('type', $.type), optional(seq('=', field('value', $._expression))),
+      optional($.where_clause),
     ),
     type_definition: $ => prec.right(seq(
       repeat($.attribute), optional(seq($.visibility, optional('opaque'))), optional(choice('resource', 'scoped')),
@@ -163,7 +167,22 @@ module.exports = (name, entry, data = false) => grammar({
       optional($._type_body),
       optional($.drop_definition),
     )),
-    _type_body: $ => choice($.fields, seq('=', choice($.variants, field('alias', $.type)))),
+    _type_body: $ => choice(
+      seq($.fields, optional($.parts)),
+      $.parts,
+      seq('=', choice($.variants, field('alias', $.type))),
+    ),
+    parts: $ => seq(
+      'parts', '{',
+      $.part_definition, repeat(seq(choice(',', $._entry_newline), $.part_definition)),
+      optional(choice(',', $._entry_newline)),
+      '}',
+    ),
+    part_definition: $ => seq(
+      field('name', $.identifier),
+      optional(seq('=', choice($.part_member, seq('{', nonempty($.part_member), '}')))),
+    ),
+    part_member: $ => prec.left(seq($._member_name, repeat(seq('.', $._member_name)))),
     codec_via: $ => seq(
       'via', field('type', $.type), '(', 'to', ':', field('to', $.identifier),
       ',', 'from', ':', field('from', $.identifier), ')',
@@ -257,9 +276,15 @@ module.exports = (name, entry, data = false) => grammar({
       _value_path: $ => choice($.identifier, alias('bound', $.identifier), alias($._dotted_value_path, $.field_expression)),
       _dotted_value_path: $ => prec.left(seq(field('object', $._value_path), alias($._projection_dot, '.'), field('field', $._member_name))),
       explicit_call: $ => prec.left(seq(field('function', $._value_path), choice(
-        seq(alias($._statement_type_arguments, '::'), '[', nonempty($.type), alias($._call_type_close, ']')),
-        seq(alias($._nested_type_arguments, '::'), '[', nonempty($.type), ']'),
-      ), $.arguments)),
+        seq(alias($._statement_type_arguments, '::'), '[', nonempty($.type), choice(
+          seq(alias($._call_type_close, ']'), $.arguments),
+          ']',
+        )),
+        seq(alias($._nested_type_arguments, '::'), '[', nonempty($.type), choice(
+          seq(alias($._nested_call_type_close, ']'), $.arguments),
+          ']',
+        )),
+      ))),
     }),
     arguments: $ => seq('(', commaList($._argument), ')'),
     _argument: $ => choice($._expression, $.named_argument, $.marked_argument),
@@ -328,7 +353,7 @@ module.exports = (name, entry, data = false) => grammar({
     ),
     closure_parameters: $ => seq('(', commaList($.closure_parameter), ')'),
     closure_parameter: $ => seq(
-      optional(choice('take', 'mut', 'bytes')), field('name', choice($.identifier, '_')),
+      optional($._mode), field('name', choice($.identifier, '_')),
       optional(seq(':', field('type', $.type))),
     ),
     region_expression: $ => seq('region', field('name', $.identifier), field('body', $.block)),

@@ -7,6 +7,7 @@ enum Token {
   ITEM_NEWLINE, STEPS_MODE, PROJECTION_DOT, ERROR_RECOVERY, BYTES_MODE,
   RAW_LINE, RAW_LINE_BREAK,
   STATEMENT_TYPE_ARGUMENTS, NESTED_TYPE_ARGUMENTS, CALL_TYPE_CLOSE,
+  NESTED_CALL_TYPE_CLOSE,
 };
 
 static void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
@@ -147,12 +148,22 @@ bool tree_sitter_hirsel_external_scanner_scan(void *payload, TSLexer *lexer, con
     lexer->result_symbol = valid[EXPRESSION_NEWLINE] ? STATEMENT_TYPE_ARGUMENTS : NESTED_TYPE_ARGUMENTS;
     return valid[lexer->result_symbol];
   }
-  if (c == ']' && valid[CALL_TYPE_CLOSE] && !valid[ERROR_RECOVERY]) {
+  if (c == ']' && (valid[CALL_TYPE_CLOSE] || valid[NESTED_CALL_TYPE_CLOSE]) && !valid[ERROR_RECOVERY]) {
     advance(lexer);
     lexer->mark_end(lexer);
-    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') advance(lexer);
-    lexer->result_symbol = CALL_TYPE_CLOSE;
-    return lexer->lookahead == '(';
+    if (valid[CALL_TYPE_CLOSE]) {
+      while (lexer->lookahead == ' ' || lexer->lookahead == '\t') advance(lexer);
+      if (lexer->lookahead == '(') {
+        lexer->result_symbol = CALL_TYPE_CLOSE;
+        return true;
+      }
+      return false;
+    }
+    if (next_token(lexer) == '(') {
+      lexer->result_symbol = NESTED_CALL_TYPE_CLOSE;
+      return true;
+    }
+    return false;
   }
 #endif
   if (c == '#' && at_line_start) return raw_line(lexer);
@@ -219,8 +230,9 @@ bool tree_sitter_hirsel_external_scanner_scan(void *payload, TSLexer *lexer, con
       return true;
     }
     // Only an item starter needs an item separator. In particular, a header
-    // can keep going at a body, where clause, or other header punctuation.
-    if (valid[ITEM_NEWLINE] && next != 0 && next < 128 && strchr("@pcftrs", next)) {
+    // can keep going at a body, where clause, parts clause, or other header punctuation.
+    if (valid[ITEM_NEWLINE] && next != 0 && next < 128 && strchr("@bpcftrs", next) &&
+        !(next == 'p' && keyword(lexer, "parts"))) {
       lexer->result_symbol = ITEM_NEWLINE;
       return true;
     }
