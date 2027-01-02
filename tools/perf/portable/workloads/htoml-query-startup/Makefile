@@ -12,7 +12,8 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS := 1
 target := x86_64-unknown-linux-gnu
 rev := ab68333d17afab9319d0516b311a71bde828f900
 HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
-hflags := --frozen --package-store vendor --target-cpu x86-64-v3
+VENDOR ?= $(firstword $(wildcard $(root)../../../vendor $(root)../../../../../core/vendor))
+hflags := --frozen --package-store "$(VENDOR)" --target-cpu x86-64-v3
 build := cargo build --release --target $(target) -j 8
 
 .PHONY: check subject peer fixtures measure

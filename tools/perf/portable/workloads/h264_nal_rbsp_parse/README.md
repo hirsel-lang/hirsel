@@ -7,7 +7,7 @@ builds both drivers and checks every unit before any row runs. It needs
 
 The Hirsel driver calls `media_bits.h264` from
 [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [vendor](vendor/).
+`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [core/vendor](../../../../../core/vendor/).
 [The peer](peer.rs) calls
 [h264-reader 0.10.0](https://github.com/dholroyd/h264-reader/tree/b2c5715d20ea40d47756129c86bbaf2ed0d39e90),
 built with fat LTO, one codegen unit and `-C target-cpu=x86-64-v3` from the
@@ -87,7 +87,7 @@ To repeat the measurement, with an optional older driver at `$out/before`:
 
 ```bash
 mkdir -p "$out"
-hirsel build hirsel --package-store vendor --frozen \
+hirsel build hirsel --package-store ../../../../../core/vendor --frozen \
   --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
   --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure

@@ -12,7 +12,8 @@ rev := a1a7917e6bdceb8ba0563254b339935df914c9db
 checksum := 756277d3c7a0f39bc1264010ecab500974e9d4a830377c19ddfbdf4aca0af84d
 build := cargo build --release --locked --target $(target) -j 6
 HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
-flags := --frozen --package-store vendor --target-cpu x86-64-v3
+VENDOR ?= $(firstword $(wildcard $(root)../../../vendor $(root)../../../../../core/vendor))
+flags := --frozen --package-store "$(VENDOR)" --target-cpu x86-64-v3
 
 .PHONY: check subject fixtures
 check: subject fixtures

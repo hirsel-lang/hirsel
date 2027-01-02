@@ -58,7 +58,7 @@ score-inputs:
 	@set -e; test "$$(wc -l < "$(RUN)/portfolio")" -eq 16; \
 	for name in $$(cat "$(RUN)/portfolio"); do ( \
 	  w="$(WORKLOADS)/$$name"; d="$(abspath $(RUN))/$$name"; mkdir -p "$$d"; cd "$$d"; \
-	  cp "$$w/workload.json" .; store="$(VENDOR)"; if test -d "$$w/vendor"; then store="$$w/vendor"; fi; \
+	  cp "$$w/workload.json" .; store="$(VENDOR)"; \
 	  set -- --dir "$$d"; if test "$$name" = speedtest; then set --; fi; \
 	  for arm in prev curr; do \
 	    kit="$(PREV)"; if test "$$arm" = curr; then kit="$(CURR)"; fi; \

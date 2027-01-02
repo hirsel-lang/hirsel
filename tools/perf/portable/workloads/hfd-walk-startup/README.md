@@ -12,7 +12,7 @@ rows compare complete walks and filtered output on the same larger tree.
   The packaged CLI grants one core and distinguishes
   argument errors (exit 2) from I/O errors (exit 1). Upstream returns 1 for both.
   The local workspace pins glob, regex, unicode, scan_files, scan and lz4 in
-  `vendor/`. Its regex 2.8.5 differs from the shared perf workspace's 2.7.0.
+  `core/vendor`. Its regex 2.8.5 differs from the shared perf workspace's 2.7.0.
 - [fd v10.5.2](https://github.com/sharkdp/fd/tree/b2a287b3993768e0ec52f0852916917f23fb2a38)
   builds from the archive verified by `fd.sha256`, using its Cargo.lock and
   default features. This revision requires Rust edition 2024 for let chains.
@@ -33,7 +33,7 @@ S=$(mktemp -d)
 mkdir -p "$P"
 make -C "$P" -f "$W/Makefile" peer
 cp -p "$P/fd" "$P/fd.tar.gz" "$P/driver" "$S/"
-(cd "$W" && hirsel build hirsel --frozen --package-store vendor \
+(cd "$W" && hirsel build hirsel --frozen --package-store ../../../../../core/vendor \
     --target-cpu x86-64-v3 --rebind-dir root="$S" -o "$S/hfd")
 make -C "$S" -f "$W/Makefile" check
 make -C "$S" -f "$W/Makefile" measure CPU=2

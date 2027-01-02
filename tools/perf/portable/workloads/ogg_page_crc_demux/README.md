@@ -7,7 +7,7 @@ builds both drivers and verifies the full corpus before any row runs.
 The Hirsel driver calls `media_container.ogg` (`read`, `header`, `next`,
 `open_stream`, `demux`, `write_page`) from
 [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [vendor](vendor/).
+`8eceef0da2aad58bd56ef5cdf511970174caa93c`, held in [core/vendor](../../../../../core/vendor/).
 [The peer](peer.c) calls `ogg_sync_pageseek`, `ogg_sync_pageout`,
 `ogg_stream_pagein`, `ogg_stream_packetout`, `ogg_stream_packetin`,
 `ogg_stream_pageout`, `ogg_stream_flush` and `ogg_page_*` from
@@ -73,7 +73,7 @@ I/O, corpus generation, oracle hashing and startup stay outside the window:
 ```bash
 mkdir -p "$out"
 "$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel \
-  --package-store vendor --frozen --target-cpu x86-64-v3 --grant Args \
+  --package-store ../../../../../core/vendor --frozen --target-cpu x86-64-v3 --grant Args \
   --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```

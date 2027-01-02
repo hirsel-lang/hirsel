@@ -2,7 +2,7 @@
 
 Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/76ae7abbc223f03a367600398b1bdc111ab70db5/xz.hirsel)
 with [liblzma 5.8.5](https://github.com/tukaani-project/xz/tree/4ff438ec456af147cd881dc2e168c7d555ef5b51).
-The workload has its own lock and vendor directory because its archive revision
+The workload has its own lock and resolves its archive from `core/vendor` because its archive revision
 adds a per-block dictionary cap. Both engines target x86-64-v3. The static
 library and C driver use `cc -O3 -DNDEBUG -march=x86-64-v3`. Link-time
 optimization changed the peer's cycles by less than 1% on every row.
@@ -14,7 +14,7 @@ From the repository root, use a fresh output directory and a release kit.
 ```bash
 w="$PWD/tools/perf/portable/workloads/xz_lzma2_decode"
 out=$(mktemp -d)
-"$HIRSEL" build "$w/hirsel" --frozen --package-store "$w/vendor" \
+"$HIRSEL" build "$w/hirsel" --frozen --package-store core/vendor \
     --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
     --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$w/Makefile" check

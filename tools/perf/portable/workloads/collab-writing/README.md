@@ -6,7 +6,7 @@ after a slash. From the checkout, the package laws run with
 
 ```sh
 cd tools/perf/portable/workloads/collab-writing
-hirsel test hirsel --frozen --package-store vendor
+hirsel test hirsel --frozen --package-store ../../../../../core/vendor
 ```
 
 | Row | Initial scalars | Paragraphs | What a single edit invalidates |

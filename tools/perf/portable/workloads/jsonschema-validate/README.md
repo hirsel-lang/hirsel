@@ -2,9 +2,9 @@
 
 Run `bash hirsel-perf/run --rows jsonschema-validate` with the portable bundle.
 The workload keeps `hirsel.ai/jsonschema`, `hirsel.ai/regex` and `hirsel.ai/unicode`
-in its own `vendor/` store so their version requirements stay independent of the
+in `core/vendor` so their version requirements stay independent of the
 toolchain distribution. To run the same package test as Linux CI from this directory, use
-`hirsel test hirsel --frozen --package-store vendor`.
+`hirsel test hirsel --frozen --package-store ../../../../../core/vendor`.
 
 The peer is the Rust `jsonschema` crate 0.68.0 (MIT) with its locked dependencies.
 Both drivers target x86-64-v3 and run on one thread.

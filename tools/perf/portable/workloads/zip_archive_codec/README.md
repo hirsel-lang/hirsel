@@ -22,7 +22,7 @@ From the repository root, use a fresh output directory and a release kit.
 ```bash
 w="$PWD/tools/perf/portable/workloads/zip_archive_codec"
 out=$(mktemp -d)
-(cd "$w" && "$HIRSEL" build hirsel --frozen --package-store vendor \
+(cd "$w" && "$HIRSEL" build hirsel --frozen --package-store ../../../../../core/vendor \
     --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout \
     --dir "$out" -o "$out/hirsel")
 make -C "$out" -f "$w/Makefile" check

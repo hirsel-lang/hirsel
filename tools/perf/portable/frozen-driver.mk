@@ -1,7 +1,8 @@
 # The package argument is relative to the workload's own frozen workspace.
 # The checker runs beside the executable and writes only to the setup area.
 export HIRSEL_CACHE_DIR ?= $(HOME)/.cache/hirsel
-store := $(if $(wildcard vendor),--package-store vendor)
+VENDOR ?= $(firstword $(wildcard ../../../vendor ../../../../../core/vendor))
+store := $(if $(VENDOR),--package-store $(VENDOR))
 
 .PHONY: check
 check:

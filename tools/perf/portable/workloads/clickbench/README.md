@@ -18,7 +18,7 @@ bash hirsel-perf/run --measure --rows clickbench/q21
 bash hirsel-perf/run --rows clickbench
 ```
 
-Hirsel builds offline from this workspace's `vendor/`. On a cache miss the
+Hirsel builds offline from `core/vendor`. On a cache miss the
 peer setup uses curl to fetch the [DuckDB 2.0.1 shared library](https://github.com/duckdb/duckdb/releases/tag/v2.0.1),
 the query file and the matching peer source. It checks [their SHA-256
 digests](sources.sha256) before using any input. For offline setup populate
@@ -37,7 +37,7 @@ driver in that scratch directory. Keep the executable and its debug data with
 the profile. Adjust the round count to capture a useful number of samples.
 
 ```sh
-hirsel build "$W/hirsel" --frozen --package-store "$W/vendor" \
+hirsel build "$W/hirsel" --frozen --package-store core/vendor \
   --target-cpu x86-64-v3 --grant Args --grant Tasks --grant Clock \
   --grant Stdout --dir "$scratch" -o "$scratch/hirsel"
 cd "$scratch"

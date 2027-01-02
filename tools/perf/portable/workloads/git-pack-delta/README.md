@@ -12,7 +12,7 @@ The Rust driver includes the upstream crate-private decoder from
 revision's `gix-error` with its default features. Both are MIT OR Apache-2.0.
 The driver uses Rust 2021, optimization level 3, fat LTO and one codegen unit.
 Hirsel uses the release build of the Git revision in the local workspace lock.
-Both builds target x86-64-v3. The workload keeps its own vendor directory
+Both builds target x86-64-v3. The workload resolves its packages from `core/vendor`
 because the Git package requires Hirsel 0.7.
 
 ## Inputs and checks

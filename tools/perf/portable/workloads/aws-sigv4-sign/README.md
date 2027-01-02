@@ -72,7 +72,7 @@ Built from exact commits by `Makefile` into
 ## Vendor store
 
 This workload pins `hirsel.ai/aws_sigv4` (`1.0.8`) to Git commit
-`3685d787886b0a92643d6b29570e81c30c6258e2` in its own local `vendor/` store so
+`3685d787886b0a92643d6b29570e81c30c6258e2` in `core/vendor` so
 `core/vendor` remains on the published release until `1.0.8` is published.
 
 ## Inputs

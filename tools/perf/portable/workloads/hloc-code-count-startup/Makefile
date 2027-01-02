@@ -48,9 +48,11 @@ driver: $(root)driver.cpp json.hpp
 corpus: $(root)corpus.cpp
 	$(CXX) $(flags) $< -o $@
 
+VENDOR ?= $(firstword $(wildcard $(root)../../../vendor $(root)../../../../../core/vendor))
+
 subject:
 	cd "$(root)" && "$(HIRSEL)" build hirsel --frozen --target-cpu x86-64-v3 \
-		--package-store "$(root)vendor" --rebind-dir root="$(CURDIR)" -o "$(CURDIR)/hloc"
+		--package-store "$(VENDOR)" --rebind-dir root="$(CURDIR)" -o "$(CURDIR)/hloc"
 
 fixtures: corpus
 	mkdir -p inputs

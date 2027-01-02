@@ -6,7 +6,7 @@ both drivers and checks the whole corpus before any row runs.
 
 The Hirsel driver calls `image_core.image.decode_gif` from
 [hirsel-lang/codecs](https://github.com/hirsel-lang/codecs) at
-`068324d6845dcf31b04a9799deed078fb2c68a28`, held in [vendor](vendor/).
+`068324d6845dcf31b04a9799deed078fb2c68a28`, held in [core/vendor](../../../../../core/vendor/).
 [The peer](peer.rs) calls `Decoder::read_next_frame` of
 [image-gif 0.14.2](https://github.com/image-rs/image-gif/tree/a0127e2acbef333398414bb61d097c19c1b09d8a)
 with `ColorOutput::RGBA`. The [Makefile](Makefile) checks the
@@ -66,7 +66,7 @@ counter window.
 ```bash
 mkdir -p "$out"
 "$HOME/.cache/hirsel/compiler-kit/hirsel" build hirsel \
-  --package-store vendor --frozen --target-cpu x86-64-v3 --grant Args \
+  --package-store ../../../../../core/vendor --frozen --target-cpu x86-64-v3 --grant Args \
   --grant Clock --grant Stdout --dir "$out" -o "$out/hirsel"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
