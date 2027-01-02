@@ -462,6 +462,25 @@ fn child_setup(
     rc
 }
 
+// Runs in the borrowed memory of `start`, so it writes only its own frames, `msg` and the
+// listener entries after `envp`.
+@private_kernel
+fn child_run(
+    exe: u64,
+    cwd: u64,
+    argv: u64,
+    parent: u64,
+    streams: u64,
+    options: u64,
+    state: u64,
+    tx: u64,
+    msg: u64,
+) noalloc {
+    rt.store64(msg, child_setup(exe, cwd, argv, parent, streams, options, state))
+    let sent = write_all(tx, msg, 8)
+    let exited = rt.syscall(231, 127)
+}
+
 // The error channel closes at exec. Keep it clear of the child grants.
 @private_kernel
 fn start(
@@ -481,13 +500,17 @@ fn start(
         let parent = pid()
         let handle = rt.stack_alloc(8, 8)
         let msg = rt.stack_alloc(8, 8)
-        // CLONE_PIDFD | SIGCHLD. Container filters hide clone3 but allow this.
-        let child = rt.syscall(56, 0x1011, 0, handle)
+        let old = rt.stack_alloc(8, 8)
+        rt.store64(msg, 0 - 1)
+        let blocked = rt.syscall(14, 2, msg, old, 8)
+        // CLONE_VM | CLONE_VFORK | CLONE_PIDFD | SIGCHLD. Container filters hide clone3 but
+        // allow this. Copying a compiler's page tables costs milliseconds, so the child
+        // borrows this memory and this thread sleeps until it execs or exits.
+        let child = rt.syscall(56, 0x5111, 0, handle)
         if child == 0 {
-            rt.store64(msg, child_setup(exe, cwd, argv, parent, streams, options, state))
-            let sent = write_all(tx, msg, 8)
-            let exited = rt.syscall(231, 127)
+            child_run(exe, cwd, argv, parent, streams, options, state, tx, msg)
         }
+        let unblocked = rt.syscall(14, 2, old, 0, 8)
         close_fd(tx)
         if failed(child) {
             child
@@ -658,12 +681,19 @@ fn os_start(exe: u64, cwd: u64, argv: u64, streams: u64, options: u64) -> u64 no
             } else {
                 rt.syscall(293, pipe, 0x80000)
             }
+            let env_end = if rc == 0 {
+                envp + entries(envp) * 8
+            } else {
+                0
+            }
             if rc == 0 {
                 rc = start(exe, cwd, argv, streams, options, pipe, state)
                 close_fd(rt.load32(pipe))
             }
             if exec_denied(rc) && rt.load64(rt.global(file_exec)) == 0 {
                 rt.store64(rt.global(file_exec), 1)
+                // The refused child may have added its listener entries.
+                rt.store64(env_end, 0)
                 rc = rt.syscall(293, pipe, 0x80000)
                 if rc == 0 {
                     rc = start(exe, cwd, argv, streams, options, pipe, state)
