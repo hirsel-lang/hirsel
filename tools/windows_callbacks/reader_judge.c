@@ -22,8 +22,8 @@ static unsigned rounds;
 
 // The `stress` case. Every thread invokes its own button, and the app publishes how many actions of
 // each button it has received as the left edge of that button.
-enum { Post, Fill, Quiet, Room=1024 };
-static LONG phase=Post,tickets,taken,refused,attempts,accepted[Readers],counted[Readers];
+enum { Post, Fill, Quiet, Host, Still, Room=1024, Windows=400, Frames=64 };
+static LONG phase=Host,tickets,taken,refused,attempts,accepted[Readers],counted[Readers];
 
 static void find_buttons(void) {
     IRawElementProviderFragment *at=NULL,*next=NULL;
@@ -63,11 +63,152 @@ static void post_with_room(unsigned who) {
     }
 }
 
-// Returns when every thread has seen the new phase, and in `Fill` has been refused.
+// The host of the root is the provider of the attached window, or NULL without one. The app opens and
+// closes its window 200 times meanwhile.
+static LONG hosted,unhosted,host_errors,host_code,window_seen[Readers+1];
+
+static IRawElementProviderSimple *ask_host(unsigned who) {
+    IRawElementProviderSimple *host=(IRawElementProviderSimple *)1;
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr=IRawElementProviderSimple_get_HostRawElementProvider(provider,&host);
+    if(hr!=S_OK) {
+        InterlockedIncrement(&host_errors);
+        InterlockedExchange(&host_code,hr);
+        return NULL;
+    }
+    InterlockedIncrement(host?&hosted:&unhosted);
+    if(!host) return NULL;
+    // A window that has closed since no longer tells its handle.
+    if(IRawElementProviderSimple_GetPropertyValue(host,30020,&v)==S_OK && V_VT(&v)==VT_I4 && V_I4(&v)) {
+        CHECK(!window_seen[who] || window_seen[who]==V_I4(&v));
+        window_seen[who]=V_I4(&v);
+    }
+    VariantClear(&v);
+    IRawElementProviderSimple_Release(host);
+    return host;
+}
+
+static BOOL CALLBACK find_window(HWND hwnd,LPARAM to) {
+    WCHAR title[32];
+    if(!GetWindowTextW(hwnd,title,32) || wcscmp(title,L"Hirsel reader")) return TRUE;
+    CHECK(!*(HWND *)to);
+    *(HWND *)to=hwnd;
+    return TRUE;
+}
+
+// Returns when every thread has seen the new phase, and in `Fill` has been refused. A provider of a
+// window may send it messages.
 static void turn(LONG to) {
     for(unsigned j=0;j<Readers;j++) ResetEvent(ready[j]);
     InterlockedExchange(&phase,to);
-    CHECK(WaitForMultipleObjects(Readers,ready,TRUE,5000)==WAIT_OBJECT_0);
+    for(unsigned j=0;j<Readers;j++) {
+        DWORD got;
+        while((got=MsgWaitForMultipleObjects(1,&ready[j],FALSE,5000,QS_SENDMESSAGE))==WAIT_OBJECT_0+1) {
+            MSG m;
+            PeekMessageW(&m,NULL,0,0,PM_NOREMOVE|PM_QS_SENDMESSAGE);
+        }
+        CHECK(got==WAIT_OBJECT_0);
+    }
+}
+
+static void check_window(void) {
+    static LONG last;
+    HWND now=NULL;
+    turn(Still);
+    EnumThreadWindows(owner,find_window,(LPARAM)&now);
+    CHECK((now!=NULL)==(rounds%2));
+    if(now) last=(LONG)(LONG_PTR)now;
+    for(unsigned j=0;j<Readers;j++) {
+        CHECK(!window_seen[j] || window_seen[j]==last);
+        window_seen[j]=0;
+    }
+    window_seen[Readers]=0;
+    LONG before=host_errors;
+    CHECK((ask_host(Readers)!=NULL)==(now!=NULL) && host_errors==before);
+    CHECK(window_seen[Readers]==(now?last:0));
+    if(rounds<Windows) turn(Host);
+    else {
+        printf("hosts given=%ld none=%ld errors=%ld code=%08lx\n",hosted,unhosted,host_errors,host_code);
+        CHECK(hosted>1000 && unhosted>1000 && host_errors==0);
+    }
+}
+
+// Calls held inside the runtime. Each writes its answer to a page of its own that is not accessible
+// yet, and the handler keeps the thread there until its turn.
+static char *pages;
+static HANDLE callers[Frames],arrived,go[Frames];
+static LONG calls;
+
+static LONG CALLBACK hold(EXCEPTION_POINTERS *info) {
+    ULONG_PTR at=info->ExceptionRecord->ExceptionInformation[1]-(ULONG_PTR)pages;
+    DWORD old;
+    if(info->ExceptionRecord->ExceptionCode!=EXCEPTION_ACCESS_VIOLATION || at>=Frames*4096u) return EXCEPTION_CONTINUE_SEARCH;
+    ReleaseSemaphore(arrived,1,NULL);
+    WaitForSingleObject(go[at/4096],INFINITE);
+    CHECK(VirtualProtect(pages+at/4096*4096,4096,PAGE_READWRITE,&old));
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static HRESULT read_whole(VARIANT *v) {
+    HRESULT hr=IRawElementProviderSimple_GetPropertyValue(provider,30013,v);
+    if(hr!=S_OK) return hr;
+    CHECK(V_VT(v)==VT_BSTR && SysStringLen(V_BSTR(v))==256);
+    for(unsigned j=0;j<256;j++) CHECK(V_BSTR(v)[j]==V_BSTR(v)[j%2]);
+    VariantClear(v);
+    return S_OK;
+}
+
+static DWORD WINAPI held_call(void *arg) {
+    OK(CoInitializeEx(NULL,COINIT_MULTITHREADED));
+    OK(read_whole((VARIANT *)(pages+4096*(UINT_PTR)arg)));
+    CoUninitialize();
+    return 0;
+}
+
+static void hold_call(unsigned j) {
+    CHECK(callers[j]=CreateThread(NULL,0,held_call,(void *)(UINT_PTR)j,0,NULL));
+    CHECK(WaitForSingleObject(arrived,5000)==WAIT_OBJECT_0);
+}
+
+static void finish_call(unsigned j) {
+    DWORD old;
+    SetEvent(go[j]);
+    CHECK(WaitForSingleObject(callers[j],5000)==WAIT_OBJECT_0);
+    CloseHandle(callers[j]);
+    CHECK(VirtualProtect(pages+4096*j,4096,PAGE_NOACCESS,&old));
+}
+
+// 64 calls may run. The reader threads and the held calls are never more than that together, and the
+// threads check that none of their calls is refused.
+static void fill_frames(void) {
+    VARIANT v;
+    VariantInit(&v);
+    CHECK(pages=VirtualAlloc(NULL,Frames*4096,MEM_RESERVE|MEM_COMMIT,PAGE_NOACCESS));
+    CHECK(arrived=CreateSemaphoreW(NULL,0,Frames,NULL));
+    void *handler=AddVectoredExceptionHandler(1,hold);
+    for(unsigned j=0;j<Frames;j++) CHECK(go[j]=CreateEventW(NULL,FALSE,FALSE,NULL));
+    for(unsigned j=0;j<Frames-Readers;j++) hold_call(j);
+    LONG start=calls;
+    ULONGLONG until=GetTickCount64()+20000;
+    turn(Quiet);
+    while(calls-start<200000) { CHECK(GetTickCount64()<until); Sleep(1); }
+    turn(Still);
+    printf("calls with %d held=%ld refused=0\n",Frames-Readers,calls-start);
+    for(unsigned j=Frames-Readers;j<Frames;j++) hold_call(j);
+    for(unsigned k=0;k<Frames;k+=9) {
+        for(unsigned i=0;i<100;i++) CHECK(read_whole(&v)==(HRESULT)0x8007000e);
+        finish_call(k);
+        for(unsigned i=0;i<100;i++) OK(read_whole(&v));
+        hold_call(k);
+    }
+    for(unsigned j=0;j<Frames;j++) finish_call(j);
+    OK(read_whole(&v));
+    printf("the call after %d is refused and runs after any one ends\n",Frames);
+    for(unsigned j=0;j<Frames;j++) CloseHandle(go[j]);
+    CloseHandle(arrived);
+    RemoveVectoredExceptionHandler(handler);
+    VirtualFree(pages,0,MEM_RELEASE);
 }
 
 static LONG total(const LONG *all) {
@@ -99,6 +240,7 @@ static DWORD WINAPI read_versions(void *arg) {
         versions|=1u<<(data[0]-'A');
         VariantClear(&v);
         reads++;
+        InterlockedIncrement(&calls);
         LONG now=InterlockedCompareExchange(&phase,0,0);
         if(now!=seen) {
             if(now==Fill) while(post_action(who));
@@ -106,6 +248,8 @@ static DWORD WINAPI read_versions(void *arg) {
             SetEvent(ready[who]);
         }
         if(now==Post) post_with_room(who);
+        if(now==Host) for(unsigned k=0;k<8;k++) ask_host(who);
+        while(now==Still && InterlockedCompareExchange(&phase,0,0)==Still) Sleep(0);
     }
     CHECK(versions && (versions & (versions-1)));
     for(unsigned i=0;i<32;i++) {
@@ -372,6 +516,11 @@ static HRESULT inspect(IUnknown *object, ULONG64 revision) {
         counted[j]=(LONG)box.left;
     }
     InterlockedExchange(&taken,total(counted));
+    if(rounds<=Windows) check_window();
+    if(rounds==Windows) {
+        fill_frames();
+        turn(Post);
+    }
     if(rounds==3000) {
         turn(Quiet);
         turn(Fill);

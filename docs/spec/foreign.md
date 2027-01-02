@@ -1168,7 +1168,8 @@ follows the content. Only the owner calls these functions.
 - `com.receive` takes the oldest of at most 1,024 events: a u64 revision, kind (1 for an edit and 2
   for a post), slot, life, at, cut, size and the 24 words in 128 bytes, and then the bytes. A buffer that is too small gets the needed size, negated.
 - `com.pump` calls the optional peer and dispatches at most 64 messages.
-- `com.attach` gives a window of the same thread its COM objects until either closes.
+- `com.attach` gives a window of the same thread its COM objects until either closes. The host's
+  provider is null without an open window, also when the window closes during the call.
 
 A reader takes no lock. It pins the current version, and a writer never changes what a pinned
 version shows. So a reader cannot delay the owner, and each answer is right for one version. An
