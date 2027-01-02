@@ -4,13 +4,14 @@ type IterationLoop: plain {
     step: u64,
     exit: u64,
     back: u64,
+    inner_tick: u64,
+    outer_tick: u64,
     bound: u64,
     predicate: u64
 }
 
 fn iteration_shape(b: ir.Body, f: PrFlow, q: Turning) -> Option[IterationLoop] {
-    if b.task_base != 0
-        || b.blocks[q.head].params.len != 1
+    if b.blocks[q.head].params.len != 1
         || list.len(q.into) != 1
         || list.len(q.back) != 1
         || loop_size(b, q) > SPLIT_INSTS {
@@ -50,12 +51,22 @@ fn iteration_shape(b: ir.Body, f: PrFlow, q: Turning) -> Option[IterationLoop] {
         || b.blocks[exit].params.len != 0 {
         return None
     }
+    let mut inner_tick = PR_NONE
+    let mut outer_tick = PR_NONE
+    if b.task_base != 0 {
+        let (round, _) = closing_tick(b, step)?
+        let (turn, _) = closing_tick(b, f.src[q.back[0]])?
+        inner_tick = round
+        outer_tick = turn
+    }
     Some(IterationLoop(
         head: head,
         test: test,
         step: step,
         exit: exit,
         back: int.widen(back.id),
+        inner_tick: inner_tick,
+        outer_tick: outer_tick,
         bound: ir.value_name(bound),
         predicate: ir.value_name(predicate),
     ))
@@ -132,7 +143,8 @@ fn iteration_map(
     for t in [inner.head, inner.test, inner.step] {
         let span = b.blocks[t].insts
         for i in int.widen(span.start) .. ir.end(span) {
-            if i == increment && t == inner.step
+            if i == inner.inner_tick
+                || i == increment && t == inner.step
                 || i == def_in(u, inner.bound)
                 || i == def_in(u, inner.predicate)
                 || iteration_math(b, i) {
@@ -223,6 +235,9 @@ fn iteration_path(
             let inst = b.insts[i]
             if step_access(b, inst) {
                 return None
+            }
+            if i == inner.outer_tick {
+                continue
             }
             if let ir.Binary(
                 result: r,
@@ -331,7 +346,8 @@ fn iteration_prefix(
     }
     lanes_apart(mut w, mut g, count, stride, 4, dst, sources, 1, None)
     let limit = carry(b, s, u, mut g, mut w, plan.limit)
-    let top = front_constant(mut w, mut g, 0xffffffff)
+    let maximum = if b.task_base == 0 { 0xffffffffu64 } else { STRIDE_STEPS / 8 - 1 }
+    let top = front_constant(mut w, mut g, maximum)
     front_require(mut w, mut g, limit, top)
     iteration_groups(b, s, u, plan, dst, sources, limit, mut g, mut w)
     w.edges[q.into[0]].target = ir.BlockId(id: ir.narrow(entry))
@@ -371,6 +387,21 @@ fn iteration_values(
     }
 }
 
+fn iteration_charge(mut w: ir.Body, mut g: Front, counts: List[LanePair], steps: u64, turns: u64) {
+    let sums = lane_binary(mut w, mut g, "add_i32", counts[0], counts[1])
+    let words = front_word(mut w, mut g, ir.Add, ir.value_name(sums.lo), ir.value_name(sums.hi))
+    let shift = front_constant(mut w, mut g, 32)
+    let mask = front_constant(mut w, mut g, 0xffffffff)
+    let high = front_word(mut w, mut g, ir.Shr, words, shift)
+    let low = front_word(mut w, mut g, ir.BitAnd, words, mask)
+    let rounds = front_word(mut w, mut g, ir.Add, high, low)
+    let cost = front_word(mut w, mut g, ir.Add, rounds, turns)
+    let left = front_word(mut w, mut g, ir.Sub, steps, cost)
+    let at = step_word(mut w)
+    ir.push(mut g.insts, ir.Place(address: at, fail: None))
+    ir.push(mut g.insts, ir.Store(address: at, value: value_of(left)))
+}
+
 fn iteration_groups(
     b: ir.Body,
     s: Sums,
@@ -401,11 +432,32 @@ fn iteration_groups(
         ir.push(mut data, pair)
         ir.push(mut data, pair)
     }
+    let mut worst = PR_NONE
+    if b.task_base != 0 {
+        let per_lane = front_word(mut w, mut g, ir.Add, limit, one)
+        worst = front_word(mut w, mut g, ir.Mul, per_lane, step)
+    }
     let group = list.len(w.blocks) + 1
     let begin = fresh_edge(mut w, group, g.params)
     close_block(mut w, mut g, ir.Jump(begin))
     let index = fresh_value(mut w)
     g.opening = pk_pool(mut w, [index])
+    let mut steps = PR_NONE
+    if b.task_base != 0 {
+        let at = step_word(mut w)
+        let left = fresh_value(mut w)
+        ir.push(mut g.insts, ir.Place(address: at, fail: None))
+        ir.push(mut g.insts, ir.Read(result: left, address: at))
+        steps = ir.value_name(left)
+        let enough = fresh_value(mut w)
+        ir.push(
+            mut g.insts,
+            ir.Compare(op: ir.Lt, ty: ir.I64, result: enough, left: value_of(worst), right: left),
+        )
+        let yes = fresh_edge(mut w, group + 1, [])
+        let no = fresh_edge(mut w, g.home, [index])
+        close_block(mut w, mut g, ir.Branch(condition: enough, yes: yes, no: no))
+    }
     let mut loaded = 0u64
     for i in 0u64 .. list.len(plan.nodes) {
         if let LoadedLane(src) = plan.nodes[i].made {
@@ -436,7 +488,7 @@ fn iteration_groups(
         ir.push(mut counts, iteration_carry(mut w, mut params, mut start, empty))
         ir.push(mut live, iteration_carry(mut w, mut params, mut start, all))
     }
-    let head = group + 1
+    let head = list.len(w.blocks) + 1
     let enter = fresh_edge(mut w, head, start)
     close_block(mut w, mut g, ir.Jump(enter))
     g.opening = pk_pool(mut w, params)
@@ -475,6 +527,9 @@ fn iteration_groups(
     }
     let again = fresh_edge(mut w, head, args)
     close_block(mut w, mut g, ir.Jump(again))
+    if b.task_base != 0 {
+        iteration_charge(mut w, mut g, counts, steps, step)
+    }
     let base = map_pointer(mut w, mut g, dst, ir.value_name(index), plan.output)
     for j in 0u64 .. 2 {
         lane_memory(mut w, mut g, base, ir.narrow(16 * j), counts[j], true)
