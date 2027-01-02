@@ -211,13 +211,124 @@ pub fn details(f: std.failure.Failure[Problem]) -> String {
     std.json.finish_builder(take b)
 }
 
+const DIR_MODE: u16 = 0o755u16
+
+const EXEC_MODE: u16 = 0o755u16
+
+const FILE_MODE: u16 = 0o644u16
+
+fn io_reason(e: IoError) -> String {
+    match e {
+        NotFound => "not found",
+        Denied => "denied",
+        Exists => "exists",
+        Closed => "closed",
+        NoSpace => "no space",
+        Other(code) => "os error \(code)",
+    }
+}
+
+fn apply_mode(mut f: HostFile, mode: u16) -> Result[(), IoError] {
+    match host.set_mode(mut f, mode) {
+        Ok(()) | Error(Denied) => Ok(()),
+        Error(NotFound) => Error(NotFound),
+        Error(Exists) => Error(Exists),
+        Error(Closed) => Error(Closed),
+        Error(NoSpace) => Error(NoSpace),
+        Error(Other(code)) => Error(Other(code)),
+    }
+}
+
+fn mkdir_normalized(d: Dir, path: String) -> Result[(), IoError] {
+    if let Ok(raw) = host.raw_path(clone(string.as_bytes(path))) {
+        match host.mkdir_mode(d, raw, DIR_MODE) {
+            Ok(()) => return Ok(()),
+            Error(Denied) => {},
+            Error(NotFound) => return Error(NotFound),
+            Error(Exists) => return Error(Exists),
+            Error(Closed) => return Error(Closed),
+            Error(NoSpace) => return Error(NoSpace),
+            Error(Other(code)) => return Error(Other(code)),
+        }
+    }
+    host.mkdir(d, path)
+}
+
+fn create_temp_normalized(d: Dir, prefix: String) -> Result[(String, HostFile), IoError] {
+    for n in 0u64 .. 256 {
+        let candidate = "\(prefix)\(n)"
+        let raw = host.component(clone(string.as_bytes(candidate))) ?=> |_| Denied
+        match host.open_raw(d, raw, CreateNew) {
+            Ok(take f) => {
+                let mut file = take f
+                if let Error(e) = apply_mode(mut file, FILE_MODE) {
+                    let _ = host.close(take file)
+                    let _ = host.remove(d, candidate)
+                    return Error(e)
+                }
+                return Ok((take candidate, take file))
+            },
+            Error(Exists) => continue,
+            Error(NotFound) => return Error(NotFound),
+            Error(Denied) => return Error(Denied),
+            Error(Closed) => return Error(Closed),
+            Error(NoSpace) => return Error(NoSpace),
+            Error(Other(code)) => return Error(Other(code)),
+        }
+    }
+    Error(Exists)
+}
+
+fn write_and_sync(take f: HostFile, data: Bytes) -> Result[(), IoError] {
+    let mut out = take f
+    if let Error(e) = host.write(mut out, data) {
+        return Error(e.error)
+    }
+    host.sync(mut out)?
+    host.close(take out)
+}
+
+pub fn replace_installed(
+    d: Dir,
+    name: String,
+    data: Bytes,
+) -> Result[(), std.failure.Failure[std.file.ReplaceError]] {
+    if !std.path.is_name(name) {
+        return Error(std.failure.new(std.file.NotReplaced(Denied), std.failure.Unchanged))
+    }
+    let prefix = if string.starts_with(name, ".hirsel-tmp-0") {
+        ".hirsel-tmp-1-"
+    } else {
+        ".hirsel-tmp-0-"
+    }
+    let (tmp, f) = match create_temp_normalized(d, prefix) {
+        Ok((take candidate, take file)) => (take candidate, take file),
+        Error(e) => return Error(std.failure.new(std.file.NotReplaced(e), std.failure.Unchanged)),
+    }
+    let renamed = match write_and_sync(take f, data) {
+        Ok(()) => host.rename(d, tmp, name),
+        Error(e) => Error(e),
+    }
+    if let Error(e) = renamed {
+        let mut out = std.failure.new(std.file.NotReplaced(e), std.failure.Unchanged)
+        if let Error(gone) = host.remove(d, tmp) {
+            std.failure.add(mut out, "remove temp", clone(tmp), io_reason(gone))
+        }
+        return Error(take out)
+    }
+    match host.sync_dir(d) {
+        Ok(()) => Ok(()),
+        Error(e) => Error(std.failure.new(std.file.Unsynced(e), std.failure.Committed)),
+    }
+}
+
 pub fn replace_record(
     d: Dir,
     name: String,
     data: Bytes,
     mut f: std.failure.Failure[Problem],
 ) -> Result[(), std.file.ReplaceError] {
-    match std.file.replace(d, name, data) {
+    match replace_installed(d, name, data) {
         Ok(()) => Ok(()),
         Error(inner) => {
             for item in inner.cleanup {
@@ -760,9 +871,29 @@ fn verify_tree(
 }
 
 fn ensure_dir(d: Dir, name: String) -> Result[Dir, String] {
-    let child = std.dir.create_dir_all(d, name) ?=> |_| "cannot create \(name)"
+    let mut cur = d
+    let raw_bytes = string.as_bytes(name)
+    let len = list.len(raw_bytes)
+    let mut start = 0u64
+    while start < len {
+        let mut end = start
+        while end < len && raw_bytes[end] != b'/' {
+            end += 1
+        }
+        let part = string.slice(name, start, end)
+        if !string.is_empty(part) {
+            match mkdir_normalized(cur, part) {
+                Ok(()) | Error(Exists) => {},
+                Error(NotFound | Denied | Closed | NoSpace | Other(..)) => {
+                    return Error("cannot create \(name)")
+                },
+            }
+            cur = host.open_dir(cur, part) ?=> |_| "cannot create \(name)"
+        }
+        start = end + 1
+    }
     host.sync_dir(d) ?=> |_| "cannot sync parent"
-    Ok(child)
+    Ok(cur)
 }
 
 fn lock_file(d: Dir, name: String) -> Result[HostFile, String] {
@@ -833,10 +964,10 @@ fn initialize_state(
     if !list.is_empty(entries) {
         return Error("unowned nonempty prefix")
     }
-    let mut name = string.with_capacity(24 + host.TEMP_NAME_SPARE_BYTES)
-    string.push(mut name, ".hirsel-manager-")
-    let state = host.mkdtemp(home, mut name) ?=> |_| "cannot stage manager state"
+    let name = ".hirsel-manager-\(id)"
+    mkdir_normalized(home, name) ?=> |_| "cannot stage manager state"
     let publish = scoped fn() -> Result[(), String] {
+        let state = host.open_dir(home, name) ?=> |_| "cannot stage manager state"
         replace_record(state, "lock", b"", mut f) ?=> |_| "cannot create private lock"
         let mut lock = lock_file(state, "lock")?
         if !(host.try_lock(mut lock) ?=> |_| "cannot lock manager") {

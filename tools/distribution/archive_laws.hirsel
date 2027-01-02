@@ -1999,3 +1999,158 @@ fn post_publish_faults_report_committed(tasks: Tasks) -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn tar_octal(block: Bytes, start: u64, end: u64) -> u64 {
+    let mut i = start
+    while i < end && (block[i] == b' ' || block[i] == 0) {
+        i += 1
+    }
+    let mut value = 0u64
+    while i < end && block[i] >= b'0' && block[i] <= b'7' {
+        value = value * 8 + int.widen(block[i] - b'0')
+        i += 1
+    }
+    value
+}
+
+fn tar_zstr(block: Bytes, start: u64, end: u64) -> String {
+    let mut i = start
+    while i < end && block[i] != 0 {
+        i += 1
+    }
+    result.unwrap(string.from_utf8(clone(list.slice(block, start, i))))
+}
+
+fn assert_normalized_tar_headers(archive_gz: Bytes) -> u64 {
+    let mut tar: Bytes = list.new()
+    result.unwrap(std.flate.decode(mut tar, Gzip, archive_gz, 16777216))
+    let total = list.len(tar)
+    assert(total >= 1024 && total % 512 == 0)
+    let mut at = 0u64
+    let mut entries = 0u64
+    while at + 512 <= total {
+        let mut zero = true
+        for i in at .. at + 512 {
+            if tar[i] != 0 {
+                zero = false
+                break
+            }
+        }
+        if zero {
+            break
+        }
+        let block = list.slice(tar, at, at + 512)
+        let kind = block[156]
+        let size = tar_octal(block, 124, 136)
+        if kind == b'0' || kind == 0 || kind == b'2' || kind == b'5' {
+            let mode = tar_octal(block, 100, 108)
+            let uid = tar_octal(block, 108, 116)
+            let gid = tar_octal(block, 116, 124)
+            let uname = tar_zstr(block, 265, 297)
+            let gname = tar_zstr(block, 297, 329)
+            assert(uid == 0 && gid == 0 && uname == "" && gname == "")
+            assert((mode & 0o444u64) == 0o444u64 && (mode & 0o022u64) == 0)
+            if kind == b'5' {
+                assert(mode == 0o755u64 && (mode & 0o555u64) == 0o555u64)
+            } else if kind == b'2' {
+                assert(mode == 0o777u64)
+            } else if (mode & 0o111u64) != 0 {
+                assert(mode == 0o755u64 && (mode & 0o555u64) == 0o555u64)
+            } else {
+                assert(mode == 0o644u64)
+            }
+            entries += 1
+        }
+        let padded = ((size + 511) / 512) * 512
+        at += 512 + padded
+    }
+    assert(entries > 0)
+    entries
+}
+
+@test
+fn normalized_archive_and_install_modes(tasks: Tasks) -> Result[(), ()] {
+    let (clock, _hand) = provide.clock(0, 0)
+    let rights: List[host.DirRight] = [
+        host.ReadPosixMetadata,
+        host.SetMode,
+        host.ClassifyExecutable,
+        host.CreateExecutable,
+        host.CreateLink,
+        host.ReadLinkData,
+    ]
+    let mut disk = std.sim.fs.new()
+    result.unwrap(std.sim.fs.set_umask(mut disk, 0o077u16))
+    let (d, server) = result
+        .unwrap(std.sim.fs.mount_with_rights(tasks, clock, take disk, rights, 262144, bytes 16777216))
+
+    // Stage a valid release tree and force restrictive 0700/0500/0400/0600 modes on the source tree.
+    let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let compiler_hash = std.sha256.hex(b"compiler")
+    let identity = "{\"commit\":\"\(commit)\",\"hirsel_sha256\":\"\(compiler_hash)\",\"generation_lease\":1}"
+    let fixture_gz = release_archive(identity, "", "")
+    let fixture_tree = result.unwrap(verify(fixture_gz, std.sha256.hash(fixture_gz), DEFAULT))
+    let src = result.unwrap(extract(d, "src", fixture_tree))
+    drop(take src)
+    drop(take d)
+    let mut disk2 = result.unwrap(task.join(take server))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src", 1000u32, 0o700u16))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src/libexec", 1000u32, 0o700u16))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src/libexec/hirsel", 1000u32, 0o500u16))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src/hirsel", 1000u32, 0o500u16))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src/runtime/helper", 1000u32, 0o700u16))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src/hirsel-build.json", 1000u32, 0o400u16))
+    result.unwrap(std.sim.fs.set_metadata(mut disk2, "src/hirsel-host.json", 1000u32, 0o600u16))
+    result.unwrap(std.sim.fs.set_umask(mut disk2, 0o077u16))
+
+    let (d2, server2) = result
+        .unwrap(
+            std.sim.fs.mount_with_rights(tasks, clock, take disk2, rights, 262144, bytes 16777216),
+        )
+    let src_dir = result.unwrap(host.open_dir(d2, "src"))
+    let assembled = result.unwrap(assemble_directory(src_dir, TEST_HOST, commit, DEFAULT))
+    assert(assert_normalized_tar_headers(clone(assembled)) >= 20)
+
+    // Verify extraction + manager state + install records + cached archives under umask 077.
+    let verified = result.unwrap(verify(assembled, std.sha256.hash(assembled), DEFAULT))
+    let extracted = result.unwrap(extract(d2, "extracted", verified))
+    assert(result.unwrap(host.posix_metadata(d2, "extracted")).mode == 0o755u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "libexec")).mode == 0o755u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "libexec/hirsel")).mode == 0o755u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "hirsel")).mode == 0o755u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "runtime/helper")).mode == 0o755u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "hirsel-build.json")).mode == 0o644u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "hirsel-host.json")).mode == 0o644u16)
+
+    let home = result.unwrap(ensure_dir(d2, "home"))
+    assert(result.unwrap(host.posix_metadata(d2, "home")).mode == 0o755u16)
+    let _ = result.unwrap(start_manager(home, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    assert(result.unwrap(host.posix_metadata(home, ".install")).mode == 0o755u16)
+    assert(result.unwrap(host.posix_metadata(home, ".install/lock")).mode == 0o644u16)
+    assert(result.unwrap(host.posix_metadata(home, ".install/owner.json")).mode == 0o644u16)
+
+    let state = result.unwrap(host.open_dir(home, ".install"))
+    result.unwrap(replace_installed(state, "default.json", b"{\"record\":\"a\",\"previous\":null}\n"))
+    result.unwrap(replace_installed(extracted, "install-receipt.json", b"{}\n"))
+    assert(result.unwrap(host.posix_metadata(state, "default.json")).mode == 0o644u16)
+    assert(result.unwrap(host.posix_metadata(extracted, "install-receipt.json")).mode == 0o644u16)
+
+    let mut offset = 0u64
+    let reader = scoped fn(mut pos: u64, mut buf: Bytes) -> Result[(), String] {
+        if pos == 0 {
+            list.append(mut buf, b"abc")
+            pos = 3
+        }
+        Ok(())
+    }
+    result.unwrap(publish_verified(state, "cached-archive", abc(), mut offset, reader))
+    assert(result.unwrap(host.posix_metadata(state, "cached-archive")).mode == 0o644u16)
+
+    drop(take state)
+    drop(take home)
+    drop(take extracted)
+    drop(take src_dir)
+    drop(take d2)
+    let _ = result.unwrap(task.join(take server2))
+    Ok(())
+}

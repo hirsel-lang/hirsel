@@ -355,10 +355,10 @@ def native_seed_pin() -> tuple[str, dict]:
 def unpacked_seed(archive: Path, pin: dict, *, scratch: Path):
     """The verified seed executable, unpacked with its toolchain below `scratch` until the block ends."""
     def staged_mode(member, destination):
-        # The launcher requires a private toolchain directory even under umask 0002.
         if not (member.isdir() or member.isfile()):
             raise Refused(f"unexpected native seed member: {member.name}")
-        return tarfile.data_filter(member, destination).replace(mode=member.mode & 0o700)
+        mode = 0o755 if (member.isdir() or (member.mode & 0o111) != 0) else 0o644
+        return tarfile.data_filter(member, destination).replace(mode=mode)
 
     if archive.is_symlink() or sha256_file(archive) != pin["archive_sha256"]:
         raise Refused("native Hirsel seed archive checksum mismatch")

@@ -259,8 +259,8 @@ def stage_verify_solver(toolchain, target, archive):
             staged = Path(scratch) / 'z3'
             staged.mkdir(mode=0o755)
             for member, name, expected, mode, limit in (
-                    ('bin/z3', 'z3', asset['executable_sha256'], 0o500, 64 << 20),
-                    ('LICENSE.txt', 'LICENSE.txt', asset['license_sha256'], 0o400, 64 << 10)):
+                    ('bin/z3', 'z3', asset['executable_sha256'], 0o755, 64 << 20),
+                    ('LICENSE.txt', 'LICENSE.txt', asset['license_sha256'], 0o644, 64 << 10)):
                 item = z.getinfo(f'{root}/{member}')
                 if item.file_size > limit:
                     raise ValueError(f'{item.filename}: exceeds profile size bound')
@@ -271,7 +271,7 @@ def stage_verify_solver(toolchain, target, archive):
                 path.write_bytes(data)
                 path.chmod(mode)
             shutil.copyfile(profile, staged / 'profile.hdata')
-            (staged / 'profile.hdata').chmod(0o400)
+            (staged / 'profile.hdata').chmod(0o644)
             staged.rename(directory / 'z3')
     return directory / 'z3/z3'
 
@@ -473,10 +473,10 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None
         output.mkdir(parents=True, exist_ok=True)
         for path in (run / 'images').iterdir():
             if path.is_file():
-                path.chmod(0o500)
+                path.chmod(0o755)
                 shutil.move(path, output / path.name)
         if mode == 'darwin':
-            (run / 'platform_main').chmod(0o500)
+            (run / 'platform_main').chmod(0o755)
             shutil.move(run / 'platform_main', work / 'platform_main')
 
 

@@ -724,8 +724,145 @@ def archive(op, args):
                 ('licenses/NOTICES.md', b'Attribution\n', 0o644),
             ])
             release_record.check_notices(arc, {'LICENSE': b'MIT\n', 'licenses/NOTICES.md': b'Attribution\n'})
+        elif kind == 'restrictive-exec':
+            arc = make_tar([('bin/tool', b'#!/bin/sh\n', 0o500)])
+            release_record.check_archive_executables(arc, ['bin/tool'])
+        elif kind == 'restrictive-file':
+            arc = make_tar([('LICENSE', b'MIT\n', 0o400)])
+            release_record.check_notices(arc, {'LICENSE': b'MIT\n'})
+        elif kind == 'restrictive-dir':
+            path = Path('members.tar.gz')
+            with tarfile.open(path, 'w:gz') as tf:
+                info = tarfile.TarInfo('bin')
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o700
+                tf.addfile(info)
+            release_record.check_archive_executables(path, [])
+        elif kind == 'nonzero-owner':
+            path = Path('members.tar.gz')
+            with tarfile.open(path, 'w:gz') as tf:
+                info = tarfile.TarInfo('bin/tool')
+                info.size = 1
+                info.mode = 0o755
+                info.uid = 1000
+                tf.addfile(info, io.BytesIO(b'x'))
+            release_record.check_archive_executables(path, ['bin/tool'])
         else:
             raise ValueError(kind)
+    elif op == 'normalized-modes':
+        import stat
+        import tempfile
+        from unittest.mock import patch
+        import release_record
+        from tools.compiler_cycle import seed as seed_mod
+
+        def check_tar_members(arc_path):
+            count = 0
+            with tarfile.open(arc_path, 'r:gz') as tf:
+                for m in tf.getmembers():
+                    if m.uid != 0 or m.gid != 0 or m.uname != '' or m.gname != '':
+                        raise ValueError(f'{arc_path.name}:{m.name} non-normalized owner')
+                    mode = m.mode & 0o7777
+                    if (mode & 0o444) != 0o444:
+                        raise ValueError(f'{arc_path.name}:{m.name} not world-readable: {oct(mode)}')
+                    if m.isdir():
+                        if mode != 0o755 or (mode & 0o555) != 0o555:
+                            raise ValueError(f'{arc_path.name}:{m.name} dir mode {oct(mode)}')
+                    elif m.issym():
+                        if mode not in (0o755, 0o777):
+                            raise ValueError(f'{arc_path.name}:{m.name} link mode {oct(mode)}')
+                    elif m.isreg():
+                        expected = 0o755 if (mode & 0o111) else 0o644
+                        if mode != expected:
+                            raise ValueError(f'{arc_path.name}:{m.name} reg mode {oct(mode)} != {oct(expected)}')
+                    count += 1
+            if count == 0:
+                raise ValueError(f'{arc_path.name} is empty')
+
+        def check_extracted_tree(root_dir, *, check_root=True):
+            paths = [root_dir, *root_dir.rglob('*')] if check_root else list(root_dir.rglob('*'))
+            for path in paths:
+                st = path.lstat()
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                mode = stat.S_IMODE(st.st_mode)
+                if (mode & 0o444) != 0o444:
+                    raise ValueError(f'extracted {path} not world-readable: {oct(mode)}')
+                if stat.S_ISDIR(st.st_mode):
+                    if mode != 0o755 or (mode & 0o555) != 0o555:
+                        raise ValueError(f'extracted dir {path} mode {oct(mode)}')
+                elif stat.S_ISREG(st.st_mode):
+                    expected = 0o755 if (mode & 0o111) else 0o644
+                    if mode != expected:
+                        raise ValueError(f'extracted file {path} mode {oct(mode)} != {oct(expected)}')
+
+        commit = '0' * 40
+        with tempfile.TemporaryDirectory() as raw:
+            td = Path(raw).resolve()
+            stage = td / 'stage'
+            (stage / 'bin').mkdir(parents=True)
+            (stage / 'core-packages').mkdir(parents=True)
+            (stage / 'toolchain/libexec/hirsel').mkdir(parents=True)
+            (stage / 'hirsel').write_bytes(b'#!/bin/sh\necho hi\n')
+            (stage / 'toolchain/libexec/hirsel/tool').write_bytes(b'#!/bin/sh\necho tool\n')
+            (stage / 'revision').write_bytes((commit + '\n').encode())
+            (stage / 'hirsel-build.json').write_bytes(b'{"v":1}\n')
+            (stage / 'core-packages/std.hpkg').write_bytes(b'pkg\n')
+            # Force restrictive 0700/0500/0400/0600 modes across the source tree.
+            os.chmod(stage / 'hirsel', 0o500)
+            os.chmod(stage / 'toolchain/libexec/hirsel/tool', 0o700)
+            os.chmod(stage / 'revision', 0o400)
+            os.chmod(stage / 'hirsel-build.json', 0o600)
+            os.chmod(stage / 'core-packages/std.hpkg', 0o400)
+            os.chmod(stage / 'bin', 0o700)
+            os.chmod(stage / 'core-packages', 0o700)
+            os.chmod(stage / 'toolchain/libexec/hirsel', 0o700)
+            os.chmod(stage / 'toolchain/libexec', 0o700)
+            os.chmod(stage / 'toolchain', 0o700)
+            os.chmod(stage, 0o700)
+
+            gnu_out = td / 'gnu.tar.gz'
+            py_out = td / 'py.tar.gz'
+            seed_out = td / 'seed.tar.gz'
+            pack['pack'](stage, gnu_out, None, 'x86_64-unknown-linux-gnu')
+            pack['_pack_deterministic_tar_gz'](stage, py_out)
+            notices = {'LICENSE': b'MIT\n', 'licenses/NOTICES.md': b'Notice\n'}
+            pb_globals = pack['pack_bootstrap'].__globals__
+            orig_notices = pb_globals['archive_notices']
+            orig_verify = pb_globals['verify_stage_programs']
+            try:
+                pb_globals['archive_notices'] = lambda _c: notices
+                pb_globals['verify_stage_programs'] = lambda _s, _t, **kw: ('toolchain/libexec/hirsel/tool',)
+                pack['pack_bootstrap']('seed', 'x86_64-unknown-linux-gnu', commit, stage, seed_out)
+            finally:
+                pb_globals['archive_notices'] = orig_notices
+                pb_globals['verify_stage_programs'] = orig_verify
+
+            for arc in (gnu_out, py_out, seed_out):
+                check_tar_members(arc)
+                release_record.check_archive_executables(arc, ['hirsel', 'toolchain/libexec/hirsel/tool'])
+                ext = td / f'ext-{arc.stem}'
+                ext.mkdir(mode=0o755)
+                old_mask = os.umask(0o022)
+                try:
+                    subprocess.run(['tar', '-xzf', str(arc), '-C', str(ext)], check=True)
+                finally:
+                    os.umask(old_mask)
+                check_extracted_tree(ext)
+
+            # Verify seed.py unpacked_seed preserves clean 0755/0644 modes even under umask 0002.
+            pin = {
+                'archive_sha256': hashlib.sha256(seed_out.read_bytes()).hexdigest(),
+                'executable_sha256': hashlib.sha256((stage / 'hirsel').read_bytes()).hexdigest(),
+            }
+            old_mask = os.umask(0o002)
+            try:
+                with patch.object(seed_mod, 'check_seed_image', lambda *a, **k: None):
+                    with seed_mod.unpacked_seed(seed_out, pin, scratch=td) as unpacked_hirsel:
+                        check_extracted_tree(unpacked_hirsel.parent, check_root=False)
+            finally:
+                os.umask(old_mask)
+            return 'ok'
     elif op == 'pack-fallback-repro':
         import tempfile
         kind, target = args

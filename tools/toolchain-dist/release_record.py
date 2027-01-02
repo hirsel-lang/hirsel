@@ -83,6 +83,19 @@ def _normalize_member_name(name):
     return '.' if name == '' else name
 
 
+def _check_normalized_member_mode(member, name):
+    check(member.uid == 0 and member.gid == 0 and member.uname == '' and member.gname == '',
+          f"archive member {name} has non-normalized ownership ({member.uid}:{member.gid} {member.uname!r}:{member.gname!r})")
+    mode = member.mode & 0o7777
+    if member.isdir():
+        check(mode == 0o755, f"archive directory {name} has mode {mode:04o}, expected 0755")
+    elif member.issym():
+        check(mode in (0o755, 0o777), f"archive symlink {name} has mode {mode:04o}, expected 0755 or 0777")
+    elif member.isreg():
+        expected = 0o755 if (mode & 0o111) else 0o644
+        check(mode == expected, f"archive file {name} has mode {mode:04o}, expected {expected:04o}")
+
+
 def check_archive_executables(path, required_executables):
     expected = set(required_executables)
     seen = set()
@@ -92,6 +105,7 @@ def check_archive_executables(path, required_executables):
             name = _normalize_member_name(member.name)
             check(name not in seen_members, f"duplicate archive member: {name}")
             seen_members.add(name)
+            _check_normalized_member_mode(member, name)
             if name in expected:
                 check(member.isreg() and (member.mode & 0o100) != 0,
                       f"required executable {name} must be an executable regular file in archive")
@@ -112,6 +126,7 @@ def check_notices(path, notices, *, seed=False, required_executables=()):
             seen_members.add(name)
             check(member.offset_data + member.size <= MAX_HOST_EXPANDED_BYTES, "oversized archive")
             check(member.isdir() or member.isreg(), f"unexpected archive member: {name}")
+            _check_normalized_member_mode(member, name)
             if name in expected_execs:
                 check(member.isreg() and (member.mode & 0o100) != 0,
                       f"required executable {name} must be an executable regular file in archive")
