@@ -1103,16 +1103,17 @@ pool cancels dials, closes idle connections and answers current and future waite
 Leased responses remain usable.
 
 **Charge.** Before creating the channels or spawning the coordinator, pool construction
-admits the combined charge under the current limit. The charge includes the coordinator
-and timer, a dial and connection reservation per slot, the ask and return channels,
-and the idle, dial and waiter tables. A dial's reservation includes workspace and trust-root
+admits the combined charge under the current limit. The charge includes the coordinator,
+a dial and connection reservation per slot, the ask and return channels,
+and the idle, dial and waiter tables. The coordinator waits for requests until the earliest
+waiter or idle deadline using its own timer slot. A dial's reservation includes workspace and trust-root
 copies. A budget refusal creates neither channels nor a coordinator.
 [`pool_bytes(trust, cfg)`](../../core/std/api/http_client.md#pool-memory) returns that
 charge from the calculation construction admits, so funding exactly that amount opens the
 pool and one byte less gives `Budget` with that amount requested. With `N = conns_max`,
 `Q = waiters_max` and `r = round8(len(roots))`, or 0 for `System`, the charge is
 `T(W) + ch(max(Q, 1), ask) + ch(N, return)`, where
-`W = N × (2 × HEAD_MAX + 24576 + round8(request.head_max) + 2r + boxed(bytes[Connection])) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
+`W = N × (2 × HEAD_MAX + 24576 + round8(request.head_max) + 2r + boxed(bytes[Connection])) + seq(idle, N) + map(site_key, 8, max(4, 2N)) + seq(dial, N) + seq(waiter, Q)`
 in MEM-24's recipes over the pool's item and entry sizes. For `pool_with_tls_proxy`,
 add the separately rounded length of its proxy roots to `r`. Each HTTPS proxy slot
 also reserves 65536 bytes for the inner TLS session. No other limit enters it.

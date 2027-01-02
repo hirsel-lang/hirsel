@@ -7,9 +7,7 @@
 // every block of a pooled connection keeps the pool's limit record (MEM-20).
 /// An origin and the authority written for it. Shared by a hop, a lease and an endpoint.
 type Site: shareable + send {
-    tls: bool,
-    host: String,
-    port: u16,
+    origin: SiteKey,
     authority: String
 }
 
@@ -56,7 +54,7 @@ type Idle: send {
     since: u64
 }
 
-type SiteKey: key + send {
+type SiteKey: key + shareable + send {
     tls: bool,
     host: String,
     port: u16
@@ -189,11 +187,6 @@ const DIAL_BYTES: u64 = 2 * http1.HEAD_MAX + 16384
 /// The inner TLS stream's three record buffers and session state stay live with the reader.
 const TUNNEL_BYTES: u64 = 65536
 
-/// The pool's fixed share: its one timer task.
-const POOL_BYTES: u64 = 8192
-
-const ALARM_BYTES: u64 = 1024
-
 /// The addresses a dial tries, in resolver order.
 const ADDRESSES: u64 = 64
 
@@ -268,7 +261,7 @@ fn reservation(
     let parked = int.checked_add(8192u64, charge.boxed(bytes[Connection])?)?
     let slot_bytes = int.checked_add(dial, int.checked_add(parked, root_copies)?)?
     let slots = int.checked_mul(conns, slot_bytes)?
-    let worker = int.checked_add(slots, int.checked_add(POOL_BYTES, tables)?)?
+    let worker = int.checked_add(slots, tables)?
     let task_bytes = charge.task(bytes[()], worker)?
     let total = int.checked_add(task_bytes, int.checked_add(asks_bytes, back_bytes)?)?
     Some(PoolCharge(dial: int.checked_add(dial, roots)?, worker, total))
@@ -594,7 +587,7 @@ pub fn share(cl: Client) -> Client noalloc {
 }
 
 fn same_site(a: Arc[Site], b: Arc[Site]) -> bool noalloc {
-    a.tls == b.tls && a.port == b.port && a.host == b.host
+    a.origin == b.origin
 }
 
 fn coordinate(take setup: Coordinator) {
@@ -603,9 +596,12 @@ fn coordinate(take setup: Coordinator) {
     map.reserve(mut co.idle.newest, order.max(4u64, 2 * co.conns_max))
     co.waiters = list.with_capacity(co.waiters_max)
     let mut dials: List[Dial] = list.with_capacity(co.conns_max)
-    let mut timer: Option[Task[()]] = None
-    let mut timer_at: u64 = 0
-    while let Ok(take message) = channel.receive(co.asks) {
+    loop {
+        let message = match channel.receive_until(co.asks, next_expiry(co)) {
+            Ok(take ask) => take ask,
+            Error(Empty) => Wake,
+            Error(Closed) => return,
+        }
         absorb(mut co, mut dials)
         let now = host.mono_ns(co.clock)
         serve(mut co, mut dials, now)
@@ -618,7 +614,6 @@ fn coordinate(take setup: Coordinator) {
                 }
             }
         }
-        rearm(co, mut timer, mut timer_at, now)
     }
 }
 
@@ -714,10 +709,6 @@ fn restore(mut co: Coordinator, take grant: Grant) {
     }
 }
 
-fn site_key(site: Arc[Site]) -> SiteKey {
-    SiteKey(tls: site.tls, host: string.from(site.host), port: site.port)
-}
-
 fn store_idle(mut pool: IdlePool, take idle: Idle) {
     let at = if pool.free == NO_IDLE {
         list.len(pool.slots)
@@ -726,7 +717,7 @@ fn store_idle(mut pool: IdlePool, take idle: Idle) {
     }
     let previous = map.update_or_insert(
         mut pool.newest,
-        site_key(idle.site),
+        clone(idle.site.origin),
         NO_IDLE,
         fn(mut top: u64) -> u64 {
             replace(mut top, at)
@@ -778,11 +769,11 @@ fn take_idle(mut pool: IdlePool, at: u64) -> Idle {
     if next != NO_IDLE {
         pool.slots[next].site_older = previous
     } else if previous == NO_IDLE {
-        let _ = map.remove(mut pool.newest, site_key(idle.site))
+        let _ = map.remove(mut pool.newest, idle.site.origin)
     } else {
         let _ = map.update(
             mut pool.newest,
-            site_key(idle.site),
+            idle.site.origin,
             fn(mut top: u64) {
                 top = previous
             },
@@ -844,8 +835,7 @@ fn try_serve(
         return None
     }
     if !c.fresh && co.idle.first != NO_IDLE {
-        let key = site_key(c.site)
-        while let Some(at) = option.copied(map.get(co.idle.newest, key)) {
+        while let Some(at) = option.copied(map.get(co.idle.newest, c.site.origin)) {
             let Idle(site: take site, conn: take held, since: _) = take_idle(mut co.idle, at)
             let mut conn = take held
             // Bytes or an end that arrived while it was parked: not a clean boundary.
@@ -874,18 +864,16 @@ fn start_dial(mut co: Coordinator, mut dials: List[Dial], take c: Checkout) {
     // The coordinator's own copy, so no caller block outlives its fetch here.
     let site = arc
         .new(Site(
-        tls: asked.tls,
-        host: string.from(asked.host),
-        port: asked.port,
+        origin: clone(asked.origin),
         authority: string.from(asked.authority),
     ))
-    let presenting = if site.tls {
-        select(co.identities, site.host)
+    let presenting = if site.origin.tls {
+        select(co.identities, site.origin.host)
     } else {
         None
     }
     let proxy_ref = match co.proxy {
-        Some(p) => if proxy_applies(p.route, site.host, site.port, site.tls) {
+        Some(p) => if proxy_applies(p.route, site.origin.host, site.origin.port, site.origin.tls) {
             let identity = match p.identity {
                 Some(id) => Some(Presenting(chain: arc.share(id.chain), key: secret.share(id.key))),
                 None => None,
@@ -930,14 +918,7 @@ fn start_dial(mut co: Coordinator, mut dials: List[Dial], take c: Checkout) {
     }
 }
 
-fn alarm(c: Clock, at: u64, take wake: Sender[Ask]) noalloc {
-    host.sleep_until(c, at)
-    // wake-only: a pending wake already wakes the receiver
-    let _ = channel.try_send(wake, Wake)
-}
-
-// One timer for the earliest waiting or idle expiry deadline.
-fn rearm(co: Coordinator, mut timer: Option[Task[()]], mut timer_at: u64, now: u64) {
+fn next_expiry(co: Coordinator) -> Until noalloc {
     let mut earliest: Option[u64] = if let Some(since) = oldest_idle(co.idle) {
         Some(int.saturating_add(since, co.idle_ns))
     } else {
@@ -952,21 +933,9 @@ fn rearm(co: Coordinator, mut timer: Option[Task[()]], mut timer_at: u64, now: u
             None => Some(w.deadline),
         }
     }
-    let Some(at) = earliest else {
-        timer = None
-        return
-    }
-    if let Some(_) = timer {
-        if timer_at > now && timer_at <= at {
-            return
-        }
-    }
-    timer = None
-    timer_at = at
-    if let Ok(
-        take t,
-    ) = task.try_spawn(co.tasks, bytes ALARM_BYTES, co.clock, at, channel.sender(co.wake), alarm) {
-        timer = Some(take t)
+    match earliest {
+        Some(at) => At(co.clock, at),
+        None => Never,
     }
 }
 
@@ -1038,7 +1007,8 @@ fn parse_url(take text: String) -> Result[HopUrl, FetchError] {
         string.push(mut target, "?")
         string.push(mut target, part(text, query))
     }
-    let site = arc.new(Site(tls: is_tls, host: take host, port, authority: take authority))
+    let origin = SiteKey(tls: is_tls, host: take host, port)
+    let site = arc.new(Site(origin: take origin, authority: take authority))
     Ok(HopUrl(text: take text, parsed: Some(parsed), site: take site, target: take target))
 }
 
@@ -1115,8 +1085,8 @@ fn connect_ip(
     ip: Ip,
     deadline: u64,
 ) -> Result[Connection, Error] {
-    let address = Addr(ip, port: site.port)
-    if !site.tls {
+    let address = Addr(ip, port: site.origin.port)
+    if !site.origin.tls {
         return open(n, address, site.authority, c, deadline)
     }
     match presenting {
@@ -1126,7 +1096,7 @@ fn connect_ip(
             n,
             address,
             site.authority,
-            site.host,
+            site.origin.host,
             trust,
             profile,
             p.chain,
@@ -1134,7 +1104,7 @@ fn connect_ip(
             c,
             deadline,
         ),
-        None => open_tls(n, address, site.authority, site.host, trust, profile, c, deadline),
+        None => open_tls(n, address, site.authority, site.origin.host, trust, profile, c, deadline),
     }
 }
 
@@ -1155,7 +1125,7 @@ fn open_site(
     if let Some(p) = proxy {
         return open_via_proxy(n, c, trust, profile, presenting, site, p, deadline, family)
     }
-    if let Ok(ip) = net.parse_ip(site.host) {
+    if let Ok(ip) = net.parse_ip(site.origin.host) {
         if !family_matches(ip, family) {
             return Error(NoAddress)
         }
@@ -1164,7 +1134,7 @@ fn open_site(
             http_error,
         )
     }
-    let peers = resolve_peers(n, c, site.host, deadline, family)?
+    let peers = resolve_peers(n, c, site.origin.host, deadline, family)?
     // HTTP-18 and NET-18: a dial skips an address the pool's Net denies. The ask
     // ends Denied only when every address tried was denied, and otherwise with the
     // last other address's error.
@@ -1761,7 +1731,7 @@ fn run(
     silence_ns: Option[u64],
     allow_redirect: scoped[view] fn(RedirectHop) -> bool,
 ) -> Result[Response, FetchError] {
-    if https_only && !first.site.tls {
+    if https_only && !first.site.origin.tls {
         return Error(Scheme)
     }
     let mut current = take first
@@ -1831,7 +1801,7 @@ fn run(
                     if followed == max {
                         return Error(TooManyRedirects)
                     }
-                    if https_only && !next.site.tls {
+                    if https_only && !next.site.origin.tls {
                         return Error(Scheme)
                     }
                     let same = same_site(current.site, next.site)
@@ -1844,7 +1814,7 @@ fn run(
                         status: code,
                         hop: followed + 1,
                         same_origin: same,
-                        https: next.site.tls,
+                        https: next.site.origin.tls,
                     )
                     if !allow_redirect(candidate) {
                         return Error(RedirectDenied)
@@ -2182,7 +2152,7 @@ pub fn endpoint(cl: Client, base_url: String) -> Result[Endpoint, FetchError] {
     let mut origin = string.with_capacity(string.byte_len(u.site.authority) + 8)
     string.push(
         mut origin,
-        if u.site.tls {
+        if u.site.origin.tls {
             "https://"
         } else {
             "http://"
