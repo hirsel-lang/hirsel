@@ -743,12 +743,10 @@ fn leaf_directory(
 
 fn freeze_live_leaf(
     page: Arc[page_layout.Page],
+    stamp: u64,
     mut live: LiveLeaves,
     mut spans: List[SharedSpan],
 ) -> Result[SharedSpan, store.Error] {
-    let image = page_layout.image_of(page)
-    let stamp = page_layout.stamp(image)
-    let raw = page_layout.payload(image)
     let index = list.len(live.leaves)
     if index >= 0x80000000u64 {
         return Error(Limit(Ids))
@@ -767,6 +765,7 @@ fn freeze_live_leaf(
         list.push(mut live.leaves, take old)
         return Ok(span)
     }
+    let raw = page_layout.payload(page_layout.image_of(page))
     let span = SharedSpan(offset, len: shared_u32(list.len(raw))?)
     let mut size = list.len(raw)
     let mut body_ends: List[u32] = list.new()
@@ -822,6 +821,30 @@ type RootsPackWork {
     has_tiered: bool
 }
 
+fn roots_plan_leaf(
+    page: Arc[page_layout.Page],
+    parent: page_layout.Image,
+    slot: u64,
+    mut work: RootsPackWork,
+) -> Result[u32, store.Error] {
+    let Some(PageEdge(ptr)) = page_layout.owning_edge(parent, slot) else {
+        fail("store: collection branch lost its leaf edge")
+    }
+    let stamp = ptr.stamp
+    let totals = page_layout.raw_stored_totals(page_layout.payload(parent), Collection, slot)
+    if totals.0 == 0 {
+        return Ok(SHARED_NONE)
+    }
+    if stamp != 0 {
+        if let Some(existing) = map.get(work.page_map, stamp) {
+            return Ok(existing)
+        }
+    }
+    let mut blobs: List[SharedSpan] = list.new()
+    let span = freeze_live_leaf(page, stamp, mut work.live, mut blobs)?
+    record_roots_page(mut work, stamp, Collection, span, [], blobs, totals)
+}
+
 fn roots_plan_page(
     page: Arc[page_layout.Page],
     mut work: RootsPackWork,
@@ -843,6 +866,7 @@ fn roots_plan_page(
     let mut child_ids: List[u32] = list.new()
     if owns_kids {
         types.capacity(list.try_reserve(mut child_ids, n))?
+        let leaves = lvl == 1 && domain == Collection && option.is_some(work.live.opened)
         for slot in 0 .. n {
             match option.unwrap(page_layout.child_slot(page, slot)) {
                 ColdPage(_) => {
@@ -850,7 +874,11 @@ fn roots_plan_page(
                     list.push(mut child_ids, SHARED_NONE)
                 },
                 HotPage(kid) => {
-                    let cid = roots_plan_page(kid, mut work)?
+                    let cid = if leaves {
+                        roots_plan_leaf(kid, image, slot, mut work)?
+                    } else {
+                        roots_plan_page(kid, mut work)?
+                    }
                     list.push(mut child_ids, cid)
                 },
             }
@@ -877,10 +905,35 @@ fn roots_plan_page(
     }
     let raw = page_layout.payload(image)
     let span = if live_leaf {
-        freeze_live_leaf(page, mut work.live, mut blob_spans)?
+        freeze_live_leaf(page, stamp, mut work.live, mut blob_spans)?
     } else {
         plan_span(mut work.plan, list.len(raw))?
     }
+    let page_idx = record_roots_page(
+        mut work,
+        stamp,
+        domain,
+        span,
+        child_ids,
+        blob_spans,
+        page_layout.totals(page),
+    )?
+    if !live_leaf {
+        types.capacity(list.try_reserve(mut work.page_refs, 1))?
+        list.push(mut work.page_refs, (arc.share(page), span))
+    }
+    Ok(page_idx)
+}
+
+fn record_roots_page(
+    mut work: RootsPackWork,
+    stamp: u64,
+    domain: page_layout.Domain,
+    span: SharedSpan,
+    child_ids: List[u32],
+    blob_spans: List[SharedSpan],
+    totals: (u64, u64),
+) -> Result[u32, store.Error] {
     let kids_start = shared_u32(list.len(work.kids))?
     let kids_len = shared_u32(list.len(child_ids))?
     for cid in child_ids {
@@ -893,7 +946,7 @@ fn roots_plan_page(
         types.capacity(list.try_reserve(mut work.blobs, 1))?
         list.push(mut work.blobs, bs)
     }
-    let (rows, charge_val) = page_layout.totals(page)
+    let (rows, charge_val) = totals
     let page_idx = shared_u32(list.len(work.pages))?
     types.capacity(list.try_reserve(mut work.pages, 1))?
     list.push(
@@ -915,10 +968,6 @@ fn roots_plan_page(
     if stamp != 0 {
         types.capacity(map.try_reserve(mut work.page_map, 1))?
         map.insert(mut work.page_map, stamp, page_idx)
-    }
-    if !live_leaf {
-        types.capacity(list.try_reserve(mut work.page_refs, 1))?
-        list.push(mut work.page_refs, (arc.share(page), span))
     }
     Ok(page_idx)
 }

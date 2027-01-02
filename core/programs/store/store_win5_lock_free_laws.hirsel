@@ -294,6 +294,114 @@ fn win5_long_reads(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Erro
     close(take db)
 }
 
+fn check_live_leaf_edges(
+    db: Db,
+    rows: Table[u64, Bytes],
+    head: Snapshot,
+    held: SharedCapture,
+) -> Result[(), Error] {
+    let direct = reader(db)?
+    let source = shared_read_only(held)?
+    let shared = read_only_reader(source, 0)?
+    let snap = read_only_snapshot(source)
+    let cells = read_only_table(source, "edges", std.codec.key_u64(), std.codec.of_bytes())?
+    assert(version(snap) == version(head))
+    let bounds: List[(u64, u64)] = [(0, 512), (371, 1935), (1024, 4095), (3079, 4096)]
+    for (lo, hi) in bounds {
+        let expected = count_at(direct, head, rows, Included(lo), Excluded(hi))?
+        assert(count_at(shared, snap, cells, Included(lo), Excluded(hi))? == expected)
+    }
+    let mut expected = scan(direct, head, rows, Unbounded, Unbounded)?
+    let mut observed = scan(shared, snap, cells, Unbounded, Unbounded)?
+    let n = count_at(direct, head, rows, Unbounded, Unbounded)?
+    for _ in 0 .. n {
+        let Some((key, value)) = next(direct, mut expected)? else {
+            fail("source leaf scan stopped early")
+        }
+        let Some((found, body)) = next(shared, mut observed)? else {
+            fail("shared leaf scan stopped early")
+        }
+        assert(found == key && body == value)
+    }
+    assert(next(direct, mut expected)? == None && next(shared, mut observed)? == None)
+    Ok(())
+}
+
+@test
+fn live_leaf_edges_match_writer_across_rewrites(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] {
+    let mut settings = default_settings()
+    settings.resident_limit = Some(64 * history.MIB)
+    let opening = writer_opening(Directory, directory_writer_need(settings), settings)
+    let mut db = open(tasks, disk_test_directory(d), c, r, opening)?
+    let _ = law_table(mut db, "edges", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "edges", std.codec.key_u64(), std.codec.of_bytes())?
+    let main = main_branch(db)
+    let Committed(
+        first,
+    ) = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            for i in 0u64 .. 2048 {
+                let width = if i % 5 == 0 {
+                    2048u64
+                } else {
+                    784u64
+                }
+                put(mut tx, t, i * 2, win5_compressible(i, width))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("initial leaf population refused")
+    }
+    let old = db_share(mut db, main)?
+    assert(ticket_acknowledged(db, first.ticket)?)
+    let prior = snapshot(db)
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    let Committed(
+        second,
+    ) = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx: Tx, t: Table[u64, Bytes]) -> Result[(), Error] {
+            for i in 0u64 .. 256 {
+                assert(delete(mut tx, t, i * 2)?)
+            }
+            for i in 256u64 .. 768 {
+                put(mut tx, t, i * 2 + 1, win5_compressible(i + 4096, 864))?
+            }
+            for i in 768u64 .. 1024 {
+                put(mut tx, t, i * 2, win5_compressible(i + 8192, 2048))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("leaf rewrite refused")
+    }
+    let mixed = db_share_after(mut db, main, Some(view old))?
+    assert(ticket_acknowledged(db, second.ticket)?)
+    let fresh = db_share(mut db, main)?
+    let same = db_share_after(mut db, main, Some(view mixed))?
+    let reused = capture.shared_reused_leaves(mixed.inner)
+    assert(reused > 0 && reused < capture.shared_reused_leaves(same.inner))
+    assert(shared_backing_bytes(mixed) == shared_backing_bytes(fresh))
+    assert(shared_resident_bytes(mixed) == shared_resident_bytes(fresh))
+    check_live_leaf_edges(db, rows, prior, old)?
+    drop(take old)
+    check_live_leaf_edges(db, rows, snapshot(db), mixed)?
+    check_live_leaf_edges(db, rows, snapshot(db), fresh)?
+    close(take db)
+}
+
 @test
 fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
     d: Dir,
