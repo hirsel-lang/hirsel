@@ -329,7 +329,7 @@ static void seeded_dsa(Word ctx) {
     assert(!memcmp(point + 1, vector + 32, 1952) && !memcmp(sig + 1, vector + 32 + 1952, 3309));
 
     // Direct seal creates visible seeds. Model a host-supplied opaque seed in this single-task fixture.
-    Word *cfg = (Word *)((Word *)ctx)[20];
+    Word *cfg = (Word *)((Word *)ctx)[14];
     Word *record = (Word *)cfg[11];
     assert(record[1] == seed && !record[5]);
     record[5] = 1;

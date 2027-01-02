@@ -32,6 +32,7 @@ extern void hirsel_core_foreign_cleanup(Word, Word, Word, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern bool hirsel_core_direct_yield(Word);
 extern void hirsel_core_cancel(Word, Word);
+extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
@@ -384,7 +385,7 @@ static Word deep(Word *args) {
 }
 
 static Word cancel_inside(Word *args) {
-    atomic_store((_Atomic uint8_t *)(args[0] + 176), 1);
+    atomic_store((_Atomic uint8_t *)(args[0] + 32), 1);
     return 5;
 }
 
@@ -455,13 +456,11 @@ static uint8_t solitary(Word ctx, Word config, Word out) {
     assert(issue(ctx, cancel_inside, ctx, 0) == (pthread_t)5);
     Word refused[6] = {(Word)keep_child, [4]=1UL << 8};
     assert(hirsel_core_foreign_call(ctx, refused, args, &result, 77) == 1);
-    Word *causes = (Word *)(ctx + 200);
-    hirsel_core_causes_drop(*causes);
-    *causes = 0;
+    hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
     Word params[2] = {(Word)inside_kind, 3}, taken[2] = {handle, 0};
     Word dispose[6] = {(Word)freed_inside, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
     assert(!hirsel_core_foreign_call(ctx, dispose, taken, &result, 77) && released == 1);
-    atomic_store((_Atomic uint8_t *)(ctx + 176), 0);
+    atomic_store((_Atomic uint8_t *)(ctx + 32), 0);
 
     kept = (pid_t)issue(ctx, keep_child, 0, 0);
     assert(!created);
@@ -503,10 +502,9 @@ static uint8_t own_lane(Word ctx, Word config, Word out) {
     Word dir_call[6] = {(Word)caller, (Word)dir_param, 1, 0, 0, 0};
     Word bad_dir[2] = {0, 0};
     assert(hirsel_core_foreign_call(ctx, dir_call, bad_dir, &result, 78) == 1);
-    Word *dir_causes = (Word *)(ctx + 200);
-    assert(*dir_causes);
-    hirsel_core_causes_drop(*dir_causes);
-    *dir_causes = 0;
+    Word dir_causes = hirsel_core_causes_take(ctx);
+    assert(dir_causes);
+    hirsel_core_causes_drop(dir_causes);
     // This one is released at the run's end.
     assert(!hirsel_core_foreign_call(ctx, owner, args, &handle, 77));
     return 0;

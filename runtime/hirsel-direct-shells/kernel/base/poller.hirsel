@@ -13,9 +13,7 @@ fn poll_notify(p: u64, ctx: u64) noalloc {
     if pool == 0 || task == 0 {
         state.wake_root = 1
     } else if rt.borrow(DirectTask, task).cores != 0 {
-        let ticket = advance_ticket(
-            task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket),
-        )
+        let ticket = advance_ticket(task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket))
         if (ticket & 2) != 0 {
             state.wake_backend = 1
         } else if (ticket & 1) != 0
@@ -53,7 +51,7 @@ fn poll_attach(
     // Simulated and recorded runs ask the kernel at every wait. Another socket's event
     // then comes first, and this one's own last.
     let ask = poll_eager(ctx)
-    let fresh = (rt.load64(row) & socket_interest(action)) == 0
+    let fresh = (rt.atomic_load64(row, Acquire) & socket_interest(action)) == 0
     if ask && !fresh {
         let n = poll_batch(p)
     }
@@ -63,7 +61,24 @@ fn poll_attach(
         0
     }
     if rc == 0 {
-        let word = rt.load64(row)
+        w.token = (1 << 63) | row | (action - 1)
+        let mut word = rt.atomic_load64(row, Acquire)
+        let mut joined = false
+        while !joined {
+            // A ticket in the list stays while this thread has the lock.
+            w.next = word & 0xffffffffffffff
+            if w.next != 0 {
+                rt.store64(w.next + rt.offset_of(IoTicket, previous), ticket)
+            }
+            let prior = rt.atomic_cas64(
+                row,
+                word,
+                (word & (0xff00000000000000 ^ mark)) | ticket,
+                SeqCst,
+            )
+            joined = prior == word
+            word = prior
+        }
         let checked = !ask
             && action == 1
             && (rt.atomic_load32(row + 12, Acquire) & 2) != 0
@@ -72,12 +87,6 @@ fn poll_attach(
         let look = !fresh
             && !checked
             && (queue_ptr != 0 || (word & (mark | (1 << 59))) != 0 || rt.load64(row + 16) == 1)
-        w.next = word & 0xffffffffffffff
-        if w.next != 0 {
-            rt.store64(w.next + rt.offset_of(IoTicket, previous), ticket)
-        }
-        w.token = (1 << 63) | row | (action - 1)
-        rt.store64(row, (word & (0xff00000000000000 ^ mark)) | ticket)
         poll_joined(p, ctx, ticket, queue_ptr, member)
         poll_submitted(
             p,
@@ -103,7 +112,7 @@ fn poll_attach(
                     socket_read_edge(row)
                 }
                 if queue_ptr != 0 {
-                    rt.store64(row, rt.load64(row) | mark)
+                    let prior = rt.atomic_fetch_or64(row, mark, AcqRel)
                 }
                 poll_wake(p, ticket, seen)
             }
@@ -128,7 +137,7 @@ fn poll_register(
         rc = hirsel_core_direct_reactor(ctx, 0, 0)
         p = rt.atomic_load64(location, Acquire)
     }
-    if rc == 0 {
+    if rc == 0 && (queue_ptr != 0 || member != 0 || !poll_join(p, ctx, ticket, fd, action)) {
         let r = p + bytes[DirectPoll]
         let state = rt.borrow_mut(DirectPoll, p)
         let w = rt.borrow_mut(IoTicket, ticket)

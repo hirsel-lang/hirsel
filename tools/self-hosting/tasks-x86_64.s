@@ -134,14 +134,13 @@
 .Lrecorded\@:
     test r10, r10
     je .Lfailed\@
-    mov rax, [r14 + 200]
+    mov rcx, [r14 + 64]
+    mov rax, [rcx]
     test rax, rax
     je .Lfailed\@
     test r11, r11
     jne .Lset_site\@
-    # The kernel keeps a link of the chain in ctx + 632 (causes.hirsel). A cause's own link is
-    # its fifth word.
-    mov rcx, [r14 + 632]
+    mov rcx, [rcx + 8]
     test rcx, rcx
     je .Ltail_site\@
     lea rax, [rcx - 32]
@@ -320,10 +319,10 @@
 // The check a waiting operation makes before anything else. Without a visible request it
 // makes no call, so an observed run counts only explicit checks.
 .section .text.task_poll_cancel
-    movzx eax, BYTE PTR [r14+176]
+    movzx eax, BYTE PTR [r14+32]
     test eax, eax
     je .Lunrequested
-    mov rax, [r14+184]
+    mov rax, [r14+40]
     test rax, rax
     jne .Lunrequested
     STATUS_CALL
@@ -334,13 +333,13 @@
 // Context.task points to the scheduler's Task, whose input starts with
 // the spawn grant. The root has no Task and reads Config.root_limit.
 .section .text.task_root_limit
-    mov rax, [r14+232]
+    mov rax, [r14+48]
     test rax, rax
     je .Lroot_config
     mov rax, [rax+64]
     jmp .Lread_limit
 .Lroot_config:
-    mov rax, [r14+160]
+    mov rax, [r14+112]
 .Lread_limit:
     mov rax, [rax]
     xor edx, edx

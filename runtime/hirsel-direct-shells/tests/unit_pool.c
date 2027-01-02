@@ -923,7 +923,7 @@ static uint8_t one_deadline(Word ctx, Word config, Word out) {
         assert(hirsel_core_direct_yield(ctx));
     }
     // With no runnable task, the dispatcher's first entry must give the deadline.
-    assert(*(Word *)(ctx + 272) == tasks[WAITERS]);
+    assert(*(Word *)(ctx + 160) == tasks[WAITERS]);
     assert(collect(ctx, tasks[WAITERS]) == WAITERS);
     for (Word i = WAITERS; i > 0; --i) {
         Word index = i - 1;

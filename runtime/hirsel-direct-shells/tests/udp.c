@@ -494,7 +494,7 @@ static uint8_t recorded(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
     static Word tape[6];
-    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot;
+    Word *slot = (Word *)(*(Word *)(ctx + 112) + 40), own = *slot;
     *slot = (Word)tape;
     static const struct { Word options[4], error; } cases[] = {
         {{1UL | (1536UL << 32), 0, 50}, 0x4000000300000008},

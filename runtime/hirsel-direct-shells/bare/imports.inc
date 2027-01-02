@@ -6,6 +6,7 @@ extern fn hirsel_core_run_unthreaded(config: u64, entry: fn(u64, u64, u64) -> u8
 extern fn hirsel_core_poll_cancel(ctx: u64, site: u64) -> u8 noalloc
 extern fn hirsel_core_cancel_visible(ctx: u64) -> u8 noalloc
 extern fn hirsel_core_io_wait(ctx: u64, fd: u64, action: u64, clock: u64, deadline: u64, group: u64, outside: bool) -> u64 noalloc
+extern fn hirsel_core_before_block(ctx: u64) noalloc
 extern fn hirsel_core_io_unused(ctx: u64, key: u64, action: u64) noalloc
 extern fn hirsel_core_io_closed(ctx: u64, row: u64) noalloc
 extern fn hirsel_core_direct_yield(ctx: u64) -> bool noalloc

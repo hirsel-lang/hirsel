@@ -235,7 +235,7 @@ static void accept_faulted(Word ctx) {
 }
 
 static Word *provider_slot(Word ctx) {
-    return (Word *)(*(Word *)(ctx + 160) + 40);
+    return (Word *)(*(Word *)(ctx + 112) + 40);
 }
 
 static void recorded(Word ctx, Word handle, uint8_t op, uint8_t mode, Word *args) {

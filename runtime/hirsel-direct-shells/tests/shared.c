@@ -1495,7 +1495,7 @@ static void refusals(Word ctx) {
         hirsel_core_limit_exit(ctx);
     }
     // A tape has no entry for the order in which parked sockets wake.
-    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot, tape[6] = {0};
+    Word *slot = (Word *)(*(Word *)(ctx + 112) + 40), own = *slot, tape[6] = {0};
     *slot = (Word)tape;
     Outcome taped = parked(ctx, ch.sender, 25, 9, 1, 0);
     *slot = own;

@@ -67,7 +67,7 @@ static void ports(W ctx) {
     // Seed a pending provider request using the Cell and RequestRow C layouts.
     typedef struct { W next, id, fields[9], data, len, dst, room, written, reply, secret; } Row;
     typedef struct { W next, family, lock, reserved[4], closed, id, hand, kind, a, b, boot, length; Row *pending, *held; } Cell;
-    Cell *port = (Cell *)((W *)ctx)[42];
+    Cell *port = (Cell *)((W *)ctx)[50];
     W reply[7] = {0};
     B output[8] = {0}, payload[8] = {0};
     Row row = {.fields={31}, .data=(W)"abc", .len=3, .dst=(W)output, .room=3, .reply=(W)reply, .secret=53};

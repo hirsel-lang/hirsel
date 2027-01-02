@@ -286,7 +286,7 @@ static uint8_t memory(Word ctx, Word state, Word token, Word *words, Word *out, 
     if (words[0]) {
         assert(hirsel_core_load_u32(ctx, token, 65533, &word, site) == 1);
         // The refusal latches: a later valid access fails and records nothing.
-        assert(hirsel_core_load_u32(ctx, token, 0, &word, site) == 1 && !((Word *)ctx)[25]);
+        assert(hirsel_core_load_u32(ctx, token, 0, &word, site) == 1 && !hirsel_core_causes_take(ctx));
     }
     *out = 1;
     return 0;
@@ -333,7 +333,7 @@ static uint8_t again(Word ctx, Word state, Word token, Word *words, Word *out, W
 static bool stops(Word ctx, Word op, Word a, Word b, Word packed) {
     Word out;
     uint8_t status = run(ctx, &act_once, 0, &out, op, a, b);
-    if (status == 2 && out == packed && !((Word *)ctx)[25]) return true;
+    if (status == 2 && out == packed && !hirsel_core_causes_take(ctx)) return true;
     fprintf(stderr, "stop %lu %lu: %u %lx\n", (unsigned long)op, (unsigned long)a, status, (unsigned long)out);
     return false;
 }
@@ -346,7 +346,7 @@ static Word spend(Word ctx, Word steps, uint8_t expected, Word op, Word a, Word 
     uint8_t status = run(ctx, &act_task, 0, &out, op, a, b);
     Word left = hirsel_core_step_remaining(ctx);
     Catch caught = hirsel_core_step_catch(ctx);
-    assert(!((Word *)ctx)[25]);
+    assert(!hirsel_core_causes_take(ctx));
     if (caught.caught) {
         assert(status == 1 && !left && caught.site == 9);
         return TRAP_WORD;
@@ -505,7 +505,7 @@ static void fault_cleanup(Word ctx) {
     for (unsigned i = 0; i < 2; ++i) {
         assert(!hirsel_core_wasm_instantiate_v4(ctx, &owned, key, 9));
         assert(run(ctx, &act_owned, key, &out, i ? BUS : LOAD, i ? fileno(empty) : 65536, 0) == 2);
-        assert(out == 1 && !((Word *)ctx)[25] && fetch(ctx) == before);
+        assert(out == 1 && !hirsel_core_causes_take(ctx) && fetch(ctx) == before);
         assert(!hirsel_core_wasm_drop_v4(ctx, &owned, key, 9) && fetch(ctx) == before);
         assert(run(ctx, &act_owned, key, &out, COUNT, 0, 0) == 1 && said(ctx, "foreign instance discarded", 9));
         assert(!run(ctx, &act_once, NULL, &out, COUNT, 0, 0) && out == 61 && fetch(ctx) == before);
@@ -671,8 +671,10 @@ static void handle_cases(Word ctx) {
     assert(((Word *)resource)[0] == twin[0] && ((Word *)resource)[1] == twin[1]);
     hirsel_core_resource_free(resource, 16);
     assert(hirsel_core_limit_enter(ctx, 8).ptr);
-    assert(!hirsel_core_wasm_own_v4(ctx, &owned, twin, 9) && ((Word *)ctx)[25]);
-    hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
+    assert(!hirsel_core_wasm_own_v4(ctx, &owned, twin, 9));
+    Word own_causes = hirsel_core_causes_take(ctx);
+    assert(own_causes);
+    hirsel_core_causes_drop(own_causes);
     hirsel_core_limit_exit(ctx);
     assert(fetch(ctx) == start + 65536 + 32);
 }

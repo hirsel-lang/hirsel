@@ -90,7 +90,7 @@ static Outcome start(Word ctx, Word *args) {
 // What a host does to end a run: it sets the byte that sockets.hirsel pins in the root context.
 static void *end(void *root) {
     nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
-    __atomic_store_n((uint8_t *)root + 177, 2, __ATOMIC_RELEASE);
+    __atomic_store_n((uint8_t *)root + 33, 2, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -100,7 +100,7 @@ static uint8_t ended(Word ctx, Word *dest, Word *input) {
     assert(!pthread_create(&host, NULL, end, (void *)input[0]));
     Outcome r = start(ctx, (Word *)input[1]);
     assert(!pthread_join(host, NULL));
-    __atomic_store_n((uint8_t *)input[0] + 177, 0, __ATOMIC_RELEASE);
+    __atomic_store_n((uint8_t *)input[0] + 33, 0, __ATOMIC_RELEASE);
     assert(r.status == 1 && !r.value && !r.error && !r.written);
     return r.status;
 }

@@ -9,8 +9,13 @@
 // waits on work outside the run, so the run is not quiet until it ends. A hand
 // waits for quiet with predicate 4, and a simulated server with predicate 5.
 @private_kernel
-fn idle_task(ctx: u64) -> u64 noalloc {
-    ctx + rt.offset_of(DirectContext, idle)
+fn task_wait(ctx: u64) -> u64 noalloc {
+    ctx + rt.offset_of(DirectContext, waiting)
+}
+
+@private_kernel
+fn idle_task(unit: u64) -> u64 noalloc {
+    unit + rt.offset_of(DirectContext, idle)
 }
 
 @private_kernel
@@ -30,7 +35,7 @@ fn idle_lock(root: u64) -> u64 noalloc {
 
 // Both flags share RootCounters CL0 with `watched` and `generation` (read-only
 // 0 in steady state, isolated from `tasks` at +64, `idle` at +128, and the
-// root's mutable `IdleTask` fields). Scans own all shards;
+// root's mutable `TaskWait` fields). Scans own all shards;
 // `busy_word` is owned by `idle_lock(root)`.
 @private_kernel
 fn scan_word(root: u64) -> u64 noalloc {
@@ -81,7 +86,7 @@ fn lock_registry(root: u64) noalloc {
     let first = root_registry(root)
     lock(first)
     let pool = rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire)
-    let mut link = idle_task(root)
+    let mut link = task_wait(root)
     let base = rt.borrow(TaskShard, first)
     if base.head != 0 {
         rt.store64(link, base.head)
@@ -107,7 +112,7 @@ fn lock_registry(root: u64) noalloc {
 fn unlock_registry(root: u64) noalloc {
     let first = root_registry(root)
     let pool = rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire)
-    rt.store64(idle_task(root), 0)
+    rt.store64(task_wait(root), 0)
     let tail = rt.borrow(TaskShard, first).tail
     if tail != 0 {
         rt.store64(tail, 0)
@@ -146,7 +151,7 @@ fn register_task(parent: u64, ctx: u64) noalloc {
         w + rt.offset_of(Worker, registry)
     }
     cx.registry_shard = shard
-    let node = idle_task(ctx)
+    let node = task_wait(ctx)
     let shared = registry_shared(cx.root)
     if shared {
         lock(shard)
@@ -159,7 +164,7 @@ fn register_task(parent: u64, ctx: u64) noalloc {
     rt.store64(node, next)
     rt.store64(node + 8, shard + rt.offset_of(TaskShard, head))
     if next != 0 {
-        rt.store64(idle_task(next) + 8, node)
+        rt.store64(task_wait(next) + 8, node)
     } else {
         list.tail = node
     }
@@ -193,10 +198,10 @@ fn unregister_task(ctx: u64) noalloc {
     if shared {
         lock(shard)
     }
-    let node = rt.borrow(IdleTask, idle_task(ctx))
+    let node = rt.borrow(TaskWait, task_wait(ctx))
     rt.store64(node.previous, node.next)
     if node.next != 0 {
-        rt.store64(idle_task(node.next) + 8, node.previous)
+        rt.store64(task_wait(node.next) + 8, node.previous)
     } else {
         let list = rt.borrow_mut(TaskShard, shard)
         list.tail = if list.head == 0 {
@@ -224,7 +229,7 @@ fn unregister_task(ctx: u64) noalloc {
 
 @private_kernel
 fn guard(ctx: u64) -> u64 noalloc {
-    idle_task(ctx) + rt.offset_of(IdleTask, guard)
+    task_wait(ctx) + rt.offset_of(TaskWait, guard)
 }
 
 // Whether the root's dispatcher runs every task. The root then counts the tasks that
@@ -237,7 +242,7 @@ fn lone(root: u64) -> bool noalloc {
 
 @private_kernel
 fn count_wait(root: u64, ctx: u64, begins: bool) noalloc {
-    if rt.borrow(IdleTask, idle_task(ctx)).predicate != 2 {
+    if rt.borrow(TaskWait, task_wait(ctx)).predicate != 2 {
         let rs = rt.borrow_mut(DirectRootState, root_state(root))
         rs.open = if begins {
             rs.open - 1
@@ -250,7 +255,7 @@ fn count_wait(root: u64, ctx: u64, begins: bool) noalloc {
 // A wait can straddle the first unit spawn. Check the root on both edges.
 @private_kernel
 fn publish_wait(root: u64, ctx: u64, word: u64) noalloc {
-    let slot = idle_task(ctx) + rt.offset_of(IdleTask, word)
+    let slot = task_wait(ctx) + rt.offset_of(TaskWait, word)
     if registry_shared(root) {
         rt.atomic_store64(slot, word, SeqCst)
         if rt.atomic_load64(scan_word(root), SeqCst) != 0 {
@@ -280,9 +285,9 @@ fn publish_wait(root: u64, ctx: u64, word: u64) noalloc {
 fn end_wait(ctx: u64) noalloc {
     // Ending a wait never turns the run quiet.
     let root = rt.borrow(DirectContext, ctx).root
-    let idle = idle_task(ctx)
+    let idle = task_wait(ctx)
     publish_wait(root, ctx, 0)
-    let node = rt.borrow_mut(IdleTask, idle)
+    let node = rt.borrow_mut(TaskWait, idle)
     node.predicate = 0
 }
 
@@ -305,8 +310,8 @@ fn has_idling(root: u64) -> bool noalloc {
 @private_kernel
 fn wait_for(ctx: u64, word: u64, expected: u64, predicate: u64) noalloc {
     let root = rt.borrow(DirectContext, ctx).root
-    let idle = idle_task(ctx)
-    let node = rt.borrow_mut(IdleTask, idle)
+    let idle = task_wait(ctx)
+    let node = rt.borrow_mut(TaskWait, idle)
     node.expected = expected
     node.predicate = predicate
     publish_wait(root, ctx, word)
@@ -337,9 +342,9 @@ fn finished(ctx: u64) -> bool noalloc {
 // remains live while the caller holds `guard(ctx)`.
 @private_kernel
 fn word_holds(ctx: u64) -> u64 noalloc {
-    let idle = idle_task(ctx)
-    let word = rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst)
-    let node = rt.borrow(IdleTask, idle)
+    let idle = task_wait(ctx)
+    let word = rt.atomic_load64(idle + rt.offset_of(TaskWait, word), SeqCst)
+    let node = rt.borrow(TaskWait, idle)
     if word != 0
         && hirsel_core_cancel_visible(ctx) == 0u8
         && rt.atomic_load64(word, Acquire) == node.expected {
@@ -358,7 +363,7 @@ fn idle_round(predicate: u64) -> bool noalloc {
 // word returned by `word_holds` / `waiting_word` while `guard(ctx)` is held.
 @private_kernel
 fn predicate_holds(ctx: u64, word: u64) -> bool noalloc {
-    let node = rt.borrow(IdleTask, idle_task(ctx))
+    let node = rt.borrow(TaskWait, task_wait(ctx))
     node.predicate == 0
         || idle_round(node.predicate)
         || ((node.predicate == 1 || node.predicate == 3) && !predicate_ready(word))
@@ -395,7 +400,7 @@ fn hold_waits(root: u64, skip: u64) -> u64 noalloc {
         if at != skip && !finished(at) && !waiting(at) {
             found = at
         }
-        at = rt.load64(idle_task(at))
+        at = rt.load64(task_wait(at))
     }
     if found != 0 {
         release_waits(root, at)
@@ -408,7 +413,7 @@ fn release_waits(root: u64, end: u64) noalloc {
     let mut at = root
     while at != end {
         spin_unlock(guard(at))
-        at = rt.load64(idle_task(at))
+        at = rt.load64(task_wait(at))
     }
 }
 
@@ -464,7 +469,7 @@ fn busy_held(root: u64, skip: u64) -> u64 noalloc {
                     found = at
                 }
             }
-            at = rt.load64(idle_task(at))
+            at = rt.load64(task_wait(at))
         }
         again = polls != seen
         seen = polls
@@ -500,8 +505,8 @@ fn joined(root: u64, ctx: u64) -> bool noalloc {
         let state = t + rt.offset_of(DirectTask, completion_state)
         let mut at = root
         while !found && at != 0 {
-            let idle = idle_task(at)
-            found = rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst) == state
+            let idle = task_wait(at)
+            found = rt.atomic_load64(idle + rt.offset_of(TaskWait, word), SeqCst) == state
             at = rt.load64(idle)
         }
     }
@@ -537,10 +542,10 @@ fn yields_end(root: u64, ctx: u64) -> bool noalloc {
     if !joined(root, ctx) {
         let mut at = root
         while !found && at != 0 {
-            let idle = idle_task(at)
+            let idle = task_wait(at)
             found = at != ctx
-                && rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst) != 0
-                && rt.borrow(IdleTask, idle).predicate == 5
+                && rt.atomic_load64(idle + rt.offset_of(TaskWait, word), SeqCst) != 0
+                && rt.borrow(TaskWait, idle).predicate == 5
                 && joined(root, at)
             at = rt.load64(idle)
         }
@@ -714,7 +719,7 @@ fn recheck_idling(root: u64, unit: u64) noalloc {
 fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
     let root = rt.borrow(DirectContext, ctx).root
     let rs = rt.borrow_mut(DirectRootState, root_state(root))
-    let own = rt.borrow_mut(IdleTask, idle_task(ctx))
+    let own = rt.borrow_mut(TaskWait, task_wait(ctx))
     let list = root_state(root) + rt.offset_of(DirectRootState, idling)
     let at = rt.stack_alloc(bytes[Idling], 8)
     rt.zero(at, bytes[Idling])
@@ -748,7 +753,7 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
         } else {
             4
         }
-        rt.atomic_store64(idle_task(ctx) + rt.offset_of(IdleTask, word), word, Release)
+        rt.atomic_store64(task_wait(ctx) + rt.offset_of(TaskWait, word), word, Release)
         if !registry_shared(root) {
             count_wait(root, ctx, true)
         }
@@ -877,7 +882,7 @@ fn run_deadlocked_state(root: u64, sim: bool) -> u64 noalloc {
             let mut at = root
             let mut live = 0
             while state != 0 && at != 0 {
-                let node = rt.borrow(IdleTask, idle_task(at))
+                let node = rt.borrow(TaskWait, task_wait(at))
                 if !finished(at) {
                     live = live + 1
                     let word = waiting_word(at)
@@ -992,10 +997,10 @@ fn waits_outside(ctx: u64) -> bool noalloc {
     let mut at = root
     let mut found = false
     while !found && at != 0 {
-        let idle = idle_task(at)
-        let node = rt.borrow(IdleTask, idle)
+        let idle = task_wait(at)
+        let node = rt.borrow(TaskWait, idle)
         spin_lock(guard(at))
-        let word = rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst)
+        let word = rt.atomic_load64(idle + rt.offset_of(TaskWait, word), SeqCst)
         found = word != 0 && node.predicate == 2
         spin_unlock(guard(at))
         at = node.next

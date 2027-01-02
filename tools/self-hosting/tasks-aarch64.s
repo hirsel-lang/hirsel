@@ -76,12 +76,11 @@
     b .Lfailed\@
 .Lrecorded\@:
     cbz x2, .Lfailed\@
-    ldr x10, [x28, #200]
+    ldr x11, [x28, #64]
+    ldr x10, [x11]
     cbz x10, .Lfailed\@
     tbnz x1, #63, .Lset_site\@
-    // The kernel keeps a link of the chain in ctx + 632 (causes.hirsel). A cause's own link is
-    // its fifth word.
-    ldr x11, [x28, #632]
+    ldr x11, [x11, #8]
     cbz x11, .Ltail_site\@
     sub x10, x11, #32
 .Ltail_site\@:
@@ -229,9 +228,9 @@
 // The check a waiting operation makes before anything else. Without a visible request it
 // makes no call, so an observed run counts only explicit checks.
 .section .text.task_poll_cancel
-    ldrb w9, [x28, #176]
+    ldrb w9, [x28, #32]
     cbz w9, .Lunrequested
-    ldr x9, [x28, #184]
+    ldr x9, [x28, #40]
     cbnz x9, .Lunrequested
     CHECK
 .Lunrequested:
@@ -240,12 +239,12 @@
 // Context.task points to the scheduler's Task, whose input starts with
 // the spawn grant. The root has no Task and reads Config.root_limit.
 .section .text.task_root_limit
-    ldr x0, [x28, #232]
+    ldr x0, [x28, #48]
     cbz x0, .Lroot_config
     ldr x0, [x0, #64]
     b .Lread_limit
 .Lroot_config:
-    ldr x0, [x28, #160]
+    ldr x0, [x28, #112]
 .Lread_limit:
     ldr x0, [x0]
     RETURN

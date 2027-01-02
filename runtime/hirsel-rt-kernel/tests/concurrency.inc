@@ -371,7 +371,7 @@ static B pay_one(W ctx, W site) {
 }
 
 static _Atomic B *stop_byte(W ctx) {
-    return (_Atomic B *)(ctx + 177);
+    return (_Atomic B *)(ctx + 33);
 }
 
 // MEM-30 for a packed run: its windows are short, and a limit still ends at its last step.

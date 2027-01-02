@@ -1,3 +1,30 @@
+const empty_details: Inline[u64, 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@private_kernel
+fn task_details(ctx: u64) -> u64 noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if cx.details == rt.global(empty_details) {
+        cx.details = slab_block(ctx, bytes[TaskDetails], 0)
+    }
+    cx.details
+}
+
+@private_kernel
+fn task_frames(ctx: u64, writing: bool) -> u64 noalloc {
+    let details = if writing { task_details(ctx) } else { rt.borrow(DirectContext, ctx).details }
+    details + rt.offset_of(TaskDetails, frames)
+}
+
+@private_kernel
+fn release_details(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if cx.details != rt.global(empty_details) {
+        let slot = cx.details - bytes[BlockHeader]
+        cx.details = rt.global(empty_details)
+        recycle_slot(rt.borrow(BlockHeader, slot).base, slot)
+    }
+}
+
 @private_kernel
 fn binding_head(root: u64) -> u64 noalloc {
     root + rt.offset_of(DirectContext, binding_head)
@@ -19,25 +46,55 @@ pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn init_context(ctx: u64, owner: u64, root: u64, amount: u64, local: bool) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    cx.root = root
-    let payer = if owner == 0 {
-        funded(ctx, amount, 0)
+fn init_child(ctx: u64, child: u64, t: u64, n: u64, parent: u64, unit: bool, packed: bool) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let ch = rt.borrow_mut(DirectContext, child)
+    let payer = context_payer(child, !unit)
+    ch.payer = payer
+    ch.root_payer = payer
+    ch.root = cx.root
+    ch.details = rt.global(empty_details)
+    ch.task = t
+    ch.unit_root = if unit { child } else { cx.unit_root }
+    open_account(payer, child, n, parent, 1, if packed { cx.unit_root } else { 0 })
+    inherit_context(ctx, child, n, unit)
+}
+
+// A spare unit keeps its identity and account storage across runs. Only
+// values inherited from this spawn need to change for both new and reused tasks.
+@private_kernel
+fn inherit_context(ctx: u64, child: u64, n: u64, unit: bool) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let ch = rt.borrow_mut(DirectContext, child)
+    ch.step_window = 65536
+    ch.test_run = cx.test_run
+    ch.config = cx.config
+    if unit {
+        ch.worker_index = rt.borrow(DirectContext, cx.unit_root).worker_index
     } else {
-        embedded_payer(ctx, amount, local)
+        let sweep = rt.borrow(TaskDetails, cx.details).sweep.owner
+        if sweep != 0 {
+            let info = rt.borrow_mut(TaskDetails, task_details(child))
+            info.sweep.owner = sweep
+        }
     }
-    cx.payer = payer
-    cx.unit_root = ctx
-    cx.root_payer = payer
-    cx.scratch = ctx + rt.offset_of(DirectContext, fast_scratch)
-    cx.step_window = 65536
+    observe_spawn(ctx, child, n)
+    if cx.step_account != 0 {
+        inherit_steps(ctx, child, unit)
+    }
 }
 
 @private_kernel
 fn new_context(amount: u64) -> u64 noalloc {
     let ctx = pages(root_size())
-    init_context(ctx, 0, ctx, amount, false)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.root = ctx
+    cx.unit_root = ctx
+    cx.details = rt.global(empty_details)
+    cx.step_window = 65536
+    let payer = funded(ctx, amount, 0)
+    cx.payer = payer
+    cx.root_payer = payer
     let blocks = rt.borrow_mut(LargeBlocks, large_blocks(ctx))
     blocks.cap = if amount >> 3 > 8388608 {
         amount >> 3
@@ -45,7 +102,6 @@ fn new_context(amount: u64) -> u64 noalloc {
         8388608
     }
     default_foreign(ctx)
-    let cx = rt.borrow_mut(DirectContext, ctx)
     let tag = rt.tls_get()
     cx.stack_reserve = if (tag & 1) != 0 {
         tag - 1
@@ -92,7 +148,7 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
 @private_kernel
 fn free_context(ctx: u64, exits: bool) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
-    if cx.shared_sets != 0 {
+    if cx.unit_root == ctx && cx.shared_sets != 0 {
         let closed = c.hirsel_core_shared_poll(ctx, 2)
     }
     if cx.root == ctx {
@@ -110,11 +166,11 @@ fn free_context(ctx: u64, exits: bool) noalloc {
         flush_steps(ctx)
         release_account(cx.step_account)
     }
-    if cx.glue_depth != 0 {
+    if rt.borrow(TaskDetails, cx.details).frames.glue_depth != 0 {
         hirsel_core_glue_cut(ctx, 0)
     }
-    if cx.frame_record != 0 {
-        discard(cx.frame_record)
+    if rt.borrow(TaskDetails, cx.details).frames.frame_record != 0 {
+        discard(rt.borrow(TaskDetails, cx.details).frames.frame_record)
     }
     if !exits && cx.unit_root == ctx && cx.spare_units != 0 {
         drop_spare_units(ctx)
@@ -148,13 +204,14 @@ fn free_context(ctx: u64, exits: bool) noalloc {
     if rt.tls_get() == ctx {
         rt.tls_set(0)
     }
-    if cx.causes != 0 {
-        hirsel_core_causes_drop(cx.causes)
+    if rt.borrow(TaskDetails, cx.details).causes != 0 {
+        hirsel_core_causes_drop(rt.borrow(TaskDetails, cx.details).causes)
     }
+    release_details(ctx)
     if cx.unit_root == ctx {
         settle_unit(ctx)
     }
-    if (!exits || cx.block_observer != 0) && cx.unit_root == ctx && cx.has_slabs != 0 {
+    if cx.unit_root == ctx && (!exits || cx.block_observer != 0) && cx.has_slabs != 0 {
         close_slabs(ctx)
     }
     if cx.root == ctx {
@@ -172,14 +229,13 @@ fn free_context(ctx: u64, exits: bool) noalloc {
             )
         }
         if exits {
-            rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
+            rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 80)
         } else {
             close_payer(p)
             drain_mappings(ctx)
             unmap(ctx, root_size())
         }
     } else {
-        rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
         let p = context_payer(ctx, cx.unit_root != ctx)
         let left = rt.atomic_fetch_sub64(p + rt.offset_of(DirectPayer, outstanding), 1, AcqRel)
         if left == 1 {
@@ -211,7 +267,7 @@ fn begin_observation(ctx: u64, report: bool) noalloc {
     memory_begin(ctx)
     let cx = rt.borrow_mut(DirectContext, ctx)
     let p = pages(bytes[Observation])
-    cx.charge.observation = p
+    cx.observation = p
     let key = rt.stack_alloc(32, 8)
     rt.store64(key + 0, 0x4c5f4c4553524948)
     rt.store64(key + 8, 0x435f4c414349474f)
@@ -244,7 +300,8 @@ fn begin_observation(ctx: u64, report: bool) noalloc {
             && rt.load8(value + 3) == 110
             && rt.load8(value + 4) == 0 {
             obs.mode = 1
-            cx.mark_cancel = 1
+            let info = rt.borrow_mut(TaskDetails, task_details(ctx))
+            info.mark_cancel = 1
         } else if parse_worker_number(value, p + rt.offset_of(Observation, bound)) {
             obs.mode = 2
         } else {

@@ -277,7 +277,7 @@ static void file_stream(Word ctx) {
     Buffer head = {body, 2, 2}, empty = {0};
     assert(src >= 0 && next >= 0 && write(src, body, sizeof body) == sizeof body);
     assert(write(next, "new", 3) == 3 && !close(next));
-    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot, tape[6] = {0};
+    Word *slot = (Word *)(*(Word *)(ctx + 112) + 40), own = *slot, tape[6] = {0};
     *slot = (Word)tape;
     Outcome refused = send_range(ctx, w, src, head, 2, 2, 0);
     *slot = own;

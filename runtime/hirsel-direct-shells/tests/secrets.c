@@ -681,7 +681,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     config = cfg;
     operations[chosen].run(ctx);
     // The generator's keys, which only the run itself knows.
-    if (leaving) include(&secrets, (void *)((leaving = ctx) + 32), 96);
+    if (leaving) include(&secrets, (void *)((leaving = ctx) + 240), 80);
     return 0;
 }
 
