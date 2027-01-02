@@ -156,6 +156,28 @@ static uint8_t enter(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg,
     return 0;
 }
 
+unsigned ordinary_calls;
+
+static uint8_t ordinary(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    assert(ctx && cfg->state && hirsel_embed_harness_live_fibers() == 1);
+    ++ordinary_calls;
+    if (refuse_launch) {
+        out->kind = 2;
+        out->exit = 1;
+    }
+    return 0;
+}
+
+int run_archive(void *cfg, void *report, uint64_t place, int transport) {
+    HirselCoreView json = hirsel_embed_v4_manifest();
+    uint64_t generation = 99;
+    int status = hirsel_embed_archive_start((uintptr_t)cfg, (uintptr_t)&generation, (uintptr_t)report,
+        (uintptr_t)json.data, json.len, 0, 0, PLACE_BYTES, 0, 0, 0, 0, place, 0, 0, 0, 0,
+        transport ? enter : ordinary, 0);
+    assert(!generation);
+    return status;
+}
+
 void install_image(enum image image, uint8_t fingerprint[32]) {
     uint8_t json[] = "{\"entries\":[],\"tables\":[],\"version\":2}";
     uint8_t target[] = "x86_64-unknown-linux-gnu";

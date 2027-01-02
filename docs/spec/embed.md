@@ -24,6 +24,15 @@ product, built with `--product compute --emit staticlib`. It exports no [EMB-4](
 Request validation checks the command and target before installation lookup, front work
 or output creation (EMB-8).
 
+**Ordinary archive entry.** The internal archive start routine takes a Place
+flag from the program object. With the flag clear it runs ordinary main
+synchronously on the calling thread, tears down the guest before returning
+and leaves the generation at zero. Success requires a successful main and
+no Frame Pipe transport. There is no client credit requirement or later stop
+call. A host should use a worker thread for this call. With the flag set, and
+for every public v4 start, a Place transport is required. The internal call
+does not enable ordinary static library output in the CLI.
+
 **What a static library holds.** A static library contains:
 
 - the program's objects;

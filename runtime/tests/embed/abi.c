@@ -60,6 +60,28 @@ static void stop(hirsel_runtime rt) {
     assert_idle();
 }
 
+static void ordinary_programs(void) {
+    uint64_t baseline = host_blocks;
+    hirsel_embed_config program = cfg;
+    program.client_bytes = 0;
+    assert(run_archive(&program, &report, 2, 0) == HIRSEL_REFUSED && !ordinary_calls);
+    assert(run_archive(&cfg, &report, 1, 0) == HIRSEL_REFUSED && ordinary_calls == 1);
+    assert(run_archive(&program, &report, 0, 1) == HIRSEL_REFUSED);
+    assert_idle();
+    for (unsigned i = 0; i < 100; ++i) {
+        refuse_launch = i % 2;
+        assert(run_archive(&program, &report, 0, 0) == (refuse_launch ? HIRSEL_REFUSED : HIRSEL_OK));
+        assert(ordinary_calls == i + 2 && host_blocks == baseline);
+        assert_idle();
+    }
+    refuse_launch = 0;
+    hirsel_runtime rt = start();
+    assert(run_archive(&program, &report, 0, 0) == HIRSEL_ALREADY_RUNNING && ordinary_calls == 101);
+    stop(rt);
+    assert(run_archive(&program, &report, 0, 0) == HIRSEL_OK && ordinary_calls == 102);
+    assert_idle();
+}
+
 static hirsel_session dial(hirsel_runtime rt) {
     uint64_t max;
     hirsel_session s;
@@ -369,6 +391,7 @@ int main(void) {
     stop_race(0);
     stop_race(1);
     exec_grant();
+    ordinary_programs();
     replaced_handler();
     assert(!memcmp(manifest.ptr, expected, manifest.len));
     puts("embed v4 ABI, retained frames and cooperative stop passed");
