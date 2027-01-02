@@ -21,6 +21,76 @@ pub type GpuPlan: codec + key {
 
 const GPU_JOB_HEADER: String = "hirsel.gpu.job.v1\n"
 
+/// A half-open byte range in the exact captured file named in GpuPlan.sources.
+pub type GpuSite: codec + readable + buildable + key {
+    path: String,
+    start: u64,
+    end: u64
+}
+
+pub type GpuRelated: codec + readable + buildable + key {
+    site: GpuSite,
+    role: String,
+    label: String
+}
+
+pub type GpuFault: codec + readable + buildable + key {
+    message: String,
+    primary: GpuSite,
+    related: List[GpuRelated]
+}
+
+type GpuDiagnostic: codec + readable + buildable {
+    tag: String,
+    fault: GpuFault
+}
+
+const GPU_FAULT_TAG: String = "hirsel.gpu.fault.v1"
+
+pub fn encode_gpu_fault(take fault: GpuFault) -> String {
+    let Ok(format) = std.json.interop::[GpuDiagnostic](RejectUnknown) else {
+        return clone(fault.message)
+    }
+    let record = GpuDiagnostic(tag: GPU_FAULT_TAG, fault: take fault)
+    let mut out = string.new()
+    if let Error(_) = std.json.push_typed(mut out, format, record) {
+        return clone(record.fault.message)
+    }
+    take out
+}
+
+fn gpu_valid_path(path: String) -> bool {
+    std.path.is_valid(path) && !string.contains(path, "\\") && !string.contains(path, ":")
+}
+
+fn gpu_valid_site(site: GpuSite) -> bool {
+    site.start <= site.end && gpu_valid_path(site.path)
+}
+
+/// Decode only tagged GPU failures. The consumer checks sites against its capture.
+pub fn gpu_fault(why: String) -> Option[GpuFault] {
+    if !string.starts_with(why, "{") {
+        return None
+    }
+    let Ok(format) = std.json.interop::[GpuDiagnostic](RejectUnknown) else {
+        return None
+    }
+    let Ok(
+        GpuDiagnostic(tag: tag, fault: take fault),
+    ) = std.json.from_string_in_scope(format, why) else {
+        return None
+    }
+    if tag != GPU_FAULT_TAG || string.is_empty(fault.message) || !gpu_valid_site(fault.primary) {
+        return None
+    }
+    for row in fault.related {
+        if !gpu_valid_site(row.site) || string.is_empty(row.role) || string.is_empty(row.label) {
+            return None
+        }
+    }
+    Some(take fault)
+}
+
 fn gpu_validate_plan(plan: GpuPlan) -> Result[(), String] {
     let pair = plan.stage == "graphics"
     let compute = plan.stage == "compute" || plan.stage == "map"
@@ -74,7 +144,7 @@ fn gpu_validate_plan(plan: GpuPlan) -> Result[(), String] {
         if string.is_empty(unit) || unit == "gpu" || string.starts_with(unit, "gpu.") {
             return Error("invalid or reserved GPU module \(unit) in \(path)")
         }
-        if !std.path.is_valid(path) || string.contains(path, "\\") || string.contains(path, ":") {
+        if !gpu_valid_path(path) {
             return Error("expected a member-relative GPU source path, found \(path)")
         }
         if map.contains(seen, path) {
@@ -186,21 +256,32 @@ pub fn gpu_plan(data: Bytes) -> Result[GpuPlan, String] {
     }
 }
 
-fn gpu_validate_files(plan: GpuPlan, files: List[Bytes]) -> Result[(), String] {
+fn gpu_validate_files(plan: GpuPlan, files: List[Bytes], captured: bool) -> Result[(), String] {
     gpu_validate_plan(plan)?
     if list.len(plan.sources) != list.len(files) {
         return Error("GPU source names and files must have the same length")
     }
     for i in 0u64 .. list.len(files) {
-        if option.is_none(string.view_utf8(files[i])) {
-            return Error("\(plan.sources[i]): expected UTF-8 Hirsel source")
+        if let Error(bad) = string.validate_utf8(files[i]) {
+            let path = view plan.sources[i]
+            let message = "\(path): expected UTF-8 Hirsel source"
+            if !captured {
+                return Error(take message)
+            }
+            let start = bad.valid_up_to
+            let end = start + option.unwrap_or(bad.error_len, list.len(files[i]) - start)
+            return Error(encode_gpu_fault(GpuFault(
+                message: take message,
+                primary: GpuSite(path: clone(path), start, end),
+                related: [],
+            )))
         }
     }
     Ok(())
 }
 
 pub fn gpu_job(plan: GpuPlan, files: List[Bytes]) -> Result[Bytes, String] {
-    gpu_validate_files(plan, files)?
+    gpu_validate_files(plan, files, false)?
     let header: std.codec.Codec[GpuPlan] = std.codec.of()
     let contents: std.codec.Codec[List[Bytes]] = std.codec.of()
     let mut data = clone(string.as_bytes(GPU_JOB_HEADER))
@@ -218,6 +299,21 @@ pub fn read_gpu_job(data: Bytes) -> Result[(GpuPlan, List[Bytes]), String] {
     let mut pos = string.byte_len(GPU_JOB_HEADER)
     let plan = std.codec.take_with(data, mut pos, header) ?=> |_| "invalid GPU job plan"
     let files = std.codec.decode_at(contents, data, pos) ?=> |_| "invalid GPU job sources"
-    gpu_validate_files(plan, files)?
+    gpu_validate_files(plan, files, true)?
     Ok((take plan, take files))
+}
+
+pub fn push_gpu_inputs(mut json: String, plan: GpuPlan, files: List[Bytes]) {
+    string.push(mut json, "[")
+    for i in 0u64 .. list.len(files) {
+        if i > 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "[")
+        std.json.push_quoted(mut json, plan.sources[i])
+        string.push(mut json, ",")
+        std.json.push_quoted(mut json, plan.units[i])
+        string.push(mut json, ",\"\(std.sha256.hex(files[i]))\"]")
+    }
+    string.push(mut json, "]")
 }

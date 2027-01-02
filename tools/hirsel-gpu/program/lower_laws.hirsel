@@ -202,14 +202,26 @@ fn gpu_units_distinguish_eof_first_tokens_and_unicode_columns() -> Result[(), St
     for (
         a,
         b,
+        path,
         expected,
+        start,
+        end,
     ) in [
-        (b"fn split() {", b"}", "a.hirsel:1:12"),
-        (b"fn prior() {}", b"@", "b.hirsel:1:1"),
-        (b"fn prior() {}", b"/*", "b.hirsel:1:1"),
-        (b"", b"\xff", "b.hirsel:1:1"),
-        (b"", string.into_bytes("fn f() { let _ = \"é🌿\"; /*"), "b.hirsel:1:24"),
-        (b"// x", string.into_bytes("fn f() { let _ = \"é🌿\"; missing() }"), "b.hirsel:1:24"),
+        (b"fn split() {", b"}", "a.hirsel", "1:12", 11u64, 11u64),
+        (b"fn prior() {}", b"@", "b.hirsel", "1:1", 0u64, 0u64),
+        (b"fn prior() {}", b"/*", "b.hirsel", "1:1", 0u64, 2u64),
+        (b"", b"\xff", "b.hirsel", "1:1", 0u64, 1u64),
+        (b"", string.into_bytes("fn f() { let _ = \"é🌿\"; /*"), "b.hirsel", "1:24", 27u64, 29u64),
+        (
+            b"// x",
+            string.into_bytes("fn f() { let _ = \"é🌿\"; missing() }"),
+            "b.hirsel",
+            "1:24",
+            27u64,
+            34u64,
+        ),
+        (b"", string.into_bytes("// 雪\r\nfn split() {\r\n"), "b.hirsel", "2:13", 20u64, 20u64),
+        (b"", string.into_bytes("fn split() {\r\n// λ雪\r\n"), "b.hirsel", "1:13", 12u64, 12u64),
     ] {
         let Error(
             why,
@@ -220,8 +232,12 @@ fn gpu_units_distinguish_eof_first_tokens_and_unicode_columns() -> Result[(), St
         ) else {
             return Error("accepted broken source at \(expected)")
         }
-        if !string.starts_with(why, "\(expected) ") {
-            return Error("expected \(expected), got \(why)")
+        let Some(fault) = driver.gpu_fault(why) else {
+            return Error("missing GPU source failure for \(why)")
+        }
+        if !string.starts_with(fault.message, "\(path):\(expected) ")
+            || fault.primary != driver.GpuSite(path: clone(path), start, end) {
+            return Error("expected \(path):\(expected) bytes \(start)..\(end), got \(why)")
         }
     }
     Ok(())
@@ -251,7 +267,25 @@ fn gpu_units_keep_half_open_ranges_and_stacks_through_backend_validation() -> Re
             return Error("expected \(expected), got \(mapped)")
         }
         let d = shader.Diagnostic(instruction: id, reason: BadLayout)
-        assert(string.contains(entry_diagnostic(e, d), expected))
+        let fault = option.unwrap(driver.gpu_fault(entry_diagnostic(e, d)))
+        assert(string.contains(fault.message, expected))
+        assert(fault.primary.path == "lib/load.hirsel")
+        assert(string.slice(leaf, fault.primary.start, fault.primary.end) == "gpu.load(words, i)")
+        assert(list.len(fault.related) == 2)
+        assert(
+            fault.related[0].site.path == "lib/api.hirsel"
+                && fault.related[1].site.path == "run.hirsel",
+        )
+        assert(
+            option
+                .unwrap(driver
+                .gpu_fault(entry_diagnostic(
+                e,
+                shader.Diagnostic(instruction: 0, reason: BadLayout),
+            )))
+                .primary
+                == driver.GpuSite(path: "run.hirsel", start: 7, end: 10),
+        )
         assert(entry_origin(e, 0) == "run at run.hirsel:1:8")
         assert(entry_origin(e, shader.instruction_count(e.program) + 1) == entry_origin(e, 0))
         let mut next = 1u64
@@ -285,24 +319,57 @@ fn gpu_units_keep_half_open_ranges_and_stacks_through_backend_validation() -> Re
 
 @test
 fn gpu_units_report_helper_sites_for_lowering_and_shader_errors() -> Result[(), String] {
+    let plan = driver.GpuPlan(
+        product: "spirv",
+        stage: "compute",
+        entry: "run",
+        fragment: "",
+        workgroup: [8, 1, 1],
+        sources: ["lib/api.hirsel", "run.hirsel", "lib/leaf.hirsel"],
+        units: ["ops", "scene", "ops"],
+    )
+    let entry = "pub fn run(i: u32) { ops.get(i) }"
+    let helper = "pub fn get(i: u32) { leaf(i) }"
     for (
         body,
         why,
-    ) in [("i + 1u32", "may trap"), ("gpu.uv_out(gpu.vec2(0.0f32, 0.0f32))", "stage port")] {
-        let helper = "// π\npub fn shade(i: u32) {\n    let _ = \(body)\n}"
-        let scene = read_gpu_units(
-            ["entry.hirsel", "fx.hirsel"],
-            ["scene", "fx"],
-            [b"pub fn run(i: u32) { fx.shade(i) }", string.into_bytes(take helper)],
+    ) in [
+        ("i + 1u32", "integer operation may trap on device, use explicit wrapping arithmetic"),
+        ("gpu.uv_out(gpu.vec2(0.0f32, 0.0f32))", "invalid shader stage port at instruction 6"),
+    ] {
+        let leaf = "// λ雪\r\n// é🌿\npub fn leaf(i: u32) {\n    let _ = \(body)\n}"
+        let job = driver.gpu_job(
+            plan,
+            [
+                clone(string.as_bytes(helper)),
+                clone(string.as_bytes(entry)),
+                clone(string.as_bytes(leaf)),
+            ],
         )?
-        let Error(
-            message,
-        ) = lower_scene(scene, "run", shader.Compute(x: 8, y: 1, z: 1), false) else {
+        let Error(message) = compile_job(job) else {
             return Error("accepted \(body) on compute")
         }
-        if !string.contains(message, "run -> fx.shade at fx.hirsel:3:13")
-            || !string.contains(message, why) {
-            return Error("lost helper location or \(why) in \(message)")
+        let Some(fault) = driver.gpu_fault(message) else {
+            return Error("unlocated GPU failure \(message)")
+        }
+        assert(fault.message == "run -> ops.get -> ops.leaf at lib/leaf.hirsel:4:13 \(why)")
+        assert(fault.primary.path == "lib/leaf.hirsel" && fault.primary.start == 54)
+        assert(string.slice(leaf, fault.primary.start, fault.primary.end) == body)
+        assert(list.len(fault.related) == 2)
+        for (
+            i,
+            path,
+            text,
+            call,
+        ) in [
+            (0u64, "lib/api.hirsel", clone(helper), "leaf(i)"),
+            (1u64, "run.hirsel", clone(entry), "ops.get(i)"),
+        ] {
+            let row = view fault.related[i]
+            assert(row.role == "called_here" && row.label == "called here")
+            assert(
+                row.site.path == path && string.slice(text, row.site.start, row.site.end) == call,
+            )
         }
     }
     Ok(())

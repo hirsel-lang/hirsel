@@ -44,7 +44,9 @@ pub type Origin {
 
 pub type ShaderSourceMap {
     frames: List[SourceFrame],
-    origins: List[Origin]
+    origins: List[Origin],
+    // Instruction that reads each user-declared push field, in binding order.
+    parameters: List[u64]
 }
 
 type Emitter {
@@ -69,15 +71,36 @@ fn file_row(ends: List[u64], span: source.lex.Span) -> u64 {
     )
 }
 
-fn fault_site(
+// The first unit is the synthetic device API. Only captured files can be
+// targets, and all offsets on the wire are relative to that file's bytes.
+fn captured_site(
+    paths: List[String],
+    ends: List[u64],
+    span: source.lex.Span,
+) -> Option[driver.GpuSite] {
+    let i = file_row(ends, span)
+    if i == 0 || i >= list.len(ends) || source.lex.end(span) > ends[i] {
+        return None
+    }
+    let base = ends[i - 1]
+    Some(driver.GpuSite(
+        path: clone(paths[i - 1]),
+        start: int.widen::[u32, u64](span.start) - base,
+        end: source.lex.end(span) - base,
+    ))
+}
+
+fn source_fault(
     paths: List[String],
     files: List[Bytes],
     ends: List[u64],
     span: source.lex.Span,
+    detail: String,
+    take related: List[driver.GpuRelated],
 ) -> String {
     let i = file_row(ends, span)
     if i == 0 || i > list.len(files) {
-        return "gpu byte \(span.start)"
+        return "gpu byte \(span.start) \(detail)"
     }
     let raw = view files[i - 1]
     let at = int.widen::[u32, u64](span.start) - ends[i - 1]
@@ -93,7 +116,59 @@ fn fault_site(
         pos += step
         column += 1
     }
-    "\(paths[i - 1]):\(line):\(column)"
+    let message = "\(paths[i - 1]):\(line):\(column) \(detail)"
+    let Some(take primary) = captured_site(paths, ends, span) else {
+        return take message
+    }
+    driver
+        .encode_gpu_fault(driver.GpuFault(
+        message: take message,
+        primary: take primary,
+        related: take related,
+    ))
+}
+
+fn check_related(
+    m: source.syntax.Module,
+    e: hcompiler.check.Refusal,
+    paths: List[String],
+    ends: List[u64],
+) -> List[driver.GpuRelated] {
+    let mut related: List[driver.GpuRelated] = []
+    let Some(f) = hcompiler.check.finding(e) else {
+        return take related
+    }
+    let mut declared = hcompiler.check.related_site(f, hcompiler.check.DefinitionSite)
+    if declared == None {
+        if let Some(call) = hcompiler.check.call_fit(m, f) {
+            declared = call.declared
+        }
+    }
+    if let Some(span) = declared {
+        if let Some(take site) = captured_site(paths, ends, span) {
+            list.push(
+                mut related,
+                driver.GpuRelated(site: take site, role: "declared_here", label: "declared here"),
+            )
+        }
+    }
+    if let Some(span) = hcompiler.check.related_site(f, hcompiler.check.MoveSite) {
+        if let Some(take site) = captured_site(paths, ends, span) {
+            list.push(
+                mut related,
+                driver.GpuRelated(site: take site, role: "moved_here", label: "moved here"),
+            )
+        }
+    }
+    for (span, role, label) in hcompiler.check.run_sites(f) {
+        if let Some(take site) = captured_site(paths, ends, span) {
+            list.push(
+                mut related,
+                driver.GpuRelated(site: take site, role: clone(role), label: clone(label)),
+            )
+        }
+    }
+    take related
 }
 
 fn read_scene(text: String) -> Result[Scene, String] {
@@ -140,14 +215,25 @@ fn read_gpu_units(
         ?=> |fault| match fault {
             source.syntax.Lexical(
                 e,
-            ) => "\(fault_site(paths, files, ends, e.span)) \(source.lex.refusal_text(e.code))",
+            ) => source_fault(paths, files, ends, e.span, source.lex.refusal_text(e.code), []),
             source.syntax.Syntax(
                 code,
                 span,
-            ) => "\(fault_site(paths, files, ends, span)) \(source.syntax.fault_text(code))",
+            ) => source_fault(paths, files, ends, span, source.syntax.fault_text(code), []),
         }
-    let c = hcompiler.check.check(mut m)
-        ?=> |e| "\(fault_site(paths, files, ends, e.span)) \(e.message)"
+    let c = match hcompiler.check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(
+            e,
+        ) => return Error(source_fault(
+            paths,
+            files,
+            ends,
+            e.span,
+            e.message,
+            check_related(m, e, paths, ends),
+        )),
+    }
     Ok(Scene(m: take m, c: take c, root, paths: clone(paths), ends: take ends))
 }
 
@@ -184,7 +270,13 @@ fn entry_location(e: Entry) -> String {
     location(e.source.frames[0].declaration)
 }
 
-fn origin_text(source_map: ShaderSourceMap, instruction: u64) -> String {
+fn instruction_origin(
+    source_map: ShaderSourceMap,
+    instruction: u64,
+) -> Option[View[Origin]] in source_map {
+    if instruction == 0 {
+        return None
+    }
     let row = std.list.partition_point(
         source_map.origins,
         instruction,
@@ -192,8 +284,11 @@ fn origin_text(source_map: ShaderSourceMap, instruction: u64) -> String {
             origin.end <= id
         },
     )
-    if instruction != 0 && row < list.len(source_map.origins) {
-        let origin = view source_map.origins[row]
+    list.get(source_map.origins, row)
+}
+
+fn origin_text(source_map: ShaderSourceMap, instruction: u64) -> String {
+    if let Some(origin) = instruction_origin(source_map, instruction) {
         let stack = view source_map.frames[origin.frame].stack
         let label = if origin.generated {
             " (generated)"
@@ -210,8 +305,54 @@ fn entry_origin(e: Entry, instruction: u64) -> String {
     origin_text(e.source, instruction)
 }
 
-fn shader_diagnostic(source_map: ShaderSourceMap, d: shader.Diagnostic) -> String {
+fn gpu_site(site: SourceSite) -> driver.GpuSite {
+    driver.GpuSite(path: clone(site.path), start: site.start, end: site.end)
+}
+
+fn frame_fault(
+    source_map: ShaderSourceMap,
+    index: u64,
+    at: SourceSite,
+    take message: String,
+    take notes: List[driver.GpuRelated],
+) -> String {
+    let mut related = take notes
+    let mut i = index
+    while let Some(parent) = source_map.frames[i].parent {
+        if let Some(call) = view source_map.frames[i].call {
+            list.push(
+                mut related,
+                driver.GpuRelated(site: gpu_site(call), role: "called_here", label: "called here"),
+            )
+        }
+        i = parent
+    }
+    driver
+        .encode_gpu_fault(driver.GpuFault(
+        message: take message,
+        primary: gpu_site(at),
+        related: take related,
+    ))
+}
+
+fn instruction_fault(
+    source_map: ShaderSourceMap,
+    instruction: u64,
+    take message: String,
+    take related: List[driver.GpuRelated],
+) -> String {
+    if let Some(origin) = instruction_origin(source_map, instruction) {
+        return frame_fault(source_map, origin.frame, origin.site, take message, take related)
+    }
+    frame_fault(source_map, 0, source_map.frames[0].declaration, take message, take related)
+}
+
+fn shader_message(source_map: ShaderSourceMap, d: shader.Diagnostic) -> String {
     "\(origin_text(source_map, d.instruction)) \(shader.reason_text(d.reason)) at instruction \(d.instruction)"
+}
+
+fn shader_diagnostic(source_map: ShaderSourceMap, d: shader.Diagnostic) -> String {
+    instruction_fault(source_map, d.instruction, shader_message(source_map, d), [])
 }
 
 fn entry_diagnostic(e: Entry, d: shader.Diagnostic) -> String {
@@ -342,6 +483,7 @@ fn specialize(
             && (kind == Write || kind == Atomic || name == "map_output" || name == "map_count") {
             return Error("a map owns map_output and map_count and accepts only read-only inputs")
         }
+        list.push(mut w.source.parameters, shader.instruction_count(w.p) + 1)
         let push = shader.push(i - 1, mut w.p)
         let value = match kind {
             Real => shader.bits(Float, push, mut w.p),
@@ -400,9 +542,12 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
         let site = name_span(s, f)
         let declaration = source_site(s, site, mut lines)
         if root.generics.len != 0 || root.params.len == 0 {
-            return Error(
-                "\(name) at \(location(declaration)) must be a concrete function with a stage input",
-            )
+            return Error(driver
+                .encode_gpu_fault(driver.GpuFault(
+                message: "\(name) at \(location(declaration)) must be a concrete function with a stage input",
+                primary: gpu_site(declaration),
+                related: [],
+            )))
         }
         let words = if mapped {
             root.params.len + 1
@@ -421,7 +566,7 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
             frame: 0,
             site,
             lines: take lines,
-            source: ShaderSourceMap(frames: [take entry], origins: []),
+            source: ShaderSourceMap(frames: [take entry], origins: [], parameters: []),
             early: map.new(),
             builtin: None,
         )
@@ -429,7 +574,8 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
             Ok(take bindings) => take bindings,
             Error(why) => {
                 let at = source_site(s, w.site, mut w.lines)
-                return Error("\(w.source.frames[w.frame].stack) at \(location(at)) \(why)")
+                let message = "\(w.source.frames[w.frame].stack) at \(location(at)) \(why)"
+                return Error(frame_fault(w.source, w.frame, at, take message, []))
             },
         }
         mark(s, true, mut w)
@@ -442,7 +588,7 @@ fn lower_scene(s: Scene, name: String, stage: shader.Stage, mapped: bool) -> Res
             mapped,
             source: take source_map,
         )
-        validate_access(e, e.layout) ?=> |why| "\(entry_location(e)) \(why)"
+        validate_access(e, e.layout)?
         return Ok(take e)
     }
     Error("no scene function named \(name)")
