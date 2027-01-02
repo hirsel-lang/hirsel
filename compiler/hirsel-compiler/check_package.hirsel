@@ -56,6 +56,11 @@ type LocalMember {
     id: String,
     version: String,
     sources: List[(String, List[String])],
+    has_source_globs: bool,
+    has_test_globs: bool,
+    locked_sources: List[source.lock.LockedSource],
+    locked_test_sources: List[source.lock.LockedSource],
+    foreign_doc: Option[(source.hdata.Document, source.hdata.NodeId)],
     edges: List[MemberEdge],
     restricted: bool,
     root_limit: Option[u64],
@@ -792,6 +797,7 @@ pub fn package_header(
 
 type MemberTests {
     sources: List[(String, List[String])],
+    has_globs: bool,
     root_limit: Option[u64],
     streams: GrantSet,
     dirs: List[DirGrant],
@@ -847,17 +853,42 @@ fn read_member_tests(
                 info.restricted = restricted
             }
         }
+        let test_pairs = cfg_pairs_of(doc, tests_field(doc, tests, "sources")?, "tests.sources")?
+        let mut raw_test_pairs: List[(String, String)] = ir.empty_list()
+        for (path, v) in test_pairs {
+            if source.glob.is_pattern(path) {
+                info.has_globs = true
+            }
+            if selected && test_mode {
+                ir.push(mut raw_test_pairs, (ir.dup(path), cfg_text(doc, v)?))
+            }
+        }
         if selected && test_mode {
             info.refusals = case_paths(doc, tests, "refusals")?
             info.run_suites = case_paths(doc, tests, "run_suites")?
-            for (
-                path,
-                v,
-            ) in cfg_pairs_of(doc, tests_field(doc, tests, "sources")?, "tests.sources")? {
-                if !valid_source_path(path) {
-                    return Error(path_refusal("tests.sources", path, "package"))
+            let (specs, has_globs) = source.glob.parse_specs(raw_test_pairs, true, "tests.sources")?
+            info.has_globs = has_globs
+            if !has_globs {
+                let mut expanded: List[source.glob.ExpandedSource] = ir.empty_list()
+                for spec in specs {
+                    if let Literal(path: p, module: m) = spec {
+                        let (parts, is_explicit) = if string.is_empty(m) {
+                            (source.glob.derive_module(p, true)?, false)
+                        } else {
+                            (member_module(m)?, true)
+                        }
+                        ir.push(mut info.sources, (ir.dup(p), ir.dup(parts)))
+                        ir.push(
+                            mut expanded,
+                            source.glob.ExpandedSource(
+                                path: ir.dup(p),
+                                module: take parts,
+                                explicit: is_explicit,
+                            ),
+                        )
+                    }
                 }
-                ir.push(mut info.sources, (ir.dup(path), member_module(cfg_text(doc, v)?)?))
+                source.glob.check_expanded_invariants(expanded, true, "tests.sources")?
             }
             if let Some(limit) = cfg_option(doc, tests, "root_limit")? {
                 let n = cfg_uint(doc, limit, source.number.U64)?
@@ -944,6 +975,7 @@ fn package_member(
     }
     let mut tests = MemberTests(
         sources: ir.empty_list(),
+        has_globs: false,
         root_limit: None,
         streams: no_grants(),
         dirs: ir.empty_list(),
@@ -960,10 +992,17 @@ fn package_member(
     let (
         root_limit,
         take sources,
+        has_source_globs,
         take edges,
         restricted,
     ) = production_sources(doc, root, dir, selected, inherited, tests)?
-    let foreign = member_files(doc, root, sources, tests.sources, tests.refusals, tests.run_suites)?
+    let mut foreign: List[(List[String], ForeignCode)] = ir.empty_list()
+    let mut foreign_doc: Option[(source.hdata.Document, source.hdata.NodeId)] = None
+    if !has_source_globs && !tests.has_globs {
+        foreign = member_files(doc, root, sources, tests.sources, tests.refusals, tests.run_suites)?
+    } else {
+        foreign_doc = Some((ir.dup(doc), root))
+    }
     let mut bound = no_bindings()
     let mut exports: List[RecipeExport] = ir.empty_list()
     let program = member_program(
@@ -986,6 +1025,7 @@ fn package_member(
     }
     let MemberTests(
         sources: take test_sources,
+        has_globs: has_test_globs,
         root_limit: test_root_limit,
         streams: test_streams,
         dirs: take test_dirs,
@@ -1010,6 +1050,11 @@ fn package_member(
         name: take name,
         version: take version,
         sources: take sources,
+        has_source_globs: has_source_globs,
+        has_test_globs: has_test_globs,
+        locked_sources: ir.empty_list(),
+        locked_test_sources: ir.empty_list(),
+        foreign_doc: take foreign_doc,
         edges: take edges,
         restricted: restricted,
         program: take program,
@@ -1512,6 +1557,8 @@ fn member_plan_located(
     let mut lock_rows: List[source.lock.LockRow] = ir.empty_list()
     if !standalone
         || !list.is_empty(rows[0].edges)
+        || rows[0].has_source_globs
+        || rows[0].has_test_globs
         || option.is_some(map.get(files, "hirsel.lock")) {
         lock_rows = frozen_lock(rows, by_id, mut files, "hirsel.lock", false)?
     }
@@ -1525,6 +1572,52 @@ fn member_plan_located(
         let test_rows = frozen_lock(rows, by_id, mut files, "hirsel.test.lock", true)?
         if !list.is_empty(test_rows) {
             lock_rows = take test_rows
+        }
+    }
+    if !list.is_empty(lock_rows) {
+        let mut lock_by_id: Map[String, u64] = map.new()
+        for li in 0u64 .. list.len(lock_rows) {
+            index_name(mut lock_by_id, ir.dup(lock_rows[li].id), li)
+        }
+        for i in 0u64 .. list.len(rows) {
+            if !rows[i].has_source_globs && !rows[i].has_test_globs {
+                continue
+            }
+            let Some(li) = name_index(lock_by_id, rows[i].id) else {
+                return Error("hirsel.lock:1: frozen member lock mismatch")
+            }
+            if rows[i].has_source_globs {
+                let Some(locked) = view lock_rows[li].sources else {
+                    return Error("hirsel.lock:1: frozen member lock mismatch")
+                }
+                let mut resolved: List[(String, List[String])] = ir.empty_list()
+                for item in locked {
+                    ir.push(mut resolved, (ir.dup(item.path), member_module(item.module)?))
+                }
+                rows[i].sources = take resolved
+                rows[i].locked_sources = ir.dup(locked)
+            }
+            if rows[i].has_test_globs && test_mode && rows[i].dir == dir {
+                let Some(locked) = view lock_rows[li].test_sources else {
+                    return Error("hirsel.lock:1: frozen member lock mismatch")
+                }
+                let mut resolved: List[(String, List[String])] = ir.empty_list()
+                for item in locked {
+                    ir.push(mut resolved, (ir.dup(item.path), member_module(item.module)?))
+                }
+                rows[i].test_sources = take resolved
+                rows[i].locked_test_sources = ir.dup(locked)
+            }
+            if let Some((doc, root_node)) = view rows[i].foreign_doc {
+                rows[i].foreign = member_files(
+                    doc,
+                    root_node,
+                    rows[i].sources,
+                    rows[i].test_sources,
+                    rows[i].refusals,
+                    rows[i].run_suites,
+                ) ?=> |why| manifest_error(member_file(rows[i].dir, "hirsel.hdata"), why)
+            }
         }
     }
     let mut selected: Option[u64] = None
@@ -1808,7 +1901,7 @@ pub fn capture_located(
                     mut issue,
                 )
                     ?=> |why| manifest_error("hirsel.hdata", why)
-                need_lock = !list.is_empty(row.edges)
+                need_lock = !list.is_empty(row.edges) || row.has_source_globs || row.has_test_globs
             }
         }
     } else {
@@ -2499,13 +2592,23 @@ fn read_captured(
     let discover = !later && !list.is_empty(standard) && option.is_some(view next.std_digests)
     for p in order {
         let row = view rows[p - 2]
-        for (path, parts) in row.sources {
+        for si in 0u64 .. list.len(row.sources) {
+            let (path, parts) = view row.sources[si]
             let name = member_file(row.dir, path)
             if !active {
                 let _ = ir.map_remove(mut files, name)
                 continue
             }
             let data = captured_file(mut files, name)?
+            if si < list.len(row.locked_sources) {
+                if sha256.hash(data) != row.locked_sources[si].sha256 {
+                    return Error(ir.cat3(
+                        "hirsel.lock:1: source content hash mismatch for ",
+                        name,
+                        " (run `hirsel lock` to update)",
+                    ))
+                }
+            }
             for (module, code) in row.foreign {
                 if module != parts {
                     continue
@@ -2535,9 +2638,19 @@ fn read_captured(
             }
         }
         if test_mode && p == head + 2 {
-            for (path, parts) in row.test_sources {
+            for ti in 0u64 .. list.len(row.test_sources) {
+                let (path, parts) = view row.test_sources[ti]
                 let name = member_file(row.dir, path)
                 let data = captured_file(mut files, name)?
+                if ti < list.len(row.locked_test_sources) {
+                    if sha256.hash(data) != row.locked_test_sources[ti].sha256 {
+                        return Error(ir.cat3(
+                            "hirsel.lock:1: test source content hash mismatch for ",
+                            name,
+                            " (run `hirsel lock` to update)",
+                        ))
+                    }
+                }
                 ir.push(
                     mut units,
                     source.syntax.Unit(

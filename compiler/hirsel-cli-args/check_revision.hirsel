@@ -129,6 +129,164 @@ fn git_file(
     Ok(Some(take data))
 }
 
+fn join_rel_path(a: String, b: String) -> String {
+    if string.is_empty(a) || a == "." {
+        clone(b)
+    } else if string.is_empty(b) || b == "." {
+        clone(a)
+    } else {
+        "\(a)/\(b)"
+    }
+}
+
+/// Lists directory entries in a `Git` reference at `base/rel`. Returns `Ok(None)` for `Tree`
+/// references (which carry a pre-locked workspace).
+pub fn list_dir(
+    mut pinned: Reference,
+    base: String,
+    rel: String,
+) -> Result[Option[List[source.glob.DirEntry]], String] {
+    let target = full_path(pinned, join_rel_path(base, rel))
+    match pinned.source {
+        Tree(..) => Ok(None),
+        Git(repo: mut repo, revision: revision) => {
+            let tree_id = if string.is_empty(target) || target == "." {
+                clone(revision.tree)
+            } else {
+                let Some(key) = git.object.path(string.as_bytes(target)) else {
+                    return Error("invalid Git tree path")
+                }
+                let Some(entry) = git.repository.lookup(mut repo, revision.tree, key)? else {
+                    return Ok(Some([]))
+                }
+                if entry.mode != Directory {
+                    return Ok(Some([]))
+                }
+                clone(entry.id)
+            }
+            let obj = git.repository.read(mut repo, tree_id)?
+            if obj.kind != Tree {
+                return Error("invalid Git tree")
+            }
+            let decoded = git.tree.decode(git.object.format(tree_id), obj.body)
+                ?=> |_| "invalid Git tree"
+            let mut out: List[source.glob.DirEntry] = list.with_capacity(list.len(decoded))
+            for e in decoded {
+                let Some(name) = string.view_utf8(e.name) else {
+                    return Error("non-UTF-8 entry in Git tree")
+                }
+                let kind: source.glob.EntryKind = match e.mode {
+                    File | Executable | GroupWritable => source.glob.Regular,
+                    Directory => source.glob.Directory,
+                    Link => source.glob.Symlink,
+                    Submodule => source.glob.Other,
+                }
+                list.push(mut out, source.glob.DirEntry(name: clone(name), kind: kind))
+            }
+            Ok(Some(take out))
+        },
+    }
+}
+
+/// Resolves a symlink inside a `Git` reference package rooted at `base`.
+pub fn check_symlink(
+    mut pinned: Reference,
+    base: String,
+    rel: String,
+) -> Result[source.glob.SymlinkTarget, String] {
+    let pkg_root = full_path(pinned, base)
+    match pinned.source {
+        Tree(..) => Ok(source.glob.Broken),
+        Git(repo: mut repo, revision: revision) => {
+            let root_id = if string.is_empty(pkg_root) || pkg_root == "." {
+                clone(revision.tree)
+            } else {
+                let Some(key) = git.object.path(string.as_bytes(pkg_root)) else {
+                    return Ok(source.glob.Broken)
+                }
+                let Some(entry) = git.repository.lookup(mut repo, revision.tree, key)? else {
+                    return Ok(source.glob.Broken)
+                }
+                if entry.mode != Directory {
+                    return Ok(source.glob.Broken)
+                }
+                clone(entry.id)
+            }
+            let mut parents: List[git.object.Id] = [clone(root_id)]
+            let mut pending = clone(rel)
+            let mut links = 0u64
+            let mut start = 0u64
+            loop {
+                let (part, next) = match string.next_split(pending, start, "/") {
+                    Some((part, next)) => (clone(part), next),
+                    None => break,
+                }
+                start = next
+                if part == "" || part == "." {
+                    continue
+                }
+                if part == ".." {
+                    if list.len(parents) == 1 {
+                        return Ok(source.glob.EscapesRoot)
+                    }
+                    let _ = list.pop(mut parents)
+                    continue
+                }
+                let Some(key) = git.object.path(string.as_bytes(part)) else {
+                    return Ok(source.glob.Broken)
+                }
+                let Some(
+                    entry,
+                ) = git.repository.lookup(mut repo, parents[list.len(parents) - 1], key)? else {
+                    return Ok(source.glob.Broken)
+                }
+                match entry.mode {
+                    Directory => {
+                        if start >= string.byte_len(pending) {
+                            return Ok(source.glob.TargetDir(identity: git.object.hex(entry.id)))
+                        }
+                        list.push(mut parents, clone(entry.id))
+                    },
+                    File | Executable | GroupWritable => {
+                        if start >= string.byte_len(pending) {
+                            return Ok(source.glob.TargetFile)
+                        }
+                        return Ok(source.glob.Broken)
+                    },
+                    Submodule => return Ok(source.glob.NonRegular),
+                    Link => {
+                        links += 1
+                        if links > 40 {
+                            return Ok(source.glob.NonRegular)
+                        }
+                        let obj = git.repository.read(mut repo, entry.id)?
+                        if obj.kind != Blob {
+                            return Ok(source.glob.Broken)
+                        }
+                        if list.is_empty(obj.body)
+                            || list.len(obj.body) > 4096
+                            || obj.body[0] == b'/'
+                            || std.list.find_byte(obj.body, 0, list.len(obj.body), 0) != None {
+                            return Ok(source.glob.EscapesRoot)
+                        }
+                        let Some(target) = string.view_utf8(obj.body) else {
+                            return Ok(source.glob.EscapesRoot)
+                        }
+                        let more = if start < string.byte_len(pending) {
+                            "\(target)/\(string.slice(pending, start, string.byte_len(pending)))"
+                        } else {
+                            clone(target)
+                        }
+                        pending = take more
+                        start = 0
+                    },
+                }
+            }
+            Ok(source.glob.Broken)
+        },
+    }
+}
+
 // Never consult a workspace above the pinned tree.
 pub fn reference_member(
     mut pinned: Reference,

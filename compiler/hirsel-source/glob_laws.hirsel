@@ -1,0 +1,383 @@
+// Unit & property laws for deterministic manifest source globs, .gitignore, module derivation,
+// collision/symlink/non-regular/empty-match refusal, and LockedSource lockfile round-trip.
+
+fn fake_tree(
+    dirs: Map[String, List[DirEntry]],
+    ignores: Map[String, Bytes],
+    links: Map[String, SymlinkTarget],
+    specs: List[SourceSpec],
+    is_test: bool,
+) -> Result[ExpandResult, String] {
+    let field = if is_test {
+        "tests.sources"
+    } else {
+        "sources"
+    }
+    expand_sources(
+        specs,
+        is_test,
+        field,
+        scoped fn(op: TreeOp) -> Result[TreeReply, String] {
+            match op {
+                ListDir(rel) => Ok(
+                    Entries(
+                        match map.get(dirs, rel) {
+                            Some(v) => clone(v),
+                            None => [],
+                        },
+                    ),
+                ),
+                ReadGitignore(rel) => Ok(
+                    IgnoreFile(
+                        match map.get(ignores, rel) {
+                            Some(v) => Some(clone(v)),
+                            None => None,
+                        },
+                    ),
+                ),
+                CheckSymlink(rel) => Ok(
+                    LinkTarget(
+                        match map.get(links, rel) {
+                            Some(v) => clone(v),
+                            None => Broken,
+                        },
+                    ),
+                ),
+            }
+        },
+    )
+}
+
+fn dir_e(name: String) -> DirEntry {
+    DirEntry(name: clone(name), kind: Directory)
+}
+
+fn file_e(name: String) -> DirEntry {
+    DirEntry(name: clone(name), kind: Regular)
+}
+
+fn link_e(name: String) -> DirEntry {
+    DirEntry(name: clone(name), kind: Symlink)
+}
+
+fn other_e(name: String) -> DirEntry {
+    DirEntry(name: clone(name), kind: Other)
+}
+
+@test
+fn glob_wildcard_matching_basics() -> Result[(), String] {
+    assert(match_glob("src/**/*.hirsel", "src/main.hirsel"))
+    assert(match_glob("src/**/*.hirsel", "src/a/b.hirsel"))
+    assert(match_glob("src/**/*.hirsel", "src/a/b/c/d.hirsel"))
+    assert(!match_glob("src/**/*.hirsel", "tests/main.hirsel"))
+    assert(!match_glob("src/**/*.hirsel", "src/main.txt"))
+
+    assert(match_glob("src/*.hirsel", "src/main.hirsel"))
+    assert(!match_glob("src/*.hirsel", "src/a/main.hirsel"))
+
+    assert(match_glob("src/a?.hirsel", "src/a1.hirsel"))
+    assert(!match_glob("src/a?.hirsel", "src/a12.hirsel"))
+    assert(!match_glob("src/a?.hirsel", "src/a/.hirsel"))
+
+    assert(match_glob("**/foo.hirsel", "foo.hirsel"))
+    assert(match_glob("**/foo.hirsel", "a/b/foo.hirsel"))
+    Ok(())
+}
+
+@test
+fn derive_module_standard_layout() -> Result[(), String] {
+    assert(derive_module("src/main.hirsel", false)? == ["main"])
+    assert(derive_module("src/foo.hirsel", false)? == ["foo"])
+    assert(derive_module("src/a/b.hirsel", false)? == ["a", "b"])
+    assert(derive_module("main.hirsel", false)? == ["main"])
+    assert(derive_module("tests/foo.hirsel", true)? == ["foo"])
+    assert(derive_module("tests/sub/bar.hirsel", true)? == ["sub", "bar"])
+    assert(derive_module("tests.hirsel", true)? == ["tests"])
+
+    // Invalid identifier segments are rejected (hyphen / digit start / keyword / dot).
+    assert(result.is_err(derive_module("src/my-mod.hirsel", false)))
+    assert(result.is_err(derive_module("src/1foo.hirsel", false)))
+    assert(result.is_err(derive_module("src/fn.hirsel", false)))
+    assert(result.is_err(derive_module("src/a.b.hirsel", false)))
+    Ok(())
+}
+
+@test
+fn glob_expansion_bytewise_order_and_permutation_invariance() -> Result[(), String] {
+    let (specs, has_globs) = parse_specs([("src/**/*.hirsel", "")], false, "sources")?
+    assert(has_globs)
+    let mut dirs_a: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs_a, "", [dir_e("src"), dir_e(".git"), dir_e(".hirsel-debug")])
+    map.insert(
+        mut dirs_a,
+        "src",
+        [file_e("z.hirsel"), dir_e("b"), file_e("a.hirsel"), file_e("main.hirsel")],
+    )
+    map.insert(mut dirs_a, "src/b", [file_e("y.hirsel"), file_e("x.hirsel")])
+    map.insert(mut dirs_a, ".git", [file_e("hidden.hirsel")])
+    map.insert(mut dirs_a, ".hirsel-debug", [file_e("tmp.hirsel")])
+
+    // Reversed directory enumeration order must produce identical bytewise-sorted output.
+    let mut dirs_b: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs_b, "", [dir_e(".hirsel-debug"), dir_e(".git"), dir_e("src")])
+    map.insert(
+        mut dirs_b,
+        "src",
+        [file_e("main.hirsel"), file_e("a.hirsel"), dir_e("b"), file_e("z.hirsel")],
+    )
+    map.insert(mut dirs_b, "src/b", [file_e("x.hirsel"), file_e("y.hirsel")])
+
+    let res_a = fake_tree(dirs_a, map.new(), map.new(), clone(specs), false)?
+    let res_b = fake_tree(dirs_b, map.new(), map.new(), specs, false)?
+    assert(res_a.sources == res_b.sources)
+
+    let mut got_paths: List[String] = []
+    let mut got_mods: List[String] = []
+    for item in res_a.sources {
+        list.push(mut got_paths, clone(item.path))
+        list.push(mut got_mods, join_module(item.module))
+    }
+    assert(
+        got_paths
+            == [
+                "src/a.hirsel",
+                "src/b/x.hirsel",
+                "src/b/y.hirsel",
+                "src/main.hirsel",
+                "src/z.hirsel",
+            ],
+    )
+    assert(got_mods == ["a", "b.x", "b.y", "main", "z"])
+    Ok(())
+}
+
+@test
+fn glob_exclude_and_reinclusion_order() -> Result[(), String] {
+    let (specs, has_globs) = parse_specs(
+        [
+            ("src/**/*.hirsel", ""),
+            ("!src/gen/**", ""),
+            ("src/gen/keep.hirsel", "kept"),
+        ],
+        false,
+        "sources",
+    )?
+    assert(has_globs)
+    let mut dirs: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs, "", [dir_e("src")])
+    map.insert(mut dirs, "src", [file_e("main.hirsel"), dir_e("gen")])
+    map.insert(mut dirs, "src/gen", [file_e("drop.hirsel"), file_e("keep.hirsel")])
+
+    let res = fake_tree(dirs, map.new(), map.new(), specs, false)?
+    assert(list.len(res.sources) == 2)
+    assert(res.sources[0].path == "src/gen/keep.hirsel")
+    assert(join_module(res.sources[0].module) == "kept")
+    assert(res.sources[1].path == "src/main.hirsel")
+    assert(join_module(res.sources[1].module) == "main")
+    Ok(())
+}
+
+@test
+fn glob_honors_root_and_nested_gitignore_and_literal_bypass() -> Result[(), String] {
+    let (specs, _) = parse_specs(
+        [("src/**/*.hirsel", ""), ("src/ignored/explicit.hirsel", "explicit_mod")],
+        false,
+        "sources",
+    )?
+    let mut dirs: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs, "", [dir_e("src")])
+    map.insert(mut dirs, "src", [file_e("main.hirsel"), dir_e("ignored"), dir_e("sub")])
+    map.insert(mut dirs, "src/ignored", [file_e("nope.hirsel"), file_e("explicit.hirsel")])
+    map.insert(mut dirs, "src/sub", [file_e("a.hirsel"), file_e("skip.hirsel"), file_e("keep.hirsel")])
+
+    let mut ignores: Map[String, Bytes] = map.new()
+    map.insert(mut ignores, "", b"# comment\nignored/\n")
+    map.insert(mut ignores, "src/sub", b"*.hirsel\n!keep.hirsel\n")
+
+    let res = fake_tree(dirs, ignores, map.new(), specs, false)?
+    let mut paths: List[String] = []
+    for item in res.sources {
+        list.push(mut paths, clone(item.path))
+    }
+    assert(paths == ["src/ignored/explicit.hirsel", "src/main.hirsel", "src/sub/keep.hirsel"])
+    assert(join_module(res.sources[0].module) == "explicit_mod")
+    assert(list.len(res.watched_ignores) == 2)
+    Ok(())
+}
+
+@test
+fn glob_rejects_case_collision_and_dir_case_collision() -> Result[(), String] {
+    let (specs, _) = parse_specs([("src/**/*.hirsel", "")], false, "sources")?
+    let mut dirs: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs, "", [dir_e("src")])
+    map.insert(mut dirs, "src", [file_e("Foo.hirsel"), file_e("foo.hirsel")])
+
+    // Explicit module overrides so we specifically hit case collision rather than identifier check.
+    let (specs2, _) = parse_specs(
+        [("src/Foo.hirsel", "a"), ("src/foo.hirsel", "b")],
+        false,
+        "sources",
+    )?
+    let err = fake_tree(dirs, map.new(), map.new(), specs2, false)
+    let Error(why) = err else {
+        fail("expected case collision refusal")
+    }
+    assert(string.contains(why, "case collision"))
+
+    // Directory case collision: src/Sub/a.hirsel vs src/sub/b.hirsel
+    let (specs3, _) = parse_specs(
+        [("src/Sub/a.hirsel", "a"), ("src/sub/b.hirsel", "b")],
+        false,
+        "sources",
+    )?
+    let err3 = fake_tree(map.new(), map.new(), map.new(), specs3, false)
+    let Error(why3) = err3 else {
+        fail("expected directory case collision refusal")
+    }
+    assert(string.contains(why3, "directory case collision"))
+    let _ = specs
+    Ok(())
+}
+
+@test
+fn glob_rejects_module_collision_naming_both_files() -> Result[(), String] {
+    // Both `foo.hirsel` and `src/foo.hirsel` derive module `foo`.
+    let (specs, _) = parse_specs([("**/*.hirsel", "")], false, "sources")?
+    let mut dirs: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs, "", [file_e("foo.hirsel"), dir_e("src")])
+    map.insert(mut dirs, "src", [file_e("foo.hirsel")])
+
+    let Error(why) = fake_tree(dirs, map.new(), map.new(), specs, false) else {
+        fail("expected module collision refusal")
+    }
+    assert(string.contains(why, "module collision"))
+    assert(string.contains(why, "foo.hirsel"))
+    assert(string.contains(why, "src/foo.hirsel"))
+
+    // Explicit multi-file modules remain allowed when BOTH files map explicitly.
+    let (explicit_specs, has_globs2) = parse_specs(
+        [("src/a.hirsel", "shared"), ("src/b.hirsel", "shared")],
+        false,
+        "sources",
+    )?
+    assert(!has_globs2)
+    let ok = fake_tree(map.new(), map.new(), map.new(), explicit_specs, false)?
+    assert(list.len(ok.sources) == 2)
+    Ok(())
+}
+
+@test
+fn glob_rejects_escaping_symlink_cycle_non_regular_and_empty() -> Result[(), String] {
+    let (specs, _) = parse_specs([("src/**/*.hirsel", "")], false, "sources")?
+
+    // Escaping symlink
+    let mut dirs1: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs1, "", [dir_e("src")])
+    map.insert(mut dirs1, "src", [file_e("main.hirsel"), link_e("escape.hirsel")])
+    let mut links1: Map[String, SymlinkTarget] = map.new()
+    map.insert(mut links1, "src/escape.hirsel", EscapesRoot)
+    let Error(why1) = fake_tree(dirs1, map.new(), links1, clone(specs), false) else {
+        fail("expected escaping symlink refusal")
+    }
+    assert(string.contains(why1, "escaping the package root"))
+
+    // Symlink cycle
+    let mut dirs2: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs2, "", [dir_e("src")])
+    map.insert(mut dirs2, "src", [file_e("main.hirsel"), link_e("loop")])
+    map.insert(mut dirs2, "src/loop", [link_e("again")])
+    let mut links2: Map[String, SymlinkTarget] = map.new()
+    map.insert(mut links2, "src/loop", TargetDir(identity: "1:42"))
+    map.insert(mut links2, "src/loop/again", TargetDir(identity: "1:42"))
+    let Error(why2) = fake_tree(dirs2, map.new(), links2, clone(specs), false) else {
+        fail("expected symlink cycle refusal")
+    }
+    assert(string.contains(why2, "symbolic link cycle"))
+
+    // Non-regular file (FIFO / device / socket)
+    let mut dirs3: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs3, "", [dir_e("src")])
+    map.insert(mut dirs3, "src", [other_e("pipe.hirsel")])
+    let Error(why3) = fake_tree(dirs3, map.new(), map.new(), clone(specs), false) else {
+        fail("expected non-regular file refusal")
+    }
+    assert(string.contains(why3, "not a regular file"))
+
+    // Empty production match
+    let mut dirs4: Map[String, List[DirEntry]] = map.new()
+    map.insert(mut dirs4, "", [dir_e("src")])
+    map.insert(mut dirs4, "src", [])
+    let Error(why4) = fake_tree(dirs4, map.new(), map.new(), specs, false) else {
+        fail("expected empty production match refusal")
+    }
+    assert(string.contains(why4, "matched no source files"))
+    Ok(())
+}
+
+@test
+fn glob_rejects_bad_spec_syntax() -> Result[(), String] {
+    // Non-empty module on a glob or exclude pattern is refused.
+    assert(result.is_err(parse_specs([("src/**/*.hirsel", "foo")], false, "sources")))
+    assert(result.is_err(parse_specs([("!src/gen/**", "foo")], false, "sources")))
+    // Exclusion-only without any include is refused for production sources.
+    assert(result.is_err(parse_specs([("!src/gen/**", "")], false, "sources")))
+    // Parent traversal `..` or absolute paths in glob patterns are refused.
+    assert(result.is_err(parse_specs([("../outside/*.hirsel", "")], false, "sources")))
+    assert(result.is_err(parse_specs([("/abs/*.hirsel", "")], false, "sources")))
+    Ok(())
+}
+
+@test
+fn lock_row_pinned_sources_canonical_round_trip() -> Result[(), String] {
+    let digest_a = std.sha256.hash(b"pub fn a() -> u64 { 1 }\n")
+    let digest_b = std.sha256.hash(b"pub fn main() -> () { () }\n")
+    let digest_t = std.sha256.hash(b"@test fn t() -> Result[(), ()] { Ok(()) }\n")
+    let row = lock.LockRow(
+        id: "local/demo@1",
+        kind: lock.Member,
+        version: "1.0.0",
+        dir: ".",
+        root: None,
+        tested: [],
+        sources: Some([
+            lock.LockedSource(path: "src/a.hirsel", module: "a", sha256: digest_a),
+            lock.LockedSource(path: "src/main.hirsel", module: "main", sha256: digest_b),
+        ]),
+        test_sources: Some([
+            lock.LockedSource(path: "tests/t.hirsel", module: "t", sha256: digest_t),
+        ]),
+        edges: ["std@1"],
+    )
+    let std_row = lock.LockRow(
+        id: "std@1",
+        kind: lock.Toolchain,
+        version: "",
+        dir: "",
+        root: None,
+        tested: [],
+        sources: None,
+        test_sources: None,
+        edges: [],
+    )
+    let encoded = lock.encode([clone(row), clone(std_row)], "hirsel.lock")?
+    let decoded = lock.read(clone(encoded))?
+    assert(decoded == [row, std_row])
+    // Re-encoding must be byte-for-byte identical.
+    let reencoded = lock.encode(decoded, "hirsel.lock")?
+    assert(encoded == reencoded)
+
+    // Also validate against lock-schema inventory!
+    let lim = std.data.Limits(
+        input_bytes: 1048576,
+        depth: 64,
+        nodes: 65536,
+        collection: 4096,
+        decoded_bytes: 1048576,
+        comparison_bytes: 65536,
+        diagnostics: 64,
+        validation_steps: 1000000,
+        validation_bytes: 1048576,
+    )
+    assert(result.is_ok(lock_inventory.inventory(clone(encoded), lim)))
+    Ok(())
+}

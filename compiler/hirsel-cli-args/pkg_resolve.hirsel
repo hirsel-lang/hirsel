@@ -101,6 +101,12 @@ pub type DepMember {
     dir_rel: String,
     manifest_rel: String,
     sources: List[(String, List[String])],
+    has_source_globs: bool,
+    has_test_globs: bool,
+    source_specs: List[source.glob.SourceSpec],
+    test_source_specs: List[source.glob.SourceSpec],
+    locked_sources: Option[List[source.lock.LockedSource]],
+    locked_test_sources: Option[List[source.lock.LockedSource]],
     deps: List[DepEntry],
     guests: List[(String, String)],
     test_sources: List[(String, List[String])],
@@ -298,33 +304,69 @@ fn dep_parse_authority(
     Ok(mask)
 }
 
-pub fn dep_parse_sources(
+pub fn dep_parse_source_specs(
     doc: source.hdata.Document,
     sn: source.hdata.NodeId,
-) -> Result[List[(String, List[String])], String] {
+    is_test: bool,
+    field: String,
+) -> Result[(List[source.glob.SourceSpec], List[(String, List[String])], bool), String] {
     let snode = source.hdata.node(doc, sn)
     if snode.kind != source.hdata.LIST {
-        return Error("sources must be a list")
+        return Error("\(field) must be a list")
     }
-    let mut out: List[(String, List[String])] = list.new()
+    let mut raw: List[(String, String)] = list.new()
     for i in 0u32 .. snode.count {
         let pair = source.hdata.child(doc, sn, i)
         let pn = source.hdata.node(doc, pair)
         if pn.kind != source.hdata.TUPLE || pn.count != 2 {
-            return Error("invalid sources entry")
+            return Error("invalid \(field) entry")
         }
         let Some(take sp) = dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, pair, 0)) else {
             return Error("invalid source path")
         }
-        let Some(sm) = dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, pair, 1)) else {
+        let Some(take sm) = dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, pair, 1)) else {
             return Error("invalid module path")
         }
-        let Some(take parts) = dep_edit_core.dep_split_dot_module(sm) else {
-            return Error("invalid module path \(sm)")
-        }
-        list.push(mut out, (take sp, take parts))
+        list.push(mut raw, (take sp, take sm))
     }
-    Ok(take out)
+    let (specs, has_globs) = source.glob.parse_specs(raw, is_test, field)?
+    let mut out: List[(String, List[String])] = list.new()
+    if !has_globs {
+        let mut expanded: List[source.glob.ExpandedSource] = list.new()
+        for spec in specs {
+            if let Literal(path: p, module: m) = spec {
+                let (parts, is_explicit) = if string.is_empty(m) {
+                    (source.glob.derive_module(p, is_test)?, false)
+                } else {
+                    let Some(take parsed) = dep_edit_core.dep_split_dot_module(m) else {
+                        return Error("invalid module path \(m)")
+                    }
+                    (take parsed, true)
+                }
+                list.push(mut out, (clone(p), clone(parts)))
+                list.push(
+                    mut expanded,
+                    source.glob.ExpandedSource(
+                        path: clone(p),
+                        module: take parts,
+                        explicit: is_explicit,
+                    ),
+                )
+            }
+        }
+        if !list.is_empty(expanded) {
+            source.glob.check_expanded_invariants(expanded, is_test, field)?
+        }
+    }
+    Ok((take specs, take out, has_globs))
+}
+
+pub fn dep_parse_sources(
+    doc: source.hdata.Document,
+    sn: source.hdata.NodeId,
+) -> Result[List[(String, List[String])], String] {
+    let (_, sources, _) = dep_parse_source_specs(doc, sn, false, "sources")?
+    Ok(take sources)
 }
 
 pub fn dep_parse_dep_list(
@@ -741,6 +783,8 @@ fn build_lock_from(
                 dir: dep_edit_core.dep_lock_dir_str(ws.root_rel, m.dir_rel),
                 root: member_pin(m.id, old_rows, old_by_id)?,
                 tested: [],
+                sources: clone(m.locked_sources),
+                test_sources: clone(m.locked_test_sources),
                 edges: take clean_edges,
             ),
         )
@@ -780,6 +824,8 @@ fn build_lock_from(
                     dir: "",
                     root: None,
                     tested: [],
+                    sources: None,
+                    test_sources: None,
                     edges: list.new(),
                 ),
             )
@@ -1258,6 +1304,8 @@ fn resolve_pool(
                     dir: "",
                     root: Some(root),
                     tested: take tested,
+                    sources: None,
+                    test_sources: None,
                     edges: take clean_edges,
                 ),
             )
@@ -1291,6 +1339,8 @@ fn resolve_pool(
                 dir: "",
                 root: no_root,
                 tested: [],
+                sources: None,
+                test_sources: None,
                 edges: dep_edit_core.dep_dedup_sorted(edges),
             ),
         )
@@ -1305,6 +1355,8 @@ fn resolve_pool(
                 dir: "",
                 root: no_root,
                 tested: [],
+                sources: None,
+                test_sources: None,
                 edges: list.new(),
             ),
         )
@@ -1643,12 +1695,12 @@ pub fn member(
             }
         }
     }
-    let sources = if let Some(
+    let (source_specs, sources, has_source_globs) = if let Some(
         sn,
     ) = source.hdata.field(doc, node, "sources") ?=> |_| "duplicate sources" {
-        dep_parse_sources(doc, sn)?
+        dep_parse_source_specs(doc, sn, false, "sources")?
     } else {
-        list.new()
+        (list.new(), list.new(), false)
     }
     let deps = if let Some(
         dn,
@@ -1657,14 +1709,25 @@ pub fn member(
     } else {
         list.new()
     }
+    let mut test_source_specs: List[source.glob.SourceSpec] = list.new()
     let mut test_sources: List[(String, List[String])] = list.new()
+    let mut has_test_globs = false
     let mut test_deps: List[DepEntry] = list.new()
-    if include_tests {
-        if let Some(tn) = source.hdata.field(doc, node, "tests") ?=> |_| "duplicate tests" {
-            if let Some(inner) = dep_edit_core.dep_cfg_some(doc, tn) {
-                if let Ok(Some(tsn)) = source.hdata.field(doc, inner, "sources") {
-                    test_sources = dep_parse_sources(doc, tsn)?
+    if let Some(tn) = source.hdata.field(doc, node, "tests") ?=> |_| "duplicate tests" {
+        if let Some(inner) = dep_edit_core.dep_cfg_some(doc, tn) {
+            if let Ok(Some(tsn)) = source.hdata.field(doc, inner, "sources") {
+                let (
+                    specs,
+                    parsed_sources,
+                    globs,
+                ) = dep_parse_source_specs(doc, tsn, true, "tests.sources")?
+                test_source_specs = take specs
+                has_test_globs = globs
+                if include_tests {
+                    test_sources = take parsed_sources
                 }
+            }
+            if include_tests {
                 if let Some(
                     tdn,
                 ) = source.hdata.field(doc, inner, "dependencies")
@@ -1693,7 +1756,11 @@ pub fn member(
             }
         }
     }
-    let guests = guest_declarations(doc, node, deps, sources, test_sources, assets)?
+    let guests = if !has_source_globs && !has_test_globs {
+        guest_declarations(doc, node, deps, sources, test_sources, assets)?
+    } else {
+        list.new()
+    }
     Ok(DepMember(
         doc: clone(doc),
         node: node,
@@ -1709,11 +1776,519 @@ pub fn member(
         dir_rel: clone(dir_rel),
         manifest_rel: clone(manifest_rel),
         sources: take sources,
+        has_source_globs: has_source_globs,
+        has_test_globs: has_test_globs,
+        source_specs: take source_specs,
+        test_source_specs: take test_source_specs,
+        locked_sources: None,
+        locked_test_sources: None,
         deps: take deps,
         guests: take guests,
         test_sources: take test_sources,
         test_deps: take test_deps,
     ))
+}
+
+fn check_symlink_in_dir(pkg_dir: Dir, rel: String) -> Result[source.glob.SymlinkTarget, String] {
+    match std.dir.narrow(pkg_dir, clone(rel)) {
+        Ok(sub) => {
+            let id = match host.stat(sub, ".") {
+                Ok(meta) => "inode:\(meta.inode)",
+                Error(_) => clone(rel),
+            }
+            return Ok(source.glob.TargetDir(identity: take id))
+        },
+        Error(Denied) => return Ok(source.glob.EscapesRoot),
+        Error(NotFound) => return Ok(source.glob.Broken),
+        Error(Exists | Closed | NoSpace | Other(..)) => {},
+    }
+    match host.open(pkg_dir, clone(rel), Read) {
+        Ok(mut f) => {
+            let meta = host.stat_file(mut f)
+            let _ = host.close(take f)
+            match meta {
+                Ok(m) => match m.kind {
+                    File => Ok(source.glob.TargetFile),
+                    Directory | Symlink | Other => Ok(source.glob.NonRegular),
+                },
+                Error(_) => Ok(source.glob.NonRegular),
+            }
+        },
+        Error(Denied) => Ok(source.glob.EscapesRoot),
+        Error(NotFound) => Ok(source.glob.Broken),
+        Error(Exists | Closed | NoSpace | Other(..)) => Ok(source.glob.NonRegular),
+    }
+}
+
+fn list_dir_entries(pkg_dir: Dir, rel: String) -> Result[List[source.glob.DirEntry], String] {
+    let mut entries: List[std.dir.Entry] = []
+    let target: Option[String] = if string.is_empty(rel) {
+        None
+    } else {
+        Some(clone(rel))
+    }
+    std.dir.list(pkg_dir, mut entries, target)
+        ?=> |e| match e {
+            std.file.Io(io) => "cannot list directory \"\(rel)\": \(pkg_archive_core.io_message(io))",
+            std.file.NotUtf8 => "cannot list directory \"\(rel)\": invalid UTF-8",
+            std.file.WrongKind(_) => "cannot list directory \"\(rel)\": not a directory",
+        }
+    let mut out: List[source.glob.DirEntry] = list.with_capacity(list.len(entries))
+    for entry in entries {
+        let kind: source.glob.EntryKind = match entry.kind {
+            File => source.glob.Regular,
+            Directory => source.glob.Directory,
+            Symlink => source.glob.Symlink,
+            Other => source.glob.Other,
+        }
+        list.push(mut out, source.glob.DirEntry(name: clone(entry.name), kind: kind))
+    }
+    Ok(take out)
+}
+
+fn member_overrides(dir_rel: String, overrides: Map[String, Bytes]) -> Map[String, Bytes] {
+    if map.len(overrides) == 0 {
+        return map.new()
+    }
+    if string.is_empty(dir_rel) || dir_rel == "." {
+        return clone(overrides)
+    }
+    let prefix = "\(dir_rel)/"
+    let mut sub: Map[String, Bytes] = map.new()
+    for (k, v) in overrides {
+        if let Some(rest) = string.strip_prefix(k, prefix) {
+            map.insert(mut sub, clone(rest), clone(v))
+        }
+    }
+    take sub
+}
+
+fn build_locked_from_expanded(
+    items: List[source.glob.ExpandedSource],
+    read_bytes: scoped fn(String) -> Result[Bytes, String],
+) -> Result[(List[(String, List[String])], List[source.lock.LockedSource]), String] {
+    let mut pairs: List[(String, List[String])] = list.with_capacity(list.len(items))
+    let mut locked: List[source.lock.LockedSource] = list.with_capacity(list.len(items))
+    for item in items {
+        let data = read_bytes(item.path)?
+        let digest = std.sha256.hash(data)
+        list.push(mut pairs, (clone(item.path), clone(item.module)))
+        list.push(
+            mut locked,
+            source.lock.LockedSource(
+                path: clone(item.path),
+                module: source.glob.join_module(item.module),
+                sha256: digest,
+            ),
+        )
+    }
+    Ok((take pairs, take locked))
+}
+
+/// Expands source and test-source globs for `m` against directory `d`, computing SHA-256 hashes
+/// for lockfile pinning and returning `(watched_dirs, watched_ignores)` relative to `d`.
+pub fn expand_member_dir(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    mut m: DepMember,
+) -> Result[(List[String], List[String]), String] {
+    if !m.has_source_globs && !m.has_test_globs {
+        return Ok(([], []))
+    }
+    let pkg_dir = if string.is_empty(m.dir_rel) || m.dir_rel == "." {
+        d
+    } else {
+        std.dir.narrow(d, clone(m.dir_rel))
+            ?=> |e| "\(m.manifest_rel): cannot open package directory: \(pkg_archive_core.io_message(e))"
+    }
+    let sub_overrides = member_overrides(m.dir_rel, overrides)
+    let query_fn = scoped fn(op: source.glob.TreeOp) -> Result[source.glob.TreeReply, String] {
+        match op {
+            source.glob.ListDir(rel) => Ok(source.glob.Entries(list_dir_entries(pkg_dir, rel)?)),
+            source.glob.ReadGitignore(rel) => {
+                let path = if string.is_empty(rel) {
+                    ".gitignore"
+                } else {
+                    "\(rel)/.gitignore"
+                }
+                Ok(source.glob.IgnoreFile(dep_read_optional(pkg_dir, sub_overrides, path, 1048576)?))
+            },
+            source.glob.CheckSymlink(rel) => Ok(
+                source.glob.LinkTarget(check_symlink_in_dir(pkg_dir, rel)?),
+            ),
+        }
+    }
+    let read_fn = scoped fn(path: String) -> Result[Bytes, String] {
+        dep_read_regular(pkg_dir, sub_overrides, path, pkg_archive_core.CONTENT_LIMIT)
+    }
+    let mut watched_dirs: List[String] = []
+    let mut watched_ignores: List[String] = []
+    if m.has_source_globs {
+        let res = source.glob.expand_sources(m.source_specs, false, "sources", query_fn)
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        let (pairs, locked) = build_locked_from_expanded(res.sources, read_fn)
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        m.sources = take pairs
+        m.locked_sources = Some(take locked)
+        for wd in res.watched_dirs {
+            let joined = if wd == "." {
+                if string.is_empty(m.dir_rel) || m.dir_rel == "." {
+                    ""
+                } else {
+                    clone(m.dir_rel)
+                }
+            } else {
+                dep_edit_core.dep_join_rel(m.dir_rel, wd)
+            }
+            list.push(mut watched_dirs, take joined)
+        }
+        for wi in res.watched_ignores {
+            list.push(mut watched_ignores, dep_edit_core.dep_join_rel(m.dir_rel, wi))
+        }
+    }
+    if m.has_test_globs {
+        let res = source.glob.expand_sources(m.test_source_specs, true, "tests.sources", query_fn)
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        let (pairs, locked) = build_locked_from_expanded(res.sources, read_fn)
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        m.test_sources = take pairs
+        m.locked_test_sources = Some(take locked)
+        for wd in res.watched_dirs {
+            let joined = if wd == "." {
+                if string.is_empty(m.dir_rel) || m.dir_rel == "." {
+                    ""
+                } else {
+                    clone(m.dir_rel)
+                }
+            } else {
+                dep_edit_core.dep_join_rel(m.dir_rel, wd)
+            }
+            list.push(mut watched_dirs, take joined)
+        }
+        for wi in res.watched_ignores {
+            list.push(mut watched_ignores, dep_edit_core.dep_join_rel(m.dir_rel, wi))
+        }
+    }
+    source.glob.check_combined_tree(m.sources, m.test_sources)
+        ?=> |why| "\(m.manifest_rel): \(why)"
+    m.guests = guest_declarations(m.doc, m.node, m.deps, m.sources, m.test_sources, m.assets)?
+    Ok((take watched_dirs, take watched_ignores))
+}
+
+/// Expands source and test-source globs for every member in `ws` against directory `d`.
+pub fn expand_workspace_dir(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    mut ws: DepWorkspace,
+) -> Result[(List[String], List[String]), String] {
+    let mut watched_dirs: List[String] = []
+    let mut watched_ignores: List[String] = []
+    for i in 0u64 .. list.len(ws.members) {
+        let (dirs, ignores) = expand_member_dir(d, overrides, mut ws.members[i])?
+        for wd in dirs {
+            list.push(mut watched_dirs, clone(wd))
+        }
+        for wi in ignores {
+            list.push(mut watched_ignores, clone(wi))
+        }
+    }
+    Ok((take watched_dirs, take watched_ignores))
+}
+
+/// Expands source globs for `m` against a Git snapshot (used when packing/resolving Git deps).
+pub fn expand_member_git(
+    mut snap: pkg_git.Snapshot,
+    mut m: DepMember,
+) -> Result[(), String] {
+    if !m.has_source_globs && !m.has_test_globs {
+        return Ok(())
+    }
+    let base = clone(m.dir_rel)
+    if m.has_source_globs {
+        let res = source.glob.expand_sources(
+            m.source_specs,
+            false,
+            "sources",
+            scoped fn(op: source.glob.TreeOp) -> Result[source.glob.TreeReply, String] {
+                match op {
+                    source.glob.ListDir(rel) => Ok(
+                        source.glob.Entries(pkg_git.list_dir(mut snap, base, rel)?),
+                    ),
+                    source.glob.ReadGitignore(rel) => {
+                        let path = if string.is_empty(rel) {
+                            ".gitignore"
+                        } else {
+                            "\(rel)/.gitignore"
+                        }
+                        Ok(source.glob.IgnoreFile(pkg_git.file(mut snap, base, path, 1048576)?))
+                    },
+                    source.glob.CheckSymlink(rel) => Ok(
+                        source.glob.LinkTarget(pkg_git.check_symlink(mut snap, base, rel)?),
+                    ),
+                }
+            },
+        )
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        let (pairs, locked) = build_locked_from_expanded(
+            res.sources,
+            scoped fn(path: String) -> Result[Bytes, String] {
+                pkg_git.required(mut snap, base, path, pkg_archive_core.CONTENT_LIMIT)
+            },
+        )
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        m.sources = take pairs
+        m.locked_sources = Some(take locked)
+    }
+    if m.has_test_globs {
+        let res = source.glob.expand_sources(
+            m.test_source_specs,
+            true,
+            "tests.sources",
+            scoped fn(op: source.glob.TreeOp) -> Result[source.glob.TreeReply, String] {
+                match op {
+                    source.glob.ListDir(rel) => Ok(
+                        source.glob.Entries(pkg_git.list_dir(mut snap, base, rel)?),
+                    ),
+                    source.glob.ReadGitignore(rel) => {
+                        let path = if string.is_empty(rel) {
+                            ".gitignore"
+                        } else {
+                            "\(rel)/.gitignore"
+                        }
+                        Ok(source.glob.IgnoreFile(pkg_git.file(mut snap, base, path, 1048576)?))
+                    },
+                    source.glob.CheckSymlink(rel) => Ok(
+                        source.glob.LinkTarget(pkg_git.check_symlink(mut snap, base, rel)?),
+                    ),
+                }
+            },
+        )
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        let (pairs, locked) = build_locked_from_expanded(
+            res.sources,
+            scoped fn(path: String) -> Result[Bytes, String] {
+                pkg_git.required(mut snap, base, path, pkg_archive_core.CONTENT_LIMIT)
+            },
+        )
+            ?=> |why| "\(m.manifest_rel): \(why)"
+        m.test_sources = take pairs
+        m.locked_test_sources = Some(take locked)
+    }
+    source.glob.check_combined_tree(m.sources, m.test_sources)
+        ?=> |why| "\(m.manifest_rel): \(why)"
+    m.guests = guest_declarations(m.doc, m.node, m.deps, m.sources, m.test_sources, m.assets)?
+    Ok(())
+}
+
+/// Expands source globs for `ws` against a `check_revision.Reference` (`Git` expands directly
+/// from the Git tree; `Tree` hydrates pinned file sets from `hirsel.lock` in the reference).
+pub fn expand_workspace_reference(
+    mut pinned: check_revision.Reference,
+    mut ws: DepWorkspace,
+) -> Result[(), String] {
+    let mut any_glob = false
+    for m in view ws.members {
+        if m.has_source_globs || m.has_test_globs {
+            any_glob = true
+            break
+        }
+    }
+    if !any_glob {
+        return Ok(())
+    }
+    let is_git = match view pinned.source {
+        check_revision.Git(..) => true,
+        check_revision.Tree(..) => false,
+    }
+    if !is_git {
+        let lock_rel = dep_edit_core.dep_join_rel(ws.root_rel, "hirsel.lock")
+        let Some(
+            raw_lock,
+        ) = check_revision.file(mut pinned, lock_rel, dep_edit_core.dep_hdata_limits().bytes)? else {
+            return Ok(())
+        }
+        let rows = source.lock.read(raw_lock)?
+        let mut by_id: Map[String, u64] = map.new()
+        for i in 0u64 .. list.len(rows) {
+            map.insert(mut by_id, clone(rows[i].id), i)
+        }
+        for i in 0u64 .. list.len(ws.members) {
+            let has_src = ws.members[i].has_source_globs
+            let has_tst = ws.members[i].has_test_globs
+            if !has_src && !has_tst {
+                continue
+            }
+            let Some(ri) = option.copied(map.get(by_id, ws.members[i].id)) else {
+                continue
+            }
+            let row = view rows[ri]
+            if has_src {
+                if let Some(ls) = view row.sources {
+                    let mut pairs: List[(String, List[String])] = list.with_capacity(list.len(ls))
+                    for item in ls {
+                        let mut segs: List[String] = []
+                        let mut at = 0u64
+                        while let Some((part, next)) = string.next_split(item.module, at, ".") {
+                            list.push(mut segs, clone(part))
+                            at = next
+                        }
+                        list.push(mut pairs, (clone(item.path), take segs))
+                    }
+                    ws.members[i].sources = take pairs
+                    ws.members[i].locked_sources = Some(clone(ls))
+                }
+            }
+            if has_tst {
+                if let Some(ls) = view row.test_sources {
+                    let mut pairs: List[(String, List[String])] = list.with_capacity(list.len(ls))
+                    for item in ls {
+                        let mut segs: List[String] = []
+                        let mut at = 0u64
+                        while let Some((part, next)) = string.next_split(item.module, at, ".") {
+                            list.push(mut segs, clone(part))
+                            at = next
+                        }
+                        list.push(mut pairs, (clone(item.path), take segs))
+                    }
+                    ws.members[i].test_sources = take pairs
+                    ws.members[i].locked_test_sources = Some(clone(ls))
+                }
+            }
+            ws.members[i].guests = guest_declarations(
+                ws.members[i].doc,
+                ws.members[i].node,
+                ws.members[i].deps,
+                ws.members[i].sources,
+                ws.members[i].test_sources,
+                ws.members[i].assets,
+            )?
+        }
+        return Ok(())
+    }
+    for i in 0u64 .. list.len(ws.members) {
+        let has_src = ws.members[i].has_source_globs
+        let has_tst = ws.members[i].has_test_globs
+        if !has_src && !has_tst {
+            continue
+        }
+        let base = clone(ws.members[i].dir_rel)
+        let manifest_rel = clone(ws.members[i].manifest_rel)
+        if ws.members[i].has_source_globs {
+            let res = source.glob.expand_sources(
+                ws.members[i].source_specs,
+                false,
+                "sources",
+                scoped fn(op: source.glob.TreeOp) -> Result[source.glob.TreeReply, String] {
+                    match op {
+                        source.glob.ListDir(rel) => Ok(
+                            source.glob.Entries(
+                                option.unwrap_or(check_revision.list_dir(mut pinned, base, rel)?, []),
+                            ),
+                        ),
+                        source.glob.ReadGitignore(rel) => {
+                            let rel_path = if string.is_empty(rel) {
+                                ".gitignore"
+                            } else {
+                                "\(rel)/.gitignore"
+                            }
+                            Ok(
+                                source.glob.IgnoreFile(
+                                    check_revision.file(
+                                        mut pinned,
+                                        dep_edit_core.dep_join_rel(base, rel_path),
+                                        1048576,
+                                    )?,
+                                ),
+                            )
+                        },
+                        source.glob.CheckSymlink(rel) => Ok(
+                            source.glob.LinkTarget(check_revision.check_symlink(mut pinned, base, rel)?),
+                        ),
+                    }
+                },
+            )
+                ?=> |why| "\(manifest_rel): \(why)"
+            let (pairs, locked) = build_locked_from_expanded(
+                res.sources,
+                scoped fn(path: String) -> Result[Bytes, String] {
+                    match check_revision.file(
+                        mut pinned,
+                        dep_edit_core.dep_join_rel(base, path),
+                        pkg_archive_core.CONTENT_LIMIT,
+                    )? {
+                        Some(take raw) => Ok(take raw),
+                        None => Error("\(path): not found"),
+                    }
+                },
+            )
+                ?=> |why| "\(manifest_rel): \(why)"
+            ws.members[i].sources = take pairs
+            ws.members[i].locked_sources = Some(take locked)
+        }
+        if ws.members[i].has_test_globs {
+            let res = source.glob.expand_sources(
+                ws.members[i].test_source_specs,
+                true,
+                "tests.sources",
+                scoped fn(op: source.glob.TreeOp) -> Result[source.glob.TreeReply, String] {
+                    match op {
+                        source.glob.ListDir(rel) => Ok(
+                            source.glob.Entries(
+                                option.unwrap_or(check_revision.list_dir(mut pinned, base, rel)?, []),
+                            ),
+                        ),
+                        source.glob.ReadGitignore(rel) => {
+                            let rel_path = if string.is_empty(rel) {
+                                ".gitignore"
+                            } else {
+                                "\(rel)/.gitignore"
+                            }
+                            Ok(
+                                source.glob.IgnoreFile(
+                                    check_revision.file(
+                                        mut pinned,
+                                        dep_edit_core.dep_join_rel(base, rel_path),
+                                        1048576,
+                                    )?,
+                                ),
+                            )
+                        },
+                        source.glob.CheckSymlink(rel) => Ok(
+                            source.glob.LinkTarget(check_revision.check_symlink(mut pinned, base, rel)?),
+                        ),
+                    }
+                },
+            )
+                ?=> |why| "\(manifest_rel): \(why)"
+            let (pairs, locked) = build_locked_from_expanded(
+                res.sources,
+                scoped fn(path: String) -> Result[Bytes, String] {
+                    match check_revision.file(
+                        mut pinned,
+                        dep_edit_core.dep_join_rel(base, path),
+                        pkg_archive_core.CONTENT_LIMIT,
+                    )? {
+                        Some(take raw) => Ok(take raw),
+                        None => Error("\(path): not found"),
+                    }
+                },
+            )
+                ?=> |why| "\(manifest_rel): \(why)"
+            ws.members[i].test_sources = take pairs
+            ws.members[i].locked_test_sources = Some(take locked)
+        }
+        source.glob.check_combined_tree(ws.members[i].sources, ws.members[i].test_sources)
+            ?=> |why| "\(manifest_rel): \(why)"
+        ws.members[i].guests = guest_declarations(
+            ws.members[i].doc,
+            ws.members[i].node,
+            ws.members[i].deps,
+            ws.members[i].sources,
+            ws.members[i].test_sources,
+            ws.members[i].assets,
+        )?
+    }
+    Ok(())
 }
 
 fn register_claim(

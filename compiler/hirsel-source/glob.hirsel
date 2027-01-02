@@ -1,0 +1,1062 @@
+// Deterministic manifest source globbing, .gitignore filtering, and module path derivation.
+// Shared by the compiler, lockfile verifier, workspace resolver, pack/publish, and watch mode.
+
+pub type SourceSpec: key =
+    Literal(path: String, module: String)
+    | Glob(pattern: String)
+    | Exclude(pattern: String)
+
+pub type EntryKind: plain + key = Regular | Directory | Symlink | Other
+
+pub type DirEntry: key {
+    name: String,
+    kind: EntryKind,
+}
+
+pub type SymlinkTarget: key =
+    TargetFile
+    | TargetDir(identity: String)
+    | EscapesRoot
+    | Broken
+    | NonRegular
+
+pub type ExpandedSource: key {
+    path: String,
+    module: List[String],
+    explicit: bool,
+}
+
+pub type ExpandResult: key {
+    sources: List[ExpandedSource],
+    watched_dirs: List[String],
+    watched_ignores: List[String],
+}
+
+pub type IgnoreRule: key {
+    base: String,
+    segs: List[String],
+    anchored: bool,
+    dir_only: bool,
+    negated: bool,
+}
+
+pub fn contains_glob_meta(s: String) -> bool {
+    for b in string.as_bytes(s) {
+        if b == b'*' || b == b'?' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_exclude(s: String) -> bool {
+    string.starts_with(s, "!")
+}
+
+pub fn is_pattern(s: String) -> bool {
+    is_exclude(s) || contains_glob_meta(s)
+}
+
+pub fn pairs_have_globs(pairs: List[(String, String)]) -> bool {
+    for (key, _) in pairs {
+        if is_pattern(key) {
+            return true
+        }
+    }
+    false
+}
+
+fn split_slash(path: String) -> List[String] {
+    let mut parts: List[String] = []
+    if string.is_empty(path) {
+        return take parts
+    }
+    let mut at = 0u64
+    while let Some((seg, next)) = string.next_split(path, at, "/") {
+        list.push(mut parts, clone(seg))
+        at = next
+    }
+    take parts
+}
+
+fn join_rel(dir: String, name: String) -> String {
+    if string.is_empty(dir) {
+        clone(name)
+    } else {
+        "\(dir)/\(name)"
+    }
+}
+
+pub fn join_module(parts: List[String]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push(mut out, ".")
+        }
+        string.push(mut out, parts[i])
+    }
+    take out
+}
+
+pub fn ascii_lower(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(list.len(b))
+    for ch in b {
+        list.push(
+            mut out,
+            if ch >= b'A' && ch <= b'Z' {
+                ch + 32u8
+            } else {
+                ch
+            },
+        )
+    }
+    match string.from_utf8(take out) {
+        Ok(take lowered) => take lowered,
+        Error(_) => clone(s),
+    }
+}
+
+/// Mirrors docs/spec/packages.md §Path rules for `.hirsel` source files.
+pub fn valid_source_path(path: String) -> bool {
+    let b = string.as_bytes(path)
+    let n = list.len(b)
+    if n <= 7 || n > 1024 || !string.ends_with(path, ".hirsel") {
+        return false
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if i == start || i - start > 255 {
+                return false
+            }
+            start = i + 1
+        } else {
+            let c = b[i]
+            let head = (c >= b'A' && c <= b'Z')
+                || (c >= b'a' && c <= b'z')
+                || (c >= b'0' && c <= b'9')
+                || c == b'_'
+            if i == start {
+                if !head {
+                    return false
+                }
+            } else if !head && c != b'.' && c != b'-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_ident(part: String) -> bool {
+    if string.is_empty(part) || string.byte_len(part) > 1024 {
+        return false
+    }
+    let Ok(tokens) = lex.scan_source(string.as_bytes(part), 1024) else {
+        return false
+    }
+    list.len(tokens) == 2
+        && lex.kind_of(tokens[0]) == lex.IDENT
+        && int.widen(lex.span_of(tokens[0]).len) == string.byte_len(part)
+}
+
+pub fn valid_module_parts(parts: List[String]) -> bool {
+    if list.is_empty(parts) {
+        return false
+    }
+    for part in parts {
+        if !is_valid_ident(part) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_module_name(name: String) -> Result[List[String], String] {
+    if string.is_empty(name) {
+        return Error("invalid module")
+    }
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(name, at, ".") {
+        if !is_valid_ident(clone(part)) {
+            return Error("invalid module `\(name)`")
+        }
+        list.push(mut parts, clone(part))
+        at = next
+    }
+    if list.is_empty(parts) {
+        return Error("invalid module")
+    }
+    Ok(take parts)
+}
+
+/// Derives a module path deterministically from standard package layout:
+/// strip `.hirsel`, strip leading `src/` (for `sources`) or `tests/` (for `tests.sources`),
+/// split on `/`, and verify every segment is a valid Hirsel identifier.
+pub fn derive_module(path: String, is_test: bool) -> Result[List[String], String] {
+    let Some(stem) = string.strip_suffix(path, ".hirsel") else {
+        return Error("cannot derive module path from \"\(path)\": path does not end in .hirsel")
+    }
+    let trimmed = if is_test {
+        match string.strip_prefix(stem, "tests/") {
+            Some(rest) => rest,
+            None => view stem,
+        }
+    } else {
+        match string.strip_prefix(stem, "src/") {
+            Some(rest) => rest,
+            None => view stem,
+        }
+    }
+    if string.is_empty(trimmed) {
+        return Error("cannot derive module path from \"\(path)\": empty module name")
+    }
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((seg, next)) = string.next_split(trimmed, at, "/") {
+        let seg_str = clone(seg)
+        if !is_valid_ident(seg_str) {
+            return Error(
+                "cannot derive module path from \"\(path)\": segment \"\(seg)\" is not a valid Hirsel module identifier (add an explicit module mapping in hirsel.hdata)",
+            )
+        }
+        list.push(mut parts, take seg_str)
+        at = next
+    }
+    Ok(take parts)
+}
+
+fn has_forbidden_pattern_chars(s: String) -> bool {
+    let raw = string.as_bytes(s)
+    let mut i = 0u64
+    while i < list.len(raw) {
+        let (c, width) = lex.scalar(raw, i)
+        i += width
+        if c == 0x5C || lex.control(c) || lex.bidi(c) {
+            return true
+        }
+    }
+    false
+}
+
+fn normalize_glob_pattern(
+    raw: String,
+    allow_trailing_slash: bool,
+    field: String,
+    display: String,
+) -> Result[String, String] {
+    if string.is_empty(raw) {
+        return Error("\(field): empty pattern \"\(display)\"")
+    }
+    if string.byte_len(raw) > 1024 {
+        return Error("\(field): pattern \"\(display)\" exceeds 1024 bytes")
+    }
+    if has_forbidden_pattern_chars(raw) {
+        return Error("\(field): pattern \"\(display)\" contains forbidden characters")
+    }
+    if string.starts_with(raw, "/") {
+        return Error("\(field): pattern \"\(display)\" resolves outside the package")
+    }
+    let normalized = if string.ends_with(raw, "/") {
+        if !allow_trailing_slash {
+            return Error(
+                "\(field): pattern \"\(display)\" ends with `/` (use `\(raw)**/*.hirsel` to match files inside a directory)",
+            )
+        }
+        let prefix = string.slice(raw, 0, string.byte_len(raw) - 1)
+        if string.is_empty(prefix) {
+            return Error("\(field): invalid pattern \"\(display)\"")
+        }
+        "\(prefix)/**"
+    } else {
+        clone(raw)
+    }
+    if string.byte_len(normalized) > 1024 {
+        return Error("\(field): pattern \"\(display)\" exceeds 1024 bytes")
+    }
+    let mut at = 0u64
+    while let Some((seg, next)) = string.next_split(normalized, at, "/") {
+        at = next
+        if string.is_empty(seg) || seg == "." || seg == ".." {
+            return Error("\(field): pattern \"\(display)\" has an invalid path segment")
+        }
+        if string.byte_len(seg) > 255 {
+            return Error("\(field): pattern \"\(display)\" has a segment over 255 bytes")
+        }
+        if string.contains(seg, "**") && seg != "**" {
+            return Error(
+                "\(field): pattern \"\(display)\" must use `**` only as a whole path segment",
+            )
+        }
+        let sb = string.as_bytes(seg)
+        if sb[0] == b'.' || sb[0] == b'-' {
+            return Error("\(field): pattern \"\(display)\" has an invalid segment \"\(seg)\"")
+        }
+        for c in sb {
+            let ok = (c >= b'A' && c <= b'Z')
+                || (c >= b'a' && c <= b'z')
+                || (c >= b'0' && c <= b'9')
+                || c == b'_'
+                || c == b'.'
+                || c == b'-'
+                || c == b'*'
+                || c == b'?'
+            if !ok {
+                return Error("\(field): pattern \"\(display)\" has an invalid segment \"\(seg)\"")
+            }
+        }
+    }
+    Ok(take normalized)
+}
+
+fn literal_path_refusal(field: String, path: String) -> String {
+    if string.starts_with(path, "/") || path == ".." || string.starts_with(path, "../") {
+        return "\(field): \"\(path)\" resolves outside the package"
+    }
+    if string.byte_len(path) > 1024 {
+        return "\(field): \"\(path)\" breaks the path rules: path over 1024 bytes"
+    }
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        at = next
+        if string.byte_len(part) > 255 {
+            return "\(field): \"\(path)\" breaks the path rules: component over 255 bytes"
+        }
+        let pb = string.as_bytes(part)
+        let mut ok = !list.is_empty(pb)
+        for i in 0u64 .. list.len(pb) {
+            let c = pb[i]
+            let head = (c >= b'A' && c <= b'Z')
+                || (c >= b'a' && c <= b'z')
+                || (c >= b'0' && c <= b'9')
+                || c == b'_'
+            if i == 0 {
+                if !head {
+                    ok = false
+                }
+            } else if !head && c != b'.' && c != b'-' {
+                ok = false
+            }
+        }
+        if !ok {
+            return "\(field): \"\(path)\" breaks the path rules: bad component \"\(part)\""
+        }
+    }
+    "\(field): \"\(path)\" breaks the path rules: does not end in .hirsel"
+}
+
+/// Validates and parses manifest `sources` or `tests.sources` entries into specs.
+/// Returns `(specs, has_globs)`.
+pub fn parse_specs(
+    pairs: List[(String, String)],
+    is_test: bool,
+    field: String,
+) -> Result[(List[SourceSpec], bool), String] {
+    let mut specs: List[SourceSpec] = []
+    let mut has_globs = false
+    let mut has_include = false
+    for (key, module) in pairs {
+        if is_exclude(key) {
+            has_globs = true
+            if !string.is_empty(module) {
+                return Error(
+                    "\(field): exclude pattern \"\(key)\" must map to an empty module string \"\"",
+                )
+            }
+            let inner = clone(string.slice(key, 1, string.byte_len(key)))
+            let pat = normalize_glob_pattern(inner, true, field, key)?
+            list.push(mut specs, Exclude(pattern: take pat))
+        } else if contains_glob_meta(key) {
+            has_globs = true
+            has_include = true
+            if !string.is_empty(module) {
+                return Error(
+                    "\(field): glob pattern \"\(key)\" must map to an empty module string \"\"",
+                )
+            }
+            let pat = normalize_glob_pattern(key, false, field, key)?
+            list.push(mut specs, Glob(pattern: take pat))
+        } else {
+            has_include = true
+            if !valid_source_path(key) {
+                return Error(literal_path_refusal(field, key))
+            }
+            if string.is_empty(module) {
+                let _ = derive_module(key, is_test)?
+            } else {
+                let _ = parse_module_name(module)?
+            }
+            list.push(mut specs, Literal(path: clone(key), module: clone(module)))
+        }
+    }
+    if !is_test && has_globs && !has_include {
+        return Error("\(field): a package lists at least one source")
+    }
+    Ok((take specs, has_globs))
+}
+
+/// Iterative O(M*N) single-segment wildcard matcher (`*` matches 0+ bytes, `?` matches 1 scalar).
+pub fn match_segment(pat: String, seg: String) -> bool {
+    let pb = string.as_bytes(pat)
+    let sb = string.as_bytes(seg)
+    let pn = list.len(pb)
+    let sn = list.len(sb)
+    let mut pi = 0u64
+    let mut si = 0u64
+    let mut star_pi = pn + 1
+    let mut star_si = 0u64
+    while si < sn {
+        if pi < pn && pb[pi] == b'*' {
+            star_pi = pi
+            star_si = si
+            pi += 1
+        } else if pi < pn && pb[pi] == b'?' {
+            let (_, width) = lex.scalar(sb, si)
+            pi += 1
+            si += width
+        } else if pi < pn && pb[pi] == sb[si] {
+            pi += 1
+            si += 1
+        } else if star_pi <= pn {
+            pi = star_pi + 1
+            star_si += 1
+            si = star_si
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pb[pi] == b'*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+/// Iterative segment-level glob matcher where `**` matches 0 or more whole path segments.
+pub fn match_segments(pat_segs: List[String], path_segs: List[String]) -> bool {
+    let pn = list.len(pat_segs)
+    let sn = list.len(path_segs)
+    let mut pi = 0u64
+    let mut si = 0u64
+    let mut dstar_pi = pn + 1
+    let mut dstar_si = 0u64
+    while si < sn {
+        if pi < pn && pat_segs[pi] == "**" {
+            dstar_pi = pi
+            dstar_si = si
+            pi += 1
+        } else if pi < pn && match_segment(pat_segs[pi], path_segs[si]) {
+            pi += 1
+            si += 1
+        } else if dstar_pi <= pn {
+            pi = dstar_pi + 1
+            dstar_si += 1
+            si = dstar_si
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat_segs[pi] == "**" {
+        pi += 1
+    }
+    pi == pn
+}
+
+pub fn match_glob(pattern: String, path: String) -> bool {
+    match_segments(split_slash(pattern), split_slash(path))
+}
+
+/// Returns true if any descendant file strictly below `dir` could match `pattern`.
+pub fn dir_could_match(pattern: String, dir: String) -> bool {
+    let pat_segs = split_slash(pattern)
+    let dir_segs = split_slash(dir)
+    dir_segs_could_match(pat_segs, dir_segs)
+}
+
+fn dir_segs_could_match(pat_segs: List[String], dir_segs: List[String]) -> bool {
+    let pn = list.len(pat_segs)
+    let dn = list.len(dir_segs)
+    if pn == 0 {
+        return false
+    }
+    if dn == 0 {
+        return true
+    }
+    let mut pi = 0u64
+    let mut di = 0u64
+    let mut dstar_pi = pn + 1
+    let mut dstar_di = 0u64
+    while di < dn {
+        if pi < pn && pat_segs[pi] == "**" {
+            dstar_pi = pi
+            dstar_di = di
+            pi += 1
+            if pi == pn {
+                return true
+            }
+        } else if pi < pn && match_segment(pat_segs[pi], dir_segs[di]) {
+            pi += 1
+            di += 1
+        } else if dstar_pi <= pn {
+            pi = dstar_pi + 1
+            dstar_di += 1
+            di = dstar_di
+        } else {
+            return false
+        }
+    }
+    // We matched all segments of `dir`; children exist below `dir` iff either we have
+    // at least one remaining pattern segment, or a `**` can absorb further segments.
+    pi < pn || dstar_pi <= pn
+}
+
+/// Parses one `.gitignore` file located at directory `base_dir` ("" for package root).
+pub fn parse_gitignore(base_dir: String, raw: Bytes) -> List[IgnoreRule] {
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return []
+    }
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut rules: List[IgnoreRule] = []
+    let mut start = 0u64
+    for i in 0u64 .. n + 1 {
+        if i != n && b[i] != b'\n' {
+            continue
+        }
+        let mut end = i
+        if end > start && b[end - 1] == b'\r' {
+            end -= 1
+        }
+        let line_start = start
+        start = i + 1
+        if line_start == end {
+            continue
+        }
+        // Strip trailing unescaped spaces.
+        let mut hi = end
+        while hi > line_start && b[hi - 1] == b' ' {
+            let mut slashes = 0u64
+            let mut k = hi - 1
+            while k > line_start && b[k - 1] == b'\\' {
+                slashes += 1
+                k -= 1
+            }
+            if slashes % 2 == 1 {
+                break
+            }
+            hi -= 1
+        }
+        if line_start == hi {
+            continue
+        }
+        if b[line_start] == b'#' {
+            continue
+        }
+        let mut lo = line_start
+        let mut negated = false
+        if b[lo] == b'!' {
+            negated = true
+            lo += 1
+        }
+        if lo >= hi {
+            continue
+        }
+        // Unescape backslash escapes (`\#`, `\!`, `\ `, `\\`, etc.).
+        let mut buf: Bytes = list.with_capacity(hi - lo)
+        let mut p = lo
+        while p < hi {
+            if b[p] == b'\\' && p + 1 < hi {
+                p += 1
+            }
+            list.push(mut buf, b[p])
+            p += 1
+        }
+        let Ok(mut pat) = string.from_utf8(take buf) else {
+            continue
+        }
+        if string.is_empty(pat) {
+            continue
+        }
+        let mut dir_only = false
+        if string.ends_with(pat, "/") {
+            dir_only = true
+            pat = clone(string.slice(pat, 0, string.byte_len(pat) - 1))
+        }
+        if string.is_empty(pat) {
+            continue
+        }
+        let mut anchored = false
+        if string.starts_with(pat, "/") {
+            anchored = true
+            pat = clone(string.slice(pat, 1, string.byte_len(pat)))
+        }
+        if string.is_empty(pat) {
+            continue
+        }
+        if string.contains(pat, "/") {
+            anchored = true
+        }
+        let segs = split_slash(pat)
+        if list.is_empty(segs) {
+            continue
+        }
+        list.push(
+            mut rules,
+            IgnoreRule(
+                base: clone(base_dir),
+                segs: take segs,
+                anchored: anchored,
+                dir_only: dir_only,
+                negated: negated,
+            ),
+        )
+    }
+    take rules
+}
+
+fn rule_matches(rule: IgnoreRule, rel: String, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false
+    }
+    let sub = if string.is_empty(rule.base) {
+        clone(rel)
+    } else {
+        let prefix = "\(rule.base)/"
+        let Some(rest) = string.strip_prefix(rel, prefix) else {
+            return false
+        }
+        clone(rest)
+    }
+    let sub_segs = split_slash(sub)
+    if list.is_empty(sub_segs) {
+        return false
+    }
+    if rule.anchored {
+        match_segments(rule.segs, sub_segs)
+    } else {
+        match_segment(rule.segs[0], sub_segs[list.len(sub_segs) - 1])
+    }
+}
+
+/// Evaluates active `.gitignore` rules in outer-to-inner order; last match wins.
+pub fn is_ignored(rules: List[IgnoreRule], rel: String, is_dir: bool) -> bool {
+    let mut ignored = false
+    for rule in rules {
+        if rule_matches(rule, rel, is_dir) {
+            ignored = !rule.negated
+        }
+    }
+    ignored
+}
+
+fn specs_match_file(specs: List[SourceSpec], rel: String) -> bool {
+    let mut included = false
+    for spec in specs {
+        match spec {
+            Glob(pattern: pat) => {
+                if match_glob(pat, rel) {
+                    included = true
+                }
+            },
+            Exclude(pattern: pat) => {
+                if match_glob(pat, rel) {
+                    included = false
+                }
+            },
+            Literal(..) => {},
+        }
+    }
+    included
+}
+
+fn dir_could_be_included(specs: List[SourceSpec], dir: String) -> bool {
+    let dir_segs = split_slash(dir)
+    let n = list.len(specs)
+    // Track whether any Glob can reach beneath `dir` without being unconditionally
+    // cancelled by a later whole-directory Exclude (`!dir/**`).
+    let mut active = false
+    for i in 0u64 .. n {
+        match specs[i] {
+            Glob(pattern: pat) => {
+                if dir_segs_could_match(split_slash(pat), dir_segs) {
+                    active = true
+                }
+            },
+            Exclude(pattern: pat) => {
+                if active && !string.is_empty(dir) {
+                    // Check if Exclude covers `dir/**` (e.g. `dir/**` or `**/dir/**`).
+                    let pat_segs = split_slash(pat)
+                    let pn = list.len(pat_segs)
+                    if pn >= 1 && pat_segs[pn - 1] == "**" {
+                        let prefix = list.slice(pat_segs, 0, pn - 1)
+                        if match_segments(prefix, dir_segs) {
+                            active = false
+                        }
+                    }
+                }
+            },
+            Literal(..) => {},
+        }
+    }
+    active
+}
+
+fn sort_strings_dedup(take raw: List[String]) -> List[String] {
+    let mut items = take raw
+    list.sort_ordered(mut items)
+    let mut out: List[String] = []
+    for item in items {
+        if list.is_empty(out) || out[list.len(out) - 1] != item {
+            list.push(mut out, clone(item))
+        }
+    }
+    take out
+}
+
+fn sort_expanded(take raw: List[ExpandedSource]) -> List[ExpandedSource] {
+    let items = take raw
+    let n = list.len(items)
+    if n <= 1 {
+        return take items
+    }
+    let mut order: List[(String, u64)] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut order, (clone(items[i].path), i))
+    }
+    list.sort_ordered(mut order)
+    let mut sorted: List[ExpandedSource] = list.with_capacity(n)
+    for (_, idx) in order {
+        list.push(mut sorted, clone(items[idx]))
+    }
+    take sorted
+}
+
+/// Enforces ASCII case-collision freedom, tree prefix freedom, and module-path collision
+/// freedom across resolved sources. Two files may share a module ONLY if BOTH were given
+/// explicit non-empty module mappings in `hirsel.hdata`.
+pub fn check_expanded_invariants(
+    items: List[ExpandedSource],
+    is_test: bool,
+    field: String,
+) -> Result[(), String] {
+    if !is_test && list.is_empty(items) {
+        return Error("\(field): glob patterns matched no source files")
+    }
+    let mut files: Map[String, String] = map.new()
+    let mut dirs: Map[String, String] = map.new()
+    let mut modules: Map[String, (String, bool)] = map.new()
+    for item in items {
+        let path = view item.path
+        if !valid_source_path(path) {
+            return Error("\(field): \"\(path)\" breaks the path rules")
+        }
+        let lower = ascii_lower(path)
+        if let Some(prev) = map.get(files, lower) {
+            if prev == path {
+                return Error("\(field): duplicate source path \"\(path)\"")
+            }
+            return Error("\(field): case collision between \"\(prev)\" and \"\(path)\"")
+        }
+        if let Some(prev_dir) = map.get(dirs, lower) {
+            return Error(
+                "\(field): conflicting source path \"\(path)\" collides with directory \"\(prev_dir)\"",
+            )
+        }
+        map.insert(mut files, clone(lower), clone(path))
+        let b = string.as_bytes(path)
+        for i in 0u64 .. list.len(b) {
+            if b[i] != b'/' {
+                continue
+            }
+            let orig = clone(string.slice(path, 0, i))
+            let low = clone(string.slice(lower, 0, i))
+            if let Some(prev_file) = map.get(files, low) {
+                return Error(
+                    "\(field): conflicting source path \"\(path)\" collides with file \"\(prev_file)\"",
+                )
+            }
+            if let Some(prev_dir) = map.get(dirs, low) {
+                if prev_dir != orig {
+                    return Error(
+                        "\(field): directory case collision between \"\(prev_dir)\" and \"\(orig)\"",
+                    )
+                }
+            } else {
+                map.insert(mut dirs, take low, take orig)
+            }
+        }
+        let mod_name = join_module(item.module)
+        if let Some((prev_path, prev_explicit)) = map.get(modules, mod_name) {
+            if !(prev_explicit && item.explicit) {
+                return Error(
+                    "\(field): module collision for `\(mod_name)`: both \"\(prev_path)\" and \"\(path)\" map to module `\(mod_name)`",
+                )
+            }
+        } else {
+            map.insert(mut modules, take mod_name, (clone(path), item.explicit))
+        }
+    }
+    Ok(())
+}
+
+/// Checks combined `sources` and `tests.sources` for cross-set duplicates, case collisions,
+/// and file/directory prefix conflicts.
+pub fn check_combined_tree(
+    sources: List[(String, List[String])],
+    test_sources: List[(String, List[String])],
+) -> Result[(), String] {
+    let mut files: Map[String, String] = map.new()
+    let mut dirs: Map[String, String] = map.new()
+    let mut all: List[String] = list.with_capacity(list.len(sources) + list.len(test_sources))
+    for (p, _) in sources {
+        list.push(mut all, clone(p))
+    }
+    for (p, _) in test_sources {
+        list.push(mut all, clone(p))
+    }
+    for path in all {
+        let lower = ascii_lower(path)
+        if let Some(prev) = map.get(files, lower) {
+            if prev == path {
+                return Error("duplicate source path \"\(path)\"")
+            }
+            return Error("case collision between \"\(prev)\" and \"\(path)\"")
+        }
+        if let Some(prev_dir) = map.get(dirs, lower) {
+            return Error("conflicting source path \"\(path)\" collides with directory \"\(prev_dir)\"")
+        }
+        map.insert(mut files, clone(lower), clone(path))
+        let b = string.as_bytes(path)
+        for i in 0u64 .. list.len(b) {
+            if b[i] != b'/' {
+                continue
+            }
+            let orig = clone(string.slice(path, 0, i))
+            let low = clone(string.slice(lower, 0, i))
+            if let Some(prev_file) = map.get(files, low) {
+                return Error("conflicting source path \"\(path)\" collides with file \"\(prev_file)\"")
+            }
+            if let Some(prev_dir) = map.get(dirs, low) {
+                if prev_dir != orig {
+                    return Error(
+                        "directory case collision between \"\(prev_dir)\" and \"\(orig)\"",
+                    )
+                }
+            } else {
+                map.insert(mut dirs, take low, take orig)
+            }
+        }
+    }
+    Ok(())
+}
+
+type WalkFrame {
+    dir: String,
+    depth: u64,
+    rules: List[IgnoreRule],
+}
+
+pub type TreeOp =
+    ListDir(String)
+    | ReadGitignore(String)
+    | CheckSymlink(String)
+
+pub type TreeReply =
+    Entries(List[DirEntry])
+    | IgnoreFile(Option[Bytes])
+    | LinkTarget(SymlinkTarget)
+
+/// Deterministically expands `specs` against a directory tree abstraction.
+/// - Honors `.gitignore` (root + nested) and skips hidden dot-entries during glob traversal.
+/// - Explicit `Literal` entries bypass `.gitignore` and override any glob-derived module for the same path.
+/// - Sorts resolved sources bytewise, rejects escaping symlinks, symlink cycles, non-regular files,
+///   case collisions, module-path collisions (naming both files), and empty production match.
+pub fn expand_sources(
+    specs: List[SourceSpec],
+    is_test: bool,
+    field: String,
+    query: scoped fn(TreeOp) -> Result[TreeReply, String],
+) -> Result[ExpandResult, String] {
+    let mut has_glob_include = false
+    for spec in specs {
+        if let Glob(..) = spec {
+            has_glob_include = true
+        }
+    }
+    let mut glob_matches: List[String] = []
+    let mut watched_dirs: List[String] = []
+    let mut watched_ignores: List[String] = []
+    let mut seen_symlink_dirs: Map[String, bool] = map.new()
+
+    if has_glob_include {
+        let mut stack: List[WalkFrame] = [WalkFrame(dir: "", depth: 0, rules: [])]
+        while let Some(frame) = list.pop(mut stack) {
+            if frame.depth > 64 {
+                return Error("\(field): directory traversal exceeded depth limit at \"\(frame.dir)\"")
+            }
+            list.push(
+                mut watched_dirs,
+                if string.is_empty(frame.dir) {
+                    "."
+                } else {
+                    clone(frame.dir)
+                },
+            )
+            let mut active_rules = clone(frame.rules)
+            let IgnoreFile(take maybe_ignore) = query(ReadGitignore(clone(frame.dir)))? else {
+                return Error("\(field): internal glob tree reply mismatch")
+            }
+            if let Some(ignore_bytes) = maybe_ignore {
+                list.push(mut watched_ignores, join_rel(frame.dir, ".gitignore"))
+                let local_rules = parse_gitignore(frame.dir, ignore_bytes)
+                for r in local_rules {
+                    list.push(mut active_rules, clone(r))
+                }
+            }
+            let Entries(take raw_entries) = query(ListDir(clone(frame.dir)))? else {
+                return Error("\(field): internal glob tree reply mismatch")
+            }
+            // Sort directory entries bytewise so traversal and diagnostics are 100% deterministic.
+            let mut order: List[(String, u64)] = list.with_capacity(list.len(raw_entries))
+            for i in 0u64 .. list.len(raw_entries) {
+                list.push(mut order, (clone(raw_entries[i].name), i))
+            }
+            list.sort_ordered(mut order)
+            // Collect subdirs in forward order, then push onto LIFO stack in reverse so we visit
+            // lexicographically first directories first.
+            let mut subdirs: List[String] = []
+            for (_, idx) in order {
+                let entry = view raw_entries[idx]
+                // Skip all hidden dot-files and dot-directories (.git, .hirsel*, etc.).
+                if string.is_empty(entry.name) || string.starts_with(entry.name, ".") {
+                    continue
+                }
+                let rel = join_rel(frame.dir, entry.name)
+                if string.byte_len(rel) > 1024 {
+                    continue
+                }
+                match entry.kind {
+                    Directory => {
+                        if is_ignored(active_rules, rel, true) {
+                            continue
+                        }
+                        if dir_could_be_included(specs, rel) {
+                            list.push(mut subdirs, take rel)
+                        }
+                    },
+                    Regular => {
+                        if is_ignored(active_rules, rel, false) {
+                            continue
+                        }
+                        if specs_match_file(specs, rel) {
+                            list.push(mut glob_matches, take rel)
+                        }
+                    },
+                    Symlink => {
+                        let maybe_file = !is_ignored(active_rules, rel, false)
+                            && specs_match_file(specs, rel)
+                        let maybe_dir = !is_ignored(active_rules, rel, true)
+                            && dir_could_be_included(specs, rel)
+                        if !maybe_file && !maybe_dir {
+                            continue
+                        }
+                        let LinkTarget(take target) = query(CheckSymlink(clone(rel)))? else {
+                            return Error("\(field): internal glob tree reply mismatch")
+                        }
+                        match target {
+                            EscapesRoot => {
+                                return Error(
+                                    "\(field): \"\(rel)\" is a symbolic link escaping the package root",
+                                )
+                            },
+                            Broken => {
+                                return Error("\(field): \"\(rel)\" is a broken symbolic link")
+                            },
+                            NonRegular => {
+                                if maybe_file {
+                                    return Error("\(field): \"\(rel)\" is not a regular file")
+                                }
+                            },
+                            TargetFile => {
+                                if maybe_file {
+                                    list.push(mut glob_matches, take rel)
+                                }
+                            },
+                            TargetDir(identity: id) => {
+                                if maybe_dir {
+                                    if map.contains(seen_symlink_dirs, id) {
+                                        return Error(
+                                            "\(field): symbolic link cycle at \"\(rel)\"",
+                                        )
+                                    }
+                                    map.insert(mut seen_symlink_dirs, clone(id), true)
+                                    list.push(mut subdirs, take rel)
+                                }
+                            },
+                        }
+                    },
+                    Other => {
+                        if !is_ignored(active_rules, rel, false) && specs_match_file(specs, rel) {
+                            return Error("\(field): \"\(rel)\" is not a regular file")
+                        }
+                    },
+                }
+            }
+            let mut k = list.len(subdirs)
+            while k > 0 {
+                k -= 1
+                list.push(
+                    mut stack,
+                    WalkFrame(
+                        dir: clone(subdirs[k]),
+                        depth: frame.depth + 1,
+                        rules: clone(active_rules),
+                    ),
+                )
+            }
+        }
+    }
+
+    // Merge explicit literals (which bypass .gitignore and override glob module mappings)
+    // with glob-matched files.
+    let mut literal_paths: Map[String, bool] = map.new()
+    let mut resolved: List[ExpandedSource] = []
+    for spec in specs {
+        if let Literal(path: p, module: m) = spec {
+            if map.contains(literal_paths, p) {
+                return Error("\(field): duplicate source path \"\(p)\"")
+            }
+            map.insert(mut literal_paths, clone(p), true)
+            let (parts, is_explicit) = if string.is_empty(m) {
+                (derive_module(p, is_test)?, false)
+            } else {
+                (parse_module_name(m)?, true)
+            }
+            list.push(
+                mut resolved,
+                ExpandedSource(path: clone(p), module: take parts, explicit: is_explicit),
+            )
+        }
+    }
+    let unique_glob = sort_strings_dedup(take glob_matches)
+    for path in unique_glob {
+        if map.contains(literal_paths, path) {
+            continue
+        }
+        if !valid_source_path(path) {
+            return Error("\(field): \"\(path)\" breaks the path rules")
+        }
+        let parts = derive_module(path, is_test)?
+        list.push(mut resolved, ExpandedSource(path: clone(path), module: take parts, explicit: false))
+    }
+
+    let sorted = sort_expanded(take resolved)
+    check_expanded_invariants(sorted, is_test, field)?
+
+    Ok(ExpandResult(
+        sources: take sorted,
+        watched_dirs: sort_strings_dedup(take watched_dirs),
+        watched_ignores: sort_strings_dedup(take watched_ignores),
+    ))
+}
