@@ -177,6 +177,7 @@ type WideLoop {
     quiet: List[u64],
     // Dead address events omitted from the wide body.
     skip: List[u64],
+    dead_counts: List[u64],
     // Frame places the loop loads and stores as halves, by slot. Loads take the value a register
     // holds. Stores to `held` ones stay in the loop, and `sunk` ones are written on the way out.
     held: List[u64],
@@ -1016,6 +1017,7 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
         fixed: [machine.NO_REG; 3],
         quiet: [],
         skip: [],
+        dead_counts: [],
         held: [],
         sunk: [],
         late: [],
@@ -6438,6 +6440,43 @@ fn wide_product(p: machine.Plan, at: At, o: machine.Op) -> Option[(u8, u8, u8)] 
     Some((d, scale, shift))
 }
 
+fn wide_shift(w: WideLoop, starts: List[u64], turn: u64, e: u64) -> Option[Bmi] {
+    if e >= list.len(w.events) { return None }
+    let (at, WideRun(machine.Shift(op: op, dst: d))) = w.events[e] else { return None }
+    let pp = bmi_shift_prefix(op)?
+    if list.contains(w.skip, e) || !wide_flags_dead_after(w, e) { return None }
+    let mut start = e
+    let mut src = d
+    let mut count = machine.RCX
+    while start > 0 && start != turn && e - start < 2 && starts[start] == starts[start + 1] {
+        let (
+            here, WideRun(machine.Move(dst: machine.Reg(r), src: machine.Reg(s))),
+        ) = w.events[start - 1] else { break }
+        if here.block != at.block || s >= 16 || s == machine.RSP || list.contains(w.skip, start - 1)
+            || r != d && (r != machine.RCX || !list.contains(w.dead_counts, e)) {
+            break
+        }
+        if src == r { src = s }
+        if count == r { count = s }
+        start -= 1
+    }
+    Some(Bmi(
+        start: start, end: e + 1, dead: 0, pp: pp, dst: d, src: src,
+        other: count, wide: true, input: Count,
+    ))
+}
+
+fn wide_shift_copy(w: WideLoop, starts: List[u64], turn: u64, e: u64) -> bool {
+    if let WideRun(machine.Move(dst: machine.Reg(_), src: machine.Reg(_))) = w.events[e].1 {
+        for j in e + 1 .. e + 3 {
+            if let Some(t) = wide_shift(w, starts, turn, j) && t.start <= e {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // The word event `e` copies for the small product the very next event makes of it.
 fn wide_copied(p: machine.Plan, w: WideLoop, starts: List[u64], turn: u64, e: u64) -> Option[u8] {
     let next = e + 1
@@ -6935,13 +6974,18 @@ fn wide_body(
             } else if !wide_vector(o)
                 && !wide_joins(w, e)
                 && !list.contains(w.skip, e)
-                && wide_copied(p, w, starts, turn, e) == None {
-                let from = if e == 0 {
-                    None
+                && wide_copied(p, w, starts, turn, e) == None
+                && !wide_shift_copy(w, starts, turn, e) {
+                if let Some(t) = wide_shift(w, starts, turn, e) {
+                    bmi_op(mut a, t)?
                 } else {
-                    wide_copied(p, w, starts, turn, e - 1)
+                    let from = if e == 0 {
+                        None
+                    } else {
+                        wide_copied(p, w, starts, turn, e - 1)
+                    }
+                    wide_run(mut a, p, at, o, from)?
                 }
-                wide_run(mut a, p, at, o, from)?
             },
             WidePay(_) => {
                 insn(mut a, b"\x49\x8b\x46\x10")?
@@ -7444,6 +7488,9 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                 } else if let machine.Pack(dst: d, ..) = o && d < 16 {
                     live = live & ~reg_bit(d)
                 } else if !wide_vector(o) && !wide_joins(w, e) {
+                    if let machine.Shift(..) = o && pass == 1 && live & reg_bit(machine.RCX) == 0 {
+                        list.push(mut w.dead_counts, e)
+                    }
                     let dead = match o {
                         machine.Address(dst: d, ..) if d < 16 && live & reg_bit(d) == 0 => true,
                         machine.Move(
