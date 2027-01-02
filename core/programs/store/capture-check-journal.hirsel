@@ -1,4 +1,4 @@
-pkg type CheckBranch {
+pkg type CheckHolder {
     head: u64,
     id: u32,
     name_start: u32,
@@ -6,48 +6,76 @@ pkg type CheckBranch {
     keyed: bool
 }
 
-pkg type CheckProjectorPin {
-    name: String,
-    version: u64,
-    branch: u32,
-    keyed: bool
-}
-
+// The sorted branch prefix and the projector slots share the holder and
+// name budgets. A projector's id is the branch of its held head.
 pkg type CheckJournal {
-    branches: List[CheckBranch],
-    pins: List[CheckProjectorPin],
+    holders: List[CheckHolder],
+    branch_count: u64,
     names: Bytes,
     next_branch: u32,
     record_bytes: u64,
     limits: store.StoreLimits
 }
 
-pkg fn check_branch_slot(branches: List[CheckBranch], id: u32) -> Option[u64] {
+pkg fn check_branch_slot(state: CheckJournal, id: u32) -> Option[u64] {
     let mut lo = 0u64
-    let mut hi = list.len(branches)
+    let mut hi = state.branch_count
     while lo < hi limit int.saturating_sub(hi, lo) {
         let mid = lo + (hi - lo) / 2
-        if branches[mid].id < id {
+        if state.holders[mid].id < id {
             lo = mid + 1
         } else {
             hi = mid
         }
     }
-    if lo == list.len(branches) || branches[lo].id != id {
+    if lo == state.branch_count || state.holders[lo].id != id {
         None
     } else {
         Some(lo)
     }
 }
 
-pkg fn check_add_branch(mut state: CheckJournal, id: u32, head: u64, name: String, keyed: bool) {
+fn check_add_holder(
+    mut state: CheckJournal,
+    slot: u64,
+    id: u32,
+    head: u64,
+    name: String,
+    keyed: bool,
+) {
     let first: u32 = int.truncate(list.len(state.names))
     let width: u8 = int.truncate(string.byte_len(name))
     list.append(mut state.names, string.as_bytes(name))
-    list.push(
-        mut state.branches,
-        CheckBranch(head: head, id: id, name_start: first, name_width: width, keyed: keyed),
+    list.insert(
+        mut state.holders,
+        slot,
+        CheckHolder(head: head, id: id, name_start: first, name_width: width, keyed: keyed),
     )
+}
+
+pkg fn check_add_branch(mut state: CheckJournal, id: u32, head: u64, name: String, keyed: bool) {
+    let slot = state.branch_count
+    check_add_holder(mut state, slot, id, head, name, keyed)
+    state.branch_count += 1
+}
+
+pkg fn check_add_pin(mut state: CheckJournal, id: u32, head: u64, name: String, keyed: bool) {
+    let slot = list.len(state.holders)
+    check_add_holder(mut state, slot, id, head, name, keyed)
+}
+
+fn check_remove_pin(mut state: CheckJournal, slot: u64) {
+    let held = list.remove(mut state.holders, slot)
+    let first: u64 = int.widen(held.name_start)
+    let width: u64 = int.widen(held.name_width)
+    let end = list.len(state.names)
+    list.copy_within(mut state.names, first + width, first, end - first - width)
+    list.truncate(mut state.names, end - width)
+    for i in 0 .. list.len(state.holders) {
+        if state.holders[i].name_start > held.name_start {
+            state.holders[i].name_start -= int.widen(held.name_width)
+        }
+    }
 }
 
 pkg fn check_journal_fork(
@@ -57,23 +85,23 @@ pkg fn check_journal_fork(
     raw: Bytes,
 ) -> Result[(), store.Error] {
     let forked = format.journal_decode_fork(path, raw)?
-    let Some(parent) = check_branch_slot(state.branches, forked.parent) else {
+    let Some(parent) = check_branch_slot(state, forked.parent) else {
         return Error(format.disk_fault(path, at, Malformed))
     }
     if forked.id < state.next_branch
         || forked.id == 4294967295
-        || forked.forked_at != state.branches[parent].head {
+        || forked.forked_at != state.holders[parent].head {
         return Error(format.disk_fault(path, at, Malformed))
     }
     let name_bytes = string.as_bytes(forked.name)
-    for source in state.branches {
+    for source in list.slice(state.holders, 0, state.branch_count) {
         let first: u64 = int.widen(source.name_start)
         let width: u64 = int.widen(source.name_width)
         if list.slice(state.names, first, first + width) == name_bytes {
             return Error(format.disk_fault(path, at, Malformed))
         }
     }
-    let keyed = state.branches[parent].keyed
+    let keyed = state.holders[parent].keyed
     let charge = pages.branch_record_bytes(forked.name)
         + (
             if keyed {
@@ -105,44 +133,42 @@ pkg fn check_journal_projector(
         head,
         edit,
     ) = format.journal_decode_projector(path, raw)?
-    if state.branches[0].id != 0 || state.branches[0].head != head {
+    if state.holders[0].id != 0 || state.holders[0].head != head {
         return Error(format.disk_fault(path, at, Malformed))
     }
-    let found = list.binary_search_by(
-        state.pins,
-        scoped fn(held: CheckProjectorPin) -> Order {
-            order.compare(held.name, name)
-        },
-    )
+    let spelling = string.as_bytes(name)
+    let mut found: Option[u64] = None
+    let mut retained = false
+    for i in state.branch_count .. list.len(state.holders) {
+        let held = state.holders[i]
+        let first: u64 = int.widen(held.name_start)
+        let width: u64 = int.widen(held.name_width)
+        let other = list.slice(state.names, first, first + width)
+        if other == spelling {
+            found = Some(i)
+        } else if held.id == 0 && format.projector_sibling_bytes(spelling, other) {
+            retained = true
+        }
+    }
     match (edit, found) {
-        (HoldHead(_), Error(slot)) => {
-            let keyed = state.branches[0].keyed
+        (HoldHead(_), None) => {
+            let keyed = state.holders[0].keyed
             let charge = projector_charge(name, keyed)
             if charge > int.saturating_sub(state.limits.meta, state.record_bytes) {
                 return Error(format.disk_fault(path, at, Malformed))
             }
-            list.insert(
-                mut state.pins,
-                slot,
-                CheckProjectorPin(name: take name, version: head, branch: 0, keyed),
-            )
+            check_add_pin(mut state, 0, head, name, keyed)
             state.record_bytes += charge
         },
-        (ReleaseBase(version), Ok(slot)) if version == state.pins[slot].version => {
-            let mut retained = false
-            for other in state.pins {
-                if other.branch == 0 && format.projector_siblings(name, other.name) {
-                    retained = true
-                    break
-                }
-            }
-            if state.pins[slot].branch != 0 || !retained {
+        (ReleaseBase(version), Some(slot)) => {
+            let held = state.holders[slot]
+            if !retained || held.id != 0 || held.head != version {
                 return Error(format.disk_fault(path, at, Malformed))
             }
-            state.record_bytes -= projector_charge(name, state.pins[slot].keyed)
-            let _ = list.remove(mut state.pins, slot)
+            state.record_bytes -= projector_charge(name, held.keyed)
+            check_remove_pin(mut state, slot)
         },
-        (HoldHead(_), Ok(_)) | (ReleaseBase(_), Ok(_) | Error(_)) => {
+        (HoldHead(_), Some(_)) | (ReleaseBase(_), None) => {
             return Error(format.disk_fault(path, at, Malformed))
         },
     }
@@ -164,9 +190,10 @@ pkg fn check_journal_activation(
     raw: Bytes,
 ) -> Result[(), store.Error] {
     let act = format.journal_decode_activation(path, raw)?
-    if list.len(state.branches) != 1u64
-        || state.branches[0u64].id != 0u32
-        || state.branches[0u64].head != 0u64
+    if state.branch_count != 1
+        || list.len(state.holders) != 1u64
+        || state.holders[0u64].id != 0u32
+        || state.holders[0u64].head != 0u64
         || act.payload > types.transaction_limit(state.limits) {
         return Error(format.disk_fault(path, at, Malformed))
     }
@@ -183,6 +210,6 @@ pkg fn check_journal_activation(
             }
         }
     }
-    state.branches[0u64].head = 1u64
+    state.holders[0u64].head = 1u64
     Ok(())
 }
