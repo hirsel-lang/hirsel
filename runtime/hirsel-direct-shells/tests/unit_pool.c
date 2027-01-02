@@ -2145,6 +2145,12 @@ static void handoff_bound(Word ctx) {
 static Channel order_ch[HANDOFF_CAPACITY], order_full;
 static atomic_uint order_held, order_go, order_started, order_at[HANDOFF_CAPACITY];
 
+static uint8_t sibling_send(Word ctx, Word *result, Word *input) {
+    assert(hirsel_core_send(ctx, order_full.sender, input, 0).kind == 1);
+    *result = *input;
+    return 0;
+}
+
 static uint8_t order_hold(Word ctx, Word *result, Word *input) {
     (void)ctx;
     atomic_fetch_add(&order_held, 1);
@@ -2354,9 +2360,10 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     // The only available worker parks both callers and sends both replies.
     // A second reply must not send the first to a held peer. Repeat so a
     // periodic steal coinciding with the first wake cannot mask a reversal.
-    // Wait on a plain reply word instead of joining in the last two
-    // waves. The direct switch must still serve the first caller first.
-    for (unsigned wave = 0; wave < 4; ++wave) {
+    // Waves 2 and 3 use a plain reply word instead of joining. In the
+    // final wave a sibling waits for room after both replies. It
+    // woke neither caller, so it must not move the second ahead of the first.
+    for (unsigned wave = 0; wave < 5; ++wave) {
         Word callers[2];
         atomic_store(&reply_order, 0);
         for (Word i = 0; i < 2; ++i) {
@@ -2366,14 +2373,26 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
             assert((v = conn_take(ctx, fair_ready)) == i);
             await_park(callers[i], 0);
         }
-        for (Word i = 0; i < 2; ++i) {
-            Word v = i;
-            conn_put(ctx, replies[i], v);
+        Word sibling = 0, v = 7;
+        if (wave == 4) {
+            order_full = hirsel_core_channel_new(ctx, 1, words.input, 0);
+            assert(hirsel_core_send(ctx, order_full.sender, &v, 0).kind == 1);
+            Spawn s = hirsel_core_spawn(ctx, 10, 4096, &v, sibling_send, words, 0);
+            assert(s.task && !s.status);
+            sibling = s.task;
         }
+        for (Word i = 0; i < 2; ++i) conn_put(ctx, replies[i], i);
         for (Word i = 0; i < 2; ++i) {
-            if (wave >= 2) assert(conn_take(ctx, fair_ready) == i);
+            if (wave & 2) assert(conn_take(ctx, fair_ready) == i);
             assert(collect(ctx, callers[i]) == i);
             conn_close(ctx, replies[i]);
+        }
+        if (sibling) {
+            assert(hirsel_core_receive(ctx, order_full.receiver, &v, 0).kind == 1);
+            assert(collect(ctx, sibling) == 7);
+            assert(hirsel_core_receive(ctx, order_full.receiver, &v, 0).kind == 1);
+            hirsel_core_sender_drop(order_full.sender);
+            assert(!hirsel_core_receiver_drop(ctx, order_full.receiver));
         }
     }
     handoff_bound(ctx);
