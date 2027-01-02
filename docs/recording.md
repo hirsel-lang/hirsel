@@ -268,6 +268,9 @@ code, native stack layout or host memory pressure.
 
 ## Recording a serving Place
 
+Recording a serving Place is not yet available, so `hirsel tape capture`
+exits with status 75.
+
 A tape is the only record of what a serving Place ran. The Place's store keeps no call
 record: a reply commits with its effects, and nothing about the call's entry, arguments,
 code or bounds is stored ([RUNNER-SPEC §7](../core/programs/runner/RUNNER-SPEC.md#7-recording-r5)).
