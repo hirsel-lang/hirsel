@@ -212,6 +212,7 @@ task bit. The head is followed by these fields in order:
 | 12 | posted read | nonzero reader ordinal `varint`; home stream `u32`; nonzero home register ordinal `varint`; kind `u8` (`Read` 0, `Item` 1, `Missed` 2, `Empty` 3, `Closed` 4, `Start` 5); nonzero `number` `varint`: the count of values missed for `Missed`, the newest version for `Start`, the reader's position for `Empty` and `Closed`, otherwise the version read; `blob_digest` `[u8; 32]` of the value (`Read` and `Item` only); nonzero `repeat_count` `varint`; nested handle count `varint` and receiver ordinals `varint` (`Read` and `Item` only) |
 | 13 | posted release | home stream `u32`; nonzero home register ordinal `varint` |
 | 14 | pool turn | home stream `u32`, the stream of the unit that first shared the pool; nonzero pool ordinal `varint` in that stream; turn `varint`, counted from 0 for each pool; items or permits available after the turn `varint` |
+| 15 | posted turn | home stream `u32`, nonzero register ordinal `varint` in that stream, turn `varint` counted from 0 per register, operation `u8`, number `varint`. Reader creation (0), publish (1), read (2) and item (3) give the version. Missed (4) gives the count. Empty (5), closed (6) and publisher drop (7) give zero. |
 
 - **Causes** are a count `varint` of at least 1, then each cause of the chain, primary
   first: its kind `u8` in `CauseKind`'s declared order (`Overflow` 0 to `Stack` 8), its

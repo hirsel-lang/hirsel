@@ -68,17 +68,11 @@ fn record_unit(ctx: u64, task: u64, entry: u64) noalloc {
             unit.input = parent.input
             unit.writer = parent.writer
             unit.owner = state
-            unit.stream = parent.children + 1
             unit.task = task
             unit.sibling = parent.live
             parent.live = storage
             unit.block = storage + bytes[TapeRun]
             rt.copy(unit.block, parent.block, 16)
-            if unit.mode == 2 {
-                unit.next = parent.root_slot
-                unit.end = parent.end
-                advance_stream(storage)
-            }
             let p = parent.block + 36
             let data = p + 512
             let anchor = rt.stack_alloc(8, 8)
@@ -90,18 +84,35 @@ fn record_unit(ctx: u64, task: u64, entry: u64) noalloc {
             rt.store64(data + 10, rt.load64(input))
             let n = rt.load64(entry + 16) - 8
             let tail = put_field(data + 18, input + 8, n)
-            name_pool_inputs(entry, input, data + 19)
+            name_shared_inputs(entry, input, data + 19)
             rt.store8(tail, 0)
             rt.store8(p, 19)
             let head = put_varint(p + 1, tape_id(ctx))
             rt.store16(head, 164)
             let out = tape_args(head + 2, data, tail + 1 - data)
             rt.store8(out, 0)
+            // The stream is unique across the tree. The ordinal belongs to this parent alone.
+            if unit.mode == 2 {
+                let payload = replay_payload(state)
+                let end = payload + rt.load32(parent.next + 16)
+                let pos = rt.stack_alloc(8, 8)
+                rt.store64(pos, payload + (out + 1 - p))
+                unit.stream = tape_number(pos, end)
+                if rt.load64(pos) != end || unit.stream == 0 || unit.stream >= 0xffffffff {
+                    replay_difference(state, 2)
+                }
+                unit.next = parent.next
+                unit.end = parent.end
+                advance_stream(storage)
+            } else {
+                let root = task_tape(rt.borrow(DirectContext, ctx).root)
+                unit.stream = rt.atomic_fetch_add64(root + rt.offset_of(TapeRun, streams), 1, Relaxed) + 1
+            }
             checked_frame(state, put_varint(out + 1, unit.stream), 2)
             let start = unit.block + 36
             rt.store32(start, parent.stream)
             rt.store64(start + 4, parent.children)
-            parent.children = unit.stream
+            parent.children = parent.children + 1
             rt.copy(start + 14, data, 18)
             rt.store8(start + 32, 0)
             rt.copy(start + 33, data + 18, n + 2)
@@ -201,7 +212,7 @@ fn replay_ready(ctx: u64, state: u64) noalloc {
     let t = rt.borrow_mut(TapeRun, state)
     let pos = rt.stack_alloc(8, 8)
     let mut again = true
-    while again && arrival_tag(state) != 255 && arrival_tag(state) != 14 {
+    while again && arrival_tag(state) == 4 {
         let end = t.next + 20 + rt.load32(t.next + 16)
         rt.store64(pos, t.next + 22)
         let point = tape_number(pos, end)
@@ -243,7 +254,7 @@ fn replay_ready(ctx: u64, state: u64) noalloc {
 @private_kernel
 fn capture_pending(ctx: u64) noalloc {
     let state = task_tape(ctx)
-    if state != 0 && ctx == rt.borrow(DirectContext, ctx).root {
+    if state != 0 && ctx == rt.borrow(DirectContext, ctx).unit_root {
         let t = rt.borrow_mut(TapeRun, state)
         t.point = t.point + 1
         let mut child = t.pending
@@ -259,21 +270,22 @@ fn capture_pending(ctx: u64) noalloc {
 @private_kernel
 fn take_units(ctx: u64) noalloc {
     let state = task_tape(ctx)
-    if state != 0 && rt.borrow(DirectContext, ctx).root == ctx {
+    if state != 0 && rt.borrow(DirectContext, ctx).unit_root == ctx {
         let t = rt.borrow_mut(TapeRun, state)
         if t.mode == 2 {
             t.point = t.point + 1
             replay_ready(ctx, state)
         } else {
-            lock(task_lock(ctx))
+            let mutex = task_lock(rt.borrow(DirectContext, ctx).root)
+            lock(mutex)
             capture_pending(ctx)
-            unlock(task_lock(ctx))
+            unlock(mutex)
         }
     }
 }
 
 @private_kernel
-fn replay_join(ctx: u64, task: u64) noalloc {
+fn replay_join(ctx: u64, task: u64) -> bool noalloc {
     let state = task_tape(ctx)
     let d = rt.borrow(DirectTask, task)
     if state != 0
@@ -284,11 +296,10 @@ fn replay_join(ctx: u64, task: u64) noalloc {
         while t.next < t.end && t.end - t.next >= 29 && (rt.load8(t.next + 20) & 15) == 15 {
             turn(ctx)
         }
-        take_units(ctx)
-        t.point = t.point - 1
-        if rt.atomic_load64(task + rt.offset_of(DirectTask, completion_state), Acquire) == 0 {
-            replay_difference(state, 7)
-        }
+        // The cancellation poll precedes the TAKE in consume, including in a helper.
+        true
+    } else {
+        false
     }
 }
 
