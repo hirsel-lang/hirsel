@@ -233,6 +233,7 @@ fn release(
 fn invocation(name: String, err: Stderr) -> (String, remote.client.Placement) {
     match name {
         "offload-test" => ("test", remote.client.SkipBusy),
+        "gpu" => ("gpu", remote.client.WaitForSlot(None)),
         _ => (clone(name), remote.client.WaitForSlot(Some(err))),
     }
 }
@@ -255,7 +256,7 @@ fn run(
     let limit = match role {
         "lookup" => 112u64,
         "release" => 1048696 + remote.fleet.SNAPSHOT_LIMIT,
-        "build" => remote.attempts.input_limit(Build),
+        "build" | "gpu" => remote.attempts.input_limit(Build),
         "test" | "observe" => remote.attempts.input_limit(Test),
         _ => return Error(Invalid("invalid remote role"))
     }
@@ -264,7 +265,7 @@ fn run(
         let (seen, object) = observe(origin, raw, d, n, c, r, builder, tester, cache)?
         return Ok(remote.observation.frame(seen, object) ?=> |why| Invalid(clone(why)))
     }
-    answer(role, origin, raw, placement, d, n, c, r, builder, tester, cache)
+    answer(role, origin, raw, placement, err, d, n, c, r, builder, tester, cache)
 }
 
 fn tested(
@@ -291,6 +292,7 @@ fn answer(
     origin: String,
     raw: Bytes,
     placement: remote.client.Placement,
+    err: Stderr,
     d: Dir,
     n: Net,
     c: Clock,
@@ -314,7 +316,7 @@ fn answer(
         )
     }
     let kind = match role {
-        "build" => remote.attempts.Build,
+        "build" | "gpu" => remote.attempts.Build,
         "test" => remote.attempts.Test,
         _ => return Error(Invalid("invalid remote role"))
     }
@@ -323,7 +325,15 @@ fn answer(
     } else {
         secret.share(builder)
     }
-    let key = "\(role).key"
+    let gpu = role == "gpu"
+    if gpu && !remote.fleet.gpu_batch(raw) {
+        return Error(Invalid("expected a GPU build batch"))
+    }
+    let key = if kind == Test {
+        "test.key"
+    } else {
+        "build.key"
+    }
     let (session, held) = coordinator(d, n, c, token, origin, key)?
     let binding = view held.binding
     if kind == Test {
@@ -336,9 +346,29 @@ fn answer(
     let signer = std.hex.decode_string(binding.identity) ?=> |_| Invalid("invalid builder")
     let (scope, name) = remote.fleet.batch(raw, binding.compiler) ?=> |why| Invalid(clone(why))
     let depot = remote.fleet.session(d, n, c, cache, "depot") ?=> |why| Invalid(clone(why))
-    if let Some(
-        take hit,
-    ) = remote.client.lookup(depot, signer, scope, name) ?=> |why| Unavailable(clone(why)) {
+    let start = if gpu {
+        host.mono_ns(c)
+    } else {
+        0u64
+    }
+    let found = remote.client.lookup(depot, signer, scope, name) ?=> |why| Unavailable(clone(why))
+    let looked = if gpu {
+        host.mono_ns(c)
+    } else {
+        0u64
+    }
+    if let Some(take hit) = take found {
+        if gpu {
+            let line = remote
+                .gpu_wire
+                .receipt_line(remote.gpu_wire.Receipt(
+                hit: true,
+                lookup_ns: looked - start,
+                submit_ns: 0,
+                fetch_ns: 0,
+            ))
+            stderr.write(err, line) ?=> |_| Invalid("cannot report signed GPU lookup")
+        }
         return Ok(take hit)
     }
     let (
@@ -355,6 +385,11 @@ fn answer(
     )
         ?=> |why| Invalid(clone(why))
     let _ = submit(d, key, session, held, declared, rules, raw, placement)?
+    let submitted = if gpu {
+        host.mono_ns(c)
+    } else {
+        0u64
+    }
     let Some(
         take result,
     ) = remote.client.lookup(depot, signer, scope, name) ?=> |why| Unavailable(clone(why)) else {
@@ -362,6 +397,17 @@ fn answer(
             return Error(Invalid("builder completed without publishing the requested GPU artifact"))
         }
         return Error(Invalid("builder completed without publishing the requested partition"))
+    }
+    if gpu {
+        let line = remote
+            .gpu_wire
+            .receipt_line(remote.gpu_wire.Receipt(
+            hit: false,
+            lookup_ns: looked - start,
+            submit_ns: submitted - looked,
+            fetch_ns: host.mono_ns(c) - submitted,
+        ))
+        stderr.write(err, line) ?=> |_| Invalid("cannot report signed GPU lookup")
     }
     Ok(take result)
 }

@@ -2206,7 +2206,10 @@ with the build's `result.native.plan` ([native selection](programs.md#prog-10-co
 stage, entry and product such as SPIR-V, MSL, WGSL or host bindings. The same
 request works with a Codebase source tree, the build store, phase reports,
 metrics, tracing and a matching remote builder. With `--json`, read
-`result.gpu.origin` for the source of the bytes and `result.sha256` for their digest.
+`result.gpu.origin` for the source of the bytes, `result.gpu.compiler` for the
+shader compiler pin and `result.sha256` for the artifact digest. A remote
+result also records `result.gpu.remote_cache` as `hit` or `miss` for the
+initial signed lookup.
 
 There is no option
 to choose a code generator, C compiler, sysroot, emulator or embedded line table.

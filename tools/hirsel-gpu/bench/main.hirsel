@@ -279,7 +279,10 @@ pub fn main(
 }
 
 type GpuOrigin: codec + buildable {
+    compiler: String,
+    edition: String,
     origin: String,
+    remote_cache: Option[String],
     product: String
 }
 
@@ -293,11 +296,21 @@ type BuildAnswer: codec + buildable {
     result: GpuResult
 }
 
+type EditRun {
+    sample: Run,
+    gpu: GpuOrigin,
+}
+
 type EditReceipt: codec + readable {
+    product: String,
+    compiler: String,
+    editions: List[String],
     program: String,
     arguments: List[String],
     nonce: u64,
     changed: Series,
+    changed_arguments: List[String],
+    signed: Option[Series],
     repeat: Series,
     digests: List[String]
 }
@@ -307,19 +320,38 @@ fn verify_build(
     artifact: Bytes,
     origin: String,
     product: String,
-) -> Result[(), String] {
+) -> Result[GpuOrigin, String] {
     let fmt: std.json.Format[BuildAnswer] = std.json.interop(IgnoreUnknown) ?=> |_| "build schema"
     let answer = std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid build JSON"
     let built = view answer.result
-    if built.gpu.origin != origin || built.gpu.product != product {
-        return Error("expected \(origin) \(product), got \(built.gpu.origin) \(built.gpu.product)")
+    let observed = match (built.gpu.origin, built.gpu.remote_cache) {
+        ("remote", Some("miss")) => "remote",
+        ("remote", Some("hit")) => "signed",
+        ("cache", None) => "cache",
+        ("local", None) => "local",
+        _ => return Error("unexpected GPU origin or signed cache result"),
+    }
+    if observed != origin || built.gpu.product != product {
+        return Error("expected \(origin) \(product), got \(observed) \(built.gpu.product)")
     }
     if list.is_empty(artifact)
         || built.bytes != list.len(artifact)
         || built.sha256 != std.sha256.hex(artifact) {
         return Error("artifact differs from build report")
     }
-    Ok(())
+    if result.is_err(std.digest.from_hex(built.gpu.compiler))
+        || result.is_err(std.digest.from_hex(built.gpu.edition)) {
+        return Error("invalid GPU compiler or source edition")
+    }
+    Ok(clone(built.gpu))
+}
+
+fn verify_repeat(changed: EditRun, repeated: EditRun) -> Result[(), String] {
+    if changed.gpu.compiler != repeated.gpu.compiler
+        || changed.gpu.edition != repeated.gpu.edition {
+        return Error("GPU compiler or source edition differs on repeat")
+    }
+    verify(changed.sample.output, repeated.sample.output)
 }
 
 fn edit_sample(
@@ -329,15 +361,18 @@ fn edit_sample(
     cwd: String,
     origin: String,
     product: String,
-) -> Result[Run, String] {
+) -> Result[EditRun, String] {
     let sample = invoke(h, path, arguments, cwd, "", [])?
     let raw = string.from_utf8(clone(sample.output)) ?=> |_| "invalid build response"
     let mut artifact: Bytes = []
     let output = "\(cwd)/shader.bin"
     std.file.read(h.root, mut artifact, output) ?=> |_| "missing shader"
     std.file.remove(h.root, output) ?=> |_| "cannot remove shader"
-    verify_build(raw, artifact, origin, product)?
-    Ok(Run(ns: sample.ns, peak_bytes: sample.peak_bytes, output: take artifact))
+    let gpu = verify_build(raw, artifact, origin, product)?
+    Ok(EditRun(
+        sample: Run(ns: sample.ns, peak_bytes: sample.peak_bytes, output: take artifact),
+        gpu: take gpu,
+    ))
 }
 
 fn record(mut series: Series, round: u64, sample: Run) {
@@ -387,38 +422,64 @@ fn edits(
         p90_ns: 0,
         peak_rss_bytes: 0,
     )
-    let mut repeat = Series(
-        cwd: clone(cwd),
-        warmup_ns: 0,
-        times_ns: [],
-        median_ns: 0,
-        p90_ns: 0,
-        peak_rss_bytes: 0,
-    )
+    let mut repeat = clone(changed)
+    let mut signed = if remote {
+        Some(clone(changed))
+    } else {
+        None
+    }
+    let mut changed_arguments = clone(arguments)
+    if remote {
+        list.push(mut changed_arguments, "--no-cache-write")
+    }
+    let mut compiler = ""
+    let mut editions: List[String] = []
     let mut digests: List[String] = []
     for round in 0u64 .. (rounds + 1) {
         let factor = round + 3
         let code = "// run \(nonce)\npub fn scale(i: u32) -> u32 { int.wrapping_mul(i, \(factor)u32) }\n"
         std.file.write(h.root, "\(cwd)/helper.hirsel", string.as_bytes(code))
             ?=> |_| "cannot edit helper"
-        let a = edit_sample(h, path, arguments, cwd, origin, product)?
+        let a = edit_sample(h, path, changed_arguments, cwd, origin, product)?
+        if round == 0 {
+            compiler = clone(a.gpu.compiler)
+        } else if a.gpu.compiler != compiler {
+            return Error("GPU compiler changed during edit measurements")
+        }
+        if list.contains(editions, a.gpu.edition) {
+            return Error("unchanged source edition after edit \(round)")
+        }
+        list.push(mut editions, clone(a.gpu.edition))
+        if let Some(mut series) = signed {
+            let from_pool = edit_sample(h, path, arguments, cwd, "signed", product)?
+            verify_repeat(a, from_pool)?
+            record(mut series, round, from_pool.sample)
+        }
         let b = edit_sample(h, path, arguments, cwd, "cache", product)?
-        verify(a.output, b.output)?
-        let digest = std.sha256.hex(a.output)
+        verify_repeat(a, b)?
+        let digest = std.sha256.hex(a.sample.output)
         if list.contains(digests, digest) {
             return Error("unchanged product after edit \(round)")
         }
         list.push(mut digests, take digest)
-        record(mut changed, round, a)
-        record(mut repeat, round, b)
+        record(mut changed, round, a.sample)
+        record(mut repeat, round, b.sample)
     }
     summarize(mut changed)
     summarize(mut repeat)
+    if let Some(mut series) = signed {
+        summarize(mut series)
+    }
     Ok(EditReceipt(
+        product: clone(product),
+        compiler: take compiler,
+        editions: take editions,
         program: clone(path),
         arguments: take arguments,
         nonce: nonce,
         changed: take changed,
+        changed_arguments: take changed_arguments,
+        signed: take signed,
         repeat: take repeat,
         digests: take digests,
     ))

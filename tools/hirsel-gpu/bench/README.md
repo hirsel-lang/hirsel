@@ -42,18 +42,23 @@ taskset -c "$CPU" ./gpu-bench edit 11 "$HIRSEL" spirv --remote
 
 Each round changes a multiplier in a named helper module called by a separate map entry.
 A per-run comment gives the fixture a new source identity without clearing
-any cache. The first pair warms the processes' filesystem and build inputs.
-Each pair must report a local or remote build as requested, then a local
-cache hit with identical bytes. Each distinct edit must change the artifact.
-A remote origin includes the client round trip and can include a remote cache
-hit. The benchmark cannot infer worker execution from that origin.
+any cache. The first round warms the filesystem and build inputs. Each distinct
+edit must change the artifact. A local round measures the changed build and
+a disk hit. A remote round measures three calls on the same source.
 
-Both series time the public build from process launch through exit,
+1. `changed` uses `changed_arguments`, which add `--no-cache-write` for
+   remote builds. The signed cache must miss.
+2. `signed` repeats with `arguments`. The client must report a signed hit
+   and may populate the disk cache. Local runs omit this measurement.
+3. `repeat` must report a disk hit. All products in a round must match byte for byte.
+
+Each series times the public build from process launch through exit,
 including capture, lookup, compilation when needed, output publication and
 JSON delivery. Source writes, reading back and verifying the artifact against
 the reported product, size and digest, and removing it are outside the clock.
-The receipt includes every digest in order, starting with the warmup. The
-temporary directory is removed at the end. Use `spirv`, `msl`, `wgsl` or
-`native`.
+The receipt identifies the product and compiler and records source editions
+and output digests in order, starting with the warmup. A repeat with another
+edition or compiler fails even when the bytes match. The temporary directory
+is removed at the end. Use `spirv`, `msl`, `wgsl` or `native`.
 These are timings to a file on disk. Pipeline creation, submission and
 presentation must be measured by the consumer.
