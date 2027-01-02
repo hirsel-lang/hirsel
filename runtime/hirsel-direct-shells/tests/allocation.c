@@ -2067,53 +2067,63 @@ static void large_reserve(uint64_t stride, uint64_t count, uint64_t width, uint6
     assert(!still_held(first) && !still_held(last));
 }
 
-static void explicit_large_capacity(bool remaps) {
-    const uint64_t count = (4UL << 20) + 1, extra = 1UL << 20;
+static void explicit_large_capacity(uint64_t count, uint64_t live, bool remaps) {
+    const uint64_t extra = 1UL << 20, reserve = count - live + extra;
     const uint64_t old = (count + 7) & ~7UL, limit = old + extra;
+    const uint64_t trimmed = (live + 7) & ~7UL;
     Context *ctx = block_context(limit);
     hirsel_core_task_bind(ctx);
     uint64_t *list = full_list(ctx, 1, count, 1);
+    list[1] = live;
     uint64_t refusal[2] = {0}, prior[4];
     mark_mapping(list[0]);
     memcpy(prior, list, sizeof prior);
-    Answer no = CALL(ctx, task_list_try_reserve, (uint64_t)list, 1, extra + 8, 1, 1, (uint64_t)refusal);
+    Answer no = CALL(ctx, task_list_try_reserve, (uint64_t)list, 1, reserve + 8, 1, 1, (uint64_t)refusal);
     assert(no.value == 1 && !no.status && refusal[0] == extra + 8 && refusal[1] == extra);
     assert(!memcmp(prior, list, sizeof prior) && still_held((void *)list[0]));
-    Answer yes = CALL(ctx, task_list_try_reserve, (uint64_t)list, 1, extra, 1, 1, (uint64_t)refusal);
-    assert(!yes.value && !yes.status && list[1] == count && list[2] == count + extra && list[3] == limit);
+    Answer yes = CALL(ctx, task_list_try_reserve, (uint64_t)list, 1, reserve, 1, 1, (uint64_t)refusal);
+    assert(!yes.value && !yes.status && list[1] == live && list[2] == count + extra && list[3] == limit);
     assert_room(ctx, 0);
     uint64_t data = list[0];
     assert(still_held((void *)data) == remaps);
+    if (data != prior[0]) assert(!still_held((void *)(prior[0] + count - 1)));
     mark_mapping(data);
     unsigned char *tail = (void *)(data + count + extra - 1);
     *tail = 0x7d;
     assert(still_held(tail));
     Answer trim = CALL(ctx, task_list_try_reserve, (uint64_t)list, 1, 0, 1, 2, (uint64_t)refusal);
-    assert(!trim.value && !trim.status && list[0] == data && list[1] == count && list[2] == count);
-    assert(list[3] == old && still_held((void *)data) && !still_held(tail));
-    assert_items((void *)data, count);
-    assert_room(ctx, extra);
+    assert(!trim.value && !trim.status && list[0] == data && list[1] == live && list[2] == live);
+    assert(list[3] == trimmed && still_held((void *)data) && !still_held(tail));
+    assert_items((void *)data, live);
+    assert_room(ctx, limit - trimmed);
     free_list(ctx, list);
     assert_room(ctx, limit);
     hirsel_core_context_free(ctx);
 }
 
-static void large_cleared_growth(bool remaps) {
-    const uint64_t n = (4UL << 20) + 71, moved = n - 8195, room = 4 * n;
+static void large_cleared_growth(uint64_t n, uint64_t moved, bool remaps) {
+    const uint64_t room = 4 * n;
     Context *ctx = block_context(room);
     hirsel_core_task_bind(ctx);
     Allocation old = hirsel_core_alloc_dirty(ctx, NULL, n, 8, n, false, 0);
     assert(old.pointer);
     memset(old.pointer, 0xa5, n);
     uint64_t carrier[] = {(uint64_t)old.pointer, moved, n};
+    const uint64_t prior = carrier[0];
     mark_mapping(carrier[0]);
     HirselCoreGrowth grown = hirsel_core_grow_cold(ctx, carrier, 2*n, 8, 1, 2*n, 2*n, moved, n, false, 0);
     unsigned char *data = grown.pointer;
     assert(data && (uint64_t)data == carrier[0] && carrier[1] == moved && carrier[2] == 2*n);
     assert(still_held(data) == remaps);
+    if (carrier[0] != prior) assert(!still_held((void *)(prior + n - 1)));
     for (uint64_t i = 0; i < 2*n; ++i) assert(data[i] == (i < moved ? 0xa5 : 0));
     assert_room(ctx, room - 2*n);
+    unsigned char *last = data + 2*n - 1;
+    *last = 0x7d;
+    mark_mapping(carrier[0]);
+    assert(still_held(last));
     hirsel_core_free(data, 2*n);
+    assert(!still_held(data) && !still_held(last));
     assert_room(ctx, room);
     hirsel_core_context_free(ctx);
 }
@@ -2129,8 +2139,14 @@ static void verify_large_growth(void) {
             large_reserve(1, (4UL << 20) + 17, 1, 8, true, !deny);
             large_reserve(8, 524289, 5, 4096, false, !deny);
             large_reserve(8, 524289, 5, 8192, false, false);
-            explicit_large_capacity(!deny);
-            large_cleared_growth(!deny);
+            const uint64_t dense = (4UL << 20) + 71, sparse = (8UL << 20) + 71;
+            const uint64_t threshold = 2UL << 20;
+            explicit_large_capacity((4UL << 20) + 1, (4UL << 20) + 1, !deny);
+            explicit_large_capacity(sparse, threshold + 71, !deny);
+            large_cleared_growth(dense, dense - 8195, !deny);
+            large_cleared_growth(sparse, threshold - 1, false);
+            large_cleared_growth(sparse, threshold, !deny);
+            large_cleared_growth(sparse, threshold + 71, !deny);
             observed = true;
             large_reserve(16, 262145, 8, 16, false, false);
             _exit(0);
