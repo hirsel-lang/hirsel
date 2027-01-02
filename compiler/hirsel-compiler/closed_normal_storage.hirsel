@@ -1031,8 +1031,7 @@ fn holder_record(
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
     }
-    let node = holder_word(mut w, base, layout.row + 1, false)
-    Ok(holder_node_payload(c, ids, mut w, ty, node, item))
+    Ok(held_part(c, ids, mut w, ty, layout, base, item))
 }
 
 // Copy a plain value out of the owners above `mark`, then release them.
@@ -1374,6 +1373,375 @@ fn posted_call(
     }
     start(mut w, done, 0)
     Ok(address_of(mut w, dst, layout.row))
+}
+
+fn pool_operation(name: String) -> Option[u8] {
+    match name {
+        "empty" => Some(source.recipe_operations.POOL_NEW),
+        "permits" => Some(source.recipe_operations.PERMIT_POOL),
+        "handle" => Some(source.recipe_operations.POOL_HANDLE),
+        "give" => Some(source.recipe_operations.POOL_GIVE),
+        "acquire" | "acquire_until" => Some(source.recipe_operations.POOL_ACQUIRE),
+        "try_acquire" => Some(source.recipe_operations.POOL_TRY_ACQUIRE),
+        "acquire_many" => Some(source.recipe_operations.PERMITS_ACQUIRE),
+        "keep" => Some(source.recipe_operations.POOL_KEEP),
+        "full_until" => Some(source.recipe_operations.POOL_FULL),
+        _ => None,
+    }
+}
+
+fn pool_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut out: Bytes,
+    mut p: Plan,
+    op: u8,
+    lease: Option[RowRef],
+    item: Option[RowRef],
+) -> Result[(), String] {
+    let row = require_task_row(item, "pool item")?
+    if op == source.recipe_operations.POOL_KEEP {
+        ir.put_bytes3(mut out, 2u8, 1, 1)
+        let held = require_task_row(lease, "pool lease")?
+        ir.put_bytes(mut out, normal_shape(c, ids, mut p, held, false)?)
+        ir.put_bytes3(mut out, 2u8, 1, 1)
+        ir.put_bytes(mut out, normal_shape(c, ids, mut p, row, false)?)
+        ir.put_bytes2(mut out, 0u8, 0)
+        return Ok(())
+    }
+    let token = pointee_ref(c, ids, mut p, token_row(ItemPoolHandle, row)?)?
+    if op == source.recipe_operations.POOL_NEW {
+        ir.put_bytes(mut out, b"\x01\x00\x00\x09\x01\x01")
+        index_v14(mut out, token)
+        return Ok(())
+    }
+    if op == source.recipe_operations.PERMIT_POOL {
+        ir.put_bytes(mut out, b"\x02\x00\x00\x09\x00\x00\x00\x01\x01")
+        index_v14(mut out, token)
+        return Ok(())
+    }
+    let count = if op == source.recipe_operations.POOL_HANDLE {
+        1u8
+    } else if op == source.recipe_operations.POOL_GIVE
+        || op == source.recipe_operations.POOL_TRY_ACQUIRE {
+        2u8
+    } else if op == source.recipe_operations.POOL_ACQUIRE {
+        4u8
+    } else {
+        3u8
+    }
+    ir.put_bytes2(mut out, count, 3)
+    index_v14(mut out, token)
+    ir.put_byte(mut out, 1u8)
+    if op == source.recipe_operations.POOL_HANDLE {
+        ir.put_bytes2(mut out, 1u8, 1)
+        index_v14(mut out, token)
+        return Ok(())
+    }
+    if op == source.recipe_operations.POOL_GIVE {
+        ir.put_bytes2(mut out, 1u8, 1)
+        ir.put_bytes(mut out, normal_shape(c, ids, mut p, row, false)?)
+        ir.put_byte(mut out, 2u8)
+    } else if op != source.recipe_operations.POOL_FULL {
+        ir.put_bytes2(mut out, 1u8, 1)
+        let held = require_task_row(lease, "pool lease")?
+        ir.put_bytes(mut out, normal_shape(c, ids, mut p, held, false)?)
+        ir.put_byte(mut out, 0u8)
+    }
+    if op == source.recipe_operations.PERMITS_ACQUIRE {
+        ir.put_bytes(mut out, b"\x00\x00\x09")
+    } else if op == source.recipe_operations.POOL_ACQUIRE
+        || op == source.recipe_operations.POOL_FULL {
+        ir.put_bytes(mut out, b"\x00\x00\x59\x00\x00\x09")
+    }
+    ir.put_bytes(mut out, b"\x01\x00\x00\x06")
+    Ok(())
+}
+
+fn pool_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    if code == source.recipe_operations.POOL_NEW || code == source.recipe_operations.PERMIT_POOL {
+        return pool_new(m, c, ids, mut w, args, ty, output, code)
+    }
+    if code == source.recipe_operations.POOL_KEEP {
+        return pool_keep(m, c, ids, mut w, args, ty, output)
+    }
+    let mark = list.len(w.owned_text)
+    let first = check.arg(m, args, 0).value
+    let pool_ty = c.types[int.widen(first.index)]
+    let types.ItemPoolOf(item) = c.tys[int.widen(pool_ty)] else {
+        return Error(Layout(pool_ty))
+    }
+    let token = handle_token(c, ids, pool_ty)?
+    let handle = lent_end(m, c, ids, mut w, first, token)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let row = task_argument(m, c, ids, item)?
+    let mut inputs: List[source.closed_ops.CallArg] = [value_arg(handle)]
+    if code == source.recipe_operations.POOL_FULL {
+        for v in pool_limit(m, c, ids, mut w, args)? {
+            ir.push(mut inputs, value_arg(v))
+        }
+        metered_step(mut w)
+        let status = register(mut w, types.U8)?
+        let fail = failure(mut w)
+        emit_task_call(mut w, code, None, Some(row), None, inputs, [status], fail)
+        release_text(mut w, mark)
+        let zero = literal(mut w, types.U8, 0)?
+        return binary(mut w, source.syntax.EQ, types.U8, status, zero)
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    if code == source.recipe_operations.POOL_HANDLE {
+        metered_step(mut w)
+        let next = pointer_ref(mut w, token)
+        emit_task_call(mut w, code, None, Some(row), None, inputs, [next], None)
+        release_text(mut w, mark)
+        return Ok(store_holder_ref(mut w, layout, output, token, next))
+    }
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    if code == source.recipe_operations.POOL_GIVE {
+        let buffer = declared_slot_ref(mut w, row, posted_size(c, ids, item))
+        ir.push(mut inputs, place_arg(buffer))
+        let before = list.len(w.owned_text)
+        let x = check.arg(m, args, 1).value
+        posted_value(m, c, ids, mut w, x, item, buffer)?
+        if w.terminated {
+            return Ok(check.NONE)
+        }
+        metered_step(mut w)
+        let status = register(mut w, types.U8)?
+        emit_task_call(mut w, code, None, Some(row), None, inputs, [status], None)
+        posted_moved(c, mut w, x, before)
+        let dst = if output == check.NONE {
+            declared_slot(mut w, layout.row, layout.size)
+        } else {
+            output
+        }
+        try_send_result(c, ids, mut w, dst, err, buffer, item, status)?
+        release_text(mut w, mark)
+        return Ok(address_of(mut w, dst, layout.row))
+    }
+    let Some(lease) = declared(c, ids, ok) else {
+        return Error(Layout(ok))
+    }
+    let tries = code == source.recipe_operations.POOL_TRY_ACQUIRE
+    let buffer = declared_slot(mut w, lease.row, lease.size)
+    ir.push(mut inputs, place_arg(buffer))
+    if code == source.recipe_operations.PERMITS_ACQUIRE {
+        ir.push(mut inputs, value_arg(expression(m, c, ids, mut w, check.arg(m, args, 1).value)?))
+    } else if !tries {
+        for v in pool_limit(m, c, ids, mut w, args)? {
+            ir.push(mut inputs, value_arg(v))
+        }
+    }
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    metered_step(mut w)
+    let status = register(mut w, types.U8)?
+    let fail = if tries {
+        None
+    } else {
+        failure(mut w)
+    }
+    let held = Some(LayoutRow(lease.row))
+    emit_task_call(mut w, code, held, Some(row), None, inputs, [status], fail)
+    release_text(mut w, mark)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let good = block(mut w)
+    let refused = block(mut w)
+    let done = block(mut w)
+    let zero = literal(mut w, types.U8, 0)?
+    let got = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+    split(mut w, got, good, refused)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    channel_item(c, ids, mut w, dst, 0, buffer, ok)?
+    jump(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let reason = field_place(c, ids, mut w, dst, 1, 0, err)?
+    // Only a receive error tells a closed pool from an empty one.
+    if case_count(m, c, err) == 2 {
+        let two = literal(mut w, types.U8, 2)?
+        let is_closed = binary(mut w, source.syntax.EQ, types.U8, status, two)?
+        let closed = block(mut w)
+        let empty = block(mut w)
+        split(mut w, is_closed, closed, empty)
+        start(mut w, closed, 0)
+        set_case(mut w, reason, 1)
+        jump(mut w, done)
+        start(mut w, empty, 0)
+    }
+    set_case(mut w, reason, 0)
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// The deadline a pool call names after its pool, or none.
+fn pool_limit(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[List[u32], Issue] {
+    if args.len < 2 {
+        let none = literal(mut w, lane(source.recipe_operations.LIMIT), 0)?
+        return Ok([none, literal(mut w, types.U64, 0)?])
+    }
+    let until = check.arg(m, args, 1).value
+    let until_ty = c.types[int.widen(until.index)]
+    let Some(deadline) = declared(c, ids, until_ty) else {
+        return Error(Layout(until_ty))
+    }
+    let when = expression(m, c, ids, mut w, until)?
+    until_words(c, ids, mut w, when, deadline.row)
+}
+
+fn pool_new(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    let types.ItemPoolOf(item) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let count = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let mut inputs: List[source.closed_ops.CallArg] = [value_arg(count)]
+    // A pool of () counts permits and has no slots. Every other item has one.
+    let made = if item == types.UNIT {
+        let full = literal(
+            mut w,
+            types.BOOL,
+            if code == source.recipe_operations.PERMIT_POOL {
+                1
+            } else {
+                0
+            },
+        )?
+        ir.push(mut inputs, value_arg(full))
+        source.recipe_operations.PERMIT_POOL
+    } else {
+        code
+    }
+    metered_step(mut w)
+    let token = handle_token(c, ids, ty)?
+    let row = task_argument(m, c, ids, item)?
+    let pool = pointer_ref(mut w, token)
+    let fail = failure(mut w)
+    emit_task_call(mut w, made, None, Some(row), None, inputs, [pool], fail)
+    Ok(store_holder_ref(mut w, layout, output, token, pool))
+}
+
+fn pool_keep(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    item: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let x = check.arg(m, args, 0).value
+    let lease_ty = c.types[int.widen(x.index)]
+    let Some(lease) = declared(c, ids, lease_ty) else {
+        return Error(Layout(lease_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let buffer = declared_slot(mut w, lease.row, lease.size)
+    posted_value(m, c, ids, mut w, x, lease_ty, buffer)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    metered_step(mut w)
+    let row = task_argument(m, c, ids, item)?
+    let out = declared_slot_ref(mut w, row, posted_size(c, ids, item))
+    let held = Some(LayoutRow(lease.row))
+    emit_task_call(
+        mut w,
+        source.recipe_operations.POOL_KEEP,
+        held,
+        Some(row),
+        None,
+        [place_arg(buffer), place_arg(out)],
+        ir.empty_list(),
+        None,
+    )
+    posted_moved(c, mut w, x, mark)
+    if let Some(inner) = declared(c, ids, item) {
+        if output == check.NONE {
+            return Ok(address_of(mut w, out, inner.row))
+        }
+        transfer(mut w, output, out)
+        return Ok(address_of(mut w, output, inner.row))
+    }
+    if empty_type(item) {
+        return Ok(check.NONE)
+    }
+    let at = task_address(mut w, 2, out, 0, item)?
+    read(mut w, at, item)
+}
+
+// The item that a lease keeps in its pool. One address leads there, because a lease is two
+// words that no pointer stands for.
+fn leased_place(c: check.Checked, ids: Indices, mut w: Writer, holder: u32, item: u32) -> u32 {
+    let raw = intern_row(mut w, node_payload_row(c, ids, item))
+    let dst = locate(
+        mut w,
+        2,
+        holder,
+        [source.closed_ops.FieldStep(0), source.closed_ops.DerefStep],
+        source.closed_ops.LayoutSlot(raw),
+    )
+    bind_row(mut w.core.address_rows, dst, raw)
+    dst
+}
+
+// The payload of the holder of type `t` at `base`, which has its own row there.
+fn held_part(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    layout: Fixed,
+    base: u32,
+    item: u32,
+) -> u32 {
+    if let types.PoolLeaseOf(_) = c.tys[int.widen(t)] {
+        return leased_place(c, ids, mut w, base, item)
+    }
+    let node = holder_word(mut w, base, layout.row + 1, false)
+    holder_node_payload(c, ids, mut w, t, node, item)
 }
 
 fn posted_size(c: check.Checked, ids: Indices, item: u32) -> u64 {

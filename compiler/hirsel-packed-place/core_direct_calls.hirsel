@@ -594,6 +594,16 @@ fn runtime_call(
     if t == 84 || t == 106 || t == 190 || t == 207 || t == 209 {
         limited(mut args, 2, mut b, mut out.raw)
     }
+    if t == source.recipe_operations.POOL_ACQUIRE
+        || t == source.recipe_operations.POOL_FULL
+        || t == source.recipe_operations.WAIT_NEXT {
+        let at = if t == source.recipe_operations.POOL_ACQUIRE {
+            2u64
+        } else {
+            1u64
+        }
+        limited(mut args, at, mut b, mut out.raw)
+    }
     if source.recipe_operations.channel_batch_op(t) {
         let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[c.args + 1]) else {
             return Error("missing channel batch list")
@@ -965,6 +975,12 @@ fn runtime_call(
     }
     if source.recipe_operations.task_set_op(t) {
         return Ok(Some(completion_call(t, args, lb, c, out.site, mut b, mut out.raw)?))
+    }
+    if source.recipe_operations.wait_op(t) {
+        return Ok(Some(wait_set_call(t, args, lb, c, out.site, mut b, mut out.raw)?))
+    }
+    if source.recipe_operations.pool_op(t) {
+        return Ok(Some(pool_call(t, args, raw, shapes, placements, lb, c, mut b, mut out)?))
     }
     let receipt = t == 58
     let wait = raw[c.row.start + 2]
@@ -1467,6 +1483,274 @@ fn completion_call(
     out.fresh = e.next
     // The other calls cannot fail and have no failure block.
     let failing = t == 203 || t == 207 || t == 209
+    Ok(Guarded(
+        pieces: if failing {
+            [Failed(status)]
+        } else {
+            []
+        },
+        fail: if failing {
+            named_fail(refs)
+        } else {
+            None
+        },
+    ))
+}
+
+// A wait set takes the same host row. Its block holds the set, or the capacity of a new one,
+// then the source and its key or the limit of a wait.
+fn wait_set_call(
+    t: u8,
+    args: List[hcompiler.ir.ValueId],
+    lb: Admission,
+    c: admission.publication.Call,
+    at: u64,
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+) -> Result[Split, String] {
+    let refs = view c.row.refs
+    let i = c.results.start
+    let slot = temporary(mut b, list.len(lb.slots), 40)?
+    let block = slot_ptr(mut b, mut out, slot)
+    let from = if t == source.recipe_operations.WAIT_NEXT {
+        1u32
+    } else {
+        0u32
+    }
+    store_word(mut b, block, 0, args[0])
+    for n in 1u32 .. int.narrow(list.len(args)) {
+        store_word(mut b, block, 8 * (n + from), args[n])
+    }
+    let zero = constant(mut b, mut out, 0)
+    let op_code = constant(mut b, mut out, 255)
+    let mode = constant(mut b, mut out, int.widen(t - source.recipe_operations.WAIT_SET_NEW) + 9)
+    let site = constant(mut b, mut out, at)
+    let answer: List[
+        hcompiler.ir.ValueId,
+    ] = [fresh(mut out), fresh(mut out), fresh(mut out), fresh(mut out)]
+    import_call(
+        mut b,
+        row_of("hirsel_core_host_io"),
+        true,
+        true,
+        [op_code, zero, block, mode, site],
+        answer,
+    )
+    let first = load_word(mut b, mut out, block, 0)
+    let mut e = Emit(insts: [], next: out.fresh, fail: None)
+    if t == source.recipe_operations.WAIT_SET_NEW {
+        let refused = bits(mut e, hcompiler.ir.BitOr, answer[0], zero, Some(value(refs[i])))
+        let made = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, refused, zero, None)
+        let _ = wrap(mut e, hcompiler.ir.Mul, answer[2], made, Some(value(refs[i + 1])))
+        let _ = wrap(mut e, hcompiler.ir.Mul, answer[2], refused, Some(value(refs[i + 2])))
+        let _ = wrap(mut e, hcompiler.ir.Mul, first, refused, Some(value(refs[i + 3])))
+    } else if t == source.recipe_operations.WAIT_NEXT {
+        let _ = bits(mut e, hcompiler.ir.BitOr, answer[0], zero, Some(value(refs[i])))
+        let _ = bits(mut e, hcompiler.ir.BitOr, answer[2], zero, Some(value(refs[i + 1])))
+    }
+    let mask = word(mut e, 255)
+    let status = bits(mut e, hcompiler.ir.BitAnd, answer[3], mask, None)
+    flush(mut b, mut out, take e)
+    Ok(Guarded(pieces: [Failed(status)], fail: named_fail(refs)))
+}
+
+const POOL_IO: u64 = 215
+
+fn flush(mut b: hcompiler.ir.Body, mut out: RawOut, take e: Emit) {
+    out.fresh = e.next
+    list.append(mut b.insts, e.insts)
+}
+
+fn pool_io(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    pool: hcompiler.ir.ValueId,
+    data: hcompiler.ir.ValueId,
+    mode: hcompiler.ir.ValueId,
+    at: u64,
+) -> List[hcompiler.ir.ValueId] {
+    let op_code = constant(mut b, mut out, POOL_IO)
+    let site = constant(mut b, mut out, at)
+    let answer: List[
+        hcompiler.ir.ValueId,
+    ] = [fresh(mut out), fresh(mut out), fresh(mut out), fresh(mut out)]
+    import_call(
+        mut b,
+        row_of("hirsel_core_host_io"),
+        true,
+        true,
+        [op_code, pool, data, mode, site],
+        answer,
+    )
+    answer
+}
+
+// Takes a ready item of an unshared pool, which the runtime leaves to its caller. Answers
+// whether it took one, and the value of its lease. The words of the pool are its handles,
+// capacity, available, held, size, clean, first, last, vacant and takers. A pool that units
+// share has nothing available here, so the stores then go to a stack block instead.
+fn claim_ready(
+    pool: hcompiler.ir.ValueId,
+    slots: u64,
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+) -> Result[(hcompiler.ir.ValueId, hcompiler.ir.ValueId), String] {
+    let slot = temporary(mut b, slots, 64)?
+    let spare = slot_ptr(mut b, mut out, slot)
+    let zero = constant(mut b, mut out, 0)
+    store_word(mut b, spare, 0, zero)
+    let available = load_word(mut b, mut out, pool, 16)
+    let held = load_word(mut b, mut out, pool, 24)
+    let first = load_word(mut b, mut out, pool, 48)
+    let last = load_word(mut b, mut out, pool, 56)
+    let takers = load_word(mut b, mut out, pool, 72)
+    let mut e = Emit(insts: [], next: out.fresh, fail: None)
+    let free = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, takers, zero, None)
+    let some = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, available, zero, None)
+    let took = bits(mut e, hcompiler.ir.BitAnd, free, some, None)
+    let linked = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, first, zero, None)
+    let item = bits(mut e, hcompiler.ir.BitAnd, took, linked, None)
+    let to = choose(mut e, took, pool, spare, None)
+    let from = choose(mut e, item, first, spare, None)
+    let left = wrap(mut e, hcompiler.ir.Sub, available, took, None)
+    let lent = wrap(mut e, hcompiler.ir.Add, held, took, None)
+    flush(mut b, mut out, take e)
+    let next = load_word(mut b, mut out, from, 0)
+    let mut f = Emit(insts: [], next: out.fresh, fail: None)
+    let more = cmp(mut f, hcompiler.ir.Ne, hcompiler.ir.U64, next, zero, None)
+    let end = wrap(mut f, hcompiler.ir.Mul, last, more, None)
+    let link = word(mut f, 8)
+    let data = wrap(mut f, hcompiler.ir.Add, first, link, None)
+    // The lease of a permit counts it.
+    let value = choose(mut f, item, data, took, None)
+    flush(mut b, mut out, take f)
+    store_word(mut b, to, 16, left)
+    store_word(mut b, to, 24, lent)
+    store_word(mut b, to, 48, next)
+    store_word(mut b, to, 56, end)
+    Ok((took, value))
+}
+
+// Item pools go through one host row, whose mode names the operation. A lease is its item's
+// address, or its count of permits, and then its pool.
+fn pool_call(
+    t: u8,
+    args: List[hcompiler.ir.ValueId],
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    lb: Admission,
+    c: admission.publication.Call,
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Result[Split, String] {
+    let refs = view c.row.refs
+    let i = c.results.start
+    let site = out.site
+    let slots = list.len(lb.slots)
+    let ty = refs[0].id
+    let index: u64 = int.widen(ty)
+    let Some(p) = view placements[index] else {
+        return Error("pool item layout")
+    }
+    let size = if repr(raw, shapes[index]) == 1 {
+        8u64
+    } else {
+        p.size
+    }
+    // The runtime moves whole words.
+    let padded = if size == 0 {
+        8u64
+    } else {
+        (size + 7) & ~7u64
+    }
+    let zero = constant(mut b, mut out.raw, 0)
+    if t == source.recipe_operations.POOL_KEEP {
+        let item = load_word(mut b, mut out.raw, args[0], 0)
+        let pool = load_word(mut b, mut out.raw, args[0], 8)
+        copy_block(mut b, mut out, args[1], item, size, true)
+        let mode = constant(mut b, mut out.raw, 10)
+        let _ = pool_io(mut b, mut out.raw, pool, item, mode, site)
+        return Ok(Guarded(pieces: [], fail: None))
+    }
+    let mut ready: Option[(hcompiler.ir.ValueId, hcompiler.ir.ValueId)] = None
+    let (data, number) = match t {
+        216 | 217 => {
+            let width = constant(
+                mut b,
+                mut out.raw,
+                if t == source.recipe_operations.PERMIT_POOL {
+                    0
+                } else {
+                    padded
+                },
+            )
+            let align = constant(mut b, mut out.raw, 8)
+            let logical = constant(
+                mut b,
+                mut out.raw,
+                logical_shape(raw, shapes, placements, index)?,
+            )
+            let clean = if plain(raw, shapes, ty) {
+                zero
+            } else {
+                drain_ref(mut b, mut out.raw, mut out.requests, DrainNode(ty))
+            }
+            (word_block([width, align, logical, clean], slots, mut b, mut out.raw)?, 0u64)
+        },
+        218 => (zero, 2),
+        219 if padded == size => (args[1], 3),
+        219 => {
+            let slot = temporary(mut b, slots, padded)?
+            let room = slot_ptr(mut b, mut out.raw, slot)
+            store_word(mut b, room, count(padded - 8), zero)
+            copy_block(mut b, mut out, room, args[1], size, true)
+            (room, 3)
+        },
+        220 => (word_block([args[2], args[3], args[4]], slots, mut b, mut out.raw)?, 6),
+        221 => {
+            ready = Some(claim_ready(args[0], slots, mut b, mut out.raw)?)
+            (zero, 5)
+        },
+        222 => (args[2], 7),
+        224 => (word_block([args[1], args[2], args[3]], slots, mut b, mut out.raw)?, 8),
+        _ => return Error("unknown pool operation \(t)"),
+    }
+    let mode = if t == source.recipe_operations.PERMIT_POOL {
+        args[1]
+    } else {
+        constant(mut b, mut out.raw, number)
+    }
+    let answer = pool_io(mut b, mut out.raw, args[0], data, mode, site)
+    let mut e = Emit(insts: [], next: out.raw.fresh, fail: None)
+    let mask = word(mut e, 255)
+    let status = bits(mut e, hcompiler.ir.BitAnd, answer[3], mask, None)
+    let result = Some(value(refs[i]))
+    if t < source.recipe_operations.POOL_ACQUIRE || t > source.recipe_operations.PERMITS_ACQUIRE {
+        let _ = bits(mut e, hcompiler.ir.BitOr, answer[0], zero, result)
+        flush(mut b, mut out.raw, take e)
+    } else {
+        let (code, lease) = if let Some((took, item)) = ready {
+            (
+                choose(mut e, took, zero, answer[0], result),
+                choose(mut e, took, item, answer[2], None),
+            )
+        } else {
+            (bits(mut e, hcompiler.ir.BitOr, answer[0], zero, result), answer[2])
+        }
+        // Without a lease the place holds none.
+        let either = bits(mut e, hcompiler.ir.BitOr, code, status, None)
+        let good = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, either, zero, None)
+        let item = wrap(mut e, hcompiler.ir.Mul, lease, good, None)
+        let pool = wrap(mut e, hcompiler.ir.Mul, args[0], good, None)
+        flush(mut b, mut out.raw, take e)
+        store_word(mut b, args[1], 0, item)
+        store_word(mut b, args[1], 8, pool)
+    }
+    let failing = match t {
+        216 | 217 | 220 | 222 | 224 => true,
+        _ => false,
+    }
     Ok(Guarded(
         pieces: if failing {
             [Failed(status)]

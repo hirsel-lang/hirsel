@@ -23,6 +23,124 @@ type DropGuards {
     // The tracked places that a caller still has when the function fails.
     kept: Bytes,
     keeps: bool,
+    // Each token read from a place without taking it, with the address it was read at.
+    lent_tokens: List[(u64, u64)],
+}
+
+// A token passed along an edge keeps the addresses it was read at.
+fn lent_tokens(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    mut d: Debit,
+) -> Result[List[(u64, u64)], AdmissionError] {
+    let mut out: List[(u64, u64)] = []
+    let mut from = few(list.len(b.values))
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode != 12 || r[1].kind != AddressRef || raw[inst.operands.end - 1] != 0 {
+            continue
+        }
+        let Pointer(id) = value_type(b, r[0].id) else {
+            continue
+        }
+        let at = m.tables.pointees[int.widen(id)].wire.start
+        if raw[at] == 10 && raw[at + 1] == 5 {
+            note_token(mut out, mut from, int.widen(r[0].id), local_id(b, r[1]), mut d)?
+        }
+    }
+    let mut seen = 0u64
+    while seen < list.len(out) {
+        let (v, a) = out[seen]
+        seen += 1
+        for e in b.edges {
+            let params = view b.blocks[int.widen(e.refs[0].id)].params.refs
+            for i in 0u64 .. list.len(params) {
+                let src: u64 = int.widen(e.refs[i + 1].id)
+                if src == v {
+                    note_token(mut out, mut from, int.widen(params[i].id), a, mut d)?
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn note_token(
+    mut out: List[(u64, u64)],
+    mut from: Few,
+    v: u64,
+    a: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    if add_id(mut from, v, a, mut d)? {
+        row(mut d, list.len(out), 16)?
+        list.push(mut out, (v, a))
+    }
+    Ok(())
+}
+
+// A take, the start or end of a slot, a call, a move, a finalizer or a pop may end a place.
+fn ends_places(t: u8) -> bool {
+    t == 12 || t == 14 || t == 15 || t == 17 || t == 22 || t == 31 || t == 44 || t == 57
+}
+
+// A token lent from a place is dead once the place may be dropped or written, also where the
+// place holds another one again.
+fn end_tokens(
+    dg: DropGuards,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    mut now: Flow,
+) {
+    for (v, a) in dg.lent_tokens {
+        if now.consumed[v] == 0
+            && (
+                (ends_places(inst.opcode) && dropped_at(dg, now, a))
+                    || writes_over(dg, raw, m, b, inst, a)
+            ) {
+            now.consumed[v] = 1
+        }
+    }
+}
+
+fn dropped_at(dg: DropGuards, now: Flow, a: u64) -> bool {
+    for q in ids_at(dg.names.hits, a) {
+        if may_drop(dg, now, q) {
+            return true
+        }
+    }
+    false
+}
+
+fn writes_over(
+    dg: DropGuards,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    a: u64,
+) -> bool {
+    let refs = if inst.opcode == 17 {
+        view b.calls[int.widen(inst.operands.refs[0].id)].row.refs
+    } else {
+        view inst.operands.refs
+    }
+    for j in 0u64 .. list.len(refs) {
+        if refs[j].kind != AddressRef || !mutates_address(raw, m, b, inst, j) {
+            continue
+        }
+        for x in ids_at(dg.names.words.names, local_id(b, refs[j])) {
+            for y in ids_at(dg.names.words.names, a) {
+                if overlaps(dg.names.words, x, y) {
+                    return true
+                }
+            }
+        }
+    }
+    false
 }
 
 fn has_node(nodes: List[u64], node: u64) -> bool {
@@ -149,6 +267,7 @@ fn build_drop_guards(
         framed: list.with_capacity(count),
         kept: filled(count, 0),
         keeps: false,
+        lent_tokens: lent_tokens(raw, m, b, mut d)?,
     )
     list.fill(mut dg.framed, count, 0u32)
     for q in 0u64 .. count {

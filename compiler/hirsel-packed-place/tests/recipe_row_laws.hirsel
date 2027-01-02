@@ -258,13 +258,23 @@ fn a_row_states_only_the_marks_its_fields_keep() {
     let boxed =
         "type Kept: send { slot: Box[Option[String]] }\npub fn probe(k: Kept) -> u64 { match k.slot { Some(s) => string.byte_len(s), None => 0 } }\n"
     let texts =
-        "type Kept: send { slot: List[String] }\npub fn probe(k: Kept) -> u64 { list.len(k.slot) }\n"
+        "type Kept: send { slot: List[Box[u64]] }\npub fn probe(k: Kept) -> u64 { list.len(k.slot) }\n"
     let words =
         "type Kept: cross { slot: List[u64] }\npub fn probe(k: Kept) -> u64 { list.len(k.slot) }\n"
     let sent =
         "type Kept: send { slot: String }\npub fn probe(s: Sender[Kept]) -> bool { result.is_ok(channel.send(s, Kept(slot: \"a\"))) }\n"
     let posted =
         "type Kept: cross { slot: String }\npub fn probe(s: Client[Kept]) -> bool { result.is_ok(conn.send(s, Kept(slot: \"a\"))) }\n"
+    let leased =
+        "resource type Kept { slot: PoolLease[u64] }\npub fn probe(k: Kept) -> u64 { k.slot }\n"
+    let waiting =
+        "resource type Kept { slot: WaitSet }\npub fn probe(mut k: Kept) -> bool { let Ready(_) = wait.next(mut k.slot, Never) else { return false }\n true }\n"
+    let working =
+        "resource type Kept { slot: TaskSet[u64] }\npub fn probe(k: Kept) -> u64 { task.len(k.slot) }\n"
+    let pool =
+        "resource type Kept: send { slot: ItemPool[Box[u64]] }\npub fn probe(k: Kept) -> bool { pools.full_until(k.slot, Never) }\n"
+    let pooled =
+        "type Kept: send { slot: String }\npub fn probe(p: ItemPool[Kept]) -> bool { result.is_ok(pools.give(p, Kept(slot: \"a\"))) }\n"
     let spawned =
         "type Kept: send { slot: String }\nfn size(take k: Kept) -> u64 { string.byte_len(k.slot) }\npub fn probe(t: Tasks) -> Task[u64] { task.spawn(t, bytes 65536, Kept(slot: \"a\"), size) }\n"
     let held =
@@ -284,6 +294,11 @@ fn a_row_states_only_the_marks_its_fields_keep() {
         (words, 5u8, 5u8, "admitted"),
         (sent, 1u8, 0u8, "must be send"),
         (posted, 5u8, 1u8, "must be cross"),
+        (leased, 0u8, 1u8, "a send row has a field that is not"),
+        (waiting, 0u8, 1u8, "a send row has a field that is not"),
+        (working, 0u8, 1u8, "a send row has a field that is not"),
+        (pool, 1u8, 5u8, "a cross row has a field that is not"),
+        (pooled, 1u8, 0u8, "must be send"),
         (spawned, 1u8, 0u8, "must be send"),
         (held, 5u8, 0u8, "must be send"),
     ] {
@@ -327,6 +342,244 @@ fn refitted(code: String, field: Bytes, marks: u8, local: bool) -> String {
         raw[row.grant_at + 8] = raw[row.grant_at + 8] & marks
     }
     body_verdict(raw)
+}
+
+// A lease gives exclusive access to its item (CONC-18). One byte of the recipe says that a call
+// takes it, that a call makes it, or that a handle is a pool, and each is forged here.
+@test
+fn a_pool_lends_each_item_through_one_lease_that_it_made() {
+    let raw = probe_body(
+        "pub fn probe(p: ItemPool[u64]) -> u64 { match pools.try_acquire(p) { Ok(take l) => pools.keep(take l), Error(_) => 0 } }\n",
+    )
+    assert(body_verdict(clone(raw)) == "admitted", body_verdict(clone(raw)))
+    let mut d = admission.publication.debit(body_limits(), [7; 32])
+    let read = result.unwrap(admission.publication.decode_body(raw, mut d))
+    let mut edits: List[(String, u64, u8, String)] = []
+    let mut leases: List[u8] = []
+    for i in 0u64 .. list.len(read.module.tables.shapes) {
+        for x in read.module.tables.shapes[i].field_ranges {
+            if list.slice(raw, x.start, x.start + 2) == b"\x0c\x2b" {
+                list.push(mut leases, int.narrow(i))
+                list.push(
+                    mut edits,
+                    ("a lease as a pool", x.start + 1, 42, "a place of another type"),
+                )
+                list.push(
+                    mut edits,
+                    ("a lease as a receiver", x.start + 1, 2, "a place of another type"),
+                )
+            }
+        }
+    }
+    for pt in read.module.tables.pointees {
+        if list.slice(raw, pt.wire.start, pt.wire.start + 3) == b"\x0a\x05\x2a" {
+            list.push(
+                mut edits,
+                ("a pool as a receiver", pt.wire.start + 2, 2, "a place of another type"),
+            )
+            list.push(mut edits, ("a pool as a lease", pt.wire.start + 2, 43, "unknown Handle tag"))
+        }
+    }
+    for sig in read.module.tables.signatures {
+        for p in sig.params {
+            if let admission.publication.ParamPlace(at, _) = p {
+                if !list.contains(leases, raw[at + 1]) {
+                    continue
+                }
+                let mode = raw[at + 2]
+                for other in 0u8 .. 3 {
+                    if other != mode {
+                        list.push(
+                            mut edits,
+                            (
+                                "a lease passed as \(mode) as \(other)",
+                                at + 2,
+                                other,
+                                "through another signature",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    assert(list.len(edits) == 10)
+    let mut faults = ""
+    for (what, at, byte, refusal) in edits {
+        let mut forged = clone(raw)
+        forged[at] = byte
+        let why = body_verdict(forged)
+        if !string.contains(why, refusal) {
+            string.push(mut faults, "\(what): \(why)\n")
+        }
+    }
+    if faults != "" {
+        fail(faults)
+    }
+}
+
+// A wait set keeps the place of each source it watches until either is cleaned (CONC-12), so a
+// call takes a set and a source of its own kind. Each is forged here.
+@test
+fn a_wait_call_takes_a_set_and_its_own_kind_of_source() {
+    let code =
+        #|pub fn probe(rx: Receiver[u64], inbox: Inbox[u64], jobs: TaskSet[u64], take a: WaitSet) -> bool {
+        #|    channel.watch(mut a, rx, 1)
+        #|    conn.watch(mut a, inbox, 2)
+        #|    task.watch(mut a, jobs, 3)
+        #|    let Ready(_) = wait.next(mut a, Never) else { return false }
+        #|    true
+        #|}
+        #|
+    let raw = probe_body(code)
+    assert(body_verdict(raw) == "admitted", body_verdict(raw))
+    let mut d = admission.publication.debit(body_limits(), [7; 32])
+    let read = result.unwrap(admission.publication.decode_body(raw, mut d))
+    let mut edits: List[(String, u64, u8, String)] = []
+    for pt in read.module.tables.pointees {
+        for (own, other) in [(44u8, 5u8), (39u8, 5u8), (2u8, 1u8), (11u8, 10u8)] {
+            if list.slice(raw, pt.wire.start, pt.wire.start + 3) == [10, 5, own] {
+                list.push(
+                    mut edits,
+                    (
+                        "token \(own) as \(other)",
+                        pt.wire.start + 2,
+                        other,
+                        "a place of another type",
+                    ),
+                )
+            }
+        }
+    }
+    let mut watches: List[(u64, u64, u8)] = []
+    for f in read.module.functions {
+        let Some(body) = view f.body else {
+            continue
+        }
+        for call in body.calls {
+            let at = call.row.start
+            if raw[at] != 2 {
+                continue
+            }
+            let set = call.row.refs[call.args].start
+            if raw[at + 1] >= 226 && raw[at + 1] <= 228 {
+                let from = call.row.refs[call.args + 1].start
+                list.push(mut watches, (at + 1, from, raw[from]))
+                list.push(
+                    mut edits,
+                    ("a set as its own source", from, raw[set], "differs from the signature"),
+                )
+            }
+        }
+    }
+    assert(list.len(watches) == 3)
+    for (op, from, own) in watches {
+        for (_, _, other) in watches {
+            if other != own {
+                list.push(
+                    mut edits,
+                    (
+                        "operation \(raw[op]) with another source",
+                        from,
+                        other,
+                        "differs from the signature",
+                    ),
+                )
+            }
+        }
+    }
+    let (channel, _, _) = watches[0]
+    let (inbox, _, _) = watches[1]
+    list.push(
+        mut edits,
+        ("a channel watched as an inbox", channel, 227, "through another signature"),
+    )
+    list.push(mut edits, ("an inbox watched as a channel", inbox, 226, "through another signature"))
+    assert(list.len(edits) == 15, "\(list.len(edits))")
+    let mut faults = ""
+    for (what, at, byte, refusal) in edits {
+        let mut forged = clone(raw)
+        forged[at] = byte
+        let why = body_verdict(forged)
+        if !string.contains(why, refusal) {
+            string.push(mut faults, "\(what): \(why)\n")
+        }
+    }
+    if faults != "" {
+        fail(faults)
+    }
+}
+
+// A call borrows a wait set, task set or pool by the word its place holds, and the place's drop
+// frees what the word names. Here the later call is given the word read before the drop.
+@test
+fn a_word_read_from_a_place_is_refused_once_the_place_may_be_dropped() {
+    let wait = "let Ready(_) = wait.next(mut a, Never) else { return false }"
+    let again = "let Ready(_) = wait.next(mut b, Never) else { return false }"
+    let made = "result.unwrap(wait.set(1))"
+    let mut faults = ""
+    for (
+        what,
+        op,
+        code,
+    ) in [
+        (
+            "set",
+            229u8, "pub fn probe(take a: WaitSet, take b: WaitSet) -> bool { \(wait)\n drop(take a)\n \(again)\n true }\n",
+        ),
+        (
+            "local set",
+            229u8, "pub fn probe() -> bool { let mut a = \(made)\n let mut b = \(made)\n \(wait)\n drop(take a)\n \(again)\n true }\n",
+        ),
+        (
+            "set dropped on one path",
+            229u8, "pub fn probe(c: bool, take a: WaitSet, take b: WaitSet) -> bool { \(wait)\n if c { drop(take a) }\n \(again)\n true }\n",
+        ),
+        (
+            "set replaced in its place",
+            229u8, "pub fn probe() -> bool { let mut a = \(made)\n \(wait)\n a = \(made)\n \(wait)\n true }\n",
+        ),
+        (
+            "set replaced by a call",
+            229u8, "fn refill(mut a: WaitSet, n: u64) { if n > 3 { refill(mut a, n - 1) }\n a = \(made) }\npub fn probe(n: u64) -> bool { let mut a = \(made)\n \(wait)\n refill(mut a, n)\n \(wait)\n true }\n",
+        ),
+        (
+            "task set",
+            211u8,
+            "pub fn probe(take a: TaskSet[u64], take b: TaskSet[u64]) -> u64 { let n = task.len(a)\n drop(take a)\n n + task.len(b) }\n",
+        ),
+        (
+            "pool",
+            224u8,
+            "pub fn probe(take a: ItemPool[u64], take b: ItemPool[u64]) -> bool { let n = pools.full_until(a, Never)\n drop(take a)\n n && pools.full_until(b, Never) }\n",
+        ),
+    ] {
+        let raw = probe_body(code)
+        let mut d = admission.publication.debit(body_limits(), [7; 32])
+        let read = result.unwrap(admission.publication.decode_body(raw, mut d))
+        let mut at: List[u64] = []
+        for f in read.module.functions {
+            let Some(body) = view f.body else {
+                continue
+            }
+            for call in body.calls {
+                if raw[call.row.start] == 2 && raw[call.row.start + 1] == op {
+                    list.push(mut at, call.row.refs[call.args].start)
+                }
+            }
+        }
+        assert(list.len(at) == 2, "\(what): \(list.len(at)) calls")
+        let mut forged = clone(raw)
+        forged[at[1]] = raw[at[0]]
+        let own = body_verdict(raw)
+        let why = body_verdict(forged)
+        if own != "admitted" || !string.contains(why, "used where its place may have died") {
+            string.push(mut faults, "\(what): \(own), forged \(why)\n")
+        }
+    }
+    if faults != "" {
+        fail(faults)
+    }
 }
 
 // Every holder of a counted value reads what it holds, so none of that may be made for one

@@ -184,6 +184,207 @@ fn task_set_signature(
     Ok(())
 }
 
+fn wait_set_op(module: String, name: String) -> Option[u8] {
+    match (module, name) {
+        ("wait", "set") => Some(source.recipe_operations.WAIT_SET_NEW),
+        ("wait", "next") => Some(source.recipe_operations.WAIT_NEXT),
+        ("channel", "watch") => Some(source.recipe_operations.WATCH_CHANNEL),
+        ("conn", "watch") => Some(source.recipe_operations.WATCH_INBOX),
+        ("task", "watch") => Some(source.recipe_operations.WATCH_TASKS),
+        _ => None,
+    }
+}
+
+fn wait_set_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut row: Bytes,
+    mut p: Plan,
+    op: u8,
+    item: Option[RowRef],
+) -> Result[(), String] {
+    if op == source.recipe_operations.WAIT_SET_NEW {
+        ir.put_bytes(mut row, b"\x01\x00\x00\x09\x04\x00\x00\x00\x01")
+        index_v14(mut row, number_row_ref(mut p.pointees, Synthetic(WaitSetToken)))
+        ir.put_bytes(mut row, b"\x00\x00\x09\x00\x00\x09")
+        return Ok(())
+    }
+    ir.put_bytes2(mut row, 3u8, 3)
+    index_v14(mut row, number_row_ref(mut p.pointees, Synthetic(WaitSetToken)))
+    ir.put_byte(mut row, 1u8)
+    if op == source.recipe_operations.WAIT_NEXT {
+        ir.put_bytes(mut row, b"\x00\x00\x59\x00\x00\x09\x02\x00\x00\x06\x00\x00\x09")
+        return Ok(())
+    }
+    ir.put_byte(mut row, 3u8)
+    if op == source.recipe_operations.WATCH_TASKS {
+        index_v14(mut row, number_row_ref(mut p.pointees, Synthetic(TaskSetToken)))
+    } else {
+        let kind = if op == source.recipe_operations.WATCH_CHANNEL {
+            ReceiverHandle
+        } else {
+            InboxHandle
+        }
+        let token = token_row(kind, require_task_row(item, "watched item")?)?
+        index_v14(mut row, pointee_ref(c, ids, mut p, token)?)
+    }
+    ir.put_bytes(mut row, b"\x01\x00\x00\x09\x00")
+    Ok(())
+}
+
+fn wait_set_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    op: u8,
+) -> Result[u32, Issue] {
+    let first = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    if op == source.recipe_operations.WAIT_SET_NEW {
+        return wait_set_new(c, ids, mut w, first, ty, output)
+    }
+    let set = token_handle(mut w, first, Synthetic(WaitSetToken))
+    let mut inputs: List[source.closed_ops.CallArg] = [value_arg(set)]
+    let mark = list.len(w.owned_text)
+    if op == source.recipe_operations.WAIT_NEXT {
+        for v in pool_limit(m, c, ids, mut w, args)? {
+            ir.push(mut inputs, value_arg(v))
+        }
+        return wait_set_next(c, ids, mut w, inputs, ty, output)
+    }
+    let source_arg = check.arg(m, args, 1).value
+    let source_ty = c.types[int.widen(source_arg.index)]
+    let token = if op == source.recipe_operations.WATCH_TASKS {
+        Synthetic(TaskSetToken)
+    } else {
+        handle_token(c, ids, source_ty)?
+    }
+    let item = if op == source.recipe_operations.WATCH_TASKS {
+        None
+    } else {
+        handle_item_row(c, ids, source_ty)
+    }
+    let watched = lent_end(m, c, ids, mut w, source_arg, token)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let key = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    ir.push(mut inputs, value_arg(watched))
+    ir.push(mut inputs, value_arg(key))
+    metered_step(mut w)
+    let fail = failure(mut w)
+    emit_task_call(mut w, op, None, item, None, inputs, ir.empty_list(), fail)
+    release_text(mut w, mark)
+    Ok(check.NONE)
+}
+
+fn wait_set_new(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    capacity: u32,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    metered_step(mut w)
+    let refused = register(mut w, types.BOOL)?
+    let set = pointer_ref(mut w, Synthetic(WaitSetToken))
+    let requested = register(mut w, types.U64)?
+    let available = register(mut w, types.U64)?
+    let fail = failure(mut w)
+    emit_task_call(
+        mut w,
+        source.recipe_operations.WAIT_SET_NEW,
+        None,
+        None,
+        None,
+        [value_arg(capacity)],
+        [refused, set, requested, available],
+        fail,
+    )
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let no = block(mut w)
+    let yes = block(mut w)
+    let done = block(mut w)
+    split(mut w, refused, no, yes)
+    start(mut w, no, 0)
+    set_case(mut w, dst, 1)
+    let cap = field_place(c, ids, mut w, dst, 1, 0, types.CAPACITY)?
+    task_capacity(c, ids, mut w, cap, requested, available)?
+    jump(mut w, done)
+    start(mut w, yes, 0)
+    set_case(mut w, dst, 0)
+    store_token(c, ids, mut w, dst, 0, types.WAIT_SET, Synthetic(WaitSetToken), set)?
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn wait_set_next(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    inputs: List[source.closed_ops.CallArg],
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    metered_step(mut w)
+    let status = register(mut w, types.U8)?
+    let key = register(mut w, types.U64)?
+    let fail = failure(mut w)
+    let op = source.recipe_operations.WAIT_NEXT
+    emit_task_call(mut w, op, None, None, None, inputs, [status, key], fail)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let ready = block(mut w)
+    let idle = block(mut w)
+    let expired = block(mut w)
+    let empty = block(mut w)
+    let done = block(mut w)
+    let zero = literal(mut w, types.U8, 0)?
+    let got = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+    split(mut w, got, ready, idle)
+    start(mut w, ready, 0)
+    set_case(mut w, dst, 0)
+    let at = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+    write(mut w, at, key)
+    jump(mut w, done)
+    start(mut w, idle, 0)
+    let one = literal(mut w, types.U8, 1)?
+    let late = binary(mut w, source.syntax.EQ, types.U8, status, one)?
+    split(mut w, late, expired, empty)
+    start(mut w, expired, 0)
+    set_case(mut w, dst, 1)
+    jump(mut w, done)
+    start(mut w, empty, 0)
+    set_case(mut w, dst, 2)
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
 // Stop when the run's recording cannot carry task completions.
 fn unrecorded_task(
     ids: Indices,
@@ -214,7 +415,9 @@ fn task_call(
 ) -> Result[u32, Issue] {
     let i: u64 = int.widen(x.index)
     let t = c.types[i]
-    if code == 4 || code == 6 || code == 7 || code == 8 {
+    if source.recipe_operations.wait_op(code) {
+        wait_set_call(m, c, ids, mut w, args, t, output, code)
+    } else if code == 4 || code == 6 || code == 7 || code == 8 {
         channel_call(m, c, ids, mut w, args, t, output, code)
     } else if task_wait_op(code) {
         task_wait(m, c, ids, mut w, x, args, t, output, code)
