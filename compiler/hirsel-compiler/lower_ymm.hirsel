@@ -40,7 +40,9 @@ type Ymm {
     // The pair whose two halves an instruction stores, and the later store of the two.
     stores: List[(u64, u64, u64)],
     // Narrow result to the pair it reduces and the instruction to rewrite.
-    reduced: Map[u64, (u64, u64)]
+    reduced: Map[u64, (u64, u64)],
+    // The pair whose two halves an instruction makes one vector of.
+    folds: List[(u64, u64)]
 }
 
 pkg fn doubled_vectors(b: ir.Body) -> Option[ir.Body] {
@@ -297,15 +299,55 @@ fn ymm_facts(b: ir.Body) -> Option[Ymm] {
         twice: take twice,
         stores: ir.empty_list(),
         reduced: map.new(),
+        folds: ir.empty_list(),
     ))
 }
 
-// The first pairs are of vectors loaded or stored next to each other.
+// How many of an operation's first operands are pairs when its result is one. Widening makes a
+// pair from one vector.
+fn ymm_wides(op: machine.PackOp) -> u64 {
+    if op == machine.PackWidenLowF32 || op == machine.PackWidenHighF32 {
+        0
+    } else {
+        machine.pack_arguments(op).0
+    }
+}
+
+fn ymm_widens(b: ir.Body, y: Ymm, lo: u64, hi: u64) -> bool {
+    if y.param[lo] || y.param[hi] {
+        return false
+    }
+    let (Some((op, l)), Some((other, h))) = (ymm_call(b, y.at[lo]), ymm_call(b, y.at[hi])) else {
+        return false
+    }
+    op == machine.PackWidenLowF32
+        && other == machine.PackWidenHighF32
+        && pk_arg(b, l, 0) == pk_arg(b, h, 0)
+}
+
+// The first pairs are of vectors loaded or stored next to each other, and of the two vectors one
+// widens to.
 fn ymm_seed(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) {
     for t in 0u64 .. list.len(b.blocks) {
         let mut loads: Map[(u64, u64, u64), u64] = map.new()
         let mut stores: Map[(u64, u64, u64), u64] = map.new()
+        let mut widened: Map[u64, u64] = map.new()
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let Some((op, row)) = ymm_call(b, k) {
+                if op == machine.PackWidenLowF32 || op == machine.PackWidenHighF32 {
+                    let made = ir.value_name(b.pool[int.widen(row.results.start)])
+                    let from = pk_arg(b, row, 0)
+                    if let Some(other) = ir.map_get(widened, from) {
+                        let _ = if op == machine.PackWidenLowF32 {
+                            ymm_pair(b, words, quiet, mut y, made, other)
+                        } else {
+                            ymm_pair(b, words, quiet, mut y, other, made)
+                        }
+                    }
+                    ir.map_insert(mut widened, from, made)
+                }
+                continue
+            }
             let (a, v, store) = match b.insts[k] {
                 ir.Read(result: r, address: a) => (a, r, false),
                 ir.Store(address: a, value: v) => (a, v, true),
@@ -516,7 +558,7 @@ fn ymm_spread(b: ir.Body, mut y: Ymm, x: u64, deep: u64) -> Option[u64] {
     if !machine.doubles(op) {
         return None
     }
-    for a in 0u64 .. machine.pack_inputs(op).0 {
+    for a in 0u64 .. ymm_wides(op) {
         let _ = ymm_spread(b, mut y, pk_arg(b, row, a), deep - 1)?
     }
     let next = list.len(y.pairs)
@@ -541,15 +583,27 @@ fn ymm_alike(b: ir.Body, words: WordSums, quiet: List[bool], y: Ymm, lo: u64, hi
     let (Some((op, l)), Some((other, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
         return false
     }
+    if ymm_widens(b, y, lo, hi) {
+        return true
+    }
     if op != other || !machine.doubles(op)
         || (op == machine.PackSqrtF32 || op == machine.PackSqrtF64)
             && machine.rounded_lanes(b, i) != machine.rounded_lanes(b, j) {
         return false
     }
-    let (wides, plain) = machine.pack_inputs(op)
+    let (wides, plain) = machine.pack_arguments(op)
     for a in wides .. wides + plain {
-        if !ymm_same_word(b, y, pk_arg(b, l, a), pk_arg(b, h, a)) {
+        let x = pk_arg(b, l, a)
+        if !ymm_same_word(b, y, x, pk_arg(b, h, a)) {
             return false
+        }
+        if machine.pack_shift(op) != None {
+            if y.param[x] || y.at[x] == PR_NONE {
+                return false
+            }
+            let ir.Const(..) = b.insts[y.at[x]] else {
+                return false
+            }
         }
     }
     true
@@ -620,7 +674,7 @@ fn ymm_follow(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm, p: u64
             return false
         }
         let h = b.calls[int.widen(c.id)]
-        for a in 0u64 .. machine.pack_inputs(op).0 {
+        for a in 0u64 .. ymm_wides(op) {
             if !ymm_link(b, words, quiet, mut y, p, pk_arg(b, l, a), pk_arg(b, h, a)) {
                 return false
             }
@@ -709,6 +763,12 @@ fn ymm_use(
         return ymm_link(b, words, quiet, mut y, p, l, h)
     }
     if u.site == v.site && u.arg != v.arg {
+        if u.arg == 0 && v.arg == 1 {
+            if let Some((op, _)) = ymm_call(b, u.site) && machine.folds(op) {
+                ir.push(mut y.folds, (p, u.site))
+                return true
+            }
+        }
         return ymm_reduce(b, mut y, p, u.site)
     }
     if v.site >= insts || u.arg != v.arg {
@@ -743,9 +803,17 @@ fn ymm_lives(mut y: Ymm, p: u64) -> bool {
 }
 
 // Whether every vector a loop makes is half of a pair, or one word in every lane that pairs
-// use. Half-width code in a loop is served better by the copy of the loop made later.
+// use. Half-width code in a loop is served better by the copy of the loop made later, which does
+// not know pairs that one vector widens to or that become one vector. Loops with such pairs may
+// make as many other vectors as pairs.
 fn ymm_worth(b: ir.Body, mut y: Ymm, depth: List[u64]) -> bool {
     let mut any = false
+    let mut halves = 0u64
+    let mut single = 0u64
+    let mut mixed = false
+    for (p, k) in clone(y.folds) {
+        mixed = mixed || depth[y.home[k]] != 0 && ymm_lives(mut y, p)
+    }
     for i in 0u64 .. int.widen(b.packed.len) {
         let x = y.base + i
         if y.block[x] == PR_NONE {
@@ -753,16 +821,21 @@ fn ymm_worth(b: ir.Body, mut y: Ymm, depth: List[u64]) -> bool {
         }
         if ymm_lives(mut y, y.of[i]) {
             any = true
+            if depth[y.block[x]] != 0 {
+                halves += 1
+                let YmmPair(lo: lo, hi: hi) = y.pairs[y.of[i]]
+                mixed = mixed || ymm_widens(b, y, lo, hi)
+            }
         } else if depth[y.block[x]] != 0 && y.twice[i] == PR_NONE {
             if let Some((p, _)) = ir.map_get(y.reduced, x) {
                 if ymm_lives(mut y, p) {
                     continue
                 }
             }
-            return false
+            single += 1
         }
     }
-    any
+    any && (single == 0 || mixed && 2 * single <= halves)
 }
 
 // The body with each live pair as one name, numbered after every other vector.
@@ -799,7 +872,7 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
         let (Some((op, l)), Some((_, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
             continue
         }
-        for a in 0u64 .. machine.pack_inputs(op).0 {
+        for a in 0u64 .. ymm_wides(op) {
             let (x, z) = (pk_arg(b, l, a), pk_arg(b, h, a))
             left[x] -= 1
             left[z] -= 1
@@ -842,6 +915,13 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
         gone[first] = true
         stored[last] = (p, i, j)
     }
+    let mut folded: List[u64] = ir.empty_list()
+    ir.fill(mut folded, list.len(b.insts), PR_NONE)
+    for (p, k) in y.folds {
+        if made[p] != PR_NONE {
+            folded[k] = p
+        }
+    }
     for e in 0u64 .. list.len(b.edges) {
         if y.target[e] != PR_NONE {
             ymm_edge(b, mut w, mut y, e, mut made, mut doubled, mut left)
@@ -856,7 +936,7 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
         let Some((op, row)) = ymm_call(b, y.at[x]) else {
             continue
         }
-        for a in 0u64 .. machine.pack_inputs(op).0 {
+        for a in 0u64 .. ymm_wides(op) {
             let z = pk_arg(b, row, a)
             if left[x] == 0 {
                 left[z] -= 1
@@ -917,7 +997,7 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
                     }
                     continue
                 }
-                for a in 0u64 .. machine.pack_inputs(op).0 {
+                for a in 0u64 .. ymm_wides(op) {
                     if let Some((_, h)) = ymm_call(b, last) {
                         let q = ymm_of(y, pk_arg(b, l, a), pk_arg(b, h, a))
                         if sunk[q] {
@@ -935,6 +1015,11 @@ fn ymm_build(b: ir.Body, words: WordSums, quiet: List[bool], mut y: Ymm) -> ir.B
                 continue
             } else if gone[k] {
                 continue
+            } else if folded[k] != PR_NONE {
+                if let Some((_, row)) = ymm_call(b, k) {
+                    let both = pk_value(made[folded[k]], true)
+                    next = pk_call(mut w, row.callee, [both, both], b.pool[int.widen(row.results.start)])
+                }
             }
             let again = if from == PR_NONE {
                 ymm_again(b, y, made, k)
@@ -994,7 +1079,7 @@ fn ymm_sunk(
         let (Some((op, l)), Some((_, h))) = (ymm_call(b, y.at[lo]), ymm_call(b, y.at[hi])) else {
             continue
         }
-        for a in 0u64 .. machine.pack_inputs(op).0 {
+        for a in 0u64 .. ymm_wides(op) {
             let (x, z) = (pk_arg(b, l, a), pk_arg(b, h, a))
             if x == z || y.param[x] || y.home[k] != y.block[x] || y.left[x] != 1 || y.left[z] != 1 {
                 continue
@@ -1408,9 +1493,9 @@ fn ymm_twice(
     let (Some((op, l)), Some((_, h))) = (ymm_call(b, i), ymm_call(b, j)) else {
         return b.insts[i]
     }
-    let (wides, plain) = machine.pack_inputs(op)
+    let wides = ymm_wides(op)
     let mut args: List[ir.ValueId] = ir.empty_list()
-    for a in 0u64 .. wides + plain {
+    for a in 0u64 .. int.widen(l.args.len) {
         let x = pk_arg(b, l, a)
         ir.push(
             mut args,
