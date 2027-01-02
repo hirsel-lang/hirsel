@@ -603,13 +603,13 @@ func runConnOneshotReqreplyC4(rounds uint64) benchResult {
 	}
 	clientWg.Wait()
 	serverWg.Wait()
-	elapsed := uint64(time.Since(t0).Nanoseconds())
 	allLat := make([]uint64, 0, total)
 	var acc uint64
 	for _, r := range results {
 		acc += r.sum
 		allLat = append(allLat, r.lat...)
 	}
+	elapsed := uint64(time.Since(t0).Nanoseconds())
 	p50, p99, p999 := quantiles(allLat)
 	return benchResult{elapsedNs: elapsed, ops: total, digest: acc, p50Ns: p50, p99Ns: p99, p999Ns: p999}
 }
@@ -703,6 +703,7 @@ func runRaceFirstWinnerC1(rounds uint64) benchResult {
 		ctx, cancel := context.WithCancel(context.Background())
 		resCh := make(chan uint64, 1)
 		var wg sync.WaitGroup
+		var cancelled [branches]bool
 		for i := uint64(0); i < branches; i++ {
 			wg.Add(1)
 			if i == winner {
@@ -718,6 +719,7 @@ func runRaceFirstWinnerC1(rounds uint64) benchResult {
 					select {
 					case <-ctx.Done():
 						tm.Stop()
+						cancelled[i] = true
 					case <-tm.C:
 						panic("race loser fired unexpectedly")
 					}
@@ -728,7 +730,15 @@ func runRaceFirstWinnerC1(rounds uint64) benchResult {
 		acc += val
 		cancel()
 		wg.Wait()
-		acc += (branches - 1) * 1000003
+		for i, stopped := range cancelled {
+			if uint64(i) == winner {
+				continue
+			}
+			if !stopped {
+				panic("expected cancelled race loser")
+			}
+			acc += 1000003
+		}
 	}
 	elapsed := uint64(time.Since(t0).Nanoseconds())
 	return benchResult{elapsedNs: elapsed, ops: rounds * branches, digest: acc}
