@@ -252,6 +252,7 @@ fn save_contributions(
                 Some(BoundRows(rows: take rows, ..)) => seal_fact(take rows),
                 None => None,
             },
+            opened: seal_fact(replace(mut r.opened, [])),
         ))
     }
     if option.is_some(selected) && (r.next.build != None || !list.is_empty(r.values)) {
@@ -607,7 +608,6 @@ fn unpack_copies(
 fn bound_headers(
     m: source.syntax.Module,
     c: Ctx,
-    opened: OpenBodies,
     headers: HeaderPass,
     r: Recording,
     idx: RevIndex,
@@ -756,7 +756,6 @@ fn bound_headers(
         }
         put_bool(mut buf, contract.source_result)
     }
-    put_open_waits(m, c, opened, mut buf)
     Some(BoundRows(context: r.next.context, schedule: r.next.schedule, rows: take buf))
 }
 
@@ -783,46 +782,70 @@ type BoundLoans {
 }
 
 // The exact outline covers the generic bodies, but a callee body can change
-// independently. Carry their call edges alongside the bound schedule. A
-// provisional type or a cleanup site belongs to the old check and is rebuilt.
-fn put_open_waits(m: source.syntax.Module, c: Ctx, opened: OpenBodies, mut buf: Bytes) {
-    let mut pending: List[u32] = []
-    for i in 0u64 .. c.generic.functions {
-        if (i >= list.len(opened.accepted) || !opened.accepted[i])
-            && open_body(m, c, m.functions[i]) {
-            ir.push(mut pending, ir.narrow(i))
+// independently. Carry their call edges beside the bound schedule. A body that
+// waits for a callback or the cleanup of a literal is checked again.
+fn pack_open_waits(m: source.syntax.Module, c: Ctx, opened: OpenBodies) -> Bytes {
+    let mut slots: List[u32] = ir.empty_list()
+    ir.fill(mut slots, c.generic.functions, NONE)
+    for k in 0u64 .. list.len(opened.effects) {
+        let proof = view opened.effects[k]
+        if proof.variant == NONE {
+            slots[int.widen(proof.row)] = ir.narrow(k)
         }
     }
-    put_rows(mut buf, pending)
+    let mut pending: List[u32] = []
     let mut count = 0u64
-    for proof in view opened.effects {
-        if proof.variant == NONE {
+    for i in 0u64 .. c.generic.functions {
+        let slot = slots[i]
+        let again = if slot == NONE {
+            (i >= list.len(opened.accepted) || !opened.accepted[i])
+                && open_body(m, c, m.functions[i])
+        } else {
+            let proof = view opened.effects[int.widen(slot)]
+            proof.transient || any_literal(proof.drops)
+        }
+        if again {
+            ir.push(mut pending, ir.narrow(i))
+            slots[i] = NONE
+        } else if slot != NONE {
             count += 1
         }
     }
+    let mut buf: Bytes = list.with_capacity(16 * count + 16)
+    put_rows(mut buf, pending)
     put_var(mut buf, count)
-    for proof in view opened.effects {
-        if proof.variant != NONE {
+    for slot in slots {
+        if slot == NONE {
             continue
         }
+        let proof = view opened.effects[int.widen(slot)]
         put_row(mut buf, proof.row)
-        let retry = proof.transient || !list.is_empty(proof.drops)
-        put_bool(mut buf, retry)
-        if !retry {
-            put_bool(mut buf, proof.seed)
-            put_rows(mut buf, proof.calls)
-            put_rows(mut buf, proof.watches)
+        put_bool(mut buf, proof.seed)
+        put_rows(mut buf, proof.calls)
+        put_rows(mut buf, proof.watches)
+        put_rows(mut buf, proof.needs)
+        put_var(mut buf, list.len(proof.drops))
+        for (record, _) in proof.drops {
+            put_row(mut buf, record)
         }
     }
+    take buf
 }
 
-fn read_open_waits(
-    buf: Bytes,
-    mut pos: u64,
-    mut ok: bool,
-    own: u64,
-    count: u64,
-) -> Option[OpenBodies] {
+fn any_literal(drops: List[(u32, u32)]) -> bool {
+    for (_, literal) in drops {
+        if literal != NONE {
+            return true
+        }
+    }
+    false
+}
+
+fn read_open_waits(m: source.syntax.Module, c: Ctx, buf: Bytes) -> Option[OpenBodies] {
+    let own = c.generic.functions
+    let count = list.len(m.functions)
+    let mut pos = 0u64
+    let mut ok = true
     let mut opened = no_open_bodies()
     ir.fill(mut opened.accepted, own, true)
     for row in rd_rows(buf, mut pos, mut ok) {
@@ -833,32 +856,40 @@ fn read_open_waits(
     }
     for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
         let row = rd_row(buf, mut pos, mut ok)
-        if int.widen(row) >= own {
-            return None
-        }
-        if par_rd_bool(buf, mut pos, mut ok) {
-            opened.accepted[int.widen(row)] = false
-            continue
-        }
         let seed = par_rd_bool(buf, mut pos, mut ok)
         let calls = rd_rows(buf, mut pos, mut ok)
         let watches = rd_rows(buf, mut pos, mut ok)
-        for target in calls {
-            if int.widen(target) >= count {
+        let needs = rd_rows(buf, mut pos, mut ok)
+        let mut drops: List[(u32, u32)] = []
+        for record in rd_rows(buf, mut pos, mut ok) {
+            if record != NONE && int.widen(record) >= list.len(m.records) {
                 return None
             }
+            ir.push(mut drops, (record, NONE))
         }
-        for target in watches {
-            if int.widen(target) >= count {
-                return None
-            }
+        if !ok || int.widen(row) >= own || !rows_below(calls, count)
+            || !rows_below(watches, count)
+            || !rows_below(needs, count) {
+            return None
         }
         ir.push(mut opened.effects, OpenWaits(
-            row: row, seed: seed, calls: take calls, watches: take watches,
-            drops: [], variant: NONE, dependencies: [], transient: false,
+            row: row, seed: seed, calls: take calls, watches: take watches, needs: take needs,
+            drops: take drops, variant: NONE, dependencies: [], transient: false,
         ))
     }
+    if !ok || pos != list.len(buf) {
+        return None
+    }
     Some(take opened)
+}
+
+fn rows_below(rows: List[u32], count: u64) -> bool {
+    for row in rows {
+        if int.widen(row) >= count {
+            return false
+        }
+    }
+    true
 }
 
 // Source declarations can move. Copies always follow them in schedule order.
@@ -868,7 +899,6 @@ fn read_bound_headers(
     c: Ctx,
     buf: Bytes,
     positions: Option[PrivateAdditions],
-    mut opened: OpenBodies,
 ) -> Option[(List[types.TypeRow], List[u32], List[Signature], bool, List[String], BoundLoans)] {
     let mut pos = 0u64
     let mut ok = true
@@ -1007,12 +1037,8 @@ fn read_bound_headers(
         }
         ir.push(mut slots, ir.narrow(slot))
     }
-    let saved = read_open_waits(buf, mut pos, mut ok, old_source, n)?
     if !ok || pos != list.len(buf) {
         return None
-    }
-    if option.is_none(positions) {
-        opened = take saved
     }
     let loans = BoundLoans(layouts: take layouts, slots: take slots, contracts: take contracts)
     Some((take extra, take fields, take signatures, boxed, take names, take loans))
@@ -1095,12 +1121,12 @@ fn bind_saved_headers(
     mut timed: compile_stats.Sections,
     positions: Option[PrivateAdditions],
 ) -> Result[(), String] {
-    let Some(ScheduleFacts(bound: Some(saved), ..)) = view r.previous.facts.schedule else {
+    let Some(ScheduleFacts(bound: Some(saved), opened: waits, ..)) = view r.previous.facts.schedule else {
         return Ok(())
     }
     let Some(
         (take extra, take fields, take signatures, boxed, take names, take loans),
-    ) = read_bound_headers(m, c, saved.data, positions, mut opened) else {
+    ) = read_bound_headers(m, c, saved.data, positions) else {
         return Ok(())
     }
     type_names(m, mut c) ?=> |_| "type_names"
@@ -1194,6 +1220,9 @@ fn bind_saved_headers(
             schedule: r.previous.schedule,
             rows: ir.dup(saved.data),
         ))
+        if let Some(rows) = view waits {
+            opened = option.unwrap_or(read_open_waits(m, c, rows.data), no_open_bodies())
+        }
     }
     for i in 0u64 .. list.len(r.templates.states) {
         if r.templates.states[i] == SAVED {
@@ -1429,7 +1458,12 @@ fn resume_copies(
     if !bound {
         r.work.opened = no_open_bodies()
     }
-    open_bodies(m, mut c, mut r.work.opened) ?=> |_| "open_body"
+    open_counted(
+        m,
+        mut c,
+        mut r.work.opened,
+        mut s.stats.sections,
+    ) ?=> |_| "open_body"
     if requested(c) {
         return Error("open_copies")
     }
