@@ -194,6 +194,11 @@ add one, add its row there. The stage reads the list from the checkout and refus
 the file, a row without a file, a `prepared_*.hirsel` file without a row, and a use of a `std`
 module that no row brings in.
 
+The Place starter and Secret tool select whole standard-library modules from
+`core/std/hirsel.hdata`. Add a new file to its module there. If the launcher also needs the
+file, add its row to `launcher.hdata`. Only a new module dependency needs a change to the
+helper lists in `prepared_self_host_helpers.hirsel`.
+
 After changing any of these sources, run this from the checkout's root:
 
 ```sh
