@@ -150,6 +150,9 @@ fn register_task(parent: u64, ctx: u64) noalloc {
     let shared = registry_shared(cx.root)
     if shared {
         lock(shard)
+    } else {
+        let rs = rt.borrow_mut(DirectRootState, root_state(cx.root))
+        rs.open = rs.open + 1
     }
     let list = rt.borrow_mut(TaskShard, shard)
     let next = list.head
@@ -208,6 +211,26 @@ fn guard(ctx: u64) -> u64 noalloc {
     idle_task(ctx) + rt.offset_of(IdleTask, guard)
 }
 
+// Whether the root's dispatcher runs every task. The root then counts the tasks that
+// are neither finished nor in a wait that only the run can end, so a pass that finds
+// nothing to run knows whether the run is quiet without reading the other tasks.
+@private_kernel
+fn lone(root: u64) -> bool noalloc {
+    !registry_shared(root) && rt.borrow(DirectContext, root).task != 0
+}
+
+@private_kernel
+fn count_wait(root: u64, ctx: u64, begins: bool) noalloc {
+    if rt.borrow(IdleTask, idle_task(ctx)).predicate != 2 {
+        let rs = rt.borrow_mut(DirectRootState, root_state(root))
+        rs.open = if begins {
+            rs.open - 1
+        } else {
+            rs.open + 1
+        }
+    }
+}
+
 // A wait can straddle the first unit spawn. Check the root on both edges.
 @private_kernel
 fn publish_wait(root: u64, ctx: u64, word: u64) noalloc {
@@ -221,6 +244,7 @@ fn publish_wait(root: u64, ctx: u64, word: u64) noalloc {
         }
     } else {
         rt.atomic_store64(slot, word, Release)
+        count_wait(root, ctx, word != 0)
     }
 }
 
@@ -501,6 +525,18 @@ fn yields_end(root: u64, ctx: u64) -> bool noalloc {
     found
 }
 
+// 2 if the lone dispatcher of the run has a task to run, a poll to make or a task that
+// waits on something else, or 0 if the run is quiet.
+@private_kernel
+fn lone_busy(root: u64) -> u64 noalloc {
+    if rt.borrow(DirectRootState, root_state(root)).open != 0
+        || idle_deadline(queue(root), 0xffffffffffffffff) == 0 {
+        2
+    } else {
+        0
+    }
+}
+
 // While a hand or server is parked, the root names one busy task, or 1 for any.
 // A task turns quiet by publishing a wait or completing, both seen here under the
 // registry lock, or when its unit finishes a poll, which takes no lock. The scan
@@ -511,29 +547,51 @@ fn yields_end(root: u64, ctx: u64) -> bool noalloc {
 // happened in the run since a hand was answered, a server that may end has the
 // next turn, and `ending_server` chooses it. Returns the pool to notify once the lock
 // is free.
+//
+// A lone dispatcher names no task. `busy` is then 2, and it asks without a `ctx` when it
+// has nothing to run. The first scan after a pool starts reads 2 as it reads 1.
 @private_kernel
 fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
+    let alone = lone(root)
+    if alone && ctx != 0 {
+        rt.atomic_store64(busy_word(root), 2, Relaxed)
+        0
+    } else {
+        answer_idling(root, ctx, alone)
+    }
+}
+
+@private_kernel
+fn answer_idling(root: u64, ctx: u64, alone: bool) -> u64 noalloc {
     lock_registry(root)
     let rs = rt.borrow_mut(DirectRootState, root_state(root))
     let word = busy_word(root)
     let current = rt.atomic_load64(word, Acquire)
     let mut owed = 0
-    if current <= 1 || current == ctx {
+    if current <= 2 || current == ctx {
         rt.atomic_store64(word, 1, SeqCst)
         scan_begin(root)
         let mut io = false
         let mut clocks = false
-        let mut found = freeze_waits(root, 0)
+        let mut found = if alone {
+            lone_busy(root)
+        } else {
+            freeze_waits(root, 0)
+        }
         if found == 0 {
             // The poller sets a task's word before it drops its count. Reading
             // the counts first leaves no gap in which a woken task shows in neither.
             io = active_io(root)
             clocks = rt.atomic_load64(active_timers(root), Acquire) != 0
-            found = busy_held(root, 0)
-            thaw_waits(root)
+            if !alone {
+                found = busy_held(root, 0)
+                thaw_waits(root)
+            }
         }
         let mut polled = false
-        if found != 0 {
+        if found == 2 {
+            rt.atomic_store64(word, 2, Relaxed)
+        } else if found != 0 {
             rt.atomic_store64(word, found, SeqCst)
             // The guard keeps the wait word alive while it is read.
             spin_lock(guard(found))
@@ -588,10 +646,12 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
                 dlist_unlink(root_state(root) + rt.offset_of(DirectRootState, idling), at, 8)
                 rt.atomic_store64(
                     word,
-                    if rs.idling != 0 {
-                        waiter
-                    } else {
+                    if rs.idling == 0 {
                         0
+                    } else if alone {
+                        2
+                    } else {
+                        waiter
                     },
                     Release,
                 )
@@ -612,7 +672,9 @@ fn recheck_idling(root: u64, unit: u64) noalloc {
     let mut owed = 0
     lock(idle_lock(root))
     let busy = rt.atomic_load64(word, Acquire)
-    if busy == 1 || (busy != 0 && rt.borrow(DirectContext, busy).unit_root == unit) {
+    if busy == 1
+        || busy == 2
+        || (busy != 0 && rt.borrow(DirectContext, busy).unit_root == unit) {
         rt.atomic_store64(word, 1, SeqCst)
         owed = wake_idling(root, 0)
     }
@@ -664,6 +726,9 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
             4
         }
         rt.atomic_store64(idle_task(ctx) + rt.offset_of(IdleTask, word), word, Release)
+        if !registry_shared(root) {
+            count_wait(root, ctx, true)
+        }
         spin_unlock(guard(ctx))
         let owed = wake_idling(root, ctx)
         unlock(idle_lock(root))
@@ -698,7 +763,7 @@ fn activity(ctx: u64) -> u64 noalloc {
 }
 
 // Bit 63 marks permanent watching (simulation runs). The low 63 bits reference-count
-// active scoped waiters (`park_idling`, virtual stop waits).
+// active `park_idling` waiters.
 @private_kernel
 fn watch_activity(ctx: u64) noalloc {
     let old = rt.atomic_fetch_or64(
@@ -742,6 +807,8 @@ fn progress(ctx: u64) noalloc {
     }
 }
 
+// Only a simulated task waits by taking turns. Any other must park, or a lone dispatcher
+// always has a task to run and never sees a quiet run.
 @private_kernel
 fn internal_wait(ctx: u64, before: u64) noalloc {
     wait_for(ctx, activity(ctx), before, 0)

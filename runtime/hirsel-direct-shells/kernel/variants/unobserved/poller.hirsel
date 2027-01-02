@@ -19,3 +19,123 @@ fn trace_joined(root: u64, ctx: u64) noalloc {}
 
 @private_kernel
 fn trace_wake(ctx: u64, source: u64, kind: u64) noalloc {}
+
+// The steps the running turn of `t` began with. A unit's own queue lies where its task would
+// keep them.
+@private_kernel
+fn turn_began(unit: u64, q: u64, t: u64) -> u64 noalloc {
+    if q != t + rt.offset_of(DirectTask, unit_queue) {
+        rt.load64(turn_window(t))
+    } else {
+        rt.borrow(IdleTask, unit).ext.window
+    }
+}
+
+// What is left of a worker's budget after a pass of the dispatcher.
+@private_kernel
+fn turns_left(ctx: u64, budget: u64) -> u64 noalloc {
+    let turns = 1 + (rt.borrow(IdleTask, idle_task(ctx)).ext.handed >> 12)
+    if turns < budget {
+        budget - turns
+    } else {
+        0
+    }
+}
+
+// Parks a task that only a wake of `word` can resume and switches to the sibling the
+// dispatcher would run next, if that one was woken too. Deadlines, notices, polls and other
+// units wait for the dispatcher, so it gets every eighth turn, and sooner after long ones.
+// False without an effect means the task takes the way through the dispatcher.
+@private_kernel
+fn hand_over(ctx: u64, t: u64, word: u64, at: u64) -> bool noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+    let mut handed = false
+    if unit.front != 0
+        && word != 0
+        && at == 0xffffffffffffffff
+        && unit.ext.handed < 28672
+        && (unit.spent & 0x7fffffffffffffff) < 16384
+        && cx.block_observer == 0
+        && indexed_queue(ctx)
+        && rt.load64(word + 8) == 0 {
+        let q = queue(ctx)
+        let next = rt.borrow(TaskQueue, q).head
+        let nv = rt.borrow(DirectTask, next)
+        let woken = nv.wait_word
+        if woken != 0
+            && nv.sp != 0
+            && rt.atomic_load64(woken, Acquire) != 0
+            && !waits_on_ticket(woken)
+            && shallow(t, rt.stack_alloc(8, 8))
+            && park_running(ctx, q, t, word) {
+            flush_steps(ctx)
+            let left = cx.step_tail
+            let window = turn_began(idle_task(cx.unit_root), q, t)
+            let used = if left < window {
+                window - left
+            } else {
+                0
+            }
+            if unit.ext.counts != 0 {
+                unit.spent = unit.spent + used
+            }
+            unit.ext.handed = unit.ext.handed + 4096 + used
+            if unit.front == next {
+                unit.front = 0
+            }
+            unlink_task_head(q, next)
+            let to = rt.borrow(DirectContext, nv.child)
+            let began = to.step_window + to.step_tail
+            unit.ext.window = began
+            unit.ext.counts = 1
+            if q != next + rt.offset_of(DirectTask, unit_queue) {
+                rt.store64(turn_window(next), began)
+            }
+            rt.tls_set(nv.child)
+            rt.switch_stack(t + rt.offset_of(DirectTask, sp), nv.sp)
+            draw_steps(ctx)
+            hirsel_core_refunds_drain(ctx)
+            handed = true
+        }
+    }
+    handed
+}
+
+// Whether note_depth has nothing to do for a task that suspends just below `at`.
+@private_kernel
+fn shallow(t: u64, at: u64) -> bool noalloc {
+    let stack = rt.borrow(DirectTask, t).stack
+    stack == 0
+        || ((stack & 63) != 31 && (stack_top(t) + 256 - at) >> 12 <= (stack & 31))
+}
+
+// Parks the running task, which is in no list, unless its wait is over. park_child does
+// this for a task the dispatcher finds waiting in the queue.
+@private_kernel
+fn park_running(ctx: u64, q: u64, t: u64, word: u64) -> bool noalloc {
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let notice = ctx + rt.offset_of(DirectContext, local_queue)
+    let gen_slot = notice + rt.offset_of(TaskQueue, return_sp)
+    rt.atomic_store64(gen_slot, 1, Release)
+    if !local_join_notice(ctx) {
+        rt.fence(SeqCst)
+    }
+    let parked = rt.atomic_load64(word, Acquire) == 0
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+    if parked {
+        let state = rt.borrow_mut(IdleTask, idle_task(unit))
+        let next = state.clocks
+        if next == state.blocked {
+            state.blocked = t
+        }
+        insert_before(q, t, next)
+    } else {
+        let mutex = child_notice_lock(unit)
+        spin_lock(mutex)
+        dlist_unlink(child_notices(unit), notice, 8)
+        rt.atomic_store64(gen_slot, 0, Release)
+        spin_unlock(mutex)
+    }
+    parked
+}

@@ -7,7 +7,18 @@ struct StopCell {
     process: u64,
     users: u64,
     fired: u64,
-    closed: u64
+    closed: u64,
+    waiters: u64
+}
+
+// A task parked for a stop. Its dispatcher reads the three words from `word`.
+struct StopWait {
+    next: u64,
+    previous: u64,
+    word: u64,
+    clock: u64,
+    deadline: u64,
+    ctx: u64
 }
 
 @private_kernel
@@ -26,6 +37,7 @@ pub fn hirsel_core_provide_process(ctx: u64, site: u64) -> Outcome noalloc {
         cell.users = 0
         cell.fired = 0
         cell.closed = 0
+        cell.waiters = 0
         cell.older = cx.owned_cells
         cx.owned_cells = a.ptr
         let mutex = root + rt.offset_of(DirectContext, providers_lock)
@@ -50,28 +62,96 @@ fn withdraw_processes(ctx: u64, payer: u64) noalloc {
         rt.store64(cell.link, cell.next)
         if cell.next != 0 { rt.store64(cell.next + rt.offset_of(StopCell, link), cell.link) }
         let older = cell.older
+        let owed = wake_stops(p)
         unlock(mutex)
         cx.owned_cells = older
         hirsel_core_free(p, 448)
         p = older
         force_progress(ctx)
+        if owed != 0 { notify_pool(owed) }
     }
 }
 
-// No cell pointer survives a scheduler turn. A stale generation cannot
-// designate a new process even when its backing allocation is reused.
+// Wakes every task parked on the cell and takes it off the list, so none reads the cell
+// again. Each looks for the stop itself. The caller holds the providers lock, which a
+// woken task takes before it leaves, and then notifies the returned pool.
 @private_kernel
-// 0 consumes a stop, 1 fires the trigger, 2 closes it, 3 and 4 hold and drop a subscription.
-// 5 checks the virtual process without consuming its pending stop.
-fn process_state(ctx: u64, handle: u64, op: u64) -> u64 noalloc {
-    let root = rt.borrow(DirectContext, ctx).root
-    let mutex = root + rt.offset_of(DirectContext, providers_lock)
-    lock(mutex)
+fn wake_stops(p: u64) -> u64 noalloc {
+    let list = p + rt.offset_of(StopCell, waiters)
+    let mut owed = 0
+    while rt.load64(list) != 0 {
+        let at = rt.load64(list)
+        dlist_unlink(list, at, rt.offset_of(StopWait, previous))
+        owed = owed | signal_predicate_deferred(
+            rt.borrow(StopWait, at).ctx,
+            at + rt.offset_of(StopWait, word),
+            0,
+        )
+    }
+    owed
+}
+
+// The caller holds the providers lock. A stale generation cannot designate a new
+// process even when its backing allocation is reused.
+@private_kernel
+fn stop_cell(root: u64, handle: u64) -> u64 noalloc {
     let mut p = rt.borrow(DirectContext, root).process_cells
     while p != 0 && rt.load64(p + rt.offset_of(StopCell, process)) != (handle & 0xfffffffffffffffe) {
         p = rt.load64(p)
     }
+    p
+}
+
+// Takes a pending stop and returns 1, or returns 2 if the process is gone. Otherwise
+// it parks until the trigger fires or the process goes, and returns 0. A simulated
+// waiter takes turns instead, which the simulator chooses among.
+@private_kernel
+fn take_stop(ctx: u64, handle: u64) -> u64 noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let mutex = root + rt.offset_of(DirectContext, providers_lock)
+    let before = rt.atomic_load64(activity(ctx), Acquire)
+    let sim = test_sim(ctx) != 0
+    let at = rt.stack_alloc(bytes[StopWait], 8)
+    rt.zero(at, bytes[StopWait])
+    let w = rt.borrow_mut(StopWait, at)
+    w.ctx = ctx
+    lock(mutex)
+    let p = stop_cell(root, handle)
+    let list = p + rt.offset_of(StopCell, waiters)
     let mut state = 2
+    if p != 0 {
+        let cell = rt.borrow_mut(StopCell, p)
+        if cell.users != 0 {
+            state = cell.fired
+            cell.fired = 0
+            if state == 0 && !sim { dlist_push(list, at, rt.offset_of(StopWait, previous)) }
+        }
+    }
+    unlock(mutex)
+    if state == 0 && sim {
+        internal_wait(ctx, before)
+    } else if state == 0 {
+        park_predicate(ctx, at + rt.offset_of(StopWait, word), 0, 0xffffffffffffffff)
+        lock(mutex)
+        // The cell may be gone if a wake has already taken this off the list.
+        if rt.load64(at + rt.offset_of(StopWait, previous)) != 0 {
+            dlist_unlink(list, at, rt.offset_of(StopWait, previous))
+        }
+        unlock(mutex)
+    }
+    state
+}
+
+// 1 fires the trigger, 2 closes it, 3 and 4 hold and drop a subscription.
+// 5 checks the virtual process without consuming its pending stop.
+@private_kernel
+fn process_state(ctx: u64, handle: u64, op: u64) -> u64 noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let mutex = root + rt.offset_of(DirectContext, providers_lock)
+    lock(mutex)
+    let p = stop_cell(root, handle)
+    let mut state = 2
+    let mut owed = 0
     if p != 0 {
         let cell = rt.borrow_mut(StopCell, p)
         if op == 5 {
@@ -84,18 +164,17 @@ fn process_state(ctx: u64, handle: u64, op: u64) -> u64 noalloc {
         } else if op == 4 {
             cell.users = cell.users - 1
             if cell.users == 0 { cell.fired = 0 }
-        } else if op == 0 && cell.users != 0 {
-            state = cell.fired
-            cell.fired = 0
         } else if op == 1 && cell.closed == 0 {
             if cell.fired == 0 {
                 cell.fired = 1
                 force_progress(ctx)
+                owed = wake_stops(p)
             }
             state = cell.fired
         }
     }
     unlock(mutex)
+    if owed != 0 { notify_pool(owed) }
     state
 }
 
@@ -103,22 +182,16 @@ fn process_state(ctx: u64, handle: u64, op: u64) -> u64 noalloc {
 fn virtual_stop(ctx: u64, handle: u64, trigger: bool, site: u64) -> Outcome noalloc {
     let mut status = if trigger { 0u8 } else { hirsel_core_poll_cancel(ctx, site) }
     let mut waiting = true
-    let root = rt.borrow(DirectContext, ctx).root
-    if !trigger {
-        watch_enter(root)
-    }
     while waiting && status == 0u8 {
-        let before = rt.atomic_load64(activity(ctx), Acquire)
-        let state = process_state(ctx, handle, if trigger { 1 } else { 0 })
+        let state = if trigger { process_state(ctx, handle, 1) } else { take_stop(ctx, handle) }
         waiting = state == 0
-        if state == 2 { status = bounds(ctx, site) }
-        if waiting {
-            internal_wait(ctx, before)
-            status = hirsel_core_poll_cancel(ctx, site)
+        status = if state == 2 {
+            bounds(ctx, site)
+        } else if waiting {
+            hirsel_core_poll_cancel(ctx, site)
+        } else {
+            status
         }
-    }
-    if !trigger {
-        watch_exit(root)
     }
     outcome(0, 0, status)
 }
