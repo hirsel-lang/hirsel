@@ -1,0 +1,324 @@
+fn bufio_len_reader(take listener: Listener) -> u64 {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    let (take r, _w) = net.split(take sock)
+    let mut reader = take r
+    let mut ring = std.bufio.new()
+    let mut tmp: Bytes = list.with_capacity(4096)
+    let mut acc = 0u64
+    loop {
+        let mut frame_len = 0u64
+        let mut first_b = 0u64
+        let mut last_b = 0u64
+        let mut ready = false
+        {
+            let unread = std.bufio.unread(ring)
+            let ulen = list.len(unread)
+            if ulen >= 4 {
+                let flen: u64 = (int.widen(unread[0]) << 24)
+                    | (int.widen(unread[1]) << 16)
+                    | (int.widen(unread[2]) << 8)
+                    | int.widen(unread[3])
+                if ulen >= 4 + flen {
+                    ready = true
+                    frame_len = flen
+                    first_b = int.widen(unread[4])
+                    last_b = int.widen(unread[4 + flen - 1])
+                }
+            }
+        }
+        if ready {
+            acc = fold_digest(acc, frame_len + first_b + last_b)
+            std.bufio.consume(mut ring, 4 + frame_len)
+            continue
+        }
+        list.clear(mut tmp)
+        let got = result.unwrap(host.recv_bounded(mut reader, mut tmp, 4096, Never))
+        if got == 0 {
+            break
+        }
+        std.bufio.feed(mut ring, tmp)
+    }
+    acc
+}
+
+fn bench_bufio_len_frame(t: Tasks, _c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let server = task.spawn(t, bytes TASK_BUDGET, take listener, bufio_len_reader)
+    {
+        let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+        let (_r, take w) = net.split(take sock)
+        let mut writer = take w
+        let mut out_buf: Bytes = list.with_capacity(2048)
+        for i in 0u64 .. rounds {
+            let flen = 32u64 + (i & 63)
+            list.push(mut out_buf, int.truncate((flen >> 24) & 255))
+            list.push(mut out_buf, int.truncate((flen >> 16) & 255))
+            list.push(mut out_buf, int.truncate((flen >> 8) & 255))
+            list.push(mut out_buf, int.truncate(flen & 255))
+            for j in 0u64 .. flen {
+                list.push(mut out_buf, int.truncate((i + j) & 255))
+            }
+            if list.len(out_buf) >= 1024 {
+                result.unwrap(std.net.send_all(mut writer, out_buf, b"", Never))
+                list.clear(mut out_buf)
+            }
+        }
+        if list.len(out_buf) > 0 {
+            result.unwrap(std.net.send_all(mut writer, out_buf, b"", Never))
+        }
+    }
+    let digest = std.task.value(take server)
+    BenchResult(ops: rounds, digest, latencies: list.new(), has_latency: false)
+}
+
+fn stream_copy_relay(take listener: Listener, n: Net, sink_addr: Addr) {
+    let mut l = take listener
+    let (take in_sock, _) = result.unwrap(host.accept(mut l, Never))
+    let out_sock = result.unwrap(host.connect_with(n, sink_addr, nodelay_opts(), Never))
+    let (take r, _w1) = net.split(take in_sock)
+    let (_r2, take w) = net.split(take out_sock)
+    let mut reader = take r
+    let mut writer = take w
+    let mut buf: Bytes = list.with_capacity(4096)
+    loop {
+        list.clear(mut buf)
+        let got = result.unwrap(host.recv_bounded(mut reader, mut buf, 4096, Never))
+        if got == 0 {
+            break
+        }
+        result.unwrap(std.net.send_all(mut writer, buf, b"", Never))
+    }
+}
+
+fn bench_stream_copy_4k(t: Tasks, _c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take sink_ln, sink_addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let (take relay_ln, relay_addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let sink = task.spawn(t, bytes TASK_BUDGET, take sink_ln, 4096u64, tcp_bulk_reader_sized)
+    let relay = task.spawn(t, bytes TASK_BUDGET, take relay_ln, n, sink_addr, stream_copy_relay)
+    {
+        let sock = result.unwrap(host.connect_with(n, relay_addr, nodelay_opts(), Never))
+        let (_r, take w) = net.split(take sock)
+        let mut writer = take w
+        let mut chunk: Bytes = list.with_capacity(4096)
+        fill_pattern(mut chunk, 29, 4096)
+        for _ in 0u64 .. rounds {
+            result.unwrap(std.net.send_all(mut writer, chunk, b"", Never))
+        }
+    }
+    std.task.value(take relay)
+    let digest = std.task.value(take sink)
+    BenchResult(ops: rounds * 4096, digest, latencies: list.new(), has_latency: false)
+}
+
+fn stream_rechunk_relay(take listener: Listener, n: Net, sink_addr: Addr) {
+    let mut l = take listener
+    let (take in_sock, _) = result.unwrap(host.accept(mut l, Never))
+    let out_sock = result.unwrap(host.connect_with(n, sink_addr, nodelay_opts(), Never))
+    let (take r, _w1) = net.split(take in_sock)
+    let (_r2, take w) = net.split(take out_sock)
+    let mut reader = take r
+    let mut writer = take w
+    let mut ring = std.bufio.new()
+    let mut tmp: Bytes = list.with_capacity(4096)
+    let mut piece: Bytes = list.with_capacity(512)
+    loop {
+        let mut emit = 0u64
+        {
+            let unread = std.bufio.unread(ring)
+            if list.len(unread) >= 512 {
+                list.clear(mut piece)
+                list.append(mut piece, list.slice(unread, 0, 512))
+                emit = 512
+            }
+        }
+        if emit > 0 {
+            result.unwrap(std.net.send_all(mut writer, piece, b"", Never))
+            std.bufio.consume(mut ring, emit)
+            continue
+        }
+        list.clear(mut tmp)
+        let got = result.unwrap(host.recv_bounded(mut reader, mut tmp, 4096, Never))
+        if got == 0 {
+            break
+        }
+        std.bufio.feed(mut ring, tmp)
+    }
+    let mut tail_len = 0u64
+    {
+        let unread = std.bufio.unread(ring)
+        tail_len = list.len(unread)
+        if tail_len > 0 {
+            list.clear(mut piece)
+            list.append(mut piece, unread)
+        }
+    }
+    if tail_len > 0 {
+        result.unwrap(std.net.send_all(mut writer, piece, b"", Never))
+    }
+}
+
+fn bench_stream_rechunk(t: Tasks, _c: Clock, n: Net, rounds: u64) -> BenchResult {
+    let (take sink_ln, sink_addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let (take relay_ln, relay_addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let sink = task.spawn(t, bytes TASK_BUDGET, take sink_ln, 4096u64, tcp_bulk_reader_sized)
+    let relay = task.spawn(t, bytes TASK_BUDGET, take relay_ln, n, sink_addr, stream_rechunk_relay)
+    {
+        let sock = result.unwrap(host.connect_with(n, relay_addr, nodelay_opts(), Never))
+        let (_r, take w) = net.split(take sock)
+        let mut writer = take w
+        let mut chunk: Bytes = list.with_capacity(4096)
+        fill_pattern(mut chunk, 31, 4096)
+        for _ in 0u64 .. rounds {
+            result.unwrap(std.net.send_all(mut writer, chunk, b"", Never))
+        }
+    }
+    std.task.value(take relay)
+    let digest = std.task.value(take sink)
+    BenchResult(ops: rounds * 4096, digest, latencies: list.new(), has_latency: false)
+}
+
+fn bench_file_random_read(d: Dir, rounds: u64) -> BenchResult {
+    let name = "bench_rand_read.dat"
+    let pages = 1024u64
+    let mut chunk: Bytes = list.with_capacity(4096)
+    let mut wf = result.unwrap(std.file.open(d, name, Write))
+    for p in 0u64 .. pages {
+        fill_pattern(mut chunk, p, 4096)
+        result.unwrap(std.file.write_all(mut wf, chunk))
+    }
+    result.unwrap(std.file.close(take wf))
+
+    let mut rf = result.unwrap(std.file.open(d, name, Read))
+    let mut buf: Bytes = list.with_capacity(4096)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        let page = ((i * 2654435761) >> 22) & 1023
+        let off = page * 4096
+        list.clear(mut buf)
+        let got = result.unwrap(std.file.read_at(mut rf, off, mut buf))
+        assert(got == 4096)
+        acc = fold_digest(acc, int.widen(buf[0]) + int.widen(buf[4095]) + 4096)
+    }
+    result.unwrap(std.file.close(take rf))
+    remove_quiet(d, name)
+    BenchResult(ops: rounds, digest: acc, latencies: list.new(), has_latency: false)
+}
+
+fn bench_file_stat_loop(d: Dir, rounds: u64) -> BenchResult {
+    let mut names: List[String] = list.with_capacity(16)
+    let mut payload: Bytes = list.with_capacity(512)
+    for k in 0u64 .. 16 {
+        let nm = "bench_stat_\(k).dat"
+        fill_pattern(mut payload, k, 64 + k * 16)
+        let mut wf = result.unwrap(std.file.open(d, clone(nm), Write))
+        result.unwrap(std.file.write_all(mut wf, payload))
+        result.unwrap(std.file.close(take wf))
+        list.push(mut names, take nm)
+    }
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        let st = result.unwrap(std.dir.stat(d, clone(names[i & 15])))
+        acc = fold_digest(acc, st.size)
+    }
+    for k in 0u64 .. 16 {
+        remove_quiet(d, clone(names[k]))
+    }
+    BenchResult(ops: rounds, digest: acc, latencies: list.new(), has_latency: false)
+}
+
+fn bench_file_copy(d: Dir, rounds: u64) -> BenchResult {
+    let src_name = "bench_copy_src.dat"
+    let dst_name = "bench_copy_dst.dat"
+    let mut chunk: Bytes = list.with_capacity(4096)
+    let mut wf = result.unwrap(std.file.open(d, src_name, Write))
+    for p in 0u64 .. 256 {
+        fill_pattern(mut chunk, p + 5, 4096)
+        result.unwrap(std.file.write_all(mut wf, chunk))
+    }
+    result.unwrap(std.file.close(take wf))
+
+    let mut copy_buf: Bytes = list.with_capacity(65536)
+    let mut head_b: Bytes = list.with_capacity(16)
+    let mut tail_b: Bytes = list.with_capacity(16)
+    let mut acc = 0u64
+    for _ in 0u64 .. rounds {
+        let mut sf = result.unwrap(std.file.open(d, src_name, Read))
+        let mut df = result.unwrap(std.file.open(d, dst_name, Write))
+        loop {
+            list.clear(mut copy_buf)
+            let got = result.unwrap(std.file.read_into(mut sf, mut copy_buf))
+            if got == 0 {
+                break
+            }
+            result.unwrap(std.file.write_all(mut df, copy_buf))
+        }
+        result.unwrap(std.file.close(take sf))
+        result.unwrap(std.file.close(take df))
+
+        let mut vf = result.unwrap(std.file.open(d, dst_name, Read))
+        let st = result.unwrap(std.file.stat(mut vf))
+        list.clear(mut head_b)
+        assert(result.unwrap(std.file.read_at(mut vf, 0, mut head_b)) >= 1)
+        list.clear(mut tail_b)
+        assert(result.unwrap(std.file.read_at(mut vf, st.size - 1, mut tail_b)) >= 1)
+        result.unwrap(std.file.close(take vf))
+        acc = fold_digest(acc, st.size + int.widen(head_b[0]) + int.widen(tail_b[0]))
+    }
+    remove_quiet(d, src_name)
+    remove_quiet(d, dst_name)
+    BenchResult(ops: rounds * 1048576, digest: acc, latencies: list.new(), has_latency: false)
+}
+
+fn sendfile_server(take listener: Listener, d: Dir, take name: String, file_len: u64, rounds: u64) {
+    let mut l = take listener
+    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+    let (_r, take w) = net.split(take sock)
+    let mut writer = take w
+    let mut f = result.unwrap(std.file.open(d, name, Read))
+    for _ in 0u64 .. rounds {
+        let mut off = 0u64
+        while off < file_len {
+            let sent = result.unwrap(host.send_file(mut writer, b"", mut f, off, file_len - off, Never))
+            assert(sent > 0)
+            off += sent
+        }
+    }
+    result.unwrap(std.file.close(take f))
+}
+
+fn bench_file_sendfile_tcp(t: Tasks, _c: Clock, d: Dir, n: Net, rounds: u64) -> BenchResult {
+    let name = "bench_sendfile.dat"
+    let file_len = 1048576u64
+    let mut chunk: Bytes = list.with_capacity(4096)
+    let mut wf = result.unwrap(std.file.open(d, name, Write))
+    for p in 0u64 .. 256 {
+        fill_pattern(mut chunk, p + 37, 4096)
+        result.unwrap(std.file.write_all(mut wf, chunk))
+    }
+    result.unwrap(std.file.close(take wf))
+
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let server = task.spawn(t, bytes TASK_BUDGET, take listener, d, string.from(name), file_len, rounds, sendfile_server)
+    let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+    let (take r, _w) = net.split(take sock)
+    let mut reader = take r
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut total_bytes = 0u64
+    let mut byte_sum = 0u64
+    loop {
+        list.clear(mut buf)
+        let got = result.unwrap(host.recv_bounded(mut reader, mut buf, 65536, Never))
+        if got == 0 {
+            break
+        }
+        total_bytes += got
+        for i in 0u64 .. got {
+            byte_sum += int.widen(buf[i])
+        }
+    }
+    std.task.value(take server)
+    remove_quiet(d, name)
+    let digest = ((total_bytes & 0xffffffff) << 32) ^ (byte_sum & 0xffffffff)
+    BenchResult(ops: rounds * file_len, digest, latencies: list.new(), has_latency: false)
+}

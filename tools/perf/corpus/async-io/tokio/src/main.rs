@@ -1,16 +1,21 @@
 use bytes::Bytes;
-use http::{Request, Response};
+use http::{Method, Request, Response};
 use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::{Body, Frame, SizeHint};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client as LegacyClient;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::env;
+use std::io::SeekFrom;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, UnixDatagram, UnixListener, UnixStream};
 use tokio::sync::oneshot;
 
@@ -902,12 +907,546 @@ async fn bench_unix_dgram_64b(rounds: u64) -> BenchResult {
     BenchResult { ops: rounds, digest: acc, latencies: lats, has_latency: true }
 }
 
+struct ChunkedEight {
+    chunk: Bytes,
+    rem: usize,
+}
+
+impl Body for ChunkedEight {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.rem == 0 {
+            Poll::Ready(None)
+        } else {
+            self.rem -= 1;
+            Poll::Ready(Some(Ok(Frame::data(self.chunk.clone()))))
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+async fn bench_bufio_len_frame(rounds: u64) -> BenchResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut reader = BufReader::with_capacity(4096, sock);
+        let mut hdr = [0u8; 4];
+        let mut payload = [0u8; 128];
+        let mut acc = 0u64;
+        loop {
+            match reader.read_exact(&mut hdr).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("{e}"),
+            }
+            let flen = u32::from_be_bytes(hdr) as usize;
+            reader.read_exact(&mut payload[..flen]).await.unwrap();
+            acc = fold_digest(
+                acc,
+                flen as u64 + payload[0] as u64 + payload[flen - 1] as u64,
+            );
+        }
+        acc
+    });
+    {
+        let sock = TcpStream::connect(addr).await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut writer = BufWriter::with_capacity(2048, sock);
+        let mut out_buf = Vec::with_capacity(2048);
+        for i in 0..rounds {
+            let flen = 32usize + (i & 63) as usize;
+            out_buf.extend_from_slice(&(flen as u32).to_be_bytes());
+            for j in 0..flen {
+                out_buf.push(((i + j as u64) & 255) as u8);
+            }
+            if out_buf.len() >= 1024 {
+                writer.write_all(&out_buf).await.unwrap();
+                out_buf.clear();
+            }
+        }
+        if !out_buf.is_empty() {
+            writer.write_all(&out_buf).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        writer.into_inner().shutdown().await.unwrap();
+    }
+    let digest = server.await.unwrap();
+    BenchResult { ops: rounds, digest, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_stream_copy_4k(rounds: u64) -> BenchResult {
+    let sink_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_ln.local_addr().unwrap();
+    let relay_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_ln.local_addr().unwrap();
+    let sink = tokio::spawn(async move {
+        let (mut sock, _) = sink_ln.accept().await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut total_bytes = 0u64;
+        let mut byte_sum = 0u64;
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total_bytes += n as u64;
+            for &b in &buf[..n] {
+                byte_sum += b as u64;
+            }
+        }
+        ((total_bytes & 0xffffffff) << 32) ^ (byte_sum & 0xffffffff)
+    });
+    let relay = tokio::spawn(async move {
+        let (mut in_sock, _) = relay_ln.accept().await.unwrap();
+        in_sock.set_nodelay(true).unwrap();
+        let mut out_sock = TcpStream::connect(sink_addr).await.unwrap();
+        out_sock.set_nodelay(true).unwrap();
+        tokio::io::copy(&mut in_sock, &mut out_sock).await.unwrap();
+        out_sock.shutdown().await.unwrap();
+    });
+    {
+        let mut sock = TcpStream::connect(relay_addr).await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut chunk = vec![0u8; 4096];
+        fill_pattern(&mut chunk, 29);
+        for _ in 0..rounds {
+            sock.write_all(&chunk).await.unwrap();
+        }
+        sock.shutdown().await.unwrap();
+    }
+    relay.await.unwrap();
+    let digest = sink.await.unwrap();
+    BenchResult { ops: rounds * 4096, digest, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_stream_rechunk(rounds: u64) -> BenchResult {
+    let sink_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_ln.local_addr().unwrap();
+    let relay_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_ln.local_addr().unwrap();
+    let sink = tokio::spawn(async move {
+        let (mut sock, _) = sink_ln.accept().await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let mut total_bytes = 0u64;
+        let mut byte_sum = 0u64;
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total_bytes += n as u64;
+            for &b in &buf[..n] {
+                byte_sum += b as u64;
+            }
+        }
+        ((total_bytes & 0xffffffff) << 32) ^ (byte_sum & 0xffffffff)
+    });
+    let relay = tokio::spawn(async move {
+        let (in_sock, _) = relay_ln.accept().await.unwrap();
+        in_sock.set_nodelay(true).unwrap();
+        let mut reader = BufReader::with_capacity(4096, in_sock);
+        let mut out_sock = TcpStream::connect(sink_addr).await.unwrap();
+        out_sock.set_nodelay(true).unwrap();
+        let mut piece = [0u8; 512];
+        loop {
+            let mut filled = 0usize;
+            while filled < 512 {
+                let n = reader.read(&mut piece[filled..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            out_sock.write_all(&piece[..filled]).await.unwrap();
+        }
+        out_sock.shutdown().await.unwrap();
+    });
+    {
+        let mut sock = TcpStream::connect(relay_addr).await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut chunk = vec![0u8; 4096];
+        fill_pattern(&mut chunk, 31);
+        for _ in 0..rounds {
+            sock.write_all(&chunk).await.unwrap();
+        }
+        sock.shutdown().await.unwrap();
+    }
+    relay.await.unwrap();
+    let digest = sink.await.unwrap();
+    BenchResult { ops: rounds * 4096, digest, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_file_random_read(rounds: u64) -> BenchResult {
+    let name = "bench_rand_read.dat";
+    let mut chunk = vec![0u8; 4096];
+    {
+        let mut wf = File::create(name).await.unwrap();
+        for p in 0..1024u64 {
+            fill_pattern(&mut chunk, p);
+            wf.write_all(&chunk).await.unwrap();
+        }
+        wf.flush().await.unwrap();
+    }
+    let mut rf = File::open(name).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let mut acc = 0u64;
+    for i in 0..rounds {
+        let page = ((i.wrapping_mul(2654435761)) >> 22) & 1023;
+        let off = page * 4096;
+        rf.seek(SeekFrom::Start(off)).await.unwrap();
+        rf.read_exact(&mut buf).await.unwrap();
+        acc = fold_digest(acc, buf[0] as u64 + buf[4095] as u64 + 4096);
+    }
+    drop(rf);
+    let _ = tokio::fs::remove_file(name).await;
+    BenchResult { ops: rounds, digest: acc, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_file_stat_loop(rounds: u64) -> BenchResult {
+    let mut names = Vec::with_capacity(16);
+    for k in 0..16u64 {
+        let nm = format!("bench_stat_{k}.dat");
+        let mut payload = vec![0u8; (64 + k * 16) as usize];
+        fill_pattern(&mut payload, k);
+        tokio::fs::write(&nm, &payload).await.unwrap();
+        names.push(nm);
+    }
+    let mut acc = 0u64;
+    for i in 0..rounds {
+        let md = tokio::fs::metadata(&names[(i & 15) as usize]).await.unwrap();
+        acc = fold_digest(acc, md.len());
+    }
+    for nm in &names {
+        let _ = tokio::fs::remove_file(nm).await;
+    }
+    BenchResult { ops: rounds, digest: acc, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_file_copy(rounds: u64) -> BenchResult {
+    let src_name = "bench_copy_src.dat";
+    let dst_name = "bench_copy_dst.dat";
+    let mut chunk = vec![0u8; 4096];
+    {
+        let mut wf = File::create(src_name).await.unwrap();
+        for p in 0..256u64 {
+            fill_pattern(&mut chunk, p + 5);
+            wf.write_all(&chunk).await.unwrap();
+        }
+        wf.flush().await.unwrap();
+    }
+    let mut acc = 0u64;
+    let mut b1 = [0u8; 1];
+    let mut b2 = [0u8; 1];
+    for _ in 0..rounds {
+        tokio::fs::copy(src_name, dst_name).await.unwrap();
+        let mut vf = File::open(dst_name).await.unwrap();
+        let sz = vf.metadata().await.unwrap().len();
+        vf.seek(SeekFrom::Start(0)).await.unwrap();
+        vf.read_exact(&mut b1).await.unwrap();
+        vf.seek(SeekFrom::Start(sz - 1)).await.unwrap();
+        vf.read_exact(&mut b2).await.unwrap();
+        acc = fold_digest(acc, sz + b1[0] as u64 + b2[0] as u64);
+    }
+    let _ = tokio::fs::remove_file(src_name).await;
+    let _ = tokio::fs::remove_file(dst_name).await;
+    BenchResult { ops: rounds * 1048576, digest: acc, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_file_sendfile_tcp(rounds: u64) -> BenchResult {
+    let name = "bench_sendfile.dat";
+    let file_len = 1048576u64;
+    let mut chunk = vec![0u8; 4096];
+    {
+        let mut wf = File::create(name).await.unwrap();
+        for p in 0..256u64 {
+            fill_pattern(&mut chunk, p + 37);
+            wf.write_all(&chunk).await.unwrap();
+        }
+        wf.flush().await.unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut f = File::open(name).await.unwrap();
+        for _ in 0..rounds {
+            f.seek(SeekFrom::Start(0)).await.unwrap();
+            tokio::io::copy(&mut f, &mut sock).await.unwrap();
+        }
+        sock.shutdown().await.unwrap();
+    });
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.set_nodelay(true).unwrap();
+    let mut buf = vec![0u8; 65536];
+    let mut total_bytes = 0u64;
+    let mut byte_sum = 0u64;
+    loop {
+        let n = sock.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        for &b in &buf[..n] {
+            byte_sum += b as u64;
+        }
+    }
+    server.await.unwrap();
+    let _ = tokio::fs::remove_file(name).await;
+    let digest = ((total_bytes & 0xffffffff) << 32) ^ (byte_sum & 0xffffffff);
+    BenchResult { ops: rounds * file_len, digest, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_http1_post_4k(rounds: u64) -> BenchResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => {
+                    let (stream, _) = res.unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    let io = TokioIo::new(stream);
+                    conns.push(tokio::spawn(async move {
+                        let _ = server_http1::Builder::new()
+                            .serve_connection(io, service_fn(|req: Request<hyper::body::Incoming>| async move {
+                                let body = req.into_body().collect().await.unwrap().to_bytes();
+                                Ok::<_, Infallible>(Response::new(Full::new(body)))
+                            }))
+                            .await;
+                    }));
+                }
+            }
+        }
+        for c in conns {
+            let _ = c.await;
+        }
+    });
+    let stream = TcpStream::connect(addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut send_buf = vec![0u8; 4096];
+    let mut lats = Vec::with_capacity(rounds as usize);
+    let mut acc = 0u64;
+    for i in 0..rounds {
+        fill_pattern(&mut send_buf, i);
+        let t0 = Instant::now();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/echo")
+            .header("host", "127.0.0.1")
+            .body(Full::new(Bytes::copy_from_slice(&send_buf)))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16() as u64;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        lats.push(t0.elapsed().as_nanos() as u64);
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 4096);
+        acc = fold_digest(acc, status + 4096 + body[0] as u64 + body[4095] as u64);
+    }
+    drop(sender);
+    let _ = driver.await;
+    let _ = stop_tx.send(());
+    srv.await.unwrap();
+    BenchResult { ops: rounds, digest: acc, latencies: lats, has_latency: true }
+}
+
+async fn bench_http1_chunked(rounds: u64) -> BenchResult {
+    let mut chunk_vec = vec![0u8; 1024];
+    fill_pattern(&mut chunk_vec, 41);
+    let chunk_bytes = Bytes::from(chunk_vec);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                res = listener.accept() => {
+                    let (stream, _) = res.unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    let io = TokioIo::new(stream);
+                    let cb = chunk_bytes.clone();
+                    conns.push(tokio::spawn(async move {
+                        let _ = server_http1::Builder::new()
+                            .serve_connection(io, service_fn(move |_req: Request<hyper::body::Incoming>| {
+                                let c = cb.clone();
+                                async move {
+                                    Ok::<_, Infallible>(Response::new(ChunkedEight { chunk: c, rem: 8 }))
+                                }
+                            }))
+                            .await;
+                    }));
+                }
+            }
+        }
+        for c in conns {
+            let _ = c.await;
+        }
+    });
+    let stream = TcpStream::connect(addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut lats = Vec::with_capacity(rounds as usize);
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        let req = Request::builder()
+            .uri("/chunked")
+            .header("host", "127.0.0.1")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status().as_u16() as u64;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        lats.push(t0.elapsed().as_nanos() as u64);
+        assert_eq!(status, 200);
+        assert_eq!(body.len(), 8192);
+        acc = fold_digest(acc, status + 8192 + body[0] as u64 + body[8191] as u64);
+    }
+    drop(sender);
+    let _ = driver.await;
+    let _ = stop_tx.send(());
+    srv.await.unwrap();
+    BenchResult { ops: rounds, digest: acc, latencies: lats, has_latency: true }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    for i in 0..=(buf.len() - 4) {
+        if &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some(i + 4);
+        }
+    }
+    None
+}
+
+async fn bench_http1_pipelined(rounds: u64) -> BenchResult {
+    let depth = 16u64;
+    let (addr, stop, srv) = start_http_server().await;
+    let mut batch = Vec::with_capacity(depth as usize * 48);
+    for _ in 0..depth {
+        batch.extend_from_slice(b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    }
+    let mut acc = 0u64;
+    {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.set_nodelay(true).unwrap();
+        let mut ring = Vec::with_capacity(8192);
+        let mut tmp = vec![0u8; 8192];
+        for _ in 0..rounds {
+            sock.write_all(&batch).await.unwrap();
+            let mut got_resps = 0u64;
+            while got_resps < depth {
+                if let Some(hdr_end) = find_header_end(&ring) {
+                    if ring.len() >= hdr_end + 64 {
+                        let first_b = ring[hdr_end] as u64;
+                        let last_b = ring[hdr_end + 63] as u64;
+                        acc = fold_digest(acc, 200 + 64 + first_b + last_b);
+                        ring.drain(..hdr_end + 64);
+                        got_resps += 1;
+                        continue;
+                    }
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                ring.extend_from_slice(&tmp[..n]);
+            }
+        }
+        sock.shutdown().await.unwrap();
+    }
+    let _ = stop.send(());
+    srv.await.unwrap();
+    BenchResult { ops: rounds * depth, digest: acc, latencies: Vec::new(), has_latency: false }
+}
+
+async fn bench_http1_pool_client(rounds: u64) -> BenchResult {
+    let conns = 16u64;
+    let (addr, stop, srv) = start_http_server().await;
+    let client = LegacyClient::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(32)
+        .build_http::<Empty<Bytes>>();
+    let url = format!("http://{}/ping", addr);
+    let mut workers = Vec::with_capacity(conns as usize);
+    for _ in 0..conns {
+        let cl = client.clone();
+        let u = url.clone();
+        workers.push(tokio::spawn(async move {
+            let mut lats = Vec::with_capacity(rounds as usize);
+            let mut acc = 0u64;
+            for _ in 0..rounds {
+                let t0 = Instant::now();
+                let resp = cl.get(u.parse().unwrap()).await.unwrap();
+                let status = resp.status().as_u16() as u64;
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                lats.push(t0.elapsed().as_nanos() as u64);
+                assert_eq!(status, 200);
+                assert_eq!(body.len(), 64);
+                acc = fold_digest(acc, status + 64 + body[0] as u64 + body[63] as u64);
+            }
+            (acc, lats)
+        }));
+    }
+    let mut total_digest = 0u64;
+    let mut all_lats = Vec::with_capacity((conns * rounds) as usize);
+    for w in workers {
+        let (d, mut lats) = w.await.unwrap();
+        total_digest = (total_digest + d) & DIGEST_MASK;
+        all_lats.append(&mut lats);
+    }
+    drop(client);
+    let _ = stop.send(());
+    srv.await.unwrap();
+    BenchResult { ops: conns * rounds, digest: total_digest, latencies: all_lats, has_latency: true }
+}
+
 fn print_list() {
     print!(
-        "bufio_line_frame_c1\t1\t20000\t0\n\
+        "bufio_len_frame_c1\t1\t20000\t0\n\
+         bufio_line_frame_c1\t1\t20000\t0\n\
+         file_copy_c1\t1\t16\t0\n\
+         file_random_read_c1\t1\t4096\t0\n\
+         file_sendfile_tcp_c1\t1\t16\t0\n\
          file_seq_rw_4k_c1\t1\t1024\t0\n\
+         file_stat_loop_c1\t1\t4096\t0\n\
+         http1_chunked_c1\t1\t1000\t1\n\
          http1_get_conc_c4\t4\t250\t1\n\
          http1_get_keepalive_c1\t1\t2000\t1\n\
+         http1_pipelined_c1\t1\t250\t0\n\
+         http1_pool_client_c4\t4\t250\t1\n\
+         http1_post_4k_c1\t1\t1000\t1\n\
+         stream_copy_4k_c1\t1\t2048\t0\n\
+         stream_rechunk_c1\t1\t2048\t0\n\
          tcp_accept_conc_c4\t4\t250\t1\n\
          tcp_accept_connect_c1\t1\t500\t1\n\
          tcp_bulk_4k_c1\t1\t4096\t0\n\
@@ -943,7 +1482,7 @@ fn main() {
     let rounds: u64 = args[2].parse().unwrap();
     let kernel = args[3].as_str();
     let cores: usize = match kernel {
-        "tcp_echo_conc_c4" | "tcp_accept_conc_c4" | "http1_get_conc_c4" => 4,
+        "tcp_echo_conc_c4" | "tcp_accept_conc_c4" | "http1_get_conc_c4" | "http1_pool_client_c4" => 4,
         _ => 1,
     };
     let rt = if cores == 1 {
@@ -979,9 +1518,20 @@ fn main() {
             "unix_bulk_4k_c1" => bench_unix_bulk_4k(rounds).await,
             "unix_dgram_64b_c1" => bench_unix_dgram_64b(rounds).await,
             "bufio_line_frame_c1" => bench_bufio_line_frame(rounds).await,
+            "bufio_len_frame_c1" => bench_bufio_len_frame(rounds).await,
+            "stream_copy_4k_c1" => bench_stream_copy_4k(rounds).await,
+            "stream_rechunk_c1" => bench_stream_rechunk(rounds).await,
             "file_seq_rw_4k_c1" => bench_file_seq_rw_4k(rounds).await,
+            "file_random_read_c1" => bench_file_random_read(rounds).await,
+            "file_stat_loop_c1" => bench_file_stat_loop(rounds).await,
+            "file_copy_c1" => bench_file_copy(rounds).await,
+            "file_sendfile_tcp_c1" => bench_file_sendfile_tcp(rounds).await,
             "http1_get_keepalive_c1" => bench_http1_get_keepalive(rounds).await,
             "http1_get_conc_c4" => bench_http1_get_conc(rounds).await,
+            "http1_post_4k_c1" => bench_http1_post_4k(rounds).await,
+            "http1_chunked_c1" => bench_http1_chunked(rounds).await,
+            "http1_pipelined_c1" => bench_http1_pipelined(rounds).await,
+            "http1_pool_client_c4" => bench_http1_pool_client(rounds).await,
             _ => std::process::exit(2),
         }
     });

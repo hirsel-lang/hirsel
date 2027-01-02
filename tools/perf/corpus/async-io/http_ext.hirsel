@@ -1,0 +1,264 @@
+fn http_post_echo_handler(
+    _req: std.http.Request,
+    _region: Region,
+    mut out: std.http.Responder,
+    _state: Arc[Bytes],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut body: Bytes = list.with_capacity(8192)
+    if let Error(_) = std.http.read_body(mut out, mut body) {
+        return Ok(Reply(std.http.response(400, list.new(), false)?))
+    }
+    Ok(Reply(std.http.response(200, take body, false)?))
+}
+
+fn http_chunked_handler(
+    _req: std.http.Request,
+    _region: Region,
+    mut _out: std.http.Responder,
+    state: Arc[Bytes],
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let chunk_ref = arc.share(state)
+    let write: std.http.BodyWriter = fn(
+        mut _buf: Bytes,
+        flush: scoped fn(Bytes) -> bool,
+    ) -> bool {
+        for _ in 0u64 .. 8 {
+            if !flush(chunk_ref) {
+                return false
+            }
+        }
+        true
+    }
+    Ok(Reply(std.http.response_unmeasured(200, take write)?))
+}
+
+fn http_serve_ext_task(
+    take listener: Listener,
+    c: Clock,
+    t: Tasks,
+    err: Stderr,
+    max_conns: u64,
+    take stop: Receiver[u64],
+) {
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = max_conns
+    cfg.http_max = max_conns
+    cfg.conns_max = max_conns
+    cfg.ip_sockets_max = max_conns
+    cfg.refuse_max = 4
+    let mut rb: std.router.Builder[Arc[Bytes]] = std.router.builder()
+    result.unwrap(std.router.add(mut rb, "GET", "/ping", std.router.raw(http_ping_handler)))
+    result.unwrap(std.router.add(mut rb, "POST", "/echo", std.router.raw(http_post_echo_handler)))
+    result.unwrap(std.router.add(mut rb, "GET", "/chunked", std.router.raw(http_chunked_handler)))
+    let routes = result.unwrap(std.router.build(take rb))
+    let mut chunk_data: Bytes = list.with_capacity(1024)
+    fill_pattern(mut chunk_data, 41, 1024)
+    let payload = arc.new(take chunk_data)
+    result.unwrap(std.http.serve_with_stop(
+        Listeners(take listeners, None),
+        c,
+        t,
+        err,
+        take cfg,
+        take routes,
+        take payload,
+        take stop,
+    ))
+}
+
+fn bench_http1_post_4k(t: Tasks, c: Clock, n: Net, err: Stderr, rounds: u64) -> BenchResult {
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(t, bytes 8388608, take listener, c, t, err, 8u64, take stop, http_serve_ext_task)
+    let open_end = std.clock.deadline_after_ms(host.mono_ns(c), 30000)
+    let mut conn = result.unwrap(std.http_client.open(n, addr, "127.0.0.1", c, open_end))
+    let mut send_buf: Bytes = list.with_capacity(4096)
+    let mut body: Bytes = list.with_capacity(8192)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for i in 0u64 .. rounds {
+        fill_pattern(mut send_buf, i, 4096)
+        let t0 = host.mono_ns(c)
+        let req = std.http_client.Request(
+            method: "POST",
+            target: "/echo",
+            headers: list.new(),
+            body: Fixed(4096),
+        )
+        let req_end = std.clock.deadline_after_ms(t0, 30000)
+        result.unwrap(std.http_client.start(mut conn, req, req_end))
+        result.unwrap(std.http_client.write(mut conn, send_buf))
+        result.unwrap(std.http_client.finish_request(mut conn, 8192))
+        let status: u64 = int.widen(std.http_client.status(std.http_client.head(conn)))
+        list.clear(mut body)
+        while result.unwrap(std.http_client.read(mut conn, mut body)) > 0 {}
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        let nbytes = list.len(body)
+        assert(status == 200 && nbytes == 4096)
+        acc = fold_digest(acc, status + nbytes + int.widen(body[0]) + int.widen(body[4095]))
+    }
+    let _ = std.http_client.close(take conn)
+    let _ = channel.try_send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    std.task.value(take server)
+    BenchResult(ops: rounds, digest: acc, latencies: take lats, has_latency: true)
+}
+
+fn bench_http1_chunked(t: Tasks, c: Clock, n: Net, err: Stderr, rounds: u64) -> BenchResult {
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(t, bytes 8388608, take listener, c, t, err, 8u64, take stop, http_serve_ext_task)
+    let open_end = std.clock.deadline_after_ms(host.mono_ns(c), 30000)
+    let mut conn = result.unwrap(std.http_client.open(n, addr, "127.0.0.1", c, open_end))
+    let mut body: Bytes = list.with_capacity(16384)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for _ in 0u64 .. rounds {
+        let t0 = host.mono_ns(c)
+        let req = std.http_client.Request(
+            method: "GET",
+            target: "/chunked",
+            headers: list.new(),
+            body: Fixed(0),
+        )
+        let req_end = std.clock.deadline_after_ms(t0, 30000)
+        result.unwrap(std.http_client.start(mut conn, req, req_end))
+        result.unwrap(std.http_client.finish_request(mut conn, 16384))
+        let status: u64 = int.widen(std.http_client.status(std.http_client.head(conn)))
+        list.clear(mut body)
+        while result.unwrap(std.http_client.read(mut conn, mut body)) > 0 {}
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        let nbytes = list.len(body)
+        assert(status == 200 && nbytes == 8192)
+        acc = fold_digest(acc, status + nbytes + int.widen(body[0]) + int.widen(body[8191]))
+    }
+    let _ = std.http_client.close(take conn)
+    let _ = channel.try_send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    std.task.value(take server)
+    BenchResult(ops: rounds, digest: acc, latencies: take lats, has_latency: true)
+}
+
+fn find_header_end(buf: Bytes) -> Option[u64] noalloc {
+    let n = list.len(buf)
+    if n < 4 {
+        return None
+    }
+    for i in 0u64 .. (n - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return Some(i + 4)
+        }
+    }
+    None
+}
+
+fn bench_http1_pipelined(t: Tasks, c: Clock, n: Net, err: Stderr, rounds: u64) -> BenchResult {
+    let depth = 16u64
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 64, nodelay_opts()))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(t, bytes 8388608, take listener, c, t, err, 8u64, take stop, http_serve_task)
+    let mut batch: Bytes = list.with_capacity(depth * 48)
+    for _ in 0u64 .. depth {
+        list.append(mut batch, b"GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    }
+    let mut acc = 0u64
+    {
+        let sock = result.unwrap(host.connect_with(n, addr, nodelay_opts(), Never))
+        let (take r, take w) = net.split(take sock)
+        let mut reader = take r
+        let mut writer = take w
+        let mut ring = std.bufio.new()
+        let mut tmp: Bytes = list.with_capacity(8192)
+        for _ in 0u64 .. rounds {
+            result.unwrap(std.net.send_all(mut writer, batch, b"", Never))
+            let mut got_resps = 0u64
+            while got_resps < depth {
+                let mut consume_n = 0u64
+                let mut first_b = 0u64
+                let mut last_b = 0u64
+                {
+                    let unread = std.bufio.unread(ring)
+                    if let Some(hdr_end) = find_header_end(unread) {
+                        if list.len(unread) >= hdr_end + 64 {
+                            first_b = int.widen(unread[hdr_end])
+                            last_b = int.widen(unread[hdr_end + 63])
+                            consume_n = hdr_end + 64
+                        }
+                    }
+                }
+                if consume_n > 0 {
+                    acc = fold_digest(acc, 200 + 64 + first_b + last_b)
+                    std.bufio.consume(mut ring, consume_n)
+                    got_resps += 1
+                    continue
+                }
+                list.clear(mut tmp)
+                let got = result.unwrap(host.recv_bounded(mut reader, mut tmp, 8192, Never))
+                assert(got > 0)
+                std.bufio.feed(mut ring, tmp)
+            }
+        }
+    }
+    let _ = channel.try_send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    std.task.value(take server)
+    BenchResult(ops: rounds * depth, digest: acc, latencies: list.new(), has_latency: false)
+}
+
+fn http_pool_worker(c: Clock, take cl: std.http_client.Client, take url: String, rounds: u64) -> ConnOut {
+    let mut body: Bytes = list.with_capacity(256)
+    let mut lats: List[u64] = list.with_capacity(rounds)
+    let mut acc = 0u64
+    for _ in 0u64 .. rounds {
+        let t0 = host.mono_ns(c)
+        let req = std.http_client.Fetch(
+            method: "GET",
+            url: clone(url),
+            headers: list.new(),
+            body: list.new(),
+        )
+        let end = std.clock.deadline_after_ms(t0, 30000)
+        let mut resp = result.unwrap(std.http_client.fetch(cl, req, end))
+        let status: u64 = int.widen(std.http_client.status(std.http_client.fetch_head(resp)))
+        list.clear(mut body)
+        while result.unwrap(std.http_client.fetch_read(mut resp, mut body)) > 0 {}
+        let t1 = host.mono_ns(c)
+        list.push(mut lats, t1 - t0)
+        let nbytes = list.len(body)
+        assert(status == 200 && nbytes == 64)
+        acc = fold_digest(acc, status + nbytes + int.widen(body[0]) + int.widen(body[63]))
+    }
+    ConnOut(digest: acc, latencies: take lats)
+}
+
+fn bench_http1_pool_client(t: Tasks, c: Clock, n: Net, err: Stderr, rounds: u64) -> BenchResult {
+    let conns = 16u64
+    let (take listener, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 128, nodelay_opts()))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(t, bytes 33554432, take listener, c, t, err, 64u64, take stop, http_serve_task)
+    let mut lim = std.http_client.limits(1024)
+    lim.conns_max = 32
+    lim.decode = false
+    let pool = result.unwrap(std.http_client.pool(n, c, t, System, PublicWeb1, lim))
+    let base_cl = std.http_client.handle(pool)
+    let port_u64: u64 = int.widen(addr.port)
+    let url = "http://127.0.0.1:\(port_u64)/ping"
+    let mut clients: List[Task[ConnOut]] = list.with_capacity(conns)
+    for _ in 0u64 .. conns {
+        let cl = std.http_client.share(base_cl)
+        list.push(mut clients, task.spawn(t, bytes 1048576, c, take cl, clone(url), rounds, http_pool_worker))
+    }
+    let mut total_digest = 0u64
+    let mut all_lats: List[u64] = list.with_capacity(conns * rounds)
+    while let Some(take cl) = list.pop(mut clients) {
+        let ConnOut(digest, latencies: take lats) = std.task.value(take cl)
+        total_digest = (total_digest + digest) & DIGEST_MASK
+        for x in lats {
+            list.push(mut all_lats, x)
+        }
+    }
+    let _ = channel.try_send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    std.task.value(take server)
+    BenchResult(ops: conns * rounds, digest: total_digest, latencies: take all_lats, has_latency: true)
+}

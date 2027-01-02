@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -1137,12 +1139,496 @@ func benchUnixDgram64b(rounds uint64) benchResult {
 	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
 }
 
+func benchBufioLenFrame(rounds uint64) benchResult {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		r := bufio.NewReaderSize(conn, 4096)
+		var hdr [4]byte
+		var payload [128]byte
+		var acc uint64
+		for {
+			_, err := io.ReadFull(r, hdr[:])
+			if err == io.EOF {
+				break
+			}
+			must(err)
+			flen := binary.BigEndian.Uint32(hdr[:])
+			_, err = io.ReadFull(r, payload[:flen])
+			must(err)
+			acc = foldDigest(acc, uint64(flen)+uint64(payload[0])+uint64(payload[flen-1]))
+		}
+		ch <- acc
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	w := bufio.NewWriterSize(conn, 2048)
+	outBuf := make([]byte, 0, 2048)
+	for i := range rounds {
+		flen := uint32(32 + (i & 63))
+		outBuf = binary.BigEndian.AppendUint32(outBuf, flen)
+		for j := range uint64(flen) {
+			outBuf = append(outBuf, byte((i+j)&255))
+		}
+		if len(outBuf) >= 1024 {
+			_, err := w.Write(outBuf)
+			must(err)
+			outBuf = outBuf[:0]
+		}
+	}
+	if len(outBuf) > 0 {
+		_, err := w.Write(outBuf)
+		must(err)
+	}
+	must(w.Flush())
+	conn.Close()
+	digest := <-ch
+	return benchResult{ops: rounds, digest: digest}
+}
+
+func benchStreamCopy4k(rounds uint64) benchResult {
+	sinkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer sinkLn.Close()
+	relayLn, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer relayLn.Close()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := sinkLn.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		buf := make([]byte, 4096)
+		var totalBytes, byteSum uint64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				totalBytes += uint64(n)
+				for _, b := range buf[:n] {
+					byteSum += uint64(b)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			must(err)
+		}
+		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	}()
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		inConn, err := relayLn.Accept()
+		must(err)
+		defer inConn.Close()
+		setNoDelay(inConn)
+		outConn, err := net.Dial("tcp", sinkLn.Addr().String())
+		must(err)
+		defer outConn.Close()
+		setNoDelay(outConn)
+		buf := make([]byte, 4096)
+		_, err = io.CopyBuffer(outConn, inConn, buf)
+		must(err)
+	}()
+	conn, err := net.Dial("tcp", relayLn.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	chunk := make([]byte, 4096)
+	fillPattern(chunk, 29)
+	for range rounds {
+		_, err := conn.Write(chunk)
+		must(err)
+	}
+	conn.Close()
+	<-relayDone
+	digest := <-ch
+	return benchResult{ops: rounds * 4096, digest: digest}
+}
+
+func benchStreamRechunk(rounds uint64) benchResult {
+	sinkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer sinkLn.Close()
+	relayLn, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer relayLn.Close()
+	ch := make(chan uint64, 1)
+	go func() {
+		conn, err := sinkLn.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		buf := make([]byte, 4096)
+		var totalBytes, byteSum uint64
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				totalBytes += uint64(n)
+				for _, b := range buf[:n] {
+					byteSum += uint64(b)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			must(err)
+		}
+		ch <- ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	}()
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		inConn, err := relayLn.Accept()
+		must(err)
+		defer inConn.Close()
+		setNoDelay(inConn)
+		outConn, err := net.Dial("tcp", sinkLn.Addr().String())
+		must(err)
+		defer outConn.Close()
+		setNoDelay(outConn)
+		r := bufio.NewReaderSize(inConn, 4096)
+		var piece [512]byte
+		for {
+			n, err := io.ReadFull(r, piece[:])
+			if n > 0 {
+				_, werr := outConn.Write(piece[:n])
+				must(werr)
+			}
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				break
+			}
+			must(err)
+		}
+	}()
+	conn, err := net.Dial("tcp", relayLn.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	chunk := make([]byte, 4096)
+	fillPattern(chunk, 31)
+	for range rounds {
+		_, err := conn.Write(chunk)
+		must(err)
+	}
+	conn.Close()
+	<-relayDone
+	digest := <-ch
+	return benchResult{ops: rounds * 4096, digest: digest}
+}
+
+func benchFileRandomRead(rounds uint64) benchResult {
+	const name = "bench_rand_read.dat"
+	wf, err := os.Create(name)
+	must(err)
+	chunk := make([]byte, 4096)
+	for p := range uint64(1024) {
+		fillPattern(chunk, p)
+		_, err := wf.Write(chunk)
+		must(err)
+	}
+	must(wf.Close())
+	rf, err := os.Open(name)
+	must(err)
+	buf := make([]byte, 4096)
+	var acc uint64
+	for i := range rounds {
+		page := ((i * 2654435761) >> 22) & 1023
+		off := int64(page * 4096)
+		n, err := rf.ReadAt(buf, off)
+		must(err)
+		if n != 4096 {
+			panic("short pread")
+		}
+		acc = foldDigest(acc, uint64(buf[0])+uint64(buf[4095])+4096)
+	}
+	must(rf.Close())
+	_ = os.Remove(name)
+	return benchResult{ops: rounds, digest: acc}
+}
+
+func benchFileStatLoop(rounds uint64) benchResult {
+	names := make([]string, 16)
+	for k := range uint64(16) {
+		nm := fmt.Sprintf("bench_stat_%d.dat", k)
+		payload := make([]byte, 64+k*16)
+		fillPattern(payload, k)
+		must(os.WriteFile(nm, payload, 0o644))
+		names[k] = nm
+	}
+	var acc uint64
+	for i := range rounds {
+		st, err := os.Stat(names[i&15])
+		must(err)
+		acc = foldDigest(acc, uint64(st.Size()))
+	}
+	for _, nm := range names {
+		_ = os.Remove(nm)
+	}
+	return benchResult{ops: rounds, digest: acc}
+}
+
+func benchFileCopy(rounds uint64) benchResult {
+	const srcName = "bench_copy_src.dat"
+	const dstName = "bench_copy_dst.dat"
+	wf, err := os.Create(srcName)
+	must(err)
+	chunk := make([]byte, 4096)
+	for p := range uint64(256) {
+		fillPattern(chunk, p+5)
+		_, err := wf.Write(chunk)
+		must(err)
+	}
+	must(wf.Close())
+	var acc uint64
+	var b1, b2 [1]byte
+	for range rounds {
+		sf, err := os.Open(srcName)
+		must(err)
+		df, err := os.Create(dstName)
+		must(err)
+		_, err = io.Copy(df, sf)
+		must(err)
+		must(sf.Close())
+		must(df.Close())
+		vf, err := os.Open(dstName)
+		must(err)
+		st, err := vf.Stat()
+		must(err)
+		sz := st.Size()
+		_, err = vf.ReadAt(b1[:], 0)
+		must(err)
+		_, err = vf.ReadAt(b2[:], sz-1)
+		must(err)
+		must(vf.Close())
+		acc = foldDigest(acc, uint64(sz)+uint64(b1[0])+uint64(b2[0]))
+	}
+	_ = os.Remove(srcName)
+	_ = os.Remove(dstName)
+	return benchResult{ops: rounds * 1048576, digest: acc}
+}
+
+func benchFileSendfileTcp(rounds uint64) benchResult {
+	const name = "bench_sendfile.dat"
+	const fileLen uint64 = 1048576
+	wf, err := os.Create(name)
+	must(err)
+	chunk := make([]byte, 4096)
+	for p := range uint64(256) {
+		fillPattern(chunk, p+37)
+		_, err := wf.Write(chunk)
+		must(err)
+	}
+	must(wf.Close())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	defer ln.Close()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		conn, err := ln.Accept()
+		must(err)
+		defer conn.Close()
+		setNoDelay(conn)
+		f, err := os.Open(name)
+		must(err)
+		defer f.Close()
+		for range rounds {
+			_, err := f.Seek(0, io.SeekStart)
+			must(err)
+			_, err = io.Copy(conn, f)
+			must(err)
+		}
+	}()
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	must(err)
+	setNoDelay(conn)
+	buf := make([]byte, 65536)
+	var totalBytes, byteSum uint64
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			totalBytes += uint64(n)
+			for _, b := range buf[:n] {
+				byteSum += uint64(b)
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		must(err)
+	}
+	conn.Close()
+	<-srvDone
+	_ = os.Remove(name)
+	digest := ((totalBytes & 0xffffffff) << 32) ^ (byteSum & 0xffffffff)
+	return benchResult{ops: rounds * fileLen, digest: digest}
+}
+
+func startExtHttpServer() (string, func()) {
+	chunkData := make([]byte, 1024)
+	fillPattern(chunkData, 41)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(err)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "64")
+		w.WriteHeader(200)
+		_, _ = w.Write(httpBody)
+	})
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(200)
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("/chunked", func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.WriteHeader(200)
+		for range 8 {
+			_, _ = w.Write(chunkData)
+			flusher.Flush()
+		}
+	})
+	srv := &http.Server{Handler: mux}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	base := "http://" + ln.Addr().String()
+	stop := func() {
+		_ = srv.Shutdown(context.Background())
+		<-done
+	}
+	return base, stop
+}
+
+func benchHttp1Post4k(rounds uint64) benchResult {
+	base, stop := startExtHttpServer()
+	tr := &http.Transport{MaxIdleConns: 4, MaxIdleConnsPerHost: 4, DisableCompression: true}
+	client := &http.Client{Transport: tr}
+	sendBuf := make([]byte, 4096)
+	lats := make([]uint64, 0, rounds)
+	var acc uint64
+	url := base + "/echo"
+	for i := range rounds {
+		fillPattern(sendBuf, i)
+		t0 := time.Now()
+		resp, err := client.Post(url, "application/octet-stream", bytes.NewReader(sendBuf))
+		must(err)
+		body, err := io.ReadAll(resp.Body)
+		must(err)
+		resp.Body.Close()
+		lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+		if resp.StatusCode != 200 || len(body) != 4096 {
+			panic("bad post response")
+		}
+		acc = foldDigest(acc, uint64(resp.StatusCode)+4096+uint64(body[0])+uint64(body[4095]))
+	}
+	tr.CloseIdleConnections()
+	stop()
+	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
+}
+
+func benchHttp1Chunked(rounds uint64) benchResult {
+	base, stop := startExtHttpServer()
+	tr := &http.Transport{MaxIdleConns: 4, MaxIdleConnsPerHost: 4, DisableCompression: true}
+	client := &http.Client{Transport: tr}
+	lats := make([]uint64, 0, rounds)
+	var acc uint64
+	url := base + "/chunked"
+	for range rounds {
+		t0 := time.Now()
+		resp, err := client.Get(url)
+		must(err)
+		body, err := io.ReadAll(resp.Body)
+		must(err)
+		resp.Body.Close()
+		lats = append(lats, uint64(time.Since(t0).Nanoseconds()))
+		if resp.StatusCode != 200 || len(body) != 8192 {
+			panic("bad chunked response")
+		}
+		acc = foldDigest(acc, uint64(resp.StatusCode)+8192+uint64(body[0])+uint64(body[8191]))
+	}
+	tr.CloseIdleConnections()
+	stop()
+	return benchResult{ops: rounds, digest: acc, latencies: lats, hasLatency: true}
+}
+
+func benchHttp1Pipelined(rounds uint64) benchResult {
+	const depth uint64 = 16
+	url, stop := startHttpServer()
+	addr := url[len("http://") : len(url)-len("/ping")]
+	batch := make([]byte, 0, depth*48)
+	for range depth {
+		batch = append(batch, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"...)
+	}
+	conn, err := net.Dial("tcp", addr)
+	must(err)
+	setNoDelay(conn)
+	ring := make([]byte, 0, 8192)
+	tmp := make([]byte, 8192)
+	var acc uint64
+	for range rounds {
+		_, err := conn.Write(batch)
+		must(err)
+		var gotResps uint64
+		for gotResps < depth {
+			idx := bytes.Index(ring, []byte("\r\n\r\n"))
+			if idx >= 0 && len(ring) >= idx+4+64 {
+				hdrEnd := idx + 4
+				firstB := uint64(ring[hdrEnd])
+				lastB := uint64(ring[hdrEnd+63])
+				acc = foldDigest(acc, 200+64+firstB+lastB)
+				ring = append(ring[:0], ring[hdrEnd+64:]...)
+				gotResps++
+				continue
+			}
+			n, err := conn.Read(tmp)
+			must(err)
+			if n == 0 {
+				panic("unexpected eof")
+			}
+			ring = append(ring, tmp[:n]...)
+		}
+	}
+	conn.Close()
+	stop()
+	return benchResult{ops: rounds * depth, digest: acc}
+}
+
+func benchHttp1PoolClient(rounds uint64) benchResult {
+	return benchHttp1GetConc(rounds)
+}
+
 func printList() {
 	fmt.Print(
-		"bufio_line_frame_c1\t1\t20000\t0\n" +
+		"bufio_len_frame_c1\t1\t20000\t0\n" +
+			"bufio_line_frame_c1\t1\t20000\t0\n" +
+			"file_copy_c1\t1\t16\t0\n" +
+			"file_random_read_c1\t1\t4096\t0\n" +
+			"file_sendfile_tcp_c1\t1\t16\t0\n" +
 			"file_seq_rw_4k_c1\t1\t1024\t0\n" +
+			"file_stat_loop_c1\t1\t4096\t0\n" +
+			"http1_chunked_c1\t1\t1000\t1\n" +
 			"http1_get_conc_c4\t4\t250\t1\n" +
 			"http1_get_keepalive_c1\t1\t2000\t1\n" +
+			"http1_pipelined_c1\t1\t250\t0\n" +
+			"http1_pool_client_c4\t4\t250\t1\n" +
+			"http1_post_4k_c1\t1\t1000\t1\n" +
+			"stream_copy_4k_c1\t1\t2048\t0\n" +
+			"stream_rechunk_c1\t1\t2048\t0\n" +
 			"tcp_accept_conc_c4\t4\t250\t1\n" +
 			"tcp_accept_connect_c1\t1\t500\t1\n" +
 			"tcp_bulk_4k_c1\t1\t4096\t0\n" +
@@ -1180,7 +1666,7 @@ func main() {
 	}
 	kernel := os.Args[3]
 	var cores uint64 = 1
-	if kernel == "tcp_echo_conc_c4" || kernel == "tcp_accept_conc_c4" || kernel == "http1_get_conc_c4" {
+	if kernel == "tcp_echo_conc_c4" || kernel == "tcp_accept_conc_c4" || kernel == "http1_get_conc_c4" || kernel == "http1_pool_client_c4" {
 		cores = 4
 	}
 	start := time.Now()
@@ -1222,12 +1708,34 @@ func main() {
 		res = benchUnixDgram64b(rounds)
 	case "bufio_line_frame_c1":
 		res = benchBufioLineFrame(rounds)
+	case "bufio_len_frame_c1":
+		res = benchBufioLenFrame(rounds)
+	case "stream_copy_4k_c1":
+		res = benchStreamCopy4k(rounds)
+	case "stream_rechunk_c1":
+		res = benchStreamRechunk(rounds)
 	case "file_seq_rw_4k_c1":
 		res = benchFileSeqRw4k(rounds)
+	case "file_random_read_c1":
+		res = benchFileRandomRead(rounds)
+	case "file_stat_loop_c1":
+		res = benchFileStatLoop(rounds)
+	case "file_copy_c1":
+		res = benchFileCopy(rounds)
+	case "file_sendfile_tcp_c1":
+		res = benchFileSendfileTcp(rounds)
 	case "http1_get_keepalive_c1":
 		res = benchHttp1GetKeepalive(rounds)
 	case "http1_get_conc_c4":
 		res = benchHttp1GetConc(rounds)
+	case "http1_post_4k_c1":
+		res = benchHttp1Post4k(rounds)
+	case "http1_chunked_c1":
+		res = benchHttp1Chunked(rounds)
+	case "http1_pipelined_c1":
+		res = benchHttp1Pipelined(rounds)
+	case "http1_pool_client_c4":
+		res = benchHttp1PoolClient(rounds)
 	default:
 		os.Exit(2)
 	}
