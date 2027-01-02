@@ -2,10 +2,11 @@
 
 For the [pass checklist and corpus join](discovery/README.md#optimization-checklist-and-port-coverage) and the [two-kit score](variants/README.md#two-kit-score), use the existing discovery and variants tools.
 
-For an on-demand [compilation speed comparison](edit-loop/README.md), use
-`edit-loop compare`. It runs build and check workloads on one CPU and
-keeps per-invocation results for Hirsel, rustc, Go and GCC. It works independently
-of the miner and its published dashboards.
+For an on-demand [comparison of the edit loop](edit-loop/README.md), use
+`edit-loop ladder`. It times build, test and run on programs of five sizes and on
+the CompilerBench entry, in Hirsel, Go and Rust. `edit-loop compare` breaks down
+single compiler commands on one CPU. Both work independently of the miner and its
+published dashboards.
 
 The performance system is a pure-Hirsel portfolio miner. Build the operator from
 this checkout with the shared kit and the frozen package store.

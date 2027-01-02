@@ -1,0 +1,849 @@
+const LADDER_USAGE: String =
+    "usage: edit-loop ladder /path/to/hirsel OUTPUT [--quick] [--entry PATH] [--entry-revision REV] [--rungs 1,4,16,64,256] [--tools hirsel,go,rust] [--rounds N]"
+
+// The arena waits this long before each edit: two edits within one timestamp
+// tick look like one to tools that compare file times.
+const EDIT_PAUSE_NS: u64 = 1100000000
+
+const LADDER_COMMAND_SECONDS: u64 = 900
+
+type LadderPlan {
+    output: String,
+    rungs: List[u64],
+    tools: List[String],
+    rounds: u64,
+    entry: Option[String],
+    entry_revision: String
+}
+
+type LadderCommands {
+    fetch: String,
+    build: String,
+    test: String,
+    run: String
+}
+
+type LadderSource = GeneratedSource(LadderProgram) | EntrySource(EntryProgram)
+
+type LadderTrial {
+    workload: String,
+    tool: String,
+    dir: String,
+    cache: String,
+    log: String,
+    commands: LadderCommands,
+    environment: List[(String, String)],
+    source: LadderSource,
+    files: List[ProgramFile],
+    questions: String,
+    expected: String,
+    tests: u64,
+    source_lines: u64,
+    source_sha256: String,
+    steps: List[LadderStep]
+}
+
+fn ladder_plan(words: List[String]) -> Result[LadderPlan, String] {
+    if list.is_empty(words) || !std.path.is_valid(words[0]) {
+        return Error(LADDER_USAGE)
+    }
+    let mut plan = LadderPlan(
+        output: clone(words[0]),
+        rungs: ladder_rungs(),
+        tools: ["hirsel", "go", "rust"],
+        rounds: 5,
+        entry: None,
+        entry_revision: "origin/add-hirsel",
+    )
+    let mut at = 1u64
+    while at < list.len(words) {
+        if words[at] == "--quick" {
+            plan.rungs = [1, 16, 64]
+            plan.tools = ["hirsel"]
+            plan.rounds = 1
+            at += 1
+            continue
+        }
+        if at + 1 >= list.len(words) {
+            return Error(LADDER_USAGE)
+        }
+        let value = clone(words[at + 1])
+        match words[at] {
+            "--entry" => {
+                plan.entry = Some(take value)
+            },
+            "--entry-revision" => {
+                plan.entry_revision = take value
+            },
+            "--rounds" => {
+                plan.rounds = int.parse_uint(value, 10) ?=> |_| "invalid round count"
+            },
+            "--rungs" => {
+                plan.rungs = []
+                let parts = string.split(value, ",")
+                for i in 0 .. string.piece_count(parts) {
+                    let services = int.parse_uint(option.unwrap(string.piece(parts, i)), 10)
+                        ?=> |_| "invalid rung"
+                    if !list.contains(ladder_rungs(), services)
+                        || list.contains(plan.rungs, services) {
+                        return Error("expected distinct rungs from 1, 4, 16, 64, 256")
+                    }
+                    list.push(mut plan.rungs, services)
+                }
+            },
+            "--tools" => {
+                plan.tools = []
+                let parts = string.split(value, ",")
+                for i in 0 .. string.piece_count(parts) {
+                    let tool = option.unwrap(string.piece(parts, i))
+                    if !list.contains(["hirsel", "go", "rust"], tool)
+                        || list.contains(plan.tools, tool) {
+                        return Error("expected distinct tools from hirsel, go, rust")
+                    }
+                    list.push(mut plan.tools, clone(tool))
+                }
+            },
+            _ => return Error(LADDER_USAGE),
+        }
+        at += 2
+    }
+    if plan.rounds == 0 {
+        return Error("expected at least one round")
+    }
+    Ok(take plan)
+}
+
+fn ladder_commands(tool: String) -> LadderCommands {
+    match tool {
+        "hirsel" => LadderCommands(
+            fetch: "hirsel lock . && hirsel fetch .",
+            build: "hirsel build --frozen -o build/dev/ladder",
+            test: "hirsel test --frozen --all",
+            run: "build/dev/ladder",
+        ),
+        "go" => LadderCommands(
+            fetch: ":",
+            build: "go build -o build/dev/ladder .",
+            test: "go test ./...",
+            run: "build/dev/ladder",
+        ),
+        _ => LadderCommands(
+            fetch: "cargo fetch --quiet",
+            build: "cargo build --quiet --offline",
+            test: "cargo test --quiet --offline",
+            run: "target/debug/ladder",
+        ),
+    }
+}
+
+fn source_extension(tool: String) -> String {
+    match tool {
+        "rust" => "rs",
+        _ => clone(tool),
+    }
+}
+
+fn ladder_language(tool: String) -> LadderLanguage {
+    match tool {
+        "hirsel" => HirselLadder,
+        "go" => GoLadder,
+        _ => RustLadder,
+    }
+}
+
+// The commands run exactly as a developer types them. Their diagnostics go to
+// a log that a failure quotes.
+fn ladder_shell(
+    h: Host,
+    dir: String,
+    environment: List[(String, String)],
+    log: String,
+    command: String,
+    input: String,
+) -> Result[Run, String] {
+    let (
+        status,
+        take run,
+    ) = command_result(
+        h,
+        dir,
+        "/bin/sh",
+        ["-c", "exec 2>>\"$1\"; PATH=\"$2:$PATH\"; \(command)", "sh", clone(log), kit_dir(h)],
+        string.into_bytes(clone(input)),
+        environment,
+        false,
+        LADDER_COMMAND_SECONDS,
+    )?
+    match status {
+        Exited(0) => Ok(take run),
+        Exited(_) | Signalled(_) => {
+            let said = capture(h, "", "/usr/bin/tail", ["-n", "30", clone(log)], [])?
+            Error("`\(command)` failed in \(dir):\n\(run.text)\n\(said.text)")
+        },
+    }
+}
+
+fn kit_dir(h: Host) -> String {
+    clone(option.unwrap(std.string.strip_suffix(h.hirsel, "/hirsel")))
+}
+
+fn ladder_environment(tool: String, cache: String, dir: String) -> List[(String, String)] {
+    match tool {
+        "hirsel" => [("HIRSEL_CACHE_DIR", clone(cache))],
+        "go" => [
+            ("GOCACHE", clone(cache)),
+            ("GOTOOLCHAIN", "local"),
+            ("GOPROXY", "off"),
+            ("GOWORK", "off"),
+            ("GOFLAGS", ""),
+        ],
+        _ => [("CARGO_TARGET_DIR", "\(dir)/target")],
+    }
+}
+
+const HELLO_MANIFEST: String =
+    #|pkg_v1.Package(
+    #|    name: "local/hello",
+    #|    version: "1.0.0",
+    #|    min_hirsel: "0.7.0",
+    #|    sources: [("main.hirsel", "main")],
+    #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    #|    program: Some(Program(grants: Some([Stdout]))),
+    #|    tests: Some(Tests(sources: [("hello_test.hirsel", "hello_test")], grants: [], runs: [])),
+    #|)
+
+const HELLO_MAIN: String =
+    #|pub fn greeting() -> String {
+    #|    "hello"
+    #|}
+    #|
+    #|pub fn main(out: Stdout) -> Result[(), String] {
+    #|    let _ = stdout.write_line(out, greeting())
+    #|    Ok(())
+    #|}
+
+const HELLO_TEST: String =
+    #|@test
+    #|fn greets() -> Result[(), ()] {
+    #|    assert(main.greeting() == "hello")
+    #|    Ok(())
+    #|}
+
+// A cold step starts from a toolchain that has only ever built hello world.
+fn warm_toolchain(h: Host, work: String, here: String, tool: String) -> Result[(), String] {
+    let cache = "\(here)/\(work)/template/\(tool)"
+    let dir = "\(work)/template/hello-\(tool)"
+    let _ = std.dir.create_dir_all(h.root, "\(work)/template/\(tool)")
+        ?=> |_| "cannot create \(cache)"
+    let _ = std.dir.create_dir_all(h.root, dir) ?=> |_| "cannot create \(dir)"
+    let log = "\(here)/\(work)/template/\(tool).log"
+    let environment = ladder_environment(tool, cache, "\(here)/\(dir)")
+    if tool == "go" {
+        let _ = ladder_shell(h, dir, environment, log, "go build std && go vet errors", "")?
+    }
+    if tool != "hirsel" {
+        return Ok(())
+    }
+    for (
+        path,
+        text,
+    ) in [
+        ("hirsel.hdata", HELLO_MANIFEST),
+        ("main.hirsel", HELLO_MAIN),
+        ("hello_test.hirsel", HELLO_TEST),
+    ] {
+        write_program_file(h.root, dir, ProgramFile(path: clone(path), text: clone(text)))?
+    }
+    let _ = ladder_shell(
+        h,
+        dir,
+        environment,
+        log,
+        "hirsel lock . && hirsel build --frozen -o hello && hirsel test --frozen --all",
+        "",
+    )?
+    stop_resident(h, dir, environment, log)
+}
+
+// A resident compiler outlives its trial by minutes. This one belongs to the
+// trial's private cache, so stop it before anything else is timed.
+fn stop_resident(
+    h: Host,
+    dir: String,
+    environment: List[(String, String)],
+    log: String,
+) -> Result[(), String] {
+    let _ = ladder_shell(
+        h,
+        dir,
+        environment,
+        log,
+        "pid=$(HIRSEL_RESIDENT_TRACE=1 hirsel test --frozen --all 2>&1 >/dev/null | sed -n 's/^hirsel: resident pid \\([0-9]*\\)$/\\1/p' | tail -n 1); if [ -n \"$pid\" ] && tr '\\0' ' ' </proc/$pid/cmdline | grep -q -- ' --resident-workspace '; then kill \"$pid\"; fi",
+        "",
+    )?
+    Ok(())
+}
+
+type WorkCount {
+    reached: Option[u64],
+    reused: Option[u64],
+    rechecked: Option[u64],
+    proofs_decoded: Option[u64],
+    lowered: Option[u64],
+    written_bytes: Option[u64]
+}
+
+fn ladder_work(h: Host, path: String) -> Result[WorkCount, String] {
+    let fmt: std.json.Format[CompileMetrics] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let metrics = std.json.from_string_in_scope(fmt, read_text(h.root, path)?)
+        ?=> |_| "invalid Hirsel metrics in \(path)"
+    let mut reached: Option[u64] = None
+    let mut lowered: Option[u64] = None
+    let mut written: Option[u64] = None
+    if let Some(stages) = metrics.stages {
+        for stage in stages {
+            if stage.name == "reach_walk" {
+                reached = stage.count
+            }
+            if stage.name == "lower_compile" && option.is_some(stage.count) {
+                lowered = Some(option.unwrap_or(lowered, 0) + option.unwrap(stage.count))
+            }
+            if let Some(size) = stage.bytes_written {
+                written = Some(option.unwrap_or(written, 0) + size)
+            }
+        }
+    }
+    let Some(checks) = metrics.invalidation else {
+        return Ok(WorkCount(
+            reached,
+            reused: None,
+            rechecked: None,
+            proofs_decoded: None,
+            lowered,
+            written_bytes: written,
+        ))
+    }
+    Ok(WorkCount(
+        reached,
+        reused: Some(checks.reused),
+        rechecked: Some(checks.rechecked),
+        proofs_decoded: checks.proofs_decoded,
+        lowered,
+        written_bytes: written,
+    ))
+}
+
+fn disk_bytes(h: Host, path: String) -> Result[u64, String] {
+    let run = capture(h, "", "/usr/bin/du", ["-sb", clone(path)], [])?
+    let Some((size, _)) = std.string.split_once(run.text, "\t") else {
+        return Error("expected du output")
+    }
+    Ok(int.parse_uint(size, 10) ?=> |_| "invalid du output")
+}
+
+fn answers_agree(questions: String, expected: String, said: String) -> bool {
+    if expected == said {
+        return true
+    }
+    let asked = string.split(questions, "\n")
+    let wanted = string.split(expected, "\n")
+    let got = string.split(said, "\n")
+    if string.piece_count(wanted) != string.piece_count(got) {
+        return false
+    }
+    for i in 0 .. string.piece_count(wanted) {
+        let want = option.unwrap(string.piece(wanted, i))
+        let answer = option.unwrap(string.piece(got, i))
+        if want == answer {
+            continue
+        }
+        // The arena's own rule: the last digit of a floating point sum may differ.
+        if !string.starts_with(option.unwrap(string.piece(asked, i)), "nbody ")
+            || string.byte_len(answer) != 8 {
+            return false
+        }
+        let (Ok(a), Ok(b)) = (int.parse_uint(want, 16), int.parse_uint(answer, 16)) else {
+            return false
+        }
+        if order.max(a, b) - order.min(a, b) > 1 {
+            return false
+        }
+    }
+    true
+}
+
+// A cached pass is a pass: Hirsel does not run a test again when nothing it
+// reaches has changed.
+fn passed_tests(text: String) -> u64 {
+    let mut passed = 0u64
+    let lines = string.split(text, "\n")
+    for i in 0 .. string.piece_count(lines) {
+        let line = option.unwrap(string.piece(lines, i))
+        if !string.starts_with(line, "test result: ") {
+            continue
+        }
+        let words = string.split(line, " ")
+        for at in 1 .. string.piece_count(words) {
+            let word = option.unwrap(string.piece(words, at))
+            if string.starts_with(word, "passed") || string.starts_with(word, "cached") {
+                let count = option.unwrap(string.piece(words, at - 1))
+                passed += result.unwrap_or(int.parse_uint(count, 10), 0)
+            }
+        }
+    }
+    passed
+}
+
+fn counted(command: String, name: String, count: bool) -> String {
+    if count {
+        "\(command) --metrics \(name).json"
+    } else {
+        clone(command)
+    }
+}
+
+fn replaced(text: String, old: String, new: String) -> String {
+    let mut out = string.new()
+    std.string.push_replaced(mut out, text, old, new)
+    out
+}
+
+fn run_loop(h: Host, t: LadderTrial, count: bool) -> Result[(u64, u64, u64), String] {
+    let build = ladder_shell(
+        h,
+        t.dir,
+        t.environment,
+        t.log,
+        counted(t.commands.build, "build", count),
+        "",
+    )?
+    let tested = ladder_shell(
+        h,
+        t.dir,
+        t.environment,
+        t.log,
+        counted(t.commands.test, "test", count),
+        "",
+    )?
+    let run = ladder_shell(h, t.dir, t.environment, t.log, t.commands.run, t.questions)?
+    if t.tool != "go" && passed_tests(tested.text) != t.tests {
+        return Error("expected \(t.tests) passing tests in \(t.dir):\n\(tested.text)")
+    }
+    if !answers_agree(t.questions, t.expected, run.text) {
+        return Error("wrong answer from \(t.tool) at \(t.workload)")
+    }
+    Ok((build.ns, tested.ns, run.ns))
+}
+
+fn open_trial(
+    h: Host,
+    work: String,
+    here: String,
+    source: LadderSource,
+    workload: String,
+    tool: String,
+    purpose: String,
+) -> Result[LadderTrial, String] {
+    let dir = "\(work)/\(workload)-\(tool)\(purpose)"
+    let cache = "\(here)/\(dir).cache"
+    let mut commands = ladder_commands(tool)
+    let mut files: List[ProgramFile] = []
+    let mut questions = string.new()
+    let mut expected = string.new()
+    let mut tests = 0u64
+    let _ = std.dir.create_dir_all(h.root, dir) ?=> |_| "cannot create \(dir)"
+    match source {
+        GeneratedSource(program) => {
+            files = ladder_project(program, ladder_language(tool))
+            for file in files {
+                write_program_file(h.root, dir, file)?
+            }
+            let (take asked, take wanted) = ladder_questions(program)
+            questions = take asked
+            expected = take wanted
+            tests = 2 * list.len(program.services) + 1
+        },
+        EntrySource(entry) => {
+            let _ = capture(
+                h,
+                "",
+                "/usr/bin/cp",
+                ["-a", "\(work)/entry/fighters/\(tool)/.", clone(dir)],
+                [],
+            )?
+            for f in entry.fighters {
+                if f.tool == tool {
+                    commands = clone(f.commands)
+                    files = [clone(f.source), clone(f.test)]
+                }
+            }
+            questions = clone(entry.questions)
+            expected = clone(entry.answers[0].expected)
+            tests = string.piece_count(string.split(expected, "\n")) - 1
+        },
+    }
+    let _ = capture(h, "", "/usr/bin/cp", ["-a", "\(work)/template/\(tool)", "\(dir).cache"], [])?
+    let mut trial = LadderTrial(
+        workload: clone(workload),
+        tool: clone(tool),
+        dir: clone(dir),
+        cache: clone(cache),
+        log: "\(here)/\(dir).log",
+        commands: take commands,
+        environment: ladder_environment(tool, cache, "\(here)/\(dir)"),
+        source: clone(source),
+        files: take files,
+        questions: take questions,
+        expected: take expected,
+        tests,
+        source_lines: 0,
+        source_sha256: string.new(),
+        steps: [],
+    )
+    let (lines, take sha) = source_digest(h, trial)?
+    trial.source_lines = lines
+    trial.source_sha256 = take sha
+    let _ = ladder_shell(h, trial.dir, trial.environment, trial.log, trial.commands.fetch, "")?
+    Ok(take trial)
+}
+
+// Renders the edited program and returns only the files whose text changed.
+fn next_files(
+    mut t: LadderTrial,
+    edit: LadderEdit,
+    fresh: u64,
+) -> Result[List[ProgramFile], String] {
+    let mut changed: List[ProgramFile] = []
+    match t.source {
+        GeneratedSource(mut program) => {
+            apply_edit(mut program, edit, int.truncate(fresh))
+            let (_, take expected) = ladder_questions(program)
+            t.expected = take expected
+            let files = ladder_project(program, ladder_language(t.tool))
+            for i in 0 .. list.len(files) {
+                if files[i].text != t.files[i].text {
+                    list.push(mut changed, clone(files[i]))
+                }
+            }
+            t.files = take files
+        },
+        EntrySource(entry) => {
+            let base = view entry.answers[0]
+            let next = view entry.answers[fresh]
+            t.expected = clone(next.expected)
+            for f in entry.fighters {
+                if f.tool == t.tool {
+                    let mut test = clone(f.test.text)
+                    for i in 0 .. list.len(base.wants) {
+                        test = replaced(test, base.wants[i], next.wants[i])
+                    }
+                    changed = [
+                        ProgramFile(
+                            path: clone(f.source.path),
+                            text: replaced(f.source.text, base.salt, next.salt),
+                        ),
+                        ProgramFile(path: clone(f.test.path), text: take test),
+                    ]
+                }
+            }
+        },
+    }
+    if list.is_empty(changed) {
+        return Error("the edit changed nothing in \(t.workload)")
+    }
+    Ok(take changed)
+}
+
+fn trial_step(
+    h: Host,
+    mut t: LadderTrial,
+    step: String,
+    fresh: u64,
+    count: bool,
+) -> Result[(), String] {
+    let edit = match step {
+        "leaf" => Some(LeafModuleEdit),
+        "shared" => Some(SharedModuleEdit),
+        "test" => Some(TestModuleEdit),
+        _ => None,
+    }
+    let mut changed: List[ProgramFile] = []
+    if let Some(kind) = edit {
+        changed = next_files(mut t, kind, fresh)?
+    }
+    // The counting pass has already waited for the last step's saves.
+    if step != "cold" && !count {
+        std.clock.sleep_ns(h.clock, EDIT_PAUSE_NS)
+    }
+    for file in changed {
+        write_program_file(h.root, t.dir, file)?
+    }
+    let (build_ns, test_ns, run_ns) = run_loop(h, t, count)?
+    for i in 0 .. list.len(t.steps) {
+        if t.steps[i].name == step {
+            list.push(mut t.steps[i].build_ns, build_ns)
+            list.push(mut t.steps[i].test_ns, test_ns)
+            list.push(mut t.steps[i].run_ns, run_ns)
+            return Ok(())
+        }
+    }
+    list.push(
+        mut t.steps,
+        LadderStep(name: clone(step), build_ns: [build_ns], test_ns: [test_ns], run_ns: [run_ns]),
+    )
+    Ok(())
+}
+
+fn close_trial(h: Host, t: LadderTrial) -> Result[(), String] {
+    if t.tool == "hirsel" {
+        stop_resident(h, t.dir, t.environment, t.log)?
+    }
+    let _ = capture(h, "", "/usr/bin/rm", ["-rf", clone(t.dir), "\(t.dir).cache"], [])?
+    Ok(())
+}
+
+// Go reports packages, not tests, so count them once from the built programs.
+fn check_go_tests(h: Host, t: LadderTrial) -> Result[(), String] {
+    let listed = ladder_shell(
+        h,
+        t.dir,
+        t.environment,
+        t.log,
+        replaced(t.commands.test, "go test", "go test -list ."),
+        "",
+    )?
+    let mut count = 0u64
+    let lines = string.split(listed.text, "\n")
+    for i in 0 .. string.piece_count(lines) {
+        if string.starts_with(option.unwrap(string.piece(lines, i)), "Test") {
+            count += 1
+        }
+    }
+    if count != t.tests {
+        return Error("expected \(t.tests) Go tests at \(t.workload), found \(count)")
+    }
+    Ok(())
+}
+
+fn source_digest(h: Host, t: LadderTrial) -> Result[(u64, String), String] {
+    let run = ladder_shell(
+        h,
+        t.dir,
+        t.environment,
+        t
+            .log, "all=$(mktemp) && find . \\( -name target -o -name build -o -name broken -o -name changes \\) -prune -o -type f -name '*.\(source_extension(t.tool))' -print0 | LC_ALL=C sort -z | xargs -0 cat >\"$all\" && wc -l <\"$all\" && sha256sum <\"$all\" && rm \"$all\"",
+        "",
+    )?
+    let lines = string.split(run.text, "\n")
+    let count = int.parse_uint(string.trim(option.unwrap(string.piece(lines, 0))), 10)
+        ?=> |_| "invalid source line count"
+    let Some((sha, _)) = std.string.split_once(option.unwrap(string.piece(lines, 1)), " ") else {
+        return Error("invalid source digest")
+    }
+    Ok((count, clone(sha)))
+}
+
+fn count_work(
+    h: Host,
+    work: String,
+    here: String,
+    source: LadderSource,
+    workload: String,
+    mut report: LadderReport,
+) -> Result[(Option[u64], Option[u64]), String] {
+    let mut t = open_trial(h, work, here, source, workload, "hirsel", "-count")?
+    let mut checked: Option[u64] = None
+    let mut reached: Option[u64] = None
+    for step in workload_steps(workload) {
+        let before = disk_bytes(h, "\(t.dir).cache")?
+        trial_step(h, mut t, step, 1, true)?
+        std.clock.sleep_ns(h.clock, EDIT_PAUSE_NS)
+        let after = disk_bytes(h, "\(t.dir).cache")?
+        for command in ["build", "test"] {
+            let n = ladder_work(h, "\(t.dir)/\(command).json")?
+            if step == "cold" && command == "build" {
+                reached = n.reached
+                if let (Some(reused), Some(rechecked)) = (n.reused, n.rechecked) {
+                    checked = Some(reused + rechecked)
+                }
+            }
+            list.push(
+                mut report.work,
+                LadderWork(
+                    workload: clone(workload),
+                    step: clone(step),
+                    command: clone(command),
+                    reused: n.reused,
+                    rechecked: n.rechecked,
+                    proofs_decoded: n.proofs_decoded,
+                    lowered: n.lowered,
+                    written_bytes: n.written_bytes,
+                    cache_growth_bytes: if command == "test" {
+                        Some(after - order.min(before, after))
+                    } else {
+                        None
+                    },
+                ),
+            )
+        }
+    }
+    close_trial(h, t)?
+    Ok((checked, reached))
+}
+
+fn measure_workload(
+    h: Host,
+    plan: LadderPlan,
+    work: String,
+    here: String,
+    source: LadderSource,
+    workload: String,
+    mut report: LadderReport,
+) -> Result[(), String] {
+    let mut trials: List[LadderTrial] = []
+    for tool in plan.tools {
+        if map.contains(report.versions, tool) {
+            list.push(mut trials, open_trial(h, work, here, source, workload, tool, "")?)
+        }
+    }
+    for i in 0 .. list.len(trials) {
+        trial_step(h, mut trials[i], "cold", 0, false)?
+        if trials[i].tool == "go" {
+            check_go_tests(h, trials[i])?
+        }
+    }
+    for round in 0 .. plan.rounds {
+        for i in 0 .. list.len(trials) {
+            let at = (round + i) % list.len(trials)
+            for step in workload_steps(workload) {
+                if step != "cold" {
+                    trial_step(h, mut trials[at], step, round + 1, false)?
+                }
+            }
+        }
+    }
+    let mut tests = 0u64
+    let mut questions = 0u64
+    for t in trials {
+        tests = t.tests
+        questions = string.piece_count(string.split(t.questions, "\n")) - 1
+        list.push(
+            mut report.cells,
+            LadderCell(
+                workload: clone(workload),
+                tool: clone(t.tool),
+                source_lines: t.source_lines,
+                source_sha256: clone(t.source_sha256),
+                steps: clone(t.steps),
+            ),
+        )
+        close_trial(h, t)?
+    }
+    let (
+        checked,
+        reached,
+    ) = if map.contains(report.versions, "hirsel") && list.contains(plan.tools, "hirsel") {
+        count_work(h, work, here, source, workload, mut report)?
+    } else {
+        (None, None)
+    }
+    list.push(
+        mut report.workloads,
+        LadderWorkload(
+            name: clone(workload),
+            tests,
+            questions,
+            checked_functions: checked,
+            reached_functions: reached,
+        ),
+    )
+    Ok(())
+}
+
+fn publish_ladder(h: Host, plan: LadderPlan, mut report: LadderReport) -> Result[(), String] {
+    report.finished = info(h, "date", ["-u", "+%FT%TZ"])?
+    report.load1_end = load1(h)?
+    save_record(h.root, "\(plan.output)/report.json", report)?
+    std.file.write(h.root, "\(plan.output)/README.md", string.as_bytes(ladder_markdown(report)))
+        ?=> |_| "cannot write the ladder summary"
+    Ok(())
+}
+
+fn climb(
+    h: Host,
+    plan: LadderPlan,
+    work: String,
+    here: String,
+    mut report: LadderReport,
+) -> Result[(), String] {
+    for tool in plan.tools {
+        if map.contains(report.versions, tool) {
+            warm_toolchain(h, work, here, tool)?
+        }
+    }
+    for services in plan.rungs {
+        let source = GeneratedSource(ladder_program(services)?)
+        measure_workload(h, plan, work, here, source, rung_name(services), mut report)?
+        publish_ladder(h, plan, mut report)?
+    }
+    if let Some(repo) = plan.entry {
+        let source = EntrySource(read_entry(h, repo, plan, work, mut report)?)
+        measure_workload(h, plan, work, here, source, ENTRY_WORKLOAD, mut report)?
+    }
+    Ok(())
+}
+
+fn ladder(h: Host, words: List[String]) -> Result[String, String] {
+    let mut command = "edit-loop ladder \(h.hirsel)"
+    for word in words {
+        string.push(mut command, " \(word)")
+    }
+    let plan = ladder_plan(words)?
+    let here = info(h, "pwd", [])?
+    std.dir.create_dir(h.root, plan.output) ?=> |_| "expected a new output directory \(plan.output)"
+    let work = "\(plan.output)/work"
+    std.dir.create_dir(h.root, work) ?=> |_| "cannot create \(work)"
+    let compiler = kit(h)?
+    let mut report = LadderReport(
+        schema: "hirsel-edit-ladder/v1",
+        command: clone(command),
+        started: info(h, "date", ["-u", "+%FT%TZ"])?,
+        finished: string.new(),
+        host: info(h, "uname", ["-n"])?,
+        cpu: field(h, "/proc/cpuinfo", "model name")?,
+        cpus: field(h, "/proc/self/status", "Cpus_allowed_list")?,
+        load1: load1(h)?,
+        load1_end: 0.0,
+        hirsel_revision: clone(compiler.revision),
+        hirsel_sha256: clone(compiler.sha256),
+        versions: map.new(),
+        rounds: plan.rounds,
+        entry: None,
+        void: None,
+        workloads: [],
+        cells: [],
+        work: [],
+    )
+    for (
+        tool,
+        asks,
+    ) in [("hirsel", "hirsel --version"), ("go", "go version"), ("rust", "cargo --version")] {
+        if list.contains(plan.tools, tool) {
+            if let Ok(said) = ladder_shell(h, work, [], "\(here)/\(work)/versions.log", asks, "") {
+                map.insert(
+                    mut report.versions,
+                    clone(tool),
+                    clone(option.unwrap(string.piece(string.split(said.text, "\n"), 0))),
+                )
+            }
+        }
+    }
+    let climbed = climb(h, plan, work, here, mut report)
+    if let Error(why) = climbed {
+        report.void = Some(clone(why))
+    }
+    publish_ladder(h, plan, mut report)?
+    climbed?
+    let _ = capture(h, "", "/usr/bin/rm", ["-rf", take work], [])?
+    Ok("\(ladder_headline(report))\n\nSee \(plan.output)/README.md")
+}

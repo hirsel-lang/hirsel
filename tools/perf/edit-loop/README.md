@@ -1,12 +1,71 @@
 # Compilation benchmarks
 
-Use `edit-loop compare` to measure the time between launching a compiler and getting its result. It covers new applications, two unchanged invocations, a one-body edit, the next unchanged invocation and undo. The optional compiler workload also separates the first edit after the unchanged builds from a subsequent edit. [Edit to running result](#edit-to-running-result) measures the full build and application run for archived Hirsel projects.
+Start with `edit-loop ladder`. It times the loop a developer waits for, `build`, `test` and `run`, on programs from 1 to 256 services and on the real CompilerBench entry, in Hirsel, Go and Rust. Every claim about how fast Hirsel is to work with should come from a whole ladder. The other commands answer narrower questions:
 
-Use [`edit-loop diagnostics`](#measure-diagnostics-and-recovery) for invalid edits and repairs. This separate command adds no work to `compare`.
+- [`edit-loop compare`](#compare-single-commands) times one compiler command on one CPU and explains what it spent.
+- [`edit-loop diagnostics`](#measure-diagnostics-and-recovery) times invalid edits and repairs.
+- [`edit-loop --json`](#edit-to-running-result) times a build and a run of archived Hirsel projects.
+
+## Climb the ladder
+
+Use a quiet Linux x86-64 host with Git, Python 3, Go and Cargo on `PATH`, network access for the untimed package fetches, and an installed Hirsel kit with its `revision` file. Build the runner from the Hirsel checkout.
+
+```bash
+set -euo pipefail
+REPO="$PWD"
+export HIRSEL="$(readlink -f "${HIRSEL:-$HOME/.cache/hirsel/live/hirsel}")"
+mkdir -p "$HOME/.cache/hirsel-scratch"
+RUN="$(mktemp -d "$HOME/.cache/hirsel-scratch/ladder.XXXXXXXX")"
+HIRSEL_MAX_JOBS=8 "$HIRSEL" build tools/perf/edit-loop --frozen \
+  --package-store core/vendor --grant Exec=host -o "$RUN/edit-loop"
+cd "$RUN"
+```
+
+While working on the compiler, take the quick form. It climbs three rungs once, with Hirsel alone.
+
+```bash
+./edit-loop ladder "$HIRSEL" quick --quick
+```
+
+Before saying anything about Hirsel's speed, take the whole ladder.
+
+```bash
+./edit-loop ladder "$HIRSEL" full --entry /path/to/compilerbench-leaderboards
+```
+
+The runner prints the headline and writes `full/README.md` and `full/report.json`. The headline names the worst ratio to each peer over every size and step, never an average. If a tool, size or step is missing, it opens with **Incomplete** and says which. A wrong answer, a failed test or a failed command voids the run: no ratio is printed, the exit status is 1, and `full/work` keeps the projects and logs.
+
+`--rungs 1,16`, `--tools hirsel,go`, `--rounds N` and `--entry-revision REV` narrow or repeat a run. Each of the five default rounds runs every step but `cold`, which runs once.
+
+### What it runs
+
+Each rung is one program with 1, 4, 16, 64 or 256 services. A service is a module of its own with records, a sum type, generic helpers, maps, strings and a JSON or CSV document, which computes a report and folds it into one answer. Names, fields, rules and bodies come from the service's number, so no two services share a body. All services use the module `kit`. The Hirsel programs use the published `hirsel.ai/csv`, the Rust ones `csv`, `serde` and `serde_json`, and the Go ones Go's own library. The three versions of a rung answer the same questions and have the same unit tests, two for each service and one for `kit`. The expected answers come from a separate evaluator in `ladder_answers.hirsel`.
+
+`compilerbench-entry` is the entry of each language in [compilerbench-leaderboards](https://github.com/hirsel-lang/compilerbench-leaderboards), read from Git objects at `--entry-revision` and never from the working tree. It runs the commands in each `fighter.json`. The questions, answers and edits come from that revision's own oracle. The report records the revision and the tree of each directory.
+
+| Step | Before the three commands |
+|---|---|
+| `cold` | A clean copy of the project. The toolchain's cache has built and tested only hello world. Packages are fetched already |
+| `leaf` | One number changed in one service and in its test |
+| `shared` | One number changed in `kit`, which every service uses, and in its test |
+| `test` | One number changed in one test |
+| `still` | Nothing |
+
+The entry defines one edit, in one job, so it has no `shared` or `test` step. Each tool has its own project and its own cache directory. Commands run as a developer types them, with the tool's default number of jobs. Edits come 1.1 seconds after the previous command, and each uses a number not seen before. Within a round the tools take turns in going first.
+
+### What it reports
+
+Times are given for the whole loop and for each command, with ratios to Go and Rust at every size. Under **Cost against size**, a line through the generated rungs splits each time into its value at the smallest rung and a slope for each 1,000 more functions. The functions are the bodies Hirsel checks, and the same sizes serve all three tools. They include library bodies: hello world checks 2, and the smallest rung already checks about 6,900, nearly all from `std` and `csv`. **Reached by main** is the count that the program uses.
+
+**Hirsel work** comes from a second, untimed pass with `--metrics`: bodies reused and rechecked, proofs decoded, bodies lowered, bytes written to the executable and the growth of the cache directory. These counts do not depend on the load of the machine. Compare them first when a busy host makes times doubtful.
+
+## Compare single commands
+
+Use `edit-loop compare` to measure the time between launching a compiler and getting its result. It covers new applications, two unchanged invocations, a one-body edit, the next unchanged invocation and undo. Its programs are small, so it says what one command costs and why, and nothing about larger projects. The optional compiler workload also separates the first edit after the unchanged builds from a subsequent edit.
 
 If the runner fails or stops, [inspect the validated steps and failed command](FAILED.md) in the output directory.
 
-## Run a comparison
+### Run a comparison
 
 Start in the Hirsel checkout on a quiet Linux x86-64 host. Choose one idle logical CPU from `taskset -pc $$`, preferably a performance core with an idle sibling. Set `CPU` to its number. Use an installed Hirsel kit with a sibling `revision` file, the normal shared cache, Git, GNU tar and coreutils. For external comparisons put rustc with edition 2024 support, Go and GCC on `PATH`. The data structures use Go 1.27. The compiler-only selection needs no peer toolchains.
 
@@ -33,7 +92,7 @@ taskset -c "${CPU:?choose one allowed CPU}" ./edit-loop compare "$HIRSEL" full \
 ```
 
 ```bash
-# One pass through the seven generated peer workloads.
+# One pass through the three generated peer workloads.
 taskset -c "$CPU" ./edit-loop compare "$HIRSEL" generated --rounds 1
 
 # Change the tariff used by eight route modules and the entry point.
@@ -78,7 +137,7 @@ HIRSEL_RESIDENT_MAX=0 HIRSEL_RESIDENT_IDLE_MS=100 \
   --compiler "$REPO" --workload compiler --rounds 1
 ```
 
-The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `build` or `check`. `--workload` selects a single name from the rows below. With no workload or repository arguments the runner selects the seven generated peer workloads. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
+The default is five interleaved rounds. Each round rotates workload and compiler order. `--mode` selects `build` or `check`. `--workload` selects a single name from the rows below. With no workload or repository arguments the runner selects the three generated peer workloads. The full compiler case can take several minutes per round on one CPU. One round checks the workflow and yields a single observation per cell.
 
 **Generated peer programs use fresh inputs.** Each workload, mode and round gets its own trial ID, module names, helper names and eight-digit literal. All compilers in that trial share the ID, literal, argument lists and expected answers. The six commands keep the same names. The edit increments the literal by one, and undo restores the original file. This keeps repeated runs from submitting identical source modules and identical edits to a shared compiler cache. Public data structures and the compiler keep their pinned inputs.
 
@@ -91,9 +150,6 @@ With `--silk`, put [Silk](https://github.com/silk-lang/silk) on `PATH` and keep 
 | Workload | Source and purpose |
 |---|---|
 | `tiny` | Compiler and linker startup on a small input-dependent program |
-| `sibling-1024`, `sibling-4096` | A large, unchanged sibling with 1,024 or 4,096 reachable units next to a small edited function |
-| `collapse-4096` | Deliberately collapsible control for optimizers that can eliminate the chain |
-| `fanout` | Sixteen imported modules with branch-heavy functions |
 | `producer` | A shared parcel tariff called directly by eight delivery routes and the entry point. The edit raises the price by one cent per unit |
 | `generic` | A four-sample window, a generic map and a weighted reduction over 16 distinct sensor records. The edit changes one weight in the shared reducer |
 | `heap`, `hashmap`, `btree`, `unionfind`, `dlist`, `radix`, `rbtree`, `rtree`, `skiplist` | All nine data structures in the pinned repository, each with a driver, a solution and ten checked output cases. Add `--benchmarks PATH` |
@@ -108,7 +164,7 @@ The `producer` program prices one parcel of size `x`, the argument count. Each r
 
 The `generic` program computes a weighted energy total from 136 channels. Record `FrameN` contains N unsigned 64-bit readings for each N from 1 to 16. Its four ticks start at `x + 4 * (N - 1)`, where `x` is the argument count. At tick `t`, channel `i` from 1 through N reads `(t * (2 * i + 1) + N) % 1024`. Each frame contributes the sum of its squared readings. The four weights are 5, 9, 13 and the trial literal. The edit raises the last weight by one.
 
-For 0, 1, 17 and 129 arguments, the generator pins reference answers at literal values 17 and 18. Both the tariff and the weighted sum vary linearly with that value. Given a reference pair `a, b`, the answer at `r` is `a + (r - 17) * (b - a)`. The other generated peer programs apply XOR with `r` to a fixed intermediate result. The trial's `probes` contain the exact expected stdout before and after the edit.
+For 0, 1, 17 and 129 arguments, the generator pins reference answers at literal values 17 and 18. Both the tariff and the weighted sum vary linearly with that value. Given a reference pair `a, b`, the answer at `r` is `a + (r - 17) * (b - a)`. `tiny` applies XOR with `r` to the argument count. The trial's `probes` contain the exact expected stdout before and after the edit.
 
 Choose **Generic windows · 16 sensor layouts** in the viewer. In each trial's entry file, `forecast` explicitly calls `map_window` and `weighted` for every record type. These names and the record types carry the trial ID as a suffix. All 16 results contribute to stdout. The probe law checks totals independently by advancing one channel at a time.
 
@@ -138,7 +194,7 @@ The two trials keep `generated.rate` at 17 and record separate template hashes. 
 
 ### Cost per added IR operation
 
-Use `--workload slope` for a pair of single-helper programs. Each uses the split diagnostic’s arithmetic, salts starting at 10000 and XOR edit from 17 to 18. The two sizes have different answers. For each size, the runner checks five argument counts against that size’s reference outputs before and after the edit and again after undo. Fresh identities and alternating order keep the trials separate. Both arithmetic diagnostics stay outside the seven default workloads.
+Use `--workload slope` for a pair of single-helper programs. Each uses the split diagnostic’s arithmetic, salts starting at 10000 and XOR edit from 17 to 18. The two sizes have different answers. For each size, the runner checks five argument counts against that size’s reference outputs before and after the edit and again after undo. Fresh identities and alternating order keep the trials separate. Both arithmetic diagnostics stay outside the three default workloads.
 
 Choose **One helper · Both sizes** in build mode. The viewer pairs first builds and edits separately within each round. It checks the source templates, answers, compiler, flags, route and outer phases. Both commands must emit the same number of members. Each edit must recheck the changed helper alone and emit one member. The member cache misses, inline and encode body counts and direct encoding count must agree.
 
@@ -354,7 +410,7 @@ The next edit still requires exactly one rechecked body. If reopening a checkpoi
 
 ### Compare commands within one run
 
-Choose **Hirsel vs peers**, then a mode, compiler and program group. Build typically offers Go, direct rustc, incremental rustc, optional Cargo and GCC for the public data structures. Check offers incremental rustc and optional Cargo. With `--silk`, **vs Silk** covers all seven generated programs in build mode. Check commands have different semantics. Only tools present in the selected mode appear.
+Choose **Hirsel vs peers**, then a mode, compiler and program group. Build typically offers Go, direct rustc, incremental rustc, optional Cargo and GCC for the public data structures. Check offers incremental rustc and optional Cargo. With `--silk`, **vs Silk** covers all three generated programs in build mode. Check commands have different semantics. Only tools present in the selected mode appear.
 
 Both tools must have the same trial ID and output probes for each program, mode and round in the open report. The viewer lists missing peers and mismatches. The compiler workspace has two edits and no peer, so it stays in **All compilers**. Opening run B in **Compare runs** leaves this view on run A.
 
