@@ -29,6 +29,32 @@
 .equ LIST_STORAGE_LIMIT, 480
 .equ HEADER_FREE, FREE-STATE+8*HEADER_CLASS
 
+# Once a heap has bumped RUN_AFTER bytes of an arena, map_alloc takes blocks of up to 1024 bytes
+# from runs: 64 KiB each, aligned, all of one size and carved from the arena's end. A run whose
+# blocks are all free starts over in address order, and serves any size once it is not its
+# size's current one. So what is built after a large structure dies lies as on a fresh heap.
+# A block of a run has RUN_BIAS added to its class, and its run is its address rounded down.
+.equ RUNS, 2904
+.equ RUN_AT, 2912
+.equ RUN_AFTER, 262144
+.equ RUN_BIAS, 184
+.equ RUN_CLASSES, 64
+.equ RUN_BYTES, 65536
+# RUNS names a table: idle runs, then the current run of each class. At RUN_READY stands the
+# newest of all runs, then each class's other runs with a free block.
+.equ RUN_READY, 8*(RUN_CLASSES+1)
+.equ RUN_TABLE, 2*RUN_READY
+# A run starts with its free blocks, its unused end, its count of live blocks, its neighbours
+# among the ready runs and its state: 0 when full, 1 when ready, 2 when current, 3 when idle.
+.equ RUN_CURSOR, 8
+.equ RUN_LIVE, 16
+.equ RUN_NEXT, 24
+.equ RUN_PREV, 32
+.equ RUN_STATE, 40
+.equ RUN_CLASS, 48
+.equ RUN_OLDER, 56
+.equ RUN_HEADER, 64
+
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 # bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
 # Only the boot thread keeps any. HEAP_SCRATCH_1 reserves room for the idle slab
@@ -537,6 +563,9 @@
     shl rdx, 4
     cmp \class, 128
     jbe .Lsized\@
+    sub rdx, 16*RUN_BIAS
+    cmp \class, RUN_BIAS
+    ja .Lsized\@
     block_size rdx, \class
 .Lsized\@:
 .endm
@@ -698,7 +727,7 @@
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 # zero=2 clears it if bits 32 and up of the caller's alignment at [rsp + 16] ask for that.
-.macro allocate charge, denied, caller=0, zero=1, grow=0, resolved=0, exhausted=99f
+.macro allocate charge, denied, caller=0, zero=1, grow=0, resolved=0, exhausted=99f, runs=0
     .if !\resolved
     load_state rdi, rax
     .endif
@@ -827,6 +856,15 @@
 .endif
     jmp .Lreused\@
 .Lbump\@:
+    .if \runs
+    lea r10, [r9 - 1]
+    cmp r10, RUN_CLASSES
+    jae .Lplain\@
+    mov r10, [rdi + RUNS]
+    test r10, r10
+    jne .Lrun\@
+.Lplain\@:
+    .endif
     mov rax, [rdi]
     lea r10, [r8 + 16]
     add r10, rax
@@ -834,6 +872,7 @@
     mov rdx, [rdi + 8]
     cmp r10, rdx
     jbe .Lfit\@
+.Lmap_arena\@:
     mov [rdi + 16], rsi
     mov esi, 67108864
     mov eax, STATE
@@ -876,18 +915,105 @@
     add rsi, rax
     add rax, 16
     mov [rdi], rax
+    lea rax, [rax + RUN_AFTER]
+    mov [rdi + RUN_AT], rax
     mov [rdi + 8], rsi
     mov rsi, [rdi + 16]
     jmp .Ladmit\@
 .Lmmap_main\@:
     mov [rdi], rax
+    lea rcx, [rax + RUN_AFTER]
+    mov [rdi + RUN_AT], rcx
     add rax, rsi
     mov [rdi + 8], rax
     mov rsi, [rdi + 16]
     jmp .Ladmit\@
 .Lfit\@:
     mov [rdi], r10
+    .if \runs
+    cmp r10, [rdi + RUN_AT]
+    jb .Lcommit\@
+    cmp qword ptr [rdi + RUNS], 0
+    jne .Lcommit\@
+    lea rcx, [r10 + RUN_TABLE + 16]
+    cmp rcx, rdx
+    ja .Lcommit\@
+    # The table is a block like any other. Arena memory reads as zero.
+    mov [rdi], rcx
+    mov ecx, RUN_TABLE / 16
+    or rcx, [rdi + EPOCH - STATE]
+    mov [r10], rcx
+    add r10, 16
+    mov [rdi + RUNS], r10
+    .endif
     jmp .Lcommit\@
+    .if \runs
+.Lrun\@:
+    mov rcx, [r10 + 8*r9]
+    test rcx, rcx
+    je .Lrun_next\@
+.Lrun_take\@:
+    mov rax, [rcx]
+    test rax, rax
+    je .Lrun_unused\@
+    pop_free rcx
+.ifdef HIRSEL_DEBUG_HEAP
+    add r9, RUN_BIAS
+    debug_take r9
+    sub r9, RUN_BIAS
+.endif
+.Lrun_taken\@:
+    add qword ptr [rcx + RUN_LIVE], 1
+    add r9, RUN_BIAS
+    jmp .Lreused\@
+.Lrun_unused\@:
+    mov rax, [rcx + RUN_CURSOR]
+    lea rdx, [rax + r8 + 16]
+    lea r10, [rcx + RUN_BYTES]
+    cmp rdx, r10
+    ja .Lrun_full\@
+    mov [rcx + RUN_CURSOR], rdx
+    jmp .Lrun_taken\@
+.Lrun_full\@:
+    mov r10, [rdi + RUNS]
+    mov qword ptr [rcx + RUN_STATE], 0
+    mov qword ptr [r10 + 8*r9], 0
+.Lrun_next\@:
+    mov rcx, [r10 + 8*r9 + RUN_READY]
+    test rcx, rcx
+    je .Lrun_idle\@
+    mov rdx, [rcx + RUN_NEXT]
+    mov [r10 + 8*r9 + RUN_READY], rdx
+    test rdx, rdx
+    je .Lrun_use\@
+    mov qword ptr [rdx + RUN_PREV], 0
+    jmp .Lrun_use\@
+.Lrun_idle\@:
+    mov rcx, [r10]
+    test rcx, rcx
+    je .Lrun_carve\@
+    mov rdx, [rcx + RUN_NEXT]
+    mov [r10], rdx
+    jmp .Lrun_start\@
+.Lrun_carve\@:
+    mov rcx, [rdi + 8]
+    sub rcx, RUN_BYTES
+    and rcx, -RUN_BYTES
+    cmp rcx, [rdi]
+    jb .Lmap_arena\@
+    mov [rdi + 8], rcx
+    mov rdx, [r10 + RUN_READY]
+    mov [rcx + RUN_OLDER], rdx
+    mov [r10 + RUN_READY], rcx
+    lea rdx, [rcx + RUN_HEADER]
+    mov [rcx + RUN_CURSOR], rdx
+.Lrun_start\@:
+    mov [rcx + RUN_CLASS], r9
+.Lrun_use\@:
+    mov qword ptr [rcx + RUN_STATE], 2
+    mov [r10 + 8*r9], rcx
+    jmp .Lrun_take\@
+    .endif
 .Ldirect\@:
     # Its header takes 32 bytes and a worker's links 16.
     mov r8, rsi
@@ -1290,7 +1416,74 @@
     debug_kill
 .endif
     jmp .Ldone\@
+.Lrun\@:
+    movabs r10, 0x7f000000000000ff
+    and r10, [rdi]
+    mov [rdi], r10
+    mov rcx, rdi
+    and rcx, -RUN_BYTES
+    mov rdx, [rcx]
+    mov [rdi + 8], rdx
+    mov [rcx], rdi
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_kill
+.endif
+    sub qword ptr [rcx + RUN_LIVE], 1
+    je .Lrun_empty\@
+    cmp qword ptr [rcx + RUN_STATE], 0
+    jne .Ldone\@
+    # The next block comes from here, as the one just freed is likely still cached.
+    mov r10, [r11 + RUNS]
+    lea r10, [r10 + 8*rax - 8*RUN_BIAS]
+    mov rdx, [r10]
+    mov [r10], rcx
+    mov qword ptr [rcx + RUN_STATE], 2
+    test rdx, rdx
+    je .Ldone\@
+    cmp qword ptr [rdx + RUN_LIVE], 0
+    je .Lrun_displaced\@
+    mov qword ptr [rdx + RUN_STATE], 1
+    mov rcx, [r10 + RUN_READY]
+    mov [rdx + RUN_NEXT], rcx
+    mov qword ptr [rdx + RUN_PREV], 0
+    mov [r10 + RUN_READY], rdx
+    test rcx, rcx
+    je .Ldone\@
+    mov [rcx + RUN_PREV], rdx
+    jmp .Ldone\@
+.Lrun_displaced\@:
+    mov rcx, rdx
+    mov r10, [r11 + RUNS]
+    jmp .Lrun_keep\@
+.Lrun_empty\@:
+    lea rdx, [rcx + RUN_HEADER]
+    mov [rcx + RUN_CURSOR], rdx
+    mov qword ptr [rcx], 0
+    cmp qword ptr [rcx + RUN_STATE], 1
+    jne .Ldone\@
+    mov r10, [r11 + RUNS]
+    mov rdx, [rcx + RUN_NEXT]
+    mov rsi, [rcx + RUN_PREV]
+    test rsi, rsi
+    je .Lrun_first\@
+    mov [rsi + RUN_NEXT], rdx
+    jmp .Lrun_after\@
+.Lrun_first\@:
+    mov [r10 + 8*rax - 8*RUN_BIAS + RUN_READY], rdx
+.Lrun_after\@:
+    test rdx, rdx
+    je .Lrun_keep\@
+    mov [rdx + RUN_PREV], rsi
+.Lrun_keep\@:
+    mov qword ptr [rcx + RUN_STATE], 3
+    mov rdx, [r10]
+    mov [rcx + RUN_NEXT], rdx
+    mov [r10], rcx
+    jmp .Ldone\@
 .Llarge\@:
+    lea r10d, [rax - RUN_BIAS - 1]
+    cmp r10d, RUN_CLASSES
+    jb .Lrun\@
     mov r10d, DIRECT_CLASS
     cmp rax, r10
     je .Lunmap\@
@@ -1473,7 +1666,7 @@
     push r15
     mov r15, rsi
     mov rsi, rdi
-    allocate r15, .Lmap_denied, 8
+    allocate r15, .Lmap_denied, 8, runs=1
     finish .Lmap_denied, r15
 
 # A direct backing starts with (mapping bytes, references), then (epoch/class, charge).
@@ -2631,6 +2824,24 @@
     add edi, 1
     cmp edi, LAST_CLASS
     jbe .Lpoint_class
+    mov rdi, [rsi + RUNS]
+    test rdi, rdi
+    je .Lpoint_runs_counted
+    lea rdi, [rdi + RUN_READY - RUN_OLDER]
+.Lpoint_run:
+    mov rdi, [rdi + RUN_OLDER]
+    test rdi, rdi
+    je .Lpoint_runs_counted
+    # What a run has not handed out counts as one block.
+    mov rax, [rdi + RUN_CLASS]
+    add rax, 1
+    shl rax, 4
+    imul rax, [rdi + RUN_LIVE]
+    add r8, 1
+    add r9, RUN_BYTES - RUN_HEADER
+    sub r9, rax
+    jmp .Lpoint_run
+.Lpoint_runs_counted:
     mov rax, [rsi + AWAY]
     sub r9, rax
     mov rbx, [rsi + POINTS]

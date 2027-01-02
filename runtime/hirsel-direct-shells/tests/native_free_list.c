@@ -89,6 +89,8 @@ enum {
     WHEN_W = 2096 / 8,
     AWAY_W = 2104 / 8,
     MAPS_W = 2120 / 8,
+    RUNS_W = 2904 / 8,
+    RUN_AT_W = 2912 / 8,
     HINTS_W = 3072 / 8,
     HINTS = 128,
 };
@@ -246,6 +248,10 @@ enum {
     RETURN_CLASS = 144,
     SLAB_LIMIT = 262144,
     ARENA = 64 << 20,
+    RUN_AFTER = 256 << 10,
+    RUN_BYTES = 64 << 10,
+    RUN_BIAS = 184,
+    RUN_CLASSES = 64,
     KEPT = 96 << 20,
 };
 
@@ -378,6 +384,7 @@ static void drop(struct Object *o) {
 
 /* A class for each 16 bytes through 2048, then eight for each doubling. */
 static Word class_bytes(Word c) {
+    if (c > RUN_BIAS) c -= RUN_BIAS;
     return c <= 128 ? 16 * c : (256ULL << (c - 129) / 8) * (9 + (c - 129) % 8);
 }
 
@@ -399,42 +406,121 @@ static struct Block *block_at(struct Block *blocks, Word n, Word at) {
     return b;
 }
 
+/* The boot heap's one arena, which has RUNS at its end. */
+static Word boot_arena(void) {
+    return state[RUN_AT_W] - RUN_AFTER;
+}
+
+struct Blocks {
+    struct Block *at;
+    Word n, room;
+};
+
+static void add_block(struct Blocks *b, Word at, Word class, Word id) {
+    const Word head = *(Word *)at;
+    /* Only the hardened heap marks which of the boot thread's blocks are free. */
+    const struct Block one = {at, class, id ? head >> 63 : DEAD ? !(head & DEAD) : EITHER, 0};
+    assert((head & 255) == class);
+    if (!id) assert(head >> 56 == 0);
+    else if (one.live || class < RETURN_CLASS || class > RUN_BIAS)
+        assert((head >> 56 & 127) == (64 | id));
+    if (DEAD) assert(one.live == ((head & DEAD) == 0));
+    if (b->n == b->room) {
+        b->room = b->room ? 2 * b->room : 1024;
+        b->at = realloc(b->at, b->room * sizeof *b->at);
+        assert(b->at);
+    }
+    b->at[b->n++] = one;
+}
+
+struct Run {
+    Word *free, cursor, live;
+    struct Run *next, *prev;
+    enum { FULL, READY, CURRENT, IDLE } state;
+    Word class;
+    struct Run *older;
+};
+
+struct Runs {
+    struct Run *idle, *current[RUN_CLASSES], *newest, *ready[RUN_CLASSES];
+};
+
+static Word listed(const struct Run *r, int state, Word class, int linked_back) {
+    Word n = 0;
+    for (const struct Run *prev = 0; r; prev = r, r = r->next, n++) {
+        assert(r->state == state && (!class || r->class == class));
+        if (linked_back) assert(r->prev == prev);
+    }
+    return n;
+}
+
+/* Every run is on the one list its state names, and counts its live blocks. */
+static void add_runs(struct Blocks *b, const struct Runs *runs, Word id) {
+    Word reached = listed(runs->idle, IDLE, 0, 0), all = 0;
+    for (Word c = 1; c <= RUN_CLASSES; c++) {
+        const struct Run *current = runs->current[c - 1];
+        reached += listed(runs->ready[c - 1], READY, c, 1);
+        if (!current) continue;
+        assert(current->state == CURRENT && current->class == c);
+        reached++;
+    }
+    for (const struct Run *r = runs->newest; r; r = r->older, all++) {
+        const Word stride = 16 + 16 * r->class, start = (Word)r + sizeof *r;
+        Word blocks = 0, freed = 0;
+        assert((Word)r % RUN_BYTES == 0 && r->cursor <= (Word)r + RUN_BYTES);
+        for (Word at = start; at < r->cursor; at += stride, blocks++)
+            add_block(b, at, RUN_BIAS + r->class, id);
+        for (const Word *p = r->free; p; p = (Word *)p[1], freed++)
+            assert((Word)p < r->cursor && ((Word)p - start) % stride == 0);
+        assert(r->cursor == start + blocks * stride && blocks == r->live + freed);
+        if (r->state == FULL) reached++, assert(!freed && r->cursor + stride > (Word)r + RUN_BYTES);
+        else if (r->state == READY) assert(r->live);
+        else if (!r->live) assert(!blocks);
+    }
+    assert(reached == all);
+}
+
 /* Reads a worker's chunks, or the one arena of the boot heap, from end to end. Every block there
  * is the heap's, and either one of `held` or on the list of its class, once. The charge is what
  * `held` was charged. */
 static void audit(Word id, const struct Object *held, Word count) {
     const Word *s = heap_page(id);
     const Word arena[2] = {0, ARENA};
-    struct Block *blocks = 0;
-    Word n = 0, room = 0;
+    const struct Runs *runs = (struct Runs *)s[RUNS_W];
+    struct Blocks found = {0};
     for (const Word *chunk = id ? (Word *)s[CHUNKS_W] : arena; chunk; chunk = (Word *)chunk[0]) {
-        const Word base = id ? (Word)chunk : s[1] - ARENA;
+        if (!id && !s[1]) break;
+        const Word base = id ? (Word)chunk : boot_arena();
         Word end = base + chunk[1];
-        const int current = s[1] == end;
-        if (current) end = s[0];
+        const int current = s[1] > base && s[1] <= end;
+        for (const struct Run *r = runs ? runs->newest : 0; r; r = r->older)
+            if ((Word)r > base && (Word)r < end) end = (Word)r;
+        if (current) {
+            assert(s[1] == end);
+            end = s[0];
+        }
         Word at = id ? base + 16 : base;
         while (at < end && *(Word *)at) {
-            const Word head = *(Word *)at;
-            /* Only the hardened heap marks which of the boot thread's blocks are free. */
-            const struct Block b = {at, head & 255,
-                                    id ? head >> 63 : DEAD ? !(head & DEAD) : EITHER, 0};
-            assert(b.class <= LAST_CLASS);
-            if (!id) assert(head >> 56 == 0);
-            else if (b.live || b.class < RETURN_CLASS) assert((head >> 56 & 127) == (64 | id));
-            if (DEAD) assert(b.live == ((head & DEAD) == 0));
-            if (n == room) {
-                room = room ? 2 * room : 1024;
-                blocks = realloc(blocks, room * sizeof *blocks);
-                assert(blocks);
-            }
-            blocks[n++] = b;
-            at += 16 + class_bytes(b.class);
+            const Word class = *(Word *)at & 255;
+            assert(class <= LAST_CLASS);
+            add_block(&found, at, class, id);
+            at += 16 + class_bytes(class);
         }
         assert(at <= end && (!current || at == end));
     }
+    if (runs) add_runs(&found, runs, id);
+    struct Block *blocks = found.at;
+    const Word n = found.n;
     if (n) qsort(blocks, n, sizeof *blocks, by_address);
 
     Word away = 0, charge = 0, seen = 0;
+    if (runs) {
+        assert(block_at(blocks, n, (Word)runs - 16)->live);
+        seen++;
+        for (const struct Run *r = runs->newest; r; r = r->older)
+            for (const Word *p = r->free; p; p = (Word *)p[1], seen++)
+                assert(block_at(blocks, n, (Word)p)->live != LIVE);
+    }
     for (Word c = 0; n && c <= LAST_CLASS; c++) {
         for (const Word *p = (Word *)s[FREE_W + c]; p; p = (Word *)p[1]) {
             const struct Block *b = block_at(blocks, n, (Word)p);
@@ -522,6 +608,54 @@ static Word next_random(Word *seed) {
     return *seed >> 11;
 }
 
+enum { NODES = 20000 };
+
+/* Small blocks die in no order, and the next generation has another size. It still lies in address
+ * order but at the end of a run, as on a fresh heap, and no generation takes new memory. */
+static void generations(Word id) {
+    struct Object *o = calloc(NODES, sizeof *o);
+    Word *s = heap_page(id), seed = 0x2545f4914f6cdd1dULL + id, settled = 0;
+    Word older[6] = {0};
+    assert(o);
+    for (Word i = 0; i < RUN_AFTER / 1024; i++) o[i] = take(1024, 0, 1);
+    for (Word i = 0; i < RUN_AFTER / 1024; i++) drop(o + i);
+    for (Word round = 0; round < 6; round++) {
+        const Word size = round % 2 ? 48 : 40 + 8 * round;
+        for (const Word *p = (Word *)s[FREE_W + rounded(size, 16) / 16]; p; p = (Word *)p[1])
+            older[round]++;
+    }
+    for (Word round = 0; round < 6; round++) {
+        const Word size = round % 2 ? 48 : 40 + 8 * round;
+        Word turns = 0, allowed = older[round] + 4;
+        allowed += NODES * (16 + rounded(size, 16)) / (RUN_BYTES - 1024);
+        for (Word i = 0; i < NODES; i++) {
+            o[i] = take(size, i % 3, i << 32 | 1);
+            if (i && (Word)o[i].at != (Word)o[i - 1].at + 16 + rounded(size, 16)) turns++;
+        }
+        assert(turns <= allowed);
+        audit(id, o, NODES);
+        for (Word i = NODES; i > 1; i--) {
+            const Word j = next_random(&seed) % i;
+            const struct Object last = o[i - 1];
+            o[i - 1] = o[j];
+            o[j] = last;
+        }
+        /* A few blocks come back while the rest die. */
+        for (Word i = 0; i < NODES; i++) {
+            drop(o + i);
+            if (i % 5 == 0) {
+                o[i] = take(size, 7, i);
+                drop(o + i);
+            }
+            if (i % 4999 == 0) audit(id, o, NODES);
+        }
+        audit(id, o, NODES);
+        if (round == 4) settled = s[1];
+        if (round > 4) assert(s[1] == settled);
+    }
+    free(o);
+}
+
 static Word some_size(Word *seed) {
     const Word pick = next_random(seed) % 100, r = next_random(seed);
     if (pick < 70) return r % 2049;
@@ -573,6 +707,7 @@ static void *contending(void *raw) {
     for (Word i = 0; i < SLOTS; i++)
         if (held[i].at) drop(held + i);
     audit(id, held, SLOTS);
+    generations(id);
     reuse_every_class(id);
     for (Word round = 0; round < 12; round++) {
         struct Object o = take_list(24, 13, id << 56 | round << 32);
@@ -595,7 +730,7 @@ static void *contending(void *raw) {
 
 /* Every page of the boot heap: its arena, and its direct mappings in use or kept. */
 static void protect_boot(int how) {
-    assert(!mprotect((void *)(state[1] - ARENA), ARENA, how));
+    assert(!mprotect((void *)boot_arena(), ARENA, how));
     for (Word i = 0; i < BOOT_OBJECTS; i++) {
         Word *at = boot[i].at;
         if (at && !boot[i].stride && (at[-2] & 255) == 255) assert(!mprotect(at - 4, at[-4], how));
@@ -611,7 +746,7 @@ static void empty_boot(void) {
         const Word *slot = state + CACHE_W + 2 + 2 * i;
         assert(!munmap((void *)slot[0], slot[1]));
     }
-    if (state[1]) assert(!munmap((void *)(state[1] - ARENA), ARENA));
+    if (state[1]) assert(!munmap((void *)boot_arena(), ARENA));
     reset_state(state);
 }
 
@@ -1259,6 +1394,10 @@ static void returned_pages(void) {
     assert(state[AWAY_W]);
     reuse_every_class(0);
     reuse_returned(0);
+    audit(0, 0, 0);
+    empty_boot();
+    reset_state(state);
+    generations(0);
     audit(0, 0, 0);
     empty_boot();
 }
