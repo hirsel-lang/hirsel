@@ -203,6 +203,10 @@ An interpolated value owns its bytes. Passing the literal to `string.push` appen
 an intermediate string. Use `std.format.write` for buffered output and flush explicitly. `#|`
 lines keep everything after the marker unescaped; the empty final marker adds a trailing newline.
 
+When a child fails, walk the causes returned by `task.join` and use `"\(c.site)"` to
+show where the child failed. A site renders as `file:line:column` or `unknown` when
+the image has no source location.
+
 Use `string.join` for a list of strings and `string.join_with` for a scoped producer.
 `string.trim` and `string.rsplit_once` return views; `string.each_line` invokes a callback
 per line. Use the protocol's writer to escape JSON, HTML, or URL components.

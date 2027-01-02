@@ -33,6 +33,15 @@ memory gaps before relying on release totals. The other row counts are
 and `empty`. `envelope_bytes`, `commits` and `refusals`
 are separate from payload counts. Ordinary shells omit these probes.
 
+## Site interpolation
+
+For `host_io` operation 219 the caller lends a path header, a suffix buffer
+with room for two colons and two decimal u64s, and the original site word.
+`hirsel_core_site_text` borrows the path from the same immutable table that
+reports root failures and writes the line and column into the suffix. With
+no location, both parts keep their initial values. Lookup only runs while
+formatting a site or reporting a failure.
+
 ## Directory views
 
 A kind 0 slot of the form `\0installed-view:ro:RIGHTS:UP` or

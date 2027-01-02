@@ -416,6 +416,11 @@ refused at that field or delimiter. Line comments still run to the end of the li
 Raw strings keep backslashes literally. `"\\(x)"` contains the four characters
 `\(x)`. Byte strings and character literals keep their own escape grammar.
 
+An unqualified field of core type `Site` uses the image's source location, with
+the same file, one-based line and Unicode scalar column as root failure reporting.
+The field renders `unknown` for `unknown_site()` or when no location is available.
+Numeric and alignment specifications are refused.
+
 A `raw-lines` expression groups consecutive physical lines whose first non-indentation
 characters are `#|`. Discard the indentation and marker, preserve every following
 byte through the end of that line, and insert one LF between lines (also for CRLF

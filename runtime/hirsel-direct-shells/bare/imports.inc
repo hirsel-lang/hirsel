@@ -70,6 +70,7 @@ extern fn hirsel_core_output_pass(ctx: u64, fd: u64) noalloc
 extern fn hirsel_core_telemetry_io(handle: u64, args: u64, mode: u8) -> Outcome noalloc
 extern fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_resource_io(ctx: u64, handle: u64, args: u64, mode: u8) -> Outcome noalloc
+extern fn hirsel_core_site_text(ctx: u64, path: u64, suffix: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_dest_id() -> u64 noalloc
 extern fn hirsel_core_mldsa65_keygen(seed: u64, pk: u64, sk: u64) noalloc
 extern fn hirsel_core_mldsa65_sign_ctx(sk: u64, rnd: u64, msg: u64, n: u64, ctx: u64, len: u64, sig: u64) -> u64 noalloc
