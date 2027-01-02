@@ -640,12 +640,30 @@ type IdleState: send {
 
 type UploadBody: send = UploadFixed(u64) | UploadChunked(Option[http.TrailerSink]) | SentWhole
 
+type RequestKind: key + send = Ordinary | Head | Connect
+
+fn request_kind(method: String) -> RequestKind noalloc {
+    if method == "HEAD" {
+        Head
+    } else if method == "CONNECT" {
+        Connect
+    } else {
+        Ordinary
+    }
+}
+
+fn is_head_request(kind: RequestKind) -> bool noalloc {
+    match kind {
+        Head => true,
+        Ordinary | Connect => false,
+    }
+}
+
 type UploadState: send {
     writer: WriteHalf,
     body: UploadBody,
-    head_request: bool,
-    close_after: bool,
-    connect: bool
+    kind: RequestKind,
+    close_after: bool
 }
 
 type CutState: send {
@@ -722,6 +740,28 @@ fn request_trailer_plan(req: Request) -> Option[View[http.TrailerPlan]] in req n
     None
 }
 
+type TransportKind: key + send =
+// Plain TCP stream: plain send_secret, unauthenticated EOF, unframed sends.
+    PlainTcp
+    // Caller-attached or tunneled socket that may ride on records without verified TLS here.
+    | AttachedSocket
+    // Verified TLS stream: tls.send_secret, authenticated EOF (TLS-2), record-sized sends.
+    | VerifiedTls
+
+fn transport_is_tls(t: TransportKind) -> bool noalloc {
+    match t {
+        VerifiedTls => true,
+        PlainTcp | AttachedSocket => false,
+    }
+}
+
+fn transport_records(t: TransportKind) -> bool noalloc {
+    match t {
+        PlainTcp => false,
+        AttachedSocket | VerifiedTls => true,
+    }
+}
+
 pub opaque type Connection: send {
     input: ReadHalf,
     wire: WireBuffer,
@@ -735,13 +775,7 @@ pub opaque type Connection: send {
     state: Phase,
     head_committed: bool,
     response_committed: bool,
-    // Protected request bytes use tcp.send_secret on plain streams and
-    // tls.send_secret on verified TLS streams.
-    secure: bool,
-    // The transport reports a cut stream as an error and never as its end (TLS-2).
-    authenticated_end: bool,
-    // The stream can be TLS, whose failed send may have delivered every record but its last.
-    records: bool,
+    transport: TransportKind
 }
 
 fn connect_error(e: NetError) -> Error noalloc {
@@ -906,7 +940,7 @@ fn send_head[G](
     }
     let until = At(c.clock, c.deadline)
     if list.len(secrets) != 0 {
-        let sent = if c.secure {
+        let sent = if transport_is_tls(c.transport) {
             tls.send_secret(mut writer, c.encoding, secrets, marks, until)
         } else {
             tcp.send_secret(mut writer, c.encoding, secrets, marks, until)
@@ -925,7 +959,7 @@ fn send_head[G](
     }
     let head = list.len(c.encoding)
     let size = list.len(data)
-    let part = if c.records {
+    let part = if transport_records(c.transport) {
         order.min(size, int.saturating_sub(RECORD_BYTES, head))
     } else {
         size
@@ -975,12 +1009,7 @@ fn check_deadline(mut c: Connection) -> Result[(), Error] noalloc {
     }
 }
 
-fn connect_socket(
-    n: Net,
-    address: Addr,
-    clock: Clock,
-    deadline_ns: u64,
-) -> Result[Socket, Error] {
+fn connect_socket(n: Net, address: Addr, clock: Clock, deadline_ns: u64) -> Result[Socket, Error] {
     if host.mono_ns(clock) >= deadline_ns {
         return Error(Deadline)
     }
@@ -1030,7 +1059,7 @@ pub fn open(
     deadline_ns: u64,
 ) -> Result[Connection, Error] {
     let socket = connect_socket(n, address, clock, deadline_ns)?
-    attach_socket(take socket, authority, clock, deadline_ns, false)
+    attach_socket(take socket, authority, clock, deadline_ns, PlainTcp)
 }
 
 fn http11() -> List[String] {
@@ -1057,9 +1086,7 @@ pub fn open_relay(
         authority,
         clock,
         deadline_ns,
-        false,
-        false,
-        false,
+        PlainTcp,
         http1.HEAD_MAX,
     )
 }
@@ -1123,9 +1150,7 @@ pub fn attach(
         authority,
         clock,
         deadline_ns,
-        false,
-        false,
-        true,
+        AttachedSocket,
     )?
     start(mut c, req, deadline_ns)?
     Ok(take c)
@@ -1137,9 +1162,7 @@ fn idle_connection(
     authority: String,
     clock: Clock,
     deadline_ns: u64,
-    secure: bool,
-    authenticated_end: bool,
-    records: bool,
+    transport: TransportKind,
 ) -> Result[Connection, Error] {
     buffered_connection(
         take input,
@@ -1147,9 +1170,7 @@ fn idle_connection(
         authority,
         clock,
         deadline_ns,
-        secure,
-        authenticated_end,
-        records,
+        transport,
         request_limits().head_max,
     )
 }
@@ -1160,9 +1181,7 @@ fn buffered_connection(
     authority: String,
     clock: Clock,
     deadline_ns: u64,
-    secure: bool,
-    authenticated_end: bool,
-    records: bool,
+    transport: TransportKind,
     input_bytes: u64,
 ) -> Result[Connection, Error] {
     let stored = string.from(authority)
@@ -1182,9 +1201,7 @@ fn buffered_connection(
         state: Idle(IdleState(writer: take output, accepts_trailers: false)),
         head_committed: false,
         response_committed: false,
-        secure,
-        authenticated_end,
-        records,
+        transport,
     ))
 }
 
@@ -1250,11 +1267,7 @@ pub fn start_with(
 /// `start` for a request whose head asks for `100 (Continue)` before its body
 /// (RFC 9110 §10.1.1). The body is `Fixed(n)` with n > 0 or `Chunked`; any other is
 /// `InvalidRequest`. Follow it with `await_continue`.
-pub fn start_continue(
-    mut c: Connection,
-    req: Request,
-    deadline_ns: u64,
-) -> Result[(), Error] {
+pub fn start_continue(mut c: Connection, req: Request, deadline_ns: u64) -> Result[(), Error] {
     start_guarded(mut c, req, true, deadline_ns, unguarded)
 }
 
@@ -1299,7 +1312,7 @@ pub fn await_continue(mut c: Connection, wait_ns: u64) -> Result[Continue, Error
         match scan_head(
             mut c.wire,
             mut c.heads,
-            u.head_request,
+            is_head_request(u.kind),
             0xffffffffffffffff,
             AwaitContinue,
         )? {
@@ -1316,7 +1329,7 @@ pub fn await_continue(mut c: Connection, wait_ns: u64) -> Result[Continue, Error
                     .state = Download(DownloadState(
                     decoder: take decoder,
                     writer: RetireEarly,
-                    head_request: u.head_request,
+                    head_request: is_head_request(u.kind),
                 ))
                 return Ok(FinalHead)
             },
@@ -1529,9 +1542,8 @@ fn start_parts[G](
     let uploading = UploadState(
         writer: take writer,
         body: take upload_body,
-        head_request: method == "HEAD",
+        kind: request_kind(method),
         close_after: encoded.close,
-        connect: method == "CONNECT",
     )
     c.state = Upload(take uploading)
     Ok(joined)
@@ -1569,7 +1581,7 @@ pub fn write(mut c: Connection, data: Bytes) -> Result[(), Error] {
                 | Deadline
                 | Cancelled
                 | PrematureEof => {
-                c.state = Cut(CutState(head_request: u.head_request, cause: e))
+                c.state = Cut(CutState(head_request: is_head_request(u.kind), cause: e))
             },
         },
     }
@@ -1664,7 +1676,7 @@ pub fn write_segments(mut c: Connection, segments: List[Segment]) -> Result[(), 
             )
                 | Deadline
                 | Cancelled => {
-                c.state = Cut(CutState(head_request: u.head_request, cause: e))
+                c.state = Cut(CutState(head_request: is_head_request(u.kind), cause: e))
             },
             InvalidRequest
                 | State
@@ -1727,7 +1739,7 @@ fn send_segments(
                 list.push(mut secrets, secret.share(credential))
             }
         }
-        let sent = if c.secure {
+        let sent = if transport_is_tls(c.transport) {
             tls.send_secret(mut u.writer, c.encoding, secrets, marks, At(c.clock, c.deadline))
         } else {
             tcp.send_secret(mut u.writer, c.encoding, secrets, marks, At(c.clock, c.deadline))
@@ -1902,7 +1914,7 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
                 None,
             ))
             if let Error(e) = written {
-                c.state = Cut(CutState(head_request: u.head_request, cause: e))
+                c.state = Cut(CutState(head_request: is_head_request(u.kind), cause: e))
                 return answer_after(mut c, body_max)
             }
         },
@@ -1913,12 +1925,11 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
         match scan_head(
             mut c.wire,
             mut c.heads,
-            u.head_request,
+            is_head_request(u.kind),
             body_max,
-            if u.connect {
-                ConnectResponse
-            } else {
-                Ordinary
+            match u.kind {
+                Connect => ConnectResponse,
+                Ordinary | Head => Ordinary,
             },
         )? {
             GotFinal(parsed) => break parsed,
@@ -1926,9 +1937,9 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
         }
         receive_staged(mut c, http1.HEAD_MAX)?
     }
-    let UploadState(writer: take writer, head_request, close_after, connect, ..) = take u
+    let UploadState(writer: take writer, kind, close_after, ..) = take u
     let decoder = commit_final(mut c.wire, mut c.heads, info, body_max)
-    let download_writer: DownloadWriter = if connect && c.heads.last.parsed.status < 300 {
+    let download_writer: DownloadWriter = if kind == Connect && c.heads.last.parsed.status < 300 {
         Tunnel(take writer)
     } else if close_after {
         HoldUntilEof(take writer)
@@ -1939,7 +1950,7 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
         .state = Download(DownloadState(
         decoder: take decoder,
         writer: take download_writer,
-        head_request,
+        head_request: is_head_request(kind),
     ))
     Ok(())
 }
@@ -2022,7 +2033,7 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] {
     }
     loop {
         let unproven_end = if let WriteFailed = d.writer {
-            !c.authenticated_end && http.until_eof(d.decoder)
+            !transport_is_tls(c.transport) && http.until_eof(d.decoder)
         } else {
             false
         }
@@ -2652,6 +2663,8 @@ pub type Call: send {
     body: List[Segment]
 }
 
+/// Client-side response Content-Encoding automatically decoded by `fetch` / `fetch_read`.
+/// Distinct from `std.http1.ContentCoding`, which covers server-side `Accept-Encoding` negotiation.
 pub type ContentCoding: key + send = Gzip | Deflate | Zstd
 
 pub type CodingError: send = Unsupported | Flate(flate.FlateError) | Zstd(zstd.ZstdError)

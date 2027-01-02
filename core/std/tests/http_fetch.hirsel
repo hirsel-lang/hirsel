@@ -1606,11 +1606,7 @@ type ContinuePeer: send {
 
 // Reads one request head into `wire`, which keeps the bytes after it. None on a
 // malformed head or an end before it.
-fn request_head(
-    mut input: ReadHalf,
-    mut wire: Bytes,
-    until: Until,
-) -> Option[std.http1.Head] {
+fn request_head(mut input: ReadHalf, mut wire: Bytes, until: Until) -> Option[std.http1.Head] {
     list.clear(mut wire)
     let mut h = std.http1.head()
     loop {
@@ -2418,4 +2414,148 @@ fn retry_after_cases(n: Net, c: Clock, tasks: Tasks) -> bool {
 @test
 fn http_fetch_retry_after(tasks: Tasks, seed_grant: Env) {
     assert(support.simulated(tasks, support.seed(seed_grant, 1), retry_after_cases))
+}
+
+fn response_state_transitions(n: Net, c: Clock, tasks: Tasks) -> bool {
+    let valid_gzip =
+        b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00"
+    let corrupt_gzip = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let (site, addr) = bind_fixture(n)
+    let end = host.mono_ns(c) + 2000000000
+    let mut conns: List[List[Exchange]] = list.new()
+    list.push(
+        mut conns,
+        [wire_exchange("GET", "/raw", b"", false, false, reply(200, "", b"hello"))],
+    )
+    list.push(mut conns, [wire_exchange("GET", "/empty", b"", false, false, reply(204, "", b""))])
+    list.push(
+        mut conns,
+        [
+            wire_exchange(
+                "GET",
+                "/gzip",
+                b"",
+                false,
+                false,
+                reply(200, "Content-Encoding: gzip\r\n", valid_gzip),
+            ),
+        ],
+    )
+    list.push(
+        mut conns,
+        [
+            wire_exchange(
+                "GET",
+                "/bad-gzip",
+                b"",
+                false,
+                false,
+                reply(200, "Content-Encoding: gzip\r\n", corrupt_gzip),
+            ),
+        ],
+    )
+    list.push(
+        mut conns,
+        [wire_exchange("GET", "/big", b"", false, false, reply(200, "", b"0123456789"))],
+    )
+    let peer = task.spawn(tasks, bytes 65536, take site, c, end, take conns, serve_conns)
+    let p = result
+        .unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, std.http_client.limits(1024)))
+    let cl = std.http_client.handle(p)
+
+    // 1. Raw -> NoSpace (retryable) -> Raw -> Ended -> Ended.
+    let mut r_raw = result.unwrap(std.http_client.fetch(cl, get_request(addr.port, "/raw"), end))
+    assert(std.http_client.status(std.http_client.fetch_head(r_raw)) == 200)
+    assert(std.http_client.fetch_coding(r_raw) == None)
+    let mut full: Bytes = list.with_capacity(0)
+    assert(
+        if let Error(Http(NoSpace)) = std.http_client.fetch_read(mut r_raw, mut full) {
+            true
+        } else {
+            false
+        },
+    )
+    assert(std.http_client.status(std.http_client.fetch_head(r_raw)) == 200)
+    let mut got: Bytes = list.with_capacity(16)
+    let mut chunk: Bytes = list.with_capacity(2)
+    loop {
+        list.clear(mut chunk)
+        let nread = result.unwrap(std.http_client.fetch_read(mut r_raw, mut chunk))
+        if nread == 0 {
+            break
+        }
+        list.append(mut got, chunk)
+    }
+    assert(got == b"hello")
+    // Repeated reads after Ended stay Ok(0), and head remains readable.
+    assert(result.unwrap(std.http_client.fetch_read(mut r_raw, mut chunk)) == 0)
+    assert(std.http_client.status(std.http_client.fetch_head(r_raw)) == 200)
+    assert(std.http_client.fetch_coding(r_raw) == None)
+
+    // 2. Empty body transitions cleanly to Ended.
+    let mut r_empty = result
+        .unwrap(std.http_client.fetch(cl, get_request(addr.port, "/empty"), end))
+    assert(std.http_client.status(std.http_client.fetch_head(r_empty)) == 204)
+    assert(result.unwrap(std.http_client.fetch_read(mut r_empty, mut chunk)) == 0)
+    assert(result.unwrap(std.http_client.fetch_read(mut r_empty, mut chunk)) == 0)
+    assert(std.http_client.status(std.http_client.fetch_head(r_empty)) == 204)
+
+    // 3. Coded -> NoSpace (retryable) -> Coded -> Ended -> Ended, preserving coding metadata.
+    let mut r_gz = result.unwrap(std.http_client.fetch(cl, get_request(addr.port, "/gzip"), end))
+    assert(std.http_client.fetch_coding(r_gz) == Some(std.http_client.Gzip))
+    assert(
+        if let Error(Http(NoSpace)) = std.http_client.fetch_read(mut r_gz, mut full) {
+            true
+        } else {
+            false
+        },
+    )
+    list.clear(mut got)
+    loop {
+        list.clear(mut chunk)
+        let nread = result.unwrap(std.http_client.fetch_read(mut r_gz, mut chunk))
+        if nread == 0 {
+            break
+        }
+        list.append(mut got, chunk)
+    }
+    assert(got == b"hello")
+    assert(result.unwrap(std.http_client.fetch_read(mut r_gz, mut chunk)) == 0)
+    assert(std.http_client.status(std.http_client.fetch_head(r_gz)) == 200)
+    assert(std.http_client.fetch_coding(r_gz) == Some(std.http_client.Gzip))
+
+    // 4. Coded -> Failed -> Failed: error replays and head/coding remain inspectable.
+    let mut r_bad = result
+        .unwrap(std.http_client.fetch(cl, get_request(addr.port, "/bad-gzip"), end))
+    assert(std.http_client.fetch_coding(r_bad) == Some(std.http_client.Gzip))
+    list.clear(mut chunk)
+    assert(
+        if let Error(Coding(Flate(Header))) = std.http_client.fetch_read(mut r_bad, mut chunk) {
+            true
+        } else {
+            false
+        },
+    )
+    assert(
+        if let Error(Coding(Flate(Header))) = std.http_client.fetch_read(mut r_bad, mut chunk) {
+            true
+        } else {
+            false
+        },
+    )
+    assert(std.http_client.status(std.http_client.fetch_head(r_bad)) == 200)
+    assert(std.http_client.fetch_coding(r_bad) == Some(std.http_client.Gzip))
+
+    // 5. fetch_all drains a raw body cleanly and returns its head.
+    let mut all_out: Bytes = list.with_capacity(16)
+    let all_head = result
+        .unwrap(std.http_client.fetch_all(cl, mut all_out, get_request(addr.port, "/big"), end))
+    assert(std.http_client.status(all_head) == 200 && all_out == b"0123456789")
+
+    result.unwrap(task.join(take peer))
+}
+
+@test
+fn fetch_response_state_transitions_law(tasks: Tasks, seed_grant: Env) {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), response_state_transitions))
 }
