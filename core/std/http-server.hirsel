@@ -128,7 +128,7 @@ pub fn stop_deadline(signal: Option[DrainSignal]) -> Option[u64] noalloc {
 
 // The end of a wait inside a request, whether a stop sets it, and whether it is the last look.
 // No signal wakes a parked wait, so while the server can still be stopped the wait looks again.
-fn stop_wait(signal: Option[DrainSignal], deadline: u64, c: Clock) -> (u64, bool, bool) noalloc {
+fn stop_wait(signal: Option[DrainSignal], deadline: u64, now: u64) -> (u64, bool, bool) noalloc {
     let Some(s) = signal else {
         return (deadline, false, true)
     }
@@ -138,7 +138,7 @@ fn stop_wait(signal: Option[DrainSignal], deadline: u64, c: Clock) -> (u64, bool
         }
         return (deadline, false, true)
     }
-    let look = clock.deadline_after_ms(host.mono_ns(c), STOP_ANSWER_MS)
+    let look = clock.deadline_after_ms(now, STOP_ANSWER_MS)
     (order.min(look, deadline), false, deadline <= look)
 }
 
@@ -1948,16 +1948,17 @@ fn run_handler[S: send](
     let Some(request) = view job.request else {
         fail("missing handler request")
     }
-    let meta = request.meta
+    let meta = view request.meta
     let frame = request.frame
     let clock = job.clock
+    let stop = share_signal(job.stop)
     let deadline = request.deadline
     let entry = router.registered_entry(request.routes, request.index)
     let req = Request(
         input: view request.input,
         clock,
         held: view held,
-        meta,
+        meta: view request.meta,
         frame,
         segments: view request.normalized,
         route: view entry.pattern,
@@ -1967,7 +1968,7 @@ fn run_handler[S: send](
         inline_body: buffered_body(request.input, held.head.end, meta, frame, job.cfg),
         deadline,
         relay_end: request.relay_end,
-        stop: share_signal(job.stop),
+        stop: view job.stop,
         state_max: job.cfg.state_max,
         out_cap: job.cfg.out_cap,
     )
@@ -1976,7 +1977,7 @@ fn run_handler[S: send](
             ask: view ask,
             replies: view replies,
             clock,
-            stop: share_signal(job.stop),
+            stop: view stop,
             handler_deadline: deadline,
             relay_end: request.relay_end,
             write_ms: job.cfg.write_ms,
@@ -2552,7 +2553,7 @@ fn answer_direct[S: send, E: send](
                         input: view b.input,
                         clock: b.clock,
                         held: view held,
-                        meta,
+                        meta: view meta,
                         frame,
                         segments: view segments,
                         route: view entry.pattern,
@@ -2562,7 +2563,7 @@ fn answer_direct[S: send, E: send](
                         inline_body: buffered_body(b.input, held.head.end, meta, frame, cfg),
                         deadline: b.exchange.handler_deadline,
                         relay_end: b.exchange.relay_end,
-                        stop: share_signal(b.stop),
+                        stop: view b.stop,
                         state_max: cfg.state_max,
                         out_cap: cfg.out_cap,
                     )
@@ -3081,16 +3082,13 @@ fn handle[S: send, E: send, P: shareable + send](
         let next = if option.is_some(rendered) {
             channel.receive_until(active.commands, Never)
         } else {
-            let (
-                end,
-                by_stop,
-                final_look,
-            ) = stop_wait(b.stop, b.exchange.handler_deadline, b.clock)
+            let now = host.mono_ns(b.clock)
+            let (end, by_stop, final_look) = stop_wait(b.stop, b.exchange.handler_deadline, now)
             stopped = by_stop
             last = final_look
             let mut until = end
             if scratch_has_held(b.scratch) {
-                let soon = int.saturating_add(host.mono_ns(b.clock), HELD_WAIT_NS)
+                let soon = int.saturating_add(now, HELD_WAIT_NS)
                 if soon < end {
                     until = soon
                     last = false
@@ -3161,7 +3159,7 @@ fn handle[S: send, E: send, P: shareable + send](
                         loan_end,
                         by_stop,
                         final_look,
-                    ) = stop_wait(loan_stop, loan_deadline, loan_clock)
+                    ) = stop_wait(loan_stop, loan_deadline, host.mono_ns(loan_clock))
                     loan_stopped = by_stop
                     let got = channel.receive_until(restored, At(loan_clock, loan_end))
                     if final_look {
@@ -3466,8 +3464,9 @@ fn handle[S: send, E: send, P: shareable + send](
 }
 
 // The step of a request whose time is up at `now`, whatever its handler made.
-fn expired_step(mut b: WireBody, now: u64, cfg: Config) -> Option[Step] {
-    if now < clamp_deadline(b.stop, b.exchange.handler_deadline) {
+fn expired_step(mut b: WireBody, now: u64, stop: Option[u64], cfg: Config) -> Option[Step] {
+    let own = b.exchange.handler_deadline
+    if now < order.min(own, option.unwrap_or(stop, own)) {
         return None
     }
     if now < b.exchange.handler_deadline {
@@ -3505,7 +3504,12 @@ fn settle[S: send](
                     | Allocation(..)
                     | DateInvalid => None,
             }
-            if let Some(take late) = expired_step(mut b, host.mono_ns(b.clock), cfg) {
+            if let Some(take late) = expired_step(
+                mut b,
+                host.mono_ns(b.clock),
+                stop_deadline(b.stop),
+                cfg,
+            ) {
                 take late
             } else if let Some(value) = reason {
                 BudgetRefused(value)
@@ -3540,12 +3544,13 @@ fn handle_reply[S: send, E: send](
             return reject(mut b, e.status)
         }
     }
-    if let Some(take late) = expired_step(mut b, returned, cfg) {
+    let stop = stop_deadline(b.stop)
+    if let Some(take late) = expired_step(mut b, returned, stop, cfg) {
         return take late
     }
     let close = b.exchange.abandoned_upload
         || request_close
-        || stop_deadline(b.stop) != None
+        || stop != None
         || reply.close
         || b.exchange.fault != None
         || undrainable(b, cfg.drain_max)
