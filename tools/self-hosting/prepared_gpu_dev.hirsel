@@ -1,3 +1,27 @@
+// Only a requested GPU session records these. The non-overlapping durations use
+// the same phase names and backend accounting as a profiled one-shot build.
+type GpuEditTrace {
+    at: u64,
+    parts: List[(String, u64)]
+}
+
+fn gpu_edit_boundary(mut trace: GpuEditTrace, name: String, end: u64) {
+    list.push(mut trace.parts, (clone(name), end - trace.at))
+    trace.at = end
+}
+
+fn gpu_edit_phases(trace: GpuEditTrace) -> String {
+    let mut text = "{"
+    for (name, ns) in trace.parts {
+        if string.byte_len(text) != 1 {
+            string.push(mut text, ",")
+        }
+        string.push(mut text, "\"\(name)\":\(ns)")
+    }
+    string.push(mut text, "}")
+    take text
+}
+
 fn gpu_dev_product(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -6,16 +30,30 @@ fn gpu_dev_product(
     pin: Bytes,
     job: Bytes,
     mut compiler: prepared_run.GpuCompiler,
+    clock: Clock,
+    json: bool,
+    mut trace: GpuEditTrace,
 ) -> Result[(String, Bytes), String] {
     let (cache, take hit) = gpu_lookup(d, launcher, commands, request, pin, job)?
+    if json {
+        gpu_edit_boundary(mut trace, "gpu_cache", host.mono_ns(clock))
+    }
     if let Some(take image) = take hit {
         return Ok(("cache", take image))
     }
-    let (take image, _) = prepared_run.run_gpu(launcher, pin, job, false, mut compiler)?
+    let (take image, backend) = gpu_local(launcher, pin, job, json, mut compiler)?
+    if let Some(times) = view backend {
+        let now = host.mono_ns(clock)
+        gpu_local_phases(times, now - trace.at, mut trace.parts)?
+        trace.at = now
+    }
     if list.is_empty(image) {
         return Error("GPU compilation returned an empty artifact")
     }
     gpu_store(cache, image)?
+    if json && option.is_some(view cache.publish) {
+        gpu_edit_boundary(mut trace, "gpu_publish", host.mono_ns(clock))
+    }
     Ok(("local", take image))
 }
 
@@ -67,6 +105,8 @@ fn gpu_dev_event(
     edition: Option[String],
     outcome: Result[(String, String), String],
     elapsed: u64,
+    compiler: String,
+    trace: GpuEditTrace,
 ) -> Result[(), Exit] {
     if !json {
         let text = match outcome {
@@ -93,7 +133,12 @@ fn gpu_dev_event(
             "\"state\":\"failed\",\"sha256\":null,\"origin\":null,\"error\":\(std.json.quote(why))"
         },
     }
-    let payload = "{\(detail),\"edition\":\(source),\"artifact\":\(std.json.quote(output)),\"elapsed_ns\":\(elapsed)}"
+    let phases = if result.is_ok(outcome) {
+        gpu_edit_phases(trace)
+    } else {
+        "null"
+    }
+    let payload = "{\(detail),\"edition\":\(source),\"artifact\":\(std.json.quote(output)),\"elapsed_ns\":\(elapsed),\"compiler\":\"\(compiler)\",\"phases_ns\":\(phases)}"
     stdout.write(
         out, "{\"v\":2,\"kind\":\"event\",\"subject\":\(subject),\"payload\":\(payload)}\n",
     )
@@ -152,6 +197,7 @@ pub fn serve_gpu_dev(
             return Error(Exit(status: 130))
         }
         let start = host.mono_ns(clock)
+        let mut trace = GpuEditTrace(at: start, parts: [])
         let mut observed = Some(watch_cli.observation())
         let capture = gpu_capture(
             d,
@@ -174,7 +220,21 @@ pub fn serve_gpu_dev(
             },
             Ok((plan, take job)) => {
                 edition = Some(std.sha256.hex(job))
-                match gpu_dev_product(d, launcher, commands, request, pin, job, mut compiler) {
+                if json {
+                    gpu_edit_boundary(mut trace, "gpu_capture", host.mono_ns(clock))
+                }
+                match gpu_dev_product(
+                    d,
+                    launcher,
+                    commands,
+                    request,
+                    pin,
+                    job,
+                    mut compiler,
+                    clock,
+                    json,
+                    mut trace,
+                ) {
                     Error(take why) => Error(take why),
                     Ok((origin, take image)) => {
                         let digest = std.sha256.hex(image)
@@ -197,6 +257,10 @@ pub fn serve_gpu_dev(
             && !watch_cli.observation_current(d, mut snap, host.wall_ms(clock)) {
             continue
         }
+        let end = host.mono_ns(clock)
+        if json && result.is_ok(outcome) {
+            gpu_edit_boundary(mut trace, "gpu_output", end)
+        }
         gpu_dev_event(
             out,
             err,
@@ -205,7 +269,9 @@ pub fn serve_gpu_dev(
             output,
             edition,
             outcome,
-            host.mono_ns(clock) - start,
+            end - start,
+            receipt.toolchain,
+            trace,
         )?
         loop {
             if prepared_run.watch_wait(watch_cli.POLL_MS) {
