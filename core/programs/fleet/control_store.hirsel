@@ -118,340 +118,38 @@ fn shared_client(
 
 fn open_shared_control(
     cfg: SharedControl,
-    g: BucketGuard,
     n: Net,
     tasks: Tasks,
     c: Clock,
     r: Random,
-) -> Result[(store.Db, s3.Client), ControlOpen] {
+) -> Result[(store.Db, s3.Client), store.Error] {
     match cfg.expected {
-        Some(id) => open_checked(cfg, shared_client, election(cfg, id), g, n, tasks, c, r),
-        None => found_control(cfg, shared_client, g, n, tasks, c, r),
+        Some(id) => elect_controller(cfg, shared_client, election(cfg, id), n, tasks, c, r),
+        None => found_control(cfg, shared_client, n, tasks, c, r),
     }
 }
 
 fn found_control[L](
     link: L,
     connect: fn(L, Net, Tasks, Clock, Random) -> Result[s3.Client, store.Error],
-    guard: BucketGuard,
     n: Net,
     tasks: Tasks,
     c: Clock,
     r: Random,
-) -> Result[(store.Db, s3.Client), ControlOpen] {
-    let mut inspector = connect(link, n, tasks, c, r) ?=> |reason| Unopened(take reason)
-    check_bucket(mut inspector, guard, 5000) ?=> |why| Unsafe(take why)
-    let writer = connect(link, n, tasks, c, r) ?=> |reason| Unopened(take reason)
-    let db = open_control_writer(take writer, tasks, c, r) ?=> |reason| Unopened(take reason)
+) -> Result[(store.Db, s3.Client), store.Error] {
+    let inspector = connect(link, n, tasks, c, r)?
+    let writer = connect(link, n, tasks, c, r)?
+    let db = open_control_writer(take writer, tasks, c, r)?
     Ok((take db, take inspector))
-}
-
-pub const BUCKET_CHECK_NS: u64 = 3600000000000u64
-
-pub type BucketGuard: send {
-    bucket: String,
-    prefix: String,
-    recover_days: u64
-}
-
-pub type BucketInspection: send = BucketVersioning | BucketLifecycle
-
-pub type BucketWhy: send =
-    KeepsNoVersions
-    | NeverFrees
-    | KeepsFor(u32)
-    | ExpiresCurrent(Option[String])
-    | MovesCode(Option[String])
-    | InspectionDenied(BucketInspection)
-    | InspectionFailed(BucketInspection, s3.Error, String)
-
-pub type ControlOpen = Unsafe(BucketWhy) | Unopened(store.Error)
-
-pub fn check_bucket(
-    mut client: s3.Client,
-    g: BucketGuard,
-    op_ms: u64,
-) -> Result[(), BucketWhy] {
-    match s3.inspect_versioning(mut client, s3.deadline_after_ms(client, op_ms)) {
-        Enabled => (),
-        Suspended | Off => return Error(KeepsNoVersions),
-        Denied => return Error(InspectionDenied(BucketVersioning)),
-        Unknown(take e) => {
-            let at = dialled(s3.bucket_config(client))
-            return Error(InspectionFailed(BucketVersioning, take e, take at))
-        },
-    }
-    let rules = match s3.inspect_retention(
-        mut client,
-        g.prefix,
-        s3.deadline_after_ms(client, op_ms),
-    ) {
-        Answered(take found) => take found,
-        Denied => return Error(InspectionDenied(BucketLifecycle)),
-        Unknown(take e) => {
-            let at = dialled(s3.bucket_config(client))
-            return Error(InspectionFailed(BucketLifecycle, take e, take at))
-        },
-    }
-    let Some(days) = rules.noncurrent_days else {
-        return Error(NeverFrees)
-    }
-    if !rules.delete_markers_removed {
-        return Error(NeverFrees)
-    }
-    let least = match rules.shortest_noncurrent_days {
-        Some(n) if n < days => n,
-        None | Some(..) => days,
-    }
-    if int.widen(least) < g.recover_days {
-        return Error(KeepsFor(least))
-    }
-    if list.len(rules.current_expiry) > 0 {
-        return Error(ExpiresCurrent(clone(rules.current_expiry[0])))
-    }
-    let code = code_prefix(g.prefix)
-    for rule in rules.rules {
-        if !string.starts_with(code, rule.prefix) && !string.starts_with(rule.prefix, code) {
-            continue
-        }
-        for step in rule.actions {
-            if let TransitionCurrent(..) | TransitionNoncurrent(..) = step {
-                return Error(MovesCode(clone(rule.id)))
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn code_prefix(fleet_prefix: String) -> String {
-    let mut out = string.from(fleet_prefix)
-    string.push(mut out, "code/")
-    take out
-}
-
-pub fn bucket_exit(why: BucketWhy) -> u8 noalloc {
-    if let InspectionFailed(..) = why {
-        75u8
-    } else {
-        78u8
-    }
-}
-
-fn inspection_operation(inspection: BucketInspection) -> String {
-    match inspection {
-        BucketVersioning => "GetBucketVersioning",
-        BucketLifecycle => "GetBucketLifecycleConfiguration",
-    }
-}
-
-fn inspection_permission(inspection: BucketInspection) -> String {
-    match inspection {
-        BucketVersioning => "s3:GetBucketVersioning",
-        BucketLifecycle => "s3:GetLifecycleConfiguration",
-    }
-}
-
-// The host and port the client dials. The endpoint's other parts may hold secrets.
-fn dialled(b: s3.Bucket) -> String {
-    let unknown = "the configured S3 endpoint"
-    let Ok(parsed) = std.uri.parse(b.endpoint) else {
-        return unknown
-    }
-    let host_name = match parsed.host {
-        Some(Name(name)) => string.from(string.slice(b.endpoint, name.start, name.end)),
-        Some(Ip6(name)) => "[\(string.slice(b.endpoint, name.start, name.end))]",
-        None => return unknown,
-    }
-    let port = match std.uri.port_number(b.endpoint, parsed) {
-        Some(p) => int.widen(p),
-        None => if store.bucket_tls(b.endpoint) {
-            443u64
-        } else {
-            80u64
-        },
-    }
-    match b.style {
-        Virtual => "\(b.bucket).\(host_name):\(port)",
-        Path => "\(host_name):\(port)",
-    }
-}
-
-fn net_reason(e: NetError) -> String {
-    match e {
-        Denied => "permission denied",
-        Refused => "connection refused",
-        Unreachable => "host unreachable",
-        Reset => "connection reset",
-        TimedOut => "timed out",
-        Aborted => "aborted",
-        Tls(_) => "the TLS check failed",
-        Exhausted => "out of sockets or memory",
-        Other(code) => "system error \(code)",
-        InUse | BoundNotListening(..) | Oversize(..) | NoSpace => "network error",
-    }
-}
-
-fn inspection_error(inspection: BucketInspection, e: s3.Error, at: String) -> String {
-    let reason = match e {
-        Fatal(reason) | Retriable(reason) | Uncertain(reason) => reason,
-        TooLarge => return "S3 reply was too large",
-        NotFound => return "S3 reported NotFound",
-        Precondition => return "S3 refused a precondition",
-    }
-    match reason {
-        Status(status, code) => {
-            // Only include an S3 code token, never raw endpoint response text.
-            if list.len(code) > 0 && list.len(code) <= 80 {
-                for ch in code {
-                    if !std.int.is_ascii_alnum(ch) && ch != b'-' && ch != b'_' {
-                        return "S3 answered HTTP \(status)"
-                    }
-                }
-                let name = result.unwrap(string.from_utf8(clone(code)))
-                return "S3 answered HTTP \(status) (\(name))"
-            }
-            "S3 answered HTTP \(status)"
-        },
-        Malformed => match inspection {
-            BucketVersioning => "malformed S3 versioning XML",
-            BucketLifecycle => "malformed S3 lifecycle XML or rules",
-        },
-        Deadline | Http(Deadline) => "S3 inspection deadline elapsed",
-        Cancelled | Http(Cancelled) => "S3 inspection was cancelled",
-        // A host firewall's EACCES also arrives as Denied.
-        Http(
-            Connect(Denied),
-        ) => "connecting to \(at) was denied: the program's network permission or a host firewall does not allow it",
-        Http(Connect(cause)) => "connecting to \(at) failed: \(net_reason(cause))",
-        Http(Write(cause)) => "sending the request to \(at) failed: \(net_reason(cause))",
-        Http(Receive(cause)) => "receiving the reply from \(at) failed: \(net_reason(cause))",
-        Net(cause) => "no usable address for \(at): \(net_reason(cause))",
-        Http(MalformedHead) | Http(BodyFraming) | Http(PrematureEof) => "malformed S3 HTTP reply",
-        Http(
-            std.http_client.InvalidRequest
-                | std.http_client.State
-                | std.http_client.NoSpace
-                | std.http_client.Connect(
-                    Denied
-                        | Refused
-                        | Unreachable
-                        | InUse
-                        | Reset
-                        | TimedOut
-                        | Aborted
-                        | Other(..)
-                        | Tls(..)
-                        | BoundNotListening(..)
-                        | Oversize(..)
-                        | Exhausted
-                        | NoSpace,
-                )
-                | std.http_client.Write(..)
-                | std.http_client.Receive(..)
-                | std.http_client.MalformedHead
-                | std.http_client.UnsupportedSwitch
-                | std.http_client.BodyFraming
-                | std.http_client.TooLarge
-                | std.http_client.TargetTooLarge
-                | std.http_client.FieldsTooLarge
-                | std.http_client.Deadline
-                | std.http_client.Cancelled
-                | std.http_client.PrematureEof,
-        ) => "S3 HTTP exchange failed",
-        CredentialRefresh(_) => "S3 credential refresh failed",
-        Source(_) => "S3 request source failed",
-        Lanes => "no S3 request lane became available before the deadline",
-    }
-}
-
-pub fn bucket_text(g: BucketGuard, why: BucketWhy) -> String {
-    let mut out = string.from("the Fleet bucket ")
-    string.push(mut out, g.bucket)
-    match why {
-        KeepsNoVersions => string.push(
-            mut out,
-            " does not keep versions: enable bucket versioning",
-        ),
-        NeverFrees => string.push(
-            mut out,
-            " never frees deleted data: add a lifecycle rule that expires noncurrent versions",
-        ),
-        KeepsFor(days) => {
-            string.push(mut out, " keeps deleted data for ")
-            string.push(mut out, "\((int.widen(days): u64))")
-            string.push(mut out, " days; fleet.bucket.recover_days is ")
-            string.push(mut out, "\(g.recover_days)")
-        },
-        ExpiresCurrent(id) => {
-            out = string.from("lifecycle rule ")
-            match id {
-                Some(name) => string.push(mut out, name),
-                None => string.push(mut out, "(no ID)"),
-            }
-            string.push(mut out, " would delete live Fleet data")
-        },
-        MovesCode(id) => {
-            out = string.from("lifecycle rule ")
-            match id {
-                Some(name) => string.push(mut out, name),
-                None => string.push(mut out, "(no ID)"),
-            }
-            string.push(mut out, " would transition Fleet code under ")
-            string.push(mut out, g.prefix)
-            string.push(mut out, "code/: no rule may transition or expire it")
-        },
-        InspectionDenied(inspection) => {
-            let op = inspection_operation(inspection)
-            let permission = inspection_permission(inspection)
-            // The S3 client's Denied omits the response's exact status and code.
-            string.push(
-                mut out, " cannot be inspected: S3 denied \(op) (HTTP 401 or 403); check \(permission) on the controller credential",
-            )
-        },
-        InspectionFailed(inspection, e, at) => {
-            let op = inspection_operation(inspection)
-            let detail = inspection_error(inspection, e, at)
-            string.push(mut out, " cannot be inspected: \(op): \(detail)")
-        },
-    }
-    take out
-}
-
-fn parse_recover_days_value(text: String) -> Option[u64] {
-    let Ok(days) = std.recovery.parse_recover_days(text) else {
-        return None
-    }
-    Some(int.widen(days))
-}
-
-fn recover_days_arg(argv: Args, at: u64) -> Option[u64] {
-    parse_recover_days_value(argument(argv, at)?)
-}
-
-fn open_checked[L](
-    link: L,
-    connect: fn(L, Net, Tasks, Clock, Random) -> Result[s3.Client, store.Error],
-    e: Election,
-    g: BucketGuard,
-    n: Net,
-    tasks: Tasks,
-    c: Clock,
-    r: Random,
-) -> Result[(store.Db, s3.Client), ControlOpen] {
-    let mut inspector = connect(link, n, tasks, c, r) ?=> |reason| Unopened(take reason)
-    check_bucket(mut inspector, g, 5000) ?=> |why| Unsafe(take why)
-    let _ = take inspector
-    elect_controller_checked(link, connect, e, Some(clone(g)), n, tasks, c, r)
 }
 
 fn open_single_control(
     fleet: live.FleetBucket,
     credential: Cred,
-    guard: BucketGuard,
     tasks: Tasks,
     c: Clock,
     r: Random,
-) -> Result[(store.Db, s3.Client), ControlOpen] {
+) -> Result[(store.Db, s3.Client), store.Error] {
     let mut root = clone(fleet.bucket)
     string.push(mut root.prefix, "control/")
     let cfg = SharedControl(
@@ -462,7 +160,7 @@ fn open_single_control(
         window_ms: WINDOW_MS,
         jitter_ms: JITTER_MS,
     )
-    found_control(cfg, shared_client, guard, fleet.net, tasks, c, r)
+    found_control(cfg, shared_client, fleet.net, tasks, c, r)
 }
 
 const CONTROL_CHECKPOINT_ENTRIES: u64 = 256u64
@@ -855,25 +553,8 @@ fn elect_controller[L](
     c: Clock,
     r: Random,
 ) -> Result[(store.Db, s3.Client), store.Error] {
-    match elect_controller_checked(link, connect, e, None, n, tasks, c, r) {
-        Ok(take opened) => Ok(take opened),
-        Error(Unopened(take reason)) => Error(take reason),
-        Error(Unsafe(_)) => fail("election: bucket refusal without a bucket guard"),
-    }
-}
-
-fn elect_controller_checked[L](
-    link: L,
-    connect: fn(L, Net, Tasks, Clock, Random) -> Result[s3.Client, store.Error],
-    e: Election,
-    guard: Option[BucketGuard],
-    n: Net,
-    tasks: Tasks,
-    c: Clock,
-    r: Random,
-) -> Result[(store.Db, s3.Client), ControlOpen] {
     let lanes = election_lanes()
-    let mut observer = connect(link, n, tasks, c, r) ?=> |reason| Unopened(take reason)
+    let mut observer = connect(link, n, tasks, c, r)?
     let mut w = watch_idle()
     let mut effects: List[WatchEffect] = list.new()
     list.push(mut effects, Look)
@@ -909,12 +590,6 @@ fn elect_controller_checked[L](
                     answer = Some(Claimed(
                         match connect(link, n, tasks, c, r) {
                             Ok(take client) => {
-                                let mut claimant = take client
-                                if let Some(g) = guard {
-                                    if let Error(take why) = check_bucket(mut claimant, g, 5000) {
-                                        return Error(Unsafe(take why))
-                                    }
-                                }
                                 let mut opening = store.writer_opening(
                                     Bucket(Lanes(lanes)),
                                     2147483648u64,
@@ -929,7 +604,7 @@ fn elect_controller_checked[L](
                                 ))
                                 match store.open_authority(
                                     tasks,
-                                    store.object_authority(take claimant, "bucket", 5000),
+                                    store.object_authority(take client, "bucket", 5000),
                                     c,
                                     r,
                                     opening,
@@ -959,19 +634,13 @@ fn elect_controller_checked[L](
                     let Some(take db) = take owner else {
                         fail("election: Serve without a won Store")
                     }
-                    if let Some(g) = guard {
-                        if let Error(take why) = check_bucket(mut observer, g, 5000) {
-                            let _ = store.close(take db)
-                            return Error(Unsafe(take why))
-                        }
-                    }
                     return Ok((take db, take observer))
                 },
                 Quit => {
                     let Some(take reason) = take failure else {
                         fail("election: Quit without a failure")
                     }
-                    return Error(Unopened(take reason))
+                    return Error(take reason)
                 },
             }
         }
@@ -981,35 +650,5 @@ fn elect_controller_checked[L](
         let (take next, take more) = elect(e, take w, input)
         w = take next
         effects = take more
-    }
-}
-
-fn recheck_bucket(
-    mut control: live.Control,
-    mut inspector: s3.Client,
-    g: BucketGuard,
-    err: Stderr,
-) {
-    match check_bucket(mut inspector, g, 1000) {
-        Ok(()) => {
-            control.unprotected = None
-        },
-        Error(why) if bucket_inspection_failed(why) => {
-            let mut line = string.from("hirsel fleet control: ")
-            string.push(mut line, bucket_text(g, why))
-            string.push(mut line, "\n")
-            let _ = stderr.write(err, line)
-        },
-        Error(take why) => {
-            control.unprotected = Some(bucket_text(g, why))
-        },
-    }
-}
-
-fn bucket_inspection_failed(why: BucketWhy) -> bool noalloc {
-    if let InspectionDenied(_) | InspectionFailed(..) = why {
-        true
-    } else {
-        false
     }
 }

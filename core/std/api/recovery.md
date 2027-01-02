@@ -2,8 +2,8 @@
 
 [API overview](../API.md). [Source](../recovery.hirsel).
 
-`std.recovery` owns the Fleet bucket recovery window (`recover_days`): default
-`7` days, minimum `1` day, and maximum `3650` days.
+`std.recovery` owns the local bucket server's noncurrent-version recovery window
+(`recover_days`): default `7` days, minimum `1` day, and maximum `3650` days.
 
 - `DEFAULT_RECOVER_DAYS`, `MIN_RECOVER_DAYS`, `MAX_RECOVER_DAYS`: shared bounds
   and default window in days.

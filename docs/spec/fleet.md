@@ -1699,24 +1699,29 @@ post-send stall.
   `place/<P>/`. The launcher revokes it on process exit. If the provider cannot confirm
   revocation, the launcher stops the local bucket to fence its in-memory grants. A
   streamed process receives its object link and bucket coordinates without a credential.
-- **Bucket credential boundaries (L1 minimum):** (1) the bucket keeps every overwritten or
-  deleted object as a noncurrent version for at least
-  [`fleet.bucket.recover_days`](../operator-settings.md#fleet-bucket-recover-days), and the seat
-  credential cannot delete a version. The controller checks the bucket's versioning and
-  lifecycle rules at every start and hourly, and refuses a bucket with a rule that reaches
-  the code prefix `PREFIX/code/` and expires a current object or transitions any object
-  there (a noncurrent expiry may reach it: no object under `code/` is ever overwritten or
-  deleted, so none becomes noncurrent), a bucket host probes its seat credential at start,
-  and no Hirsel process deletes a version or writes the bucket's configuration; (2) only pinned controller candidates hold write access
+- **Bucket requirements and credential boundaries (L1 minimum):**
+  - **Minimal S3 requirements:** Fleet requires only standard S3 object operations
+    (`GetObject`, `PutObject`, `DeleteObject`, `HeadObject`, `ListObjectsV2`), strong
+    read-after-write consistency, and conditional PUT (`If-Match` / `If-None-Match` for
+    fenced `ORIGIN` claims and move permits). Fleet does not require bucket versioning,
+    lifecycle XML inspection, or `s3:DeleteObjectVersion` denial to start or place, and
+    no Hirsel process deletes an object version or modifies bucket configuration.
+  - **Recommended production hardening:** (1) where the S3 provider supports it, enable
+    bucket versioning with a noncurrent-version expiration lifecycle rule (and
+    `ExpiredObjectDeleteMarker`), avoid any lifecycle rule that expires current objects
+    under the Fleet prefix or transitions objects under `PREFIX/code/`, and deny
+    `s3:DeleteObjectVersion`, `s3:PutBucketVersioning`, and `s3:PutLifecycleConfiguration`
+    on the host seat credential so an abused seat credential cannot permanently purge
+    overwritten or deleted data before the retention window elapses; (2) only pinned controller candidates hold write access
   to `fleet@1`'s prefix; (3) every bucket host's worker credential may read and create
   objects under the code prefix (`s3:GetObject` and `s3:PutObject` on `PREFIX/code/*`) and is
   given no delete there. Only the launcher's publish helper writes there, and only to create,
   so no Hirsel process overwrites or deletes a code object. A host that holds the credential
   and ignores this can overwrite a code object or create one with wrong or missing content.
-  The bucket keeps the overwritten bytes as (1) says, and every reader hashes what it reads
-  against its name. Such a host can therefore make code unavailable, as it can a Place's data
-  with the same credential, and cannot make another host run a recipe the operator did not
-  approve; (4)
+  When bucket versioning is enabled as recommended in (1), the bucket keeps the overwritten
+  bytes, and every reader hashes what it reads against its name. Such a host can therefore
+  make code unavailable, as it can a Place's data with the same credential, and cannot make
+  another host run a recipe the operator did not approve; (4)
   `certs@1`'s prefix holds serving keys and account keys only as wrap blobs under the
   edge KEK (FLT-9), so bucket read access alone yields no key; (5) a restore of Place P
   reads `PREFIX/place/<P>/`, the code prefix and its pinned pool and nothing else: its own
@@ -2432,8 +2437,7 @@ pin time, the retained charge lasts through stream clearance and verified `Remov
   `Taken`; a Place row whose `fleet.host_requested[place]` is this node and request is a
   repeat; any other Place row is `Taken`; a birth that is unknown, retired, recorded for
   another room, or seated at another number that has no `removals` row is `Taken`; a node that is not a `Serving` member at the
-  want's incarnation is `NotServing`; a Fleet bucket that keeps no versions is
-  `Unprotected`; a node whose `fleet.host_request_counts` has reached
+  want's incarnation is `NotServing`; a node whose `fleet.host_request_counts` has reached
   `fleet.place.host_max` is `HostPlaces(fleet.place.host_max)`, and one whose
   `fleet.host_retained_counts` has reached `fleet.place.host_retained_max` is
   `RetainedPlaces(fleet.place.host_retained_max)`. These two counts include a Place that
@@ -2885,7 +2889,7 @@ the recorded generation and changes nothing.
 
 **A refusal.** A refusal is counted only if it verifies under the Fleet key and its
 request is the Place's `Asking` request. `Taken` spends the number: the next attempt is
-taken, or the row is `Spent`. `Full`, `HostPlaces`, `RetainedPlaces`, `NotServing` and `Unprotected` keep the request.
+taken, or the row is `Spent`. `Full`, `HostPlaces`, `RetainedPlaces` and `NotServing` keep the request.
 Either way the due entry is deleted and the refusal counts as a failed start of the
 Place, with the reason `Fleet refused a Place for NAME: WHY`, under the host's start
 backoff. When the backoff passes the host asks again in place of a retried launch.
@@ -3184,12 +3188,11 @@ except the exact head. It repeats from the beginning until a complete pass
 lists only the tombstone. Deletes of an already absent non-head key succeed
 idempotently, including when helpers overlap. Shared stream roots, archives
 and sibling prefixes stay outside the sweep. Every delete is plain, with no version
-ID: under the bucket's versioning it leaves a delete marker, and the bucket's lifecycle
-rule, not Fleet, frees the noncurrent bytes after
-[`fleet.bucket.recover_days`](../operator-settings.md#fleet-bucket-recover-days) or more
-(FLT-6 L1). An erased Place is unreadable through Fleet at once and recoverable by the
-bucket owner until then. No lifecycle rule may expire a current object under the Fleet
-prefix, the tombstone included.
+ID: on an unversioned bucket it removes the object immediately; on a versioned bucket
+(recommended for production recovery in FLT-6 L1) it leaves a delete marker, and the
+bucket's lifecycle rule, not Fleet, frees the noncurrent bytes after the configured
+retention window. An erased Place is unreadable through Fleet at once. Do not configure
+a lifecycle rule that expires current objects under the Fleet prefix, the tombstone included.
 
 A new catalog incarnation or another eligible host can take over either step.
 Fleet persists and signs a new designation for the same removal and claim,
