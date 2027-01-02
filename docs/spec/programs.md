@@ -140,6 +140,8 @@ A `Capacity(c)` cause's line is `Capacity(requested: N, available: A) at SITE`, 
 two fields ([MEM-21](budgets.md#mem-21-admission)). When the refusing limit was
 the run's root limit `L`, the line goes on with
 ` (root limit L bytes; raise it in the launch settings)`.
+Running out of dedicated cores or exceeding a child unit's input budget omits
+that hint, even when the root has no bytes left.
 
 An unwrap failure's line is `Unwrap at SITE: DETAIL`. `option.unwrap` writes `None`.
 `result.unwrap` writes the error value inside `Error`, including its variant name when
