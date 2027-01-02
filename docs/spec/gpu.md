@@ -34,6 +34,10 @@ pub fn triple(i: u32) -> u32 {
 }
 ```
 
+Run `hirsel check MEMBER --gpu PLAN` to validate the selected product without writing an artifact. Checking runs the same target-specific work as a build, including linking and emission. With `--json`, a successful check returns an `Observed` result with `accepted: true`, `artifact: null`, and the `sha256` and `bytes` of the product. A later build can reuse those bytes. A check accepts neither `-o` nor the capture-only `--emit job`.
+
+For local edits, `hirsel check MEMBER --gpu PLAN --watch --json` emits one check reply per stable input revision. It follows changes to the plan, including a new file list, and retries when a missing source appears. The session drops superseded replies, keeps the compiler executable ready, and exits 130 on Ctrl-C. Use `dev --gpu` to publish an output file for a running application. A watch requires local files and a local compiler.
+
 Save the plan as `triple.gpu.json` next to the function.
 
 ```json
@@ -41,8 +45,8 @@ Save the plan as `triple.gpu.json` next to the function.
 ```
 
 ```sh
-hirsel build . --gpu triple.gpu.json -o triple.spv --json --report-phases --metrics first.json
-hirsel build . --gpu triple.gpu.json -o copy.spv --metrics second.json
+hirsel check . --gpu triple.gpu.json --json --report-phases --metrics first.json
+hirsel build . --gpu triple.gpu.json -o triple.spv --metrics second.json
 hirsel prof builds first.json second.json
 ```
 
@@ -64,7 +68,7 @@ Both the default and the selected product must be valid for the stage. Graphics 
 
 ### Source, cache and profiling
 
-A Codebase client passes the member and plan to the same build command. For example, `codebase build data demo --member shaders --gpu triple.gpu.json -o triple.spv --json` reads the plan and all named files from one pinned edition. It never consults a local file to supply a missing source. The compiler reports the plan in `source_tree.gpu`, the shader compiler identity, the source root, file demand, a null lock and the output digest. A missing file or invalid job cannot produce a successful receipt.
+A Codebase client passes the member and plan to the same check or build command. Use `codebase check data demo --member shaders --gpu triple.gpu.json --remote --json` to check a pinned revision through the pool. The check leaves `source_tree.output_sha256` null. Compare `result.sha256` with that of a build of the same product. For example, `codebase build data demo --member shaders --gpu triple.gpu.json -o triple.spv --json` reads the plan and all named files from one pinned edition. It never consults a local file to supply a missing source. The compiler reports the plan in `source_tree.gpu`, the shader compiler identity, the source root, file demand, a null lock and the output digest. A missing file or invalid job cannot produce a successful receipt.
 
 The disk tier named `gpu` uses the ordinary build store. Its key covers the pinned GPU program, typed plan, ordered source paths, module assignments and exact bytes. JSON spacing, checkout location, profiling options and output paths do not change the result. The host profile does not select different shader math. Use `--store DIR` to select a store and `--no-cache-write` for read-only reuse. An intact hit skips both the shader program and any remote call. Cache entries hold emitted bytes. Runtime pipelines stay with their device.
 
@@ -98,7 +102,7 @@ hirsel dev . --gpu post.gpu.json -o live/post.json --json
 
 The foreground session observes the plan and the exact source bytes read during capture. It watches a missing input for recovery. A cache miss starts the pinned GPU helper, reusing its sealed executable across edits. A completed replacement goes to a temporary file beside the requested destination. A source change observed before rename invalidates it. A failed edit leaves the previous artifact in place. Interrupt to stop.
 
-A failed shader check, specialization, link or target validation with a known source location uses the regular build JSON diagnostic. Its `primary.module` is a member-relative path. `span.start` and `span.end` bound a half-open range of UTF-8 bytes within that file. Lines and Unicode scalar columns start at one. Where available, `secondary` sites identify the calls or other stage involved. The driver takes excerpts from the captured job, including for remote and Codebase builds. Lines longer than 4,096 bytes have an empty excerpt. A plan or input failure without a source range has no invented location.
+A failed shader check, specialization, link or target validation with a known source location uses the regular check or build JSON diagnostic. Its `primary.module` is a member-relative path. `span.start` and `span.end` bound a half-open range of UTF-8 bytes within that file. Lines and Unicode scalar columns start at one. Where available, `secondary` sites identify the calls or other stage involved. The driver takes excerpts from the captured job, including for remote and Codebase builds. Lines longer than 4,096 bytes have an empty excerpt. A plan or input failure without a source range has no invented location.
 
 Each v2 JSON event identifies the member and plan under `subject`. Its `payload` has `state` (`published` or `failed`), `edition`, `artifact`, `sha256`, `origin`, `error`, `elapsed_ns`, `compiler` and `phases_ns`. After capture, `payload.sources` lists the member-relative source paths in plan order, even when compilation fails. Clear the previous selection when a plan or input failure prevents capture. The compiler is the SHA-256 pin of the GPU executable. Each successful event gives non-overlapping durations in nanoseconds using the build profiler's phase names. The local backend is expanded into its child phases. Their durations plus capture, lookup, any cache write and output sum to `elapsed_ns`. A cache hit skips the backend. A failure reports null phases. A located failure also carries `payload.diagnostics` in the build schema and `payload.inputs` in the linked web product format. Compare the digest of each document with its input row before highlighting it. Drop the old diagnostics after a newer publication. File watcher latency, event delivery and device pipeline creation fall outside this interval.
 

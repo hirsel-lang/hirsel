@@ -1628,6 +1628,15 @@ An unknown foreign module or an unreadable file stops the whole
 
 ## Checking packages
 
+`hirsel check [package-dir] --gpu PLAN [--emit PRODUCT]` validates the
+[selected shader product](gpu.md#implemented-command-and-source-profile).
+Use this in an editor or CI when no output file is needed. It checks the
+declared sources, links paired stages, and emits the product into the same
+build cache used by `build --gpu`. Choose `--no-cache-write` for read-only
+use. A successful JSON reply includes `result.accepted`, the product digest
+and byte count, `result.gpu` and a null `result.artifact`. GPU checks support
+pinned source trees, `--remote`, phase reports, metrics and tracing.
+
 `hirsel check [package-dir]` checks a package and its tests and prints its
 diagnostics ([PROG-7](diagnostics.md#prog-7-one-rule-one-site)). It exits 0
 when the package is accepted, 1 when it has diagnostics, and 2 when the request
@@ -3687,6 +3696,12 @@ and its location unchanged skips the next run. A newer edit cancels the
 outstanding request. Checks and tests reuse their usual caches. With
 `--json`, each completed request writes its own envelope. Ctrl-C ends the
 watch session with status 130.
+
+For `check --gpu PLAN --watch`, file discovery follows the plan and the
+exact source bytes. Each completed check reports the current input revision,
+including failures. Repairing a plan or creating a missing source resumes
+checking. This mode requires a local plan and compiler. To replace a file
+after successful edits use `dev --gpu PLAN -o FILE`.
 
 After an accepted upload, `test --remote` uses the Runner's
 `Hirsel-Custody-Remaining-Ms` response header to bound polling and artifact

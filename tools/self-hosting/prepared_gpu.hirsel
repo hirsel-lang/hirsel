@@ -166,6 +166,7 @@ fn gpu_site(plan: GpuPlan, files: List[Bytes], site: GpuSite) -> Option[render.S
 fn gpu_issue(
     job: Bytes,
     fault: GpuFault,
+    command: String,
     with_inputs: bool,
 ) -> Option[(render.RefusalEnvelope, String)] {
     let Ok((plan, files)) = read_gpu_job(job) else {
@@ -193,16 +194,21 @@ fn gpu_issue(
         available: [],
         comparison: None,
     )
+    let (contract, code) = if command == "check" {
+        ("read", "check_refused")
+    } else {
+        ("execute", "build_refused")
+    }
     let mut answer = render.refusal_envelope(
-        "build",
-        "execute",
+        command,
+        contract,
         Class(Negative()),
-        "build_refused",
+        code,
         Refusal(),
         fault.message,
         None,
     )
-    answer.diagnostics = CompilerIssues("build_refused", [take issue])
+    answer.diagnostics = CompilerIssues(take code, [take issue])
     let mut inputs = string.new()
     if with_inputs {
         push_gpu_inputs(mut inputs, plan, files)
@@ -210,12 +216,17 @@ fn gpu_issue(
     Some((take answer, take inputs))
 }
 
-fn gpu_build_refusal(why: String, job: Bytes, json: bool) -> Result[render.Output, String] {
+fn gpu_refusal(
+    why: String,
+    job: Bytes,
+    command: String,
+    json: bool,
+) -> Result[render.Output, String] {
     let Some(take fault) = gpu_fault(why) else {
         return Error(clone(why))
     }
     if json {
-        if let Some((take answer, _)) = gpu_issue(job, fault, false) {
+        if let Some((take answer, _)) = gpu_issue(job, fault, command, false) {
             return Ok(render.refused(answer))
         }
     }
@@ -231,13 +242,25 @@ fn gpu_request(
     pipes: source_tree.Pipes,
     path: String,
     mut receipt: TreeReceipt,
+    mut compiler: prepared_run.GpuCompiler,
+    mut observed: Option[watch_cli.Snapshot],
 ) -> Result[render.Output, String] {
+    let command = view commands[request.command].name
     let emission = compiler_flags_core.option_value(commands, request, "--emit")
     let capture_only = emission == Some("job")
+    if command == "check" && capture_only {
+        return Error(
+            "check --gpu requires a shader product. Use build --emit job to capture inputs",
+        )
+    }
     let product = if capture_only {
         None
     } else {
         take emission
+    }
+    // An unsupported override cannot be fixed by editing the watched plan.
+    if let Some(selected) = view product {
+        gpu_validate_product(selected, None)?
     }
     for opt in request.options {
         let flag = table.option_name(commands[request.command], opt.option)
@@ -284,7 +307,8 @@ fn gpu_request(
     if member != "." && !std.path.is_valid(member) {
         return Error("--gpu requires a relative member directory")
     }
-    let Some(output) = value("-o") else {
+    let output = value("-o")
+    if command == "build" && option.is_none(view output) {
         return Error("build --gpu requires -o PATH")
     }
     let trace = value("--generate-trace")
@@ -296,7 +320,7 @@ fn gpu_request(
     }
     let start = native.boundary()
     let mut destinations: List[String] = []
-    for dest in [Some(clone(output)), clone(trace), clone(metrics)] {
+    for dest in [clone(output), clone(trace), clone(metrics)] {
         if let Some(name) = view dest {
             let rel = self_host.product_output(d, name)?
             let Some(clean) = compiler_flags_core.normalize_rel(rel) else {
@@ -310,7 +334,6 @@ fn gpu_request(
     }
     let pin = prepared_run.serving_pin("hirsel-gpu")?
     receipt.toolchain = std.hex.encode(pin)
-    let mut observed: Option[watch_cli.Snapshot] = None
     let (
         plan,
         take job,
@@ -329,7 +352,7 @@ fn gpu_request(
         let edition = std.sha256.hex(job)
         self_host.atomic_write_rel(d, destinations[0], job)?
         let gpu = gpu_identity(plan, "capture", edition, receipt.toolchain, None)
-        return Ok(gpu_written(
+        return Ok(gpu_result(
             output,
             list.len(job),
             edition, ",\"gpu\":\(gpu)",
@@ -352,18 +375,17 @@ fn gpu_request(
                     take work,
                 ) = match remote_gpu(launcher, option.unwrap_or(value("--remote"), ""), job) {
                     Ok(take reply) => take reply,
-                    Error(why) => return gpu_build_refusal(why, job, has("--json")),
+                    Error(why) => return gpu_refusal(why, job, command, has("--json")),
                 }
                 signed = Some(take work)
                 take product
             } else {
-                let mut compiler = prepared_run.gpu_compiler()
                 let (
                     take data,
                     take times,
                 ) = match gpu_local(launcher, pin, job, profiled, mut compiler) {
                     Ok(take reply) => take reply,
-                    Error(why) => return gpu_build_refusal(why, job, has("--json")),
+                    Error(why) => return gpu_refusal(why, job, command, has("--json")),
                 }
                 backend = take times
                 take data
@@ -390,7 +412,9 @@ fn gpu_request(
     }
     let published = native.boundary()
     let digest = std.sha256.hex(image)
-    self_host.atomic_write_rel(d, destinations[0], image)?
+    if option.is_some(view output) {
+        self_host.atomic_write_rel(d, destinations[0], image)?
+    }
     let report = compiler_flags_core.Report(
         phases: has("--report-phases") || has("--self-profile"),
         profile: has("--self-profile"),
@@ -411,7 +435,7 @@ fn gpu_request(
         signed,
         [start, captured, looked, compiled, published, native.boundary()],
     )?
-    Ok(gpu_written(output, list.len(image), digest, extra, take notes, has("--json"), mut receipt))
+    Ok(gpu_result(output, list.len(image), digest, extra, take notes, has("--json"), mut receipt))
 }
 
 fn gpu_identity(
@@ -429,8 +453,8 @@ fn gpu_identity(
     "{\"stage\":\(std.json.quote(plan.stage)),\"product\":\(std.json.quote(plan.product)),\"entry\":\(std.json.quote(plan.entry)),\"origin\":\"\(origin)\",\"edition\":\"\(edition)\",\"compiler\":\"\(compiler)\"\(extra)}"
 }
 
-fn gpu_written(
-    output: String,
+fn gpu_result(
+    output: Option[String],
     size: u64,
     digest: String,
     extra: String,
@@ -438,13 +462,25 @@ fn gpu_written(
     json: bool,
     mut receipt: TreeReceipt,
 ) -> render.Output {
-    receipt.output = Some(clone(digest))
-    let mut out = string.new()
-    if json {
-        let result = "{\"artifact\":\(std.json.quote(output)),\"sha256\":\"\(digest)\",\"bytes\":\(size)\(extra)}"
-        out = "{\"v\":2,\"command\":\"build\",\"contract\":\"execute\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Built\",\"effect\":\"committed\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    if option.is_some(view output) {
+        receipt.output = Some(clone(digest))
     }
-    render.Output(status: 0, out: take out, err: take notes)
+    if !json {
+        return render.Output(status: 0, out: "", err: take notes)
+    }
+    let fields = "\"sha256\":\"\(digest)\",\"bytes\":\(size)\(extra)"
+    let mut answer = match output {
+        Some(path) => {
+            let result = "{\"artifact\":\(std.json.quote(path)),\(fields)}"
+            render.finished("build", "execute", "Built", "committed", result, [], "[]")
+        },
+        None => {
+            let result = "{\"accepted\":true,\"artifact\":null,\(fields)}"
+            render.finished("check", "read", "Observed", "none", result, [], "[]")
+        },
+    }
+    answer.err = take notes
+    take answer
 }
 
 pub fn serve_gpu(
@@ -455,14 +491,31 @@ pub fn serve_gpu(
     path: String,
     pipes: source_tree.Pipes,
 ) -> render.Output {
+    let mut compiler = prepared_run.gpu_compiler()
+    let mut observed: Option[watch_cli.Snapshot] = None
+    gpu_cycle(d, launcher, commands, request, path, pipes, mut compiler, mut observed)
+}
+
+fn gpu_cycle(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    path: String,
+    pipes: source_tree.Pipes,
+    mut compiler: prepared_run.GpuCompiler,
+    mut observed: Option[watch_cli.Snapshot],
+) -> render.Output {
+    let command = view commands[request.command].name
+    let contract = render.mode(commands[request.command])
     let json = parse.has_option(commands, request, "--json")
     let asked = match compiler_flags_core.tree_source(commands, request) {
         Ok(take tree) => take tree,
         Error(
             why,
         ) => return compiler_flags_core.invalid_output(
-            "build",
-            "execute",
+            command,
+            contract,
             json,
             Some("request"),
             why,
@@ -488,9 +541,11 @@ pub fn serve_gpu(
         pipes,
         path,
         mut receipt,
+        mut compiler,
+        mut observed,
     ) {
         Ok(take built) => take built,
-        Error(why) => package_error("build", "execute", 65, why, json),
+        Error(why) => package_error(command, contract, 65, why, json),
     }
     if json && option.is_some(view asked) {
         return tree_answer(take output, receipt, Some(clone(path)))
