@@ -34,6 +34,9 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
             check_deadlock(ctx)
         }
         turn(ctx)
+        if registered && rt.atomic_load64(join_slot, Acquire) == 3 {
+            end_child(ctx, target)
+        }
         if local {
             let wv = rt.borrow_mut(DirectTask, target)
             wv.waiter = 0
@@ -68,7 +71,9 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
             }
         }
     }
-    if registered && rt.atomic_cas64(join_slot, ctx, 0, AcqRel) != ctx {
+    if registered
+        && rt.atomic_load64(join_slot, Acquire) != 2
+        && rt.atomic_cas64(join_slot, ctx, 0, AcqRel) != ctx {
         while rt.atomic_load64(join_slot, Acquire) != 2 {
             yield_worker()
         }
@@ -82,7 +87,7 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
 fn trace_handoff_post(w: u64, t: u64, claim: u64, locked: bool) noalloc {}
 
 @private_kernel
-fn trace_handoff_claim(w: u64, t: u64, claim: u64) noalloc {}
+fn trace_handoff_claim(w: u64, t: u64, claim: u64, locked: bool) noalloc {}
 
 @private_kernel
 fn trace_resume(w: u64, t: u64, claim: u64) noalloc {}
@@ -149,20 +154,255 @@ fn next_unit(w: u64, worker: u64) -> u64 noalloc {
         }
         let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
         let claim = rt.atomic_load64(claim_slot, Relaxed)
-        let gen = (claim & 0xfffffffffff00000) + (1 << 20)
-        rt.atomic_store64(claim_slot, gen | (1 << 17) | worker, Release)
+        claim_ready(claim_slot, claim, worker)
     }
     spin_unlock(w)
     t
 }
 
 @private_kernel
-fn run_unit(w: u64, t: u64) -> u64 noalloc {
+fn joins_alone(t: u64, ctx: u64) -> bool noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    tv.wait_target != 0
+        && tv.wait_deadline == 0xffffffffffffffff
+        && rt.borrow(DirectContext, ctx).shared_sets == 0
+        && rt.atomic_load64(unit_indexed(ctx), Relaxed) == 0
+}
+
+// Picks the task that a unit's only task can switch to without the dispatcher when
+// it joins or ends: its joiner if nothing else waits here, or a fresh unit at the
+// head of this worker's FIFO. The claim and the turn change hands here, so the
+// caller only switches stacks. The dispatcher still gets its turn after
+// handoff_limit switches and whenever a timer, scan, poll or stop is due.
+@private_kernel
+fn next_direct(ctx: u64, t: u64, q: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let tv = rt.borrow_mut(DirectTask, t)
+    let pool = rt.atomic_load64(ctx + rt.offset_of(DirectContext, pool), Acquire)
+    let mut next = 0
+    if pool != 0
+        && (tv.state != 0 || tv.wait_target != 0)
+        && ctx == cx.unit_root
+        && tv.cores == 0
+        && rt.atomic_load64(unit_indexed(ctx), Relaxed) == 0 {
+        let w = worker_at(pool, cx.worker_index)
+        let a = rt.borrow(Worker, w)
+        let window = rt.borrow(IdleTask, idle_task(ctx)).ext.window
+        if a.handoff_budget < handoff_limit()
+            && rt.atomic_load64(w + rt.offset_of(Worker, running), Relaxed) == t
+            && rt.borrow(IdleTask, idle_task(ctx)).ext.counts == 0
+            && (cx.step_tail & (1 << 63)) == 0
+            && cx.block_observer == 0
+            && timers_kept(pool)
+            && rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0
+            && !has_idling(cx.root)
+            && !poll_due(ctx, turn_steps(ctx, window)) {
+            if rt.atomic_load64(w + rt.offset_of(Worker, handoffs), Acquire) != 0 {
+                if tv.state != 0 {
+                    if ctx != cx.root {
+                        next = take_fresh(w, pool)
+                    }
+                } else if tv.wait_word == 0
+                    && cx.shared_sets == 0
+                    && shallow(t, rt.stack_alloc(8, 8)) {
+                    next = take_fresh(w, pool)
+                    if next != 0 {
+                        let qv = rt.borrow_mut(TaskQueue, q)
+                        qv.head = t
+                        qv.tail = t
+                        tv.prev = q
+                    }
+                }
+                if next != 0 {
+                    let nv = rt.borrow_mut(DirectTask, next)
+                    nv.waiter = t
+                }
+            } else if tv.state != 0 && ctx != cx.root {
+                next = take_joiner(w, t)
+            }
+            if next != 0 {
+                switch_unit(w, next, rt.borrow(TaskQueue, q).return_sp)
+            }
+        }
+    }
+    next
+}
+
+// Whether the first timer needs no wake, as worker_main decides before a turn. A
+// sole dispatcher has no peer to wake and reaches its timers by handoff_limit.
+@private_kernel
+fn timers_kept(pool: u64) -> bool noalloc {
+    let timers = pool_timers(pool)
+    let first = first_timer(timers)
+    let covered = rt.atomic_load64(timers + rt.offset_of(TimerHeap, covered), Acquire)
+    first == 0
+        || rt.load64(pool + rt.offset_of(Pool, count)) == 1
+        || (covered != 0 && first >= covered)
+}
+
+// Whether the turns that skipped the dispatcher cost enough for a look at the
+// poller. Counts the turn otherwise, as poll_turn does.
+@private_kernel
+fn poll_due(ctx: u64, used: u64) -> bool noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
+        && poll_direct(p) {
+        let state = rt.borrow_mut(DirectPoll, p)
+        let spent = state.spent + 4096 + used
+        if spent < 65536 {
+            state.spent = spent
+        }
+        spent >= 65536
+    } else {
+        false
+    }
+}
+
+// Claims the head of the FIFO if it has not run yet and is not cancelled.
+@private_kernel
+fn take_fresh(w: u64, pool: u64) -> u64 noalloc {
     let a = rt.borrow(Worker, w)
-    let q = t + rt.offset_of(DirectTask, unit_queue)
-    let ctx = rt.borrow(DirectTask, t).child
+    let shared = rt.load64(pool + rt.offset_of(Pool, count)) > 1
+    if shared {
+        spin_lock(w)
+    }
+    let head = a.handoffs
+    let mut next = 0
+    if head != 0
+        && rt.borrow(DirectTask, head).sp == 0
+        && rt.atomic_load8(
+            rt.borrow(DirectTask, head).child + rt.offset_of(DirectContext, cancel_flag),
+            Acquire,
+        )
+            == 0 {
+        next = take_handoff(w, shared)
+    }
+    if shared {
+        spin_unlock(w)
+    }
+    next
+}
+
+// Claims the unit that waits for `t` to end. As in finish_unit, the joiner can't
+// withdraw its context once the loan is taken. A failed claim returns the loan, and
+// the dispatcher ends the task.
+@private_kernel
+fn take_joiner(w: u64, t: u64) -> u64 noalloc {
+    let slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
+    let mut next = 0
+    if rt.atomic_load64(slot, Acquire) != 0 {
+        let waiter = rt.atomic_exchange64(slot, 1, AcqRel)
+        if waiter != 0
+            && rt.borrow(DirectContext, waiter).unit_root == waiter
+            && rt.atomic_load64(unit_indexed(waiter), Acquire) == 0 {
+            next = claim_joiner(w, waiter)
+        }
+        // With 3 the joiner completes this task from its own stack.
+        rt.atomic_store64(
+            slot,
+            if next != 0 {
+                3
+            } else {
+                waiter
+            },
+            Release,
+        )
+    }
+    next
+}
+
+// Starts the turn of the only task of a claimed unit on this thread. It returns to
+// the dispatcher's stack at `return_sp` when it leaves.
+@private_kernel
+fn switch_unit(w: u64, t: u64, return_sp: u64) noalloc {
+    let a = rt.borrow(Worker, w)
+    let tv = rt.borrow_mut(DirectTask, t)
+    let ctx = tv.child
     let cx = rt.borrow_mut(DirectContext, ctx)
-    unlink_virtual(a.pool, t)
+    let qv = rt.borrow_mut(TaskQueue, queue(ctx))
+    qv.head = 0
+    qv.tail = 0
+    qv.return_sp = return_sp
+    tv.prev = 0
+    cx.worker_index = a.index
+    rt.atomic_store64(w + rt.offset_of(Worker, running), t, Release)
+    let unit = rt.borrow_mut(IdleTask, idle_task(ctx))
+    unit.front = 0
+    unit.spent = 0
+    unit.ext.window = cx.step_window + cx.step_tail
+    unit.ext.counts = 0
+    unit.ext.handed = 0
+    rt.tls_set(ctx)
+    if tv.sp == 0 {
+        hirsel_core_refunds_drain(ctx)
+        start_stack(t)
+        let mut start = rt.borrow_mut(Start, tv.sp + switch_size() - resume_offset())
+        start.run = enter_next
+    }
+}
+
+// The first frame of a unit that another one switched to. That one is off its
+// stack only now, so its claim or its record can be given up.
+@private_kernel
+fn enter_next() noalloc {
+    let ctx = rt.tls_get()
+    let cx = rt.borrow(DirectContext, ctx)
+    let tv = rt.borrow_mut(DirectTask, cx.task)
+    let from = tv.waiter
+    tv.waiter = 0
+    let w = worker_at(cx.pool, cx.worker_index)
+    if rt.borrow(DirectTask, from).state == 0 {
+        suspend_unit(w, from, 0xffffffffffffffff)
+    } else {
+        let slot = from + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
+        let waiter = rt.atomic_exchange64(slot, 1, AcqRel)
+        retire_left(w, from, cx.task)
+        complete_task(from, waiter)
+        if waiter != 0 {
+            notify_from(waiter, w)
+            rt.atomic_store64(slot, 2, Release)
+        }
+    }
+    run_body(ctx)
+    turn(ctx)
+    stop(102)
+}
+
+// Ends a child that switched straight to its joiner, which is the running unit.
+@private_kernel
+fn end_child(ctx: u64, child: u64) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    retire_left(worker_at(cx.pool, cx.worker_index), child, cx.task)
+    complete_task(child, ctx)
+    rt.atomic_store64(
+        child + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter),
+        2,
+        Release,
+    )
+}
+
+// The stack of an ended task goes back to the worker that ran it last.
+@private_kernel
+fn retire_left(w: u64, ended: u64, t: u64) noalloc {
+    if rt.borrow(DirectTask, ended).stack != 0 {
+        let running = w + rt.offset_of(Worker, running)
+        rt.atomic_store64(running, ended, Release)
+        retire_stack(rt.borrow(DirectTask, ended).child, ended)
+        rt.atomic_store64(running, t, Release)
+    }
+}
+
+@private_kernel
+fn run_unit(w: u64, first: u64) -> u64 noalloc {
+    let a = rt.borrow(Worker, w)
+    let mut t = first
+    let mut q = t + rt.offset_of(DirectTask, unit_queue)
+    let mut ctx = rt.borrow(DirectTask, t).child
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if rt.atomic_load64(virtual_link(t), Acquire) != 0 {
+        unlink_virtual(a.pool, t)
+    }
     cx.worker_index = a.index
     rt.atomic_store64(w + rt.offset_of(Worker, running), t, Release)
     // Keep individual task turns (including step and refund boundaries)
@@ -173,7 +413,19 @@ fn run_unit(w: u64, t: u64) -> u64 noalloc {
     let mut idle = 0
     while budget != 0 && rt.load64(q) != 0 {
         let ran = run_one(q)
-        idle = idle_deadline(q, 0xffffffffffffffff)
+        // The turn can have passed straight to another unit.
+        let last = rt.load64(w + rt.offset_of(Worker, running))
+        if last != t {
+            t = last
+            q = t + rt.offset_of(DirectTask, unit_queue)
+            ctx = rt.borrow(DirectTask, t).child
+        }
+        // A lone join ends with a wake, which marks the running claim.
+        idle = if rt.load64(q) == 0 || joins_alone(t, ctx) {
+            0xffffffffffffffff
+        } else {
+            idle_deadline(q, 0xffffffffffffffff)
+        }
         budget = if ran && idle == 0 {
             turns_left(ctx, budget)
         } else {
@@ -200,7 +452,7 @@ fn run_unit(w: u64, t: u64) -> u64 noalloc {
         // suspend_unit checks under the lock.
         suspend_unit(w, t, idle)
     } else {
-        let root = cx.root == ctx
+        let root = rt.borrow(DirectContext, ctx).root == ctx
         rt.atomic_store64(w + rt.offset_of(Worker, running), 0, Release)
         next = finish_unit(t, w)
         if root {
@@ -272,6 +524,144 @@ fn worker_main(w: u64) -> u64 noalloc {
     0
 }
 
+// Keeps the record, context and payer of a unit that ended normally for the
+// next child of this unit. Only the thread that runs this unit uses the list.
+// A unit that failed, was cancelled, still owes a credit or holds anything
+// else goes through free_context. `waiter` counts the units from here on.
+@private_kernel
+fn keep_unit(ctx: u64, t: u64, child: u64) -> bool noalloc {
+    let tv = rt.borrow_mut(DirectTask, t)
+    let ch = rt.borrow_mut(DirectContext, child)
+    let head = spare_units(ctx)
+    let first = rt.load64(head)
+    let count = if first == 0 {
+        0
+    } else {
+        rt.borrow(DirectTask, first).waiter
+    }
+    let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
+    let cx = rt.borrow(DirectContext, ctx)
+    let kept = ch.unit_root == child
+        && (cx.sweep.owner | cx.block_observer) == 0
+        && (plain(ctx) || (cx.test_run != 0 && alloc_trace_state() == 0))
+        && count < spare_unit_limit()
+        && (
+            tv.status
+                | tv.cores
+                | header.flags
+                | ch.causes
+                | ch.cancel_cause
+                | ch.shared_sets
+                | ch.wasm_task
+                | ch.step_account
+                | ch.glue_depth
+                | ch.frame_record
+                | ch.owned_cells
+                | ch.unit_payer.provider_cells
+                | rt.load64(foreign_state(child))
+        )
+            == 0
+        && rt.atomic_load8(child + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+        && rt.atomic_load64(binding_claim(child), Acquire) == 0
+        && rt.atomic_load64(idle_task(child) + rt.offset_of(IdleTask, word), Acquire) == 0
+        && !any_readers()
+    // The last byte is the context's own. Any other one still names this payer.
+    if kept
+        && rt.atomic_load64(
+            context_payer(child, false) + rt.offset_of(DirectPayer, outstanding),
+            Acquire,
+        )
+            == 1 {
+        if ch.spare_units != 0 {
+            drop_spare_units(child)
+        }
+        if ch.has_slabs != 0 {
+            close_slabs(child)
+        }
+        credit_running(ctx, header.payer, header.charge)
+        tv.next = first
+        tv.waiter = count + 1
+        rt.store64(head, t)
+        true
+    } else {
+        false
+    }
+}
+
+// A spare stays registered and finished. Preserve the registry links, guard,
+// zero wait word and task identity until the next publication. close_slabs
+// emptied the slab lists and caches. Spawn writes the layout and account.
+@private_kernel
+fn take_unit(ctx: u64, payer: u64, charge: u64, amount: u64) -> u64 noalloc {
+    let head = spare_units(ctx)
+    let t = rt.load64(head)
+    if t != 0 {
+        let tv = rt.borrow_mut(DirectTask, t)
+        let child = tv.child
+        rt.store64(head, tv.next)
+        let ch = rt.borrow_mut(DirectContext, child)
+        let p = context_payer(child, false)
+        let account = rt.borrow_mut(DirectPayer, p)
+        account.room = amount
+        account.outstanding = 0
+        account.closed = 0
+        account.unit = 0
+        ch.payer = p
+        ch.scratch = child + rt.offset_of(DirectContext, fast_scratch)
+        ch.step_window = 65536
+        ch.stack_limit = 0
+        ch.reserved_56 = 0
+        ch.drain_state = 0
+        ch.check_frame = 0
+        ch.limit_depth = 0
+        ch.worker_count = 0
+        rt.zero(child + rt.offset_of(DirectContext, cancel_flag), 8)
+        ch.finalizer_state = 0
+        ch.reserve = 0
+        ch.lent_frames = 0
+        rt.zero(child + rt.offset_of(DirectContext, local_queue), bytes[TaskQueue])
+        ch.cores_splits = 0
+        ch.glue_stack = 0
+        ch.refund_flag = 0
+        ch.root_payer = p
+        ch.fast_scratch = 0
+        rt.zero(child + rt.offset_of(DirectContext, sweep), bytes[SweepState])
+        ch.step_tail = 0
+        rt.zero(child + rt.offset_of(DirectContext, foreign), bytes[ForeignRegistry])
+        ch.reserved_528 = 0
+        rt.zero(child + rt.offset_of(DirectContext, charge), bytes[DirectCharge])
+        ch.activity = 0
+        ch.mark_cancel = 0
+        ch.plain_blocks = 0
+        ch.causes_tail = 0
+        ch.refused_tries = 0
+        ch.causes_sited = 0
+        ch.mapped_read = 0
+        let idle = idle_task(child)
+        rt.zero(idle + rt.offset_of(IdleTask, expected), 16)
+        rt.zero(
+            idle + rt.offset_of(IdleTask, later),
+            bytes[IdleTask] - rt.offset_of(IdleTask, later),
+        )
+        ch.has_slabs = 0
+        rt.zero(child + rt.offset_of(DirectContext, unit_values), bytes[Inline[u64, 8]])
+        tv.sp = 0
+        tv.state = 0
+        tv.stack = 0
+        tv.prev = 0
+        tv.waiter = 0
+        rt.zero(
+            t + rt.offset_of(DirectTask, virtual_next),
+            rt.offset_of(DirectTask, clean_fn) - rt.offset_of(DirectTask, virtual_next),
+        )
+        tv.completion_slot = 0
+        let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
+        header.charge = charge
+        header.payer = payer
+    }
+    t
+}
+
 @private_kernel
 fn spawn_unit(
     ctx: u64,
@@ -292,26 +682,73 @@ fn spawn_unit(
         result.available = rt.load64(cx.payer)
     } else {
         let x = entry + 88
-        let charge = content_charge(ctx, x, input)
+        let flat = rt.load64(x + 8) == 0
+        let charge = if flat { 0 } else { content_charge(ctx, x, input) }
         if charge > n {
             result.requested = charge
             result.available = n
         } else {
-            let r = spawn(ctx, n, input, e.bridge, e.layout, site, true)
-            result.available = r.available
-            result.status = r.status
-            if r.task != 0 {
-                let tv = rt.borrow_mut(DirectTask, r.task)
+            let paid = take_charge(ctx, total)
+            let parent = if paid != 0 { paid } else { debit(cx.payer, total, false).ptr }
+            if parent == 0 {
+                result.available = rt.load64(cx.payer)
+            } else {
+                let spare = take_unit(ctx, parent, cost, n)
+                let t = if spare == 0 {
+                    let task = block(ctx, parent, bytes[DirectTask], 8, cost)
+                    let child = slab_block(ctx, rt.offset_of(DirectContext, binding_head), 0)
+                    init_context(child, ctx, cx.root, n, false)
+                    let fresh = rt.borrow_mut(DirectContext, child)
+                    fresh.task = task
+                    let record = rt.borrow_mut(DirectTask, task)
+                    record.child = child
+                    task
+                } else {
+                    spare
+                }
+                let tv = rt.borrow_mut(DirectTask, t)
                 let child = tv.child
                 let ch = rt.borrow_mut(DirectContext, child)
+                inherit_context(ctx, child, n, true)
+                let cooperative = cx.test_run != 0
+                let q = if cooperative {
+                    test_spawn(ctx, t, true)
+                    queue(ctx)
+                } else {
+                    t + rt.offset_of(DirectTask, unit_queue)
+                }
+                ch.queue = q
+                let mut f = rt.borrow_mut(Body, t + rt.offset_of(DirectTask, body))
+                f.run = e.bridge
+                task_values(
+                    ctx,
+                    t,
+                    child + rt.offset_of(DirectContext, unit_values),
+                    child + rt.offset_of(DirectContext, binding_head),
+                    e.layout,
+                )
+                if spare == 0 {
+                    register_task(ctx, child)
+                } else {
+                    reactivate_unit(child, t)
+                }
+                count_spawn(ctx)
+                if cooperative {
+                    enqueue(q, t)
+                } else {
+                    append_child(q, t)
+                }
                 let payer = ch.payer
                 let arg = tv.arg
-                rt.store64(payer, n - charge)
-                rt.store64(payer + 8, charge)
-                pack_item(ctx, x, input, arg, e.layout.input.size)
-                move_owners(ctx, x, arg, payer, false)
+                if flat {
+                    rt.copy(arg, input, e.layout.input.size)
+                } else {
+                    rt.store64(payer, n - charge)
+                    rt.store64(payer + 8, charge)
+                    pack_item(ctx, x, input, arg, e.layout.input.size)
+                    move_owners(ctx, x, arg, payer, false)
+                }
                 tv.rows = retain_rows(ctx, entry + 120)
-                let cooperative = cx.test_run != 0
                 let pool = if cooperative {
                     0
                 } else {
@@ -319,7 +756,7 @@ fn spawn_unit(
                 }
                 ch.pool = pool
                 if cores == 0 && !cooperative {
-                    schedule_spawn(pool, cx.unit_root, r.task)
+                    schedule_spawn(pool, cx.unit_root, t)
                 } else if cores != 0 {
                     // Commit the loan before the private dispatcher can see the unit.
                     rt.store64(cores + 8, rt.load64(cores + 8) - 1)
@@ -327,17 +764,17 @@ fn spawn_unit(
                     tv.cores = cores
                     if !cooperative {
                         let rc = hirsel_core_thread_start(
-                            r.task + bytes[Task] + rt.offset_of(DedicatedUnitTail, thread),
+                            t + bytes[Task] + rt.offset_of(DedicatedUnitTail, thread),
                             0,
                             dedicated_main,
-                            r.task,
+                            t,
                         )
                         if rc != 0 {
                             stop_unstarted(rt.borrow(DirectContext, cx.root).config, 1, rc)
                         }
                     }
                 }
-                result.task = r.task
+                result.task = t
                 result.requested = 0
             }
         }

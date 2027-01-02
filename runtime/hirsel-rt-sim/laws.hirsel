@@ -235,3 +235,138 @@ fn systematic_prefix_checks_identities() -> Result[(), ()] {
     assert(!search.record(mut s, next, []))
     Ok(())
 }
+
+fn post_after_gate(take gate: Client[u64], take output: Client[u64], key: u64) -> u64 {
+    result.unwrap(conn.send(gate, key))
+    result.unwrap(conn.send(output, key + 1))
+    key + 2
+}
+
+fn ordered_wakes(tasks: Tasks, mut world: sim.World) -> u64 {
+    let (a, ga) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let (b, gb) = result.unwrap(conn.new::[u64](1, bytes 0))
+    result.unwrap(conn.send(a, 0))
+    result.unwrap(conn.send(b, 0))
+    let (tx, x) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let (ty, y) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let mut left = result.unwrap(task.set::[u64](1))
+    let mut right = result.unwrap(task.set::[u64](1))
+    let mut s = result.unwrap(wait.set(4))
+    conn.watch(mut s, x, 11)
+    conn.watch(mut s, y, 21)
+    task.watch(mut s, left, 12)
+    task.watch(mut s, right, 22)
+    let l = task.spawn_unit(tasks, bytes 8192, take a, conn.client(tx), 10u64, post_after_gate)
+    let r = task.spawn_unit(tasks, bytes 8192, take b, conn.client(ty), 20u64, post_after_gate)
+    let _ = task.add(mut left, take l)
+    let _ = task.add(mut right, take r)
+    sim.enqueue(mut world, HelperEnd(1, 0), 10)
+    sim.enqueue(mut world, HelperEnd(2, 0), 20)
+    let mut order = 0u64
+    for _ in 0u64 .. 2 {
+        let Arrival(_, gate) = sim.step(mut world) else {
+            fail("expected a gate")
+        }
+        let start = if gate == 10 { conn.receive(ga) } else { conn.receive(gb) }
+        assert(result.unwrap(start) == 0)
+        let Ready(item) = wait.next(mut s, Never) else {
+            fail("missing message")
+        }
+        let data = if item == 11 { conn.try_receive(x) } else { conn.try_receive(y) }
+        assert(item == gate + 1 && result.unwrap(data) == item)
+        let Ready(end) = wait.next(mut s, Never) else {
+            fail("missing completion")
+        }
+        let done = if end == 12 { task.try_next(mut left) } else { task.try_next(mut right) }
+        let Some((id, take result_value)) = take done else {
+            fail("empty completion")
+        }
+        assert(end == gate + 2 && id == 0 && result.unwrap(take result_value) == end)
+        order = order * 10000 + item * 100 + end
+    }
+    order
+}
+
+@test
+fn wait_set_repeats_two_unit_input_order(tasks: Tasks) {
+    for seed in [0u64, 1u64, 7u64, 19u64, 331u64] {
+        let mut world = sim.start(seed, sim.profile(seed, Some(Uniform), None), true)
+        let order = ordered_wakes(tasks, mut world)
+        assert(order == 11122122 || order == 21221112)
+        let mut same = sim.start(seed, sim.profile(seed, Some(Uniform), None), false)
+        assert(ordered_wakes(tasks, mut same) == order)
+        let script = option.unwrap(sim.recording(take world, 1))
+        let mut replay = result.unwrap(sim.replay(take script, 1, false))
+        assert(ordered_wakes(tasks, mut replay) == order)
+    }
+}
+
+@test
+fn wait_set_rotates_rechecks_and_retires_slots() {
+    let (clock, _hand) = provide.clock(100, 0)
+    let mut s = result.unwrap(wait.set(2))
+    let Empty = wait.next(mut s, Never) else { fail("new set was populated") }
+    let (a, x) = channel.new::[u64](3)
+    let (b, y) = channel.new::[u64](1)
+    result.unwrap(channel.send(a, 1))
+    channel.watch(mut s, x, 7)
+    channel.watch(mut s, y, 9)
+    result.unwrap(channel.try_send(a, 2))
+    result.unwrap(channel.try_send(b, 3))
+    for key in [7u64, 9u64, 7u64, 9u64] {
+        let Ready(actual) = wait.next(mut s, At(clock, 100)) else { fail("lost readiness") }
+        assert(key == actual)
+    }
+    assert(result.unwrap(channel.try_receive(y)) == 3)
+    assert(result.unwrap(channel.try_receive(x)) == 1)
+    assert(result.unwrap(channel.try_receive(x)) == 2)
+    let TimedOut = wait.next(mut s, At(clock, 100)) else { fail("stale wake") }
+    drop(take a)
+    let Ready(7) = wait.next(mut s, Never) else { fail("missed close") }
+    drop(take x)
+    let (c, z) = channel.new::[u64](1)
+    channel.watch(mut s, z, 42)
+    result.unwrap(channel.send(c, 4))
+    let Ready(42) = wait.next(mut s, Never) else { fail("old key survived reuse") }
+    drop(take s)
+    let mut replacement = result.unwrap(wait.set(1))
+    channel.watch(mut replacement, z, 5)
+    let Ready(5) = wait.next(mut replacement, Never) else { fail("stale registration") }
+    drop(take z)
+    let Empty = wait.next(mut replacement, Never) else { fail("cleaned source remained") }
+}
+
+@test
+fn wait_set_charges_once_and_refunds_on_drop() {
+    assert(charge.wait_set(2) == Some(216))
+    assert(charge.wait_set(288230376151711743) == None)
+    let accepted = bound bytes 216 {
+        for _ in 0u64 .. 4 {
+            let s = result.unwrap(wait.set(2))
+            let Error(c) = wait.set(1) else { fail("unpaid set") }
+            assert(c.available == 0 && c.requested == 152)
+            drop(take s)
+        }
+    }
+    assert(result.is_ok(accepted))
+}
+
+fn wait_for_cancel(take source: Inbox[u64], clock: Clock) {
+    let mut s = result.unwrap(wait.set(1))
+    conn.watch(mut s, source, 1)
+    let _ = wait.next(mut s, At(clock, 100))
+    fail("cancelled wait returned")
+}
+
+@test
+fn wait_set_cancel_retires_deadline_and_source(tasks: Tasks) {
+    let (mono, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (client, source) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let mut child = task.spawn(tasks, bytes 8192, take source, mono, wait_for_cancel)
+    assert(clock.idle(mut hand) == Some(100))
+    task.cancel(mut child)
+    let Error(Cancelled(_)) = task.join(take child) else { fail("wait ignored cancellation") }
+    assert(clock.idle(mut hand) == None)
+    let Error(Closed(7)) = conn.send(client, 7) else { fail("cancelled wait held its inbox") }
+}

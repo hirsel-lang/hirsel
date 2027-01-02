@@ -462,35 +462,50 @@ fn watch_queue(w: u64, pool: u64) -> bool noalloc {
 // Only the running owner may append a child to the handoff FIFO. The
 // initial thread before the root migrates and dedicated threads post
 // publicly. A blocked owner is covered by the same watch as a sender.
+// A sole dispatcher has no thief, so its FIFO needs no lock. Its claims are
+// READY_TRANSIT, which a racing wake checks without the queue lock.
 @private_kernel
 fn schedule_spawn(pool: u64, unit: u64, t: u64) noalloc {
     let count = rt.load64(pool + rt.offset_of(Pool, count))
-    let owner = returning_worker(unit)
-    if owner == 0 {
+    let ucx = rt.borrow(DirectContext, unit)
+    let owner = worker_at(pool, ucx.worker_index)
+    if ucx.task == 0
+        || rt.atomic_load64(owner + rt.offset_of(Worker, running), Acquire) != ucx.task {
         publish_unit(pool, next_pool_spawn(pool, count), t)
     } else {
         let a = rt.borrow_mut(Worker, owner)
-        spin_lock(owner)
-        if count == 1 {
-            post_unit(owner, t, false)
-            spin_unlock(owner)
-        } else if a.queued == 0 {
-            let claim = (1 << 16) | a.index
+        let shared = count > 1
+        if shared {
+            spin_lock(owner)
+        }
+        if rt.atomic_load64(owner + rt.offset_of(Worker, queued), Acquire) == 0 {
+            let claim = handoff_claim(0, a.index, shared)
             let slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
             rt.atomic_store64(slot, claim, Release)
             rt.atomic_store64(owner + handoff_last_slot(), 0, Relaxed)
             link_unit(owner + rt.offset_of(Worker, handoffs), t)
             a.handoff_depth = a.handoff_depth + 1u32
-            trace_handoff_post(owner, t, claim, true)
+            trace_handoff_post(owner, t, claim, shared)
             let wake = if a.handoff_depth == handoff_capacity() {
+                if !shared {
+                    spin_lock(owner)
+                }
                 publish_handoffs(owner)
-            } else if watch_queue(owner, pool) {
+            } else if shared && watch_queue(owner, pool) {
                 1
             } else {
                 0
             }
+            if shared {
+                spin_unlock(owner)
+                wake_pool_n(pool, wake)
+            } else if wake != 0 {
+                spin_unlock(owner)
+            }
+        } else if !shared {
+            spin_lock(owner)
+            post_unit(owner, t, false)
             spin_unlock(owner)
-            wake_pool_n(pool, wake)
         } else {
             spin_unlock(owner)
             let target = a.spawn_cursor
@@ -660,6 +675,15 @@ fn returning_worker(unit: u64) -> u64 noalloc {
 @private_kernel
 fn handoff_capacity() -> u32 noalloc {
     256u32
+}
+
+@private_kernel
+fn handoff_claim(gen: u64, index: u64, shared: bool) -> u64 noalloc {
+    if shared {
+        gen | (1 << 16) | index
+    } else {
+        gen | (1 << 16) | (1 << 18) | index
+    }
 }
 
 // Bounds the turns taken from the FIFO before checking competing work.
@@ -902,11 +926,12 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
             let r = rt.borrow_mut(Worker, returning)
             // As for public work, a racing notification checks the ready
             // claim under the new owner's lock. Pop takes that same lock
-            // before marking the unit running, even on a sole dispatcher.
-            let next = (claim & 0xfffffffffff00000) | (1 << 16) | r.index
+            // before marking the unit running. A sole dispatcher takes no
+            // lock and exchanges a READY_TRANSIT claim instead.
+            let shared = rt.load64(pool + rt.offset_of(Pool, count)) > 1
+            let next = handoff_claim(claim & 0xfffffffffff00000, r.index, shared)
             retry = !claim_parked(pool, task, claim_slot, claim, next)
             if !retry {
-                let shared = rt.load64(pool + rt.offset_of(Pool, count)) > 1
                 let locked = shared || r.handoff_depth + 1u32 == handoff_capacity()
                 if locked {
                     spin_lock(returning)
@@ -1147,7 +1172,7 @@ fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
 fn finish_unit(t: u64, returning: u64) -> u64 noalloc {
     let join_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
     let waiter = rt.atomic_exchange64(join_slot, 1, AcqRel)
-    complete_task(t)
+    complete_task(t, waiter)
     let mut next = 0
     if waiter != 0 {
         if returning != 0 {
@@ -1171,89 +1196,6 @@ fn spare_units(ctx: u64) -> u64 noalloc {
     rt.borrow(DirectContext, ctx).unit_root + rt.offset_of(DirectContext, spare_units)
 }
 
-// Keeps the record, context and payer of a unit that ended normally for the
-// next child of this unit. Only the thread that runs this unit uses the list.
-// A unit that failed, was cancelled, still owes a credit or holds anything
-// else goes through free_context. `waiter` counts the units from here on.
-@private_kernel
-fn keep_unit(ctx: u64, t: u64, child: u64) -> bool noalloc {
-    let tv = rt.borrow_mut(DirectTask, t)
-    let ch = rt.borrow_mut(DirectContext, child)
-    let head = spare_units(ctx)
-    let first = rt.load64(head)
-    let count = if first == 0 {
-        0
-    } else {
-        rt.borrow(DirectTask, first).waiter
-    }
-    let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
-    let kept = ch.unit_root == child
-        && plain(ctx)
-        && unwatched(ctx)
-        && count < spare_unit_limit()
-        && (
-            tv.status
-                | tv.cores
-                | header.flags
-                | ch.causes
-                | ch.cancel_cause
-                | ch.shared_sets
-                | ch.wasm_task
-                | ch.step_account
-                | ch.glue_depth
-                | ch.frame_record
-                | ch.owned_cells
-                | rt.load64(foreign_state(child))
-        )
-            == 0
-        && rt.atomic_load8(child + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
-        && rt.atomic_load64(binding_claim(child), Acquire) == 0
-        && !any_readers()
-    if kept {
-        settle_unit(child)
-    }
-    // The last byte is the context's own. Any other one still names this payer.
-    if kept
-        && rt.atomic_load64(
-            context_payer(child, false) + rt.offset_of(DirectPayer, outstanding),
-            Acquire,
-        )
-            == 1 {
-        if ch.spare_units != 0 {
-            drop_spare_units(child)
-        }
-        if ch.has_slabs != 0 {
-            close_slabs(child)
-        }
-        credit_running(ctx, header.payer, header.charge)
-        tv.next = first
-        tv.waiter = count + 1
-        rt.store64(head, t)
-        true
-    } else {
-        false
-    }
-}
-
-// Nothing of the last child remains. Every byte of both records is cleared.
-@private_kernel
-fn take_unit(ctx: u64, payer: u64, charge: u64) -> u64 noalloc {
-    let head = spare_units(ctx)
-    let t = rt.load64(head)
-    if t != 0 {
-        let tv = rt.borrow_mut(DirectTask, t)
-        let child = tv.child
-        rt.store64(head, tv.next)
-        clear_payload(child, rt.offset_of(DirectContext, binding_head))
-        clear_payload(t, bytes[DirectTask])
-        tv.child = child
-        let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
-        header.charge = charge
-        header.payer = payer
-    }
-    t
-}
-
 @private_kernel
 fn drop_spare_units(ctx: u64) noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
@@ -1261,6 +1203,7 @@ fn drop_spare_units(ctx: u64) noalloc {
         let t = cx.spare_units
         let tv = rt.borrow(DirectTask, t)
         cx.spare_units = tv.next
+        unregister_task(tv.child)
         rt.wipe(tv.child + rt.offset_of(DirectContext, entropy), 96)
         let child = tv.child - bytes[BlockHeader]
         recycle_slot(rt.borrow(BlockHeader, child).base, child)
@@ -1447,6 +1390,43 @@ fn keeps_worker(w: u64, pool: u64, kept: u64) -> bool noalloc {
     }
 }
 
+// Marks a unit taken from a queue as running. The exchange pairs with the fence
+// of a wake that found READY_TRANSIT. Any other ready claim changes under the lock.
+@private_kernel
+fn claim_ready(claim_slot: u64, claim: u64, worker: u64) noalloc {
+    let running = ((claim & 0xfffffffffff00000) + (1 << 20)) | (1 << 17) | worker
+    if (claim & (1 << 18)) != 0 {
+        let prior = rt.atomic_exchange64(claim_slot, running, SeqCst)
+    } else {
+        rt.atomic_store64(claim_slot, running, Release)
+    }
+}
+
+// Claims the head of the FIFO. The caller holds the lock unless it is the sole
+// dispatcher.
+@private_kernel
+fn take_handoff(w: u64, shared: bool) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    a.handoff_budget = a.handoff_budget + 1u32
+    let slot = unlink_head(w + rt.offset_of(Worker, handoffs))
+    rt.atomic_store64(w + handoff_last_slot(), 0, Relaxed)
+    if a.handoff_moved != 0u32 {
+        a.handoff_moved = a.handoff_moved - 1u32
+    }
+    a.handoff_depth = a.handoff_depth - 1u32
+    let check = w + rt.offset_of(Worker, handoff_check)
+    if shared
+        && (a.handoff_depth < handoff_limit() || a.handoff_budget & 7u32 == 0u32)
+        && rt.atomic_load64(check, Relaxed) > 1 {
+        rt.atomic_store64(check, 1, Release)
+    }
+    let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+    let claim = rt.atomic_load64(claim_slot, Relaxed)
+    trace_handoff_claim(w, slot, claim, shared)
+    claim_ready(claim_slot, claim, a.index)
+    slot
+}
+
 // Bounds consecutive handoffs while any worker's queue holds a unit, since the
 // peer that owns it can still be waiting for a core.
 @private_kernel
@@ -1461,28 +1441,18 @@ fn pop_handoff(w: u64, pool: u64, timers: u64) -> u64 noalloc {
         }
     }
     if a.handoff_budget < handoff_limit() {
-        spin_lock(w)
-        let mut slot = 0
-        if a.handoffs != 0 {
-            a.handoff_budget = a.handoff_budget + 1u32
-            slot = unlink_head(w + rt.offset_of(Worker, handoffs))
-            rt.atomic_store64(w + handoff_last_slot(), 0, Relaxed)
-            if a.handoff_moved != 0u32 {
-                a.handoff_moved = a.handoff_moved - 1u32
-            }
-            a.handoff_depth = a.handoff_depth - 1u32
-            let check = w + rt.offset_of(Worker, handoff_check)
-            if (a.handoff_depth < handoff_limit() || a.handoff_budget & 7u32 == 0u32)
-                && rt.atomic_load64(check, Relaxed) > 1 {
-                rt.atomic_store64(check, 1, Release)
-            }
-            let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
-            let claim = rt.atomic_load64(claim_slot, Relaxed)
-            trace_handoff_claim(w, slot, claim)
-            let gen = (claim & 0xfffffffffff00000) + (1 << 20)
-            rt.atomic_store64(claim_slot, gen | (1 << 17) | a.index, Release)
+        let shared = rt.load64(pool + rt.offset_of(Pool, count)) > 1
+        if shared {
+            spin_lock(w)
         }
-        spin_unlock(w)
+        let slot = if a.handoffs != 0 {
+            take_handoff(w, shared)
+        } else {
+            0
+        }
+        if shared {
+            spin_unlock(w)
+        }
         slot
     } else {
         a.handoff_budget = 0u32

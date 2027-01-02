@@ -211,6 +211,7 @@ task bit. The head is followed by these fields in order:
 | 9 | refund | counted `u8`: 0 a plain refund, 1 the release of a counted charge, any other `Corrupt`; limit ordinal `varint`; amount `u64` |
 | 12 | posted read | nonzero reader ordinal `varint`; home stream `u32`; nonzero home register ordinal `varint`; kind `u8` (`Read` 0, `ReadIfNewerSome` 1, `ReadIfNewerNone` 2); nonzero `version` `varint`; `blob_digest` `[u8; 32]` (omitted for `ReadIfNewerNone`); nonzero `repeat_count` `varint`; nested handle count `varint` and receiver ordinals `varint` (omitted for `ReadIfNewerNone`) |
 | 13 | posted release | home stream `u32`; nonzero home register ordinal `varint` |
+| 14 | pool turn | home stream `u32`, the stream of the unit that first shared the pool; nonzero pool ordinal `varint` in that stream; turn `varint`, counted from 0 for each pool; items or permits available after the turn `varint` |
 
 - **Causes** are a count `varint` of at least 1, then each cause of the chain, primary
   first: its kind `u8` in `CauseKind`'s declared order (`Overflow` 0 to `Stack` 8), its

@@ -1,0 +1,202 @@
+// A recorded run numbers the turns of a shared pool under its lock. Each turn is an input
+// of the unit that took it. A replay gives the turns out in the recorded order, so the
+// counts, the items and the waiters are the same at each turn.
+type PoolTape {
+    turn: u64,
+    home: u64,
+    ordinal: u64,
+}
+
+@private_kernel
+fn shared_pool_bytes() -> u64 noalloc {
+    bytes[SharedItemPool] + bytes[PoolTape]
+}
+
+@private_kernel
+fn name_item_pool(ctx: u64, s: u64) noalloc {
+    let tape = s + bytes[SharedItemPool]
+    rt.zero(tape, bytes[PoolTape])
+    let state = task_tape(ctx)
+    if state != 0 {
+        let t = rt.borrow_mut(TapeRun, state)
+        t.pools = t.pools + 1
+        let named = rt.borrow_mut(PoolTape, tape)
+        named.home = t.stream
+        named.ordinal = t.pools
+    }
+}
+
+// The turn that the next record of this unit holds, or the largest number when the unit
+// has more polls or other records before its next turn.
+@private_kernel
+fn recorded_turn(ctx: u64, state: u64) -> u64 noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let mut turn = 0xffffffffffffffff
+    if arrival_tag(state) == 14 {
+        let end = t.next + 20 + rt.load32(t.next + 16)
+        let pos = rt.stack_alloc(8, 8)
+        rt.store64(pos, t.next + 22)
+        let point = tape_number(pos, end)
+        let n = tape_number(pos, end)
+        let size = tape_number(pos, end)
+        rt.store64(pos, rt.load64(pos) + 5)
+        let ordinal = tape_number(pos, end)
+        if point == t.point {
+            turn = tape_number(pos, end)
+        }
+    }
+    turn
+}
+
+@private_kernel
+fn begin_pool_turn(ctx: u64, p: u64) noalloc {
+    let state = task_tape(ctx)
+    let s = rt.borrow(ItemPoolState, p).watch
+    if state != 0 && rt.load64(state) == 2 && s != 0 {
+        let turn = recorded_turn(ctx, state)
+        if turn != 0xffffffffffffffff {
+            replay_gate(ctx, state, s + bytes[SharedItemPool], turn)
+        }
+    }
+}
+
+// A replayed wait that has no turn yet leaves the pool and looks at one with nothing to
+// take. A signal to a full-pool waiter stays in its ticket until the turn.
+@private_kernel
+fn pool_turn_state(ctx: u64, p: u64, q: u64, word: u64) -> u64 noalloc {
+    let early = 0x8000000000000000
+    let wanted = word - rt.offset_of(RingTicket, word) + rt.offset_of(RingTicket, data)
+    let state = task_tape(ctx)
+    if state == 0 || rt.load64(state) != 2 || q == p {
+        q
+    } else if recorded_turn(ctx, state) != 0xffffffffffffffff {
+        if rt.load64(wanted) == early {
+            rt.store64(wanted, 0)
+            rt.store64(word, 1)
+        }
+        q
+    } else {
+        if rt.load64(word) != 0 && rt.load64(wanted) == 0 {
+            rt.store64(wanted, early)
+        }
+        leave_item_pool(p, q)
+        let t = rt.borrow_mut(TapeRun, state)
+        t.idle_pool.state.capacity = 1
+        t.idle_pool.state.held = 1
+        state + rt.offset_of(TapeRun, idle_pool)
+    }
+}
+
+@private_kernel
+fn end_pool_turn(ctx: u64, p: u64, q: u64) noalloc {
+    if q != p {
+        let tape = rt.borrow_mut(PoolTape, q + bytes[SharedItemPool])
+        let turn = tape.turn
+        let home = tape.home
+        let ordinal = tape.ordinal
+        let left = rt.borrow(ItemPoolState, q).available
+        tape.turn = turn + 1
+        leave_item_pool(p, q)
+        let state = task_tape(ctx)
+        if state != 0 {
+            let t = rt.borrow(TapeRun, state)
+            let frame = t.block + 36
+            rt.store16(frame, 14)
+            let at = put_varint(frame + 2, t.point)
+            let data = frame + 64
+            rt.store8(data, 14)
+            rt.store32(data + 1, home)
+            let named = put_varint(data + 5, ordinal)
+            let n = put_varint(put_varint(named, turn), left) - data
+            checked_frame(state, put_field(put_varint(at, n), data, n), 7)
+        }
+    }
+}
+
+// A replayed wait consumes what the recorded one left, and never sleeps.
+@private_kernel
+fn park_item_pool(ctx: u64, p: u64, q: u64, word: u64, mark: u64, at: u64) noalloc {
+    let state = task_tape(ctx)
+    if q == p {
+        park_predicate(ctx, word, mark, at)
+    } else if state == 0 || rt.load64(state) != 2 {
+        park_conn(ctx, word, mark, at)
+    } else {
+        let t = rt.borrow(TapeRun, state)
+        let before = t.next
+        while t.next < t.end && t.end - t.next >= 29 && (rt.load8(t.next + 20) & 15) == 15 {
+            turn(ctx)
+        }
+        let root = ctx == rt.borrow(DirectContext, ctx).root
+        if before == t.next
+            && (
+                root && at == 0xffffffffffffffff && arrival_tag(state) != 14
+                    || !root && arrival_point(state) <= t.point
+            ) {
+            replay_difference(state, 7)
+        }
+    }
+}
+
+// A program's input names a pool by the unit that first shared it, not by its address.
+@private_kernel
+fn name_pool_inputs(entry: u64, input: u64, words: u64) noalloc {
+    let mut row = rt.load64(entry + 88)
+    let end = row + 32 * rt.load64(entry + 96)
+    while row < end {
+        if rt.load32(row + 8) == 131 {
+            let slot = rt.load64(row)
+            let s = rt.borrow(ItemPoolState, rt.load64(input + slot)).watch
+            let named = rt.borrow(PoolTape, s + bytes[SharedItemPool])
+            rt.store64(words + slot - 8, (named.home << 32) | named.ordinal)
+        }
+        row = row + 32
+    }
+}
+
+@private_kernel
+fn drive_unit(storage: u64) noalloc {
+    let unit = rt.borrow_mut(TapeRun, storage)
+    let q = unit.task + rt.offset_of(DirectTask, unit_queue)
+    while rt.load64(q) != 0 && unit.gate <= 1 {
+        if !run_one(q) {
+            replay_difference(storage, 6)
+        }
+    }
+    if rt.load64(q) == 0 {
+        unit.ended = 1
+    }
+}
+
+// Waits until the word at `gate` holds `need`. Helpers hand control back. The root runs the
+// helper whose gate is open, the one that stopped last first. Its gate is 1 until it runs.
+@private_kernel
+fn replay_gate(ctx: u64, state: u64, gate: u64, need: u64) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let root = rt.borrow_mut(TapeRun, task_tape(cx.root))
+    while rt.load64(gate) != need {
+        if ctx == cx.root {
+            let mut link = task_tape(cx.root) + rt.offset_of(TapeRun, gated)
+            let mut unit = rt.load64(link)
+            while unit != 0
+                && rt.load64(rt.borrow(TapeRun, unit).gate) != rt.borrow(TapeRun, unit).need {
+                link = unit + rt.offset_of(TapeRun, gated)
+                unit = rt.load64(link)
+            }
+            if unit == 0 {
+                replay_difference(state, 7)
+            }
+            let stopped = rt.borrow_mut(TapeRun, unit)
+            rt.store64(link, stopped.gated)
+            stopped.gate = 1
+            drive_unit(unit)
+        } else {
+            let t = rt.borrow_mut(TapeRun, state)
+            t.gate = gate
+            t.need = need
+            t.gated = root.gated
+            root.gated = state
+            turn(ctx)
+        }
+    }
+}

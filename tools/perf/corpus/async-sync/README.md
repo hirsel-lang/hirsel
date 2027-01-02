@@ -2,6 +2,20 @@
 
 Matched three-way benchmarks for channels, synchronization, select/race, cancellation, latest-value registers, and timers in Hirsel, Rust on Tokio (`=1.53.2`), and Go (`1.27.5`). Every kernel performs equal work and verifies an identical 64-bit digest across all three engines.
 
+## Four-channel selection
+
+Both select cases use four distinct capacity-eight word channels on one core.
+In `select_ready_4src_c1` the caller sends one word to each channel and selects
+four times. In `select_prodcons_4src_c1` four producers each send one increasing
+sequence while the consumer selects. The caller retains senders until timing
+ends so closure cannot win a selection. Each delivery contributes the sequence
+number plus 1000003 times the one-based channel index to the digest.
+
+Hirsel registers the four receivers before timing, waits for a key and calls
+`channel.try_receive` on that receiver. Go uses a four-arm `select`. Tokio
+rotates the starting index and uses `poll_recv` on up to four receivers in
+`poll_fn`. A pending selection registers the consumer's waker on all four.
+
 ## Protocol
 
 Each binary supports:

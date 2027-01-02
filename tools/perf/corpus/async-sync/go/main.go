@@ -29,6 +29,61 @@ type benchCase struct {
 	run        func(uint64) benchResult
 }
 
+func selectFour(rounds uint64, producers bool) benchResult {
+	ch := [4]chan uint64{}
+	for i := range ch {
+		ch[i] = make(chan uint64, 8)
+	}
+	selected := func() uint64 {
+		select {
+		case v := <-ch[0]:
+			return 1000003 + v
+		case v := <-ch[1]:
+			return 2*1000003 + v
+		case v := <-ch[2]:
+			return 3*1000003 + v
+		case v := <-ch[3]:
+			return 4*1000003 + v
+		}
+	}
+	var digest uint64
+	start := time.Now()
+	if producers {
+		var wg sync.WaitGroup
+		for _, tx := range ch {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := uint64(0); i < rounds; i++ {
+					tx <- i + 1
+				}
+			}()
+		}
+		for i := uint64(0); i < rounds*4; i++ {
+			digest += selected()
+		}
+		wg.Wait()
+	} else {
+		for i := uint64(0); i < rounds; i++ {
+			for _, tx := range ch {
+				tx <- i + 1
+			}
+			for range ch {
+				digest += selected()
+			}
+		}
+	}
+	return benchResult{elapsedNs: uint64(time.Since(start).Nanoseconds()), ops: rounds * 4, digest: digest}
+}
+
+func runSelectReady4srcC1(rounds uint64) benchResult {
+	return selectFour(rounds, false)
+}
+
+func runSelectProdcons4srcC1(rounds uint64) benchResult {
+	return selectFour(rounds, true)
+}
+
 func quantiles(samples []uint64) (uint64, uint64, uint64) {
 	n := len(samples)
 	if n == 0 {
@@ -993,6 +1048,8 @@ var cases = []benchCase{
 	{"chan_spsc_stream_word_c1", 4000, 1, 0, runChanSpscStreamWordC1},
 	{"chan_mpsc_contended_word_c1", 2000, 1, 0, runChanMpscContendedWordC1},
 	{"chan_oneshot_reqreply_c1", 20000, 1, 1, runChanOneshotReqreplyC1},
+	{"select_ready_4src_c1", 50000, 1, 0, runSelectReady4srcC1},
+	{"select_prodcons_4src_c1", 50000, 1, 0, runSelectProdcons4srcC1},
 	{"chan_create_drop_c1", 50000, 1, 0, runChanCreateDropC1},
 	{"chan_recv_timeout_ready_c1", 50000, 1, 0, runChanRecvTimeoutReadyC1},
 	{"timer_cancel_before_fire_c1", 100, 1, 0, runTimerCancelBeforeFireC1},

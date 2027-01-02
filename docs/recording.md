@@ -94,14 +94,20 @@ bindings follow the explicit source-free, sealed or plaintext policy described b
   refused.
 - A program with helper units can spawn shared and dedicated helpers, split
   cores, cancel, drop and join helpers, and collect completions with
-  `task.try_next`. A helper must be a named function with at most two `u64`
-  parameters and a `u64` result. Each successful spawn has an entry and a
+  `task.try_next`. A `WaitSet` can watch multiple such task sets. Their ends
+  share one sequence of parent takes, including their order relative to local
+  channel wakes. The [wait set](../core/front/fixtures/recording/wait-set.hirsel)
+  witness returns 0 or 42 according to which helper became ready first.
+  A helper must be a named function with at most two parameters, each a `u64`
+  or an `ItemPool`, and a `u64` result. Each operation on a pool that units
+  share is recorded with its turn, and a replay gives out the turns in the
+  same order. Each successful spawn has an entry and a
   separate stream. Replay checks the entry against the program's own function
   before running that stream on the same worker. Only the parent's recorded
   takes publish completions, in order. Loans use the recorded count and are
   returned on consumption. Replay starts no pool or dedicated thread.
 - The standalone entry excludes mixed local and helper spawns, helper step
-  bounds, timed completion waits, handle transfers, native foreign code,
+  bounds, timed completion waits, other handle transfers, native foreign code,
   program arguments, custom runtimes and other host
   effects. Independent selection of a helper, a candidate for a run with
   helper units and partial

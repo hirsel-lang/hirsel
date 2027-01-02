@@ -32,8 +32,9 @@ A handle of a Wasm foreign kind is plain but not `send`
 ([FFI-12](foreign.md#ffi-12-the-wasm-abi)).
 A plain `fn` is `send`; an owning closure is `own[send] fn` when every capture is `send`
 ([LANG-13](language.md#lang-13-callables)). Never `send`: `Rc`, region values, regions,
-scoped values, builders, task handles and pool leases. An `ItemPool[T]` handle is `send`
-when `T` is `send` and cannot cross units ([CONC-18](#conc-18-item-pools)). The check reads declarations and capture lists only.
+scoped values, builders, task handles, task sets, wait sets and pool leases. An `ItemPool[T]`
+handle is `send` when `T` is `send`, and `cross` when `T` is `cross`
+([CONC-18](#conc-18-item-pools)). The check reads declarations and capture lists only.
 
 `cross` is the narrower bound of values that may move to another unit
 ([CONC-15](#conc-15-units)); declaring `cross` also declares `send`. These are `cross`: the
@@ -243,10 +244,10 @@ type. All the following operations allocate nothing.
   order. Drain with `next` and `Never` through `Empty` to recover their outcomes.
 
 Insertion registers the child and rechecks its end. Already-ended children enter
-the ready tail in insertion order. Local ends follow cleanup. A helper posts its
-end to the parent's inbox and signals pending input. The parent takes arrivals in
-inbox order and appends them to the ready queue. This gives no global order across
-units. A wake alone transfers no result or credit. Removing and reusing a slot
+the ready tail in insertion order. Local ends follow cleanup. Each arriving helper
+end posts its slot directly to the same tail. When recording, the parent records
+that input order across all its watched sets. No global order across units is
+implied. A wake alone transfers no result or credit. Removing and reusing a slot
 cannot deliver an old end to its new occupant.
 
 The [standard task library](../../core/std/api/task.md) adds `task.value(take h)`,
@@ -317,8 +318,9 @@ deadline wins, the caller sees `Aborted` or `TimedOut` as from the host, and the
 returns `Error(Withdrawn)` with no effect on the caller, so a server commits its own state
 only after `reply` returns `Ok(())`.
 Spawn admission, including refused admission and helper starts, leaves cancellation
-pending. So do `set`, `len`, `add`, `try_add`, `remove`, `try_next` and `cancel_all`. Both `next` and
-`join_until` are cancellation points, including with an expired deadline.
+pending. So do `task.set`, `len`, `add`, `try_add`, `remove`, `try_next`, `cancel_all`,
+`wait.set` and each `watch`. The waits `task.next`, `task.join_until` and `wait.next`
+are cancellation points even with a ready source or an expired deadline.
 Entering a user function adds no cancellation point, even when its body may wait. A flow operation ends at its closure within the stages' step bounds and observes no cancellation. A task looping over flow operations observes cancellation only where it reaches an explicit cancellation point. Observing a request normally raises the cause `Cancelled`
 ([FAIL-2](failure.md#fail-2-causes)), which runs the task's cleanup. `host.wait_until`,
 `exec.wait` and `exec.signal` observe the request by returning a typed `Aborted` error.
@@ -386,7 +388,9 @@ Each unit ([CONC-15](#conc-15-units)) has one total order of **events**, over th
 that unit; a program that never starts a helper is one unit, so its run has one
 order. The events are: spawn, task end, cancellation requests and their
 observation, every `task.check_cancel()`, every `task.yield()`, publication by `send`, every `try_send` decision, delivery by `receive`, every `try_receive` decision, the `Closed` outcome of a blocking `send` or `receive`, every
-change of a channel's sender count, `join`, every `try_join` decision, channel close, every `latest.publish` and
+change of a channel's sender count, `join`, every `try_join` decision, channel close,
+each watch registration and removal, publication or withdrawal of readiness, every
+`wait.next` decision including its rotation of the ready queue, every `latest.publish` and
 `latest.read` and every change of a `Latest` root's handle count (CONC-13), each change of a pool handle count, each pool request,
 assignment, return, withdrawal, give and full test (CONC-18), every turn point ([MEM-30](budgets.md#mem-30-step-bounds)), every `task.widen` and
 `task.give_back` ([MEM-19](budgets.md#mem-19-limits)), every refund or hand-over that
@@ -508,17 +512,42 @@ type Hits: shareable + send { n: u64 }
 fn bump(mut a: Arc[Hits]) { a.n += 1 }                   // refused: OWN-12, not writable
 ```
 
-**One inbox per task.** A task that waits for several sources has one `Receiver` and
-waits on it with `receive` or `receive_until`. Each other source wakes it by sending a
-note on that receiver: a channel's producer sends after its `try_send`, a `Latest`
-publisher sends after `publish`, and a Room membership's reader sends after it queues a
-frame (`room_client.notify`, as for a shared receive, [NET-20](net.md#net-20-shared-receives)).
-A note coalesces. A full note channel drops it, because the waiter drains every source
-without waiting after any wake and only then parks again. Waking a task this way adds
-no event kind: each note is an ordinary channel event ([CONC-10](#conc-10-event-order)),
-and no state is shared. A multi-way `select` over several receivers, or over a channel
-and a `Latest`, is a non-goal: it would need a registration set at each wait and new
-event kinds in CONC-10, for waits that one note channel already covers.
+**Waiting on several sources.** A `WaitSet` is a resource owned by one task and
+cannot be sent. `wait.set(n)` reserves space for `n` registrations and returns
+`Ok(set)` or `Error(Capacity)` ([MEM-24](budgets.md#mem-24-logical-charges)).
+Zero raises `Bounds`. Register sources once, then wait as often as needed.
+
+```hirsel
+let mut pending = wait.set(3)?
+channel.watch(mut pending, jobs, 10)
+conn.watch(mut pending, requests, 20)
+task.watch(mut pending, children, 30)
+let result = wait.next(mut pending, until)
+```
+
+A `watch` associates the caller's `u64` key with a `Receiver[T]`, an `Inbox[T]`
+or a `TaskSet[R]`. The source keeps its ownership. Keys may repeat. Registering
+an already watched source, even with another set, or exceeding capacity raises
+`Bounds`. Cleaning either end retires the registration and its queued readiness
+before the slot can be reused. Cleaning the set leaves the sources intact.
+
+A receiver or inbox is ready if its `try_receive` would give an item or a
+terminal result, including `Closed`. A task set is ready if its `try_next`
+would return a completion. An empty task set remains registered. A source
+already ready at registration enters the ready tail then. Subsequent arrivals
+join the tail in event order. A source has at most one place in the queue.
+Draining it removes that place. A later arrival gives it a new place at the tail.
+
+`wait.next(mut pending, until)` checks for unshielded cancellation first, then
+rechecks the head. It returns `Ready(key)` and moves that source to the back
+without consuming the item or completion. The caller uses the source's ordinary
+operation to take it. Even a source that stays ready cannot overtake the others.
+Without a ready source, `Empty` means no registrations remain. Otherwise expiry
+gives `TimedOut`. With neither, the task parks until woken, then checks again in
+the same order. Expiry preserves every registration. Every exit retires the
+waiter and timer. Registration, a wake and selection each take constant work in
+the number of sources and allocate nothing. Cleaning the set visits its live
+registrations once. Waiting on a single source still uses its own operations.
 
 ### CONC-13: Latest
 
@@ -786,10 +815,15 @@ step bound or the absence of one; the first unit's entry is `main` with its gran
 root limit and the launch metadata ([launch](launch.md)). A unit's **inputs** are what
 reaches it from outside: the items and close of each inbox it holds and the outcome of each
 `conn.send` it issues (CONC-17), the version and snapshot observed by each `posted.read` or
-`posted.read_if_newer`, the end of each helper it owns, a cancellation request for
+`posted.read_if_newer`, its place among the operations on each item pool that units share
+(CONC-18), the end of each helper it owns, readiness arriving from another unit at any
+watched source, a cancellation request for
 its root, refunds sent to its limits by other units, and its providers' results. Two units
 with the same entry that receive the same inputs in the same order behave the same. The order
-in which inputs from different senders reach a unit is free. How many workers run the
+in which inputs from different senders reach a unit is free. A recording takes
+that order once for the receiving unit, including the relative order of readiness
+at different sources. Replay applies those inputs in the recorded order before
+the corresponding local decisions. How many workers run the
 units, which worker or thread runs a unit at any moment, and which thread carries out a
 host call while its unit waits are not observable. A pinned foreign interface fixes the
 thread its native code runs on ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)). That thread
@@ -1030,7 +1064,7 @@ list order. Its capacity is the list length. `pools.empty(capacity)` starts with
 vacant slots and `pools.permits(count)` starts with that many units of `()`.
 Zero capacity raises `Bounds`. Creation admits the whole pool
 ([MEM-24](budgets.md#mem-24-logical-charges)). Later operations need no allocation.
-`pools.handle(p)` adds a handle within the same unit. The last handle or lease
+`pools.handle(p)` adds a handle. The last handle or lease
 cleans remaining items in queue order and refunds the pool.
 
 `pools.acquire(p)` waits for the oldest available item and returns
@@ -1059,8 +1093,17 @@ true when every slot is available and false on expiry. Readiness wins over
 an expired deadline. Waiting operations observe cancellation under CONC-7.
 An abandoned request leaves the queue without taking anything.
 
-The unit's event order determines all assignments and observations. A
-deadline on a host clock uses the clock inputs of CONC-10. No pool handle
-can cross a unit boundary. Two tasks can deadlock by borrowing from two
-pools in opposite order. If all tasks inside one unit are then waiting
+A handle can move to another unit when `T` is `cross`: as an argument or result of a
+unit, or inside an item of a connection. The units then share one pool. Requests stay first
+come, first served over all of them, and items and permits keep their places. A lease never
+leaves its unit. A unit that fails or is cancelled gives up its requests and leases by the
+rules above. A pool whose items hold another pool cannot move to another unit. The pool and
+each item stay charged to the limit that admitted them, until the item leaves the pool or
+the pool ends.
+
+Within one unit the event order determines all assignments and observations. The operations
+on a shared pool have one order, and the place of each is an input of the unit that
+issued it (CONC-15). A recording keeps that order, and a replay follows it. A
+deadline on a host clock uses the clock inputs of CONC-10. Two tasks can deadlock by borrowing
+from two pools in opposite order. If all tasks inside one unit are then waiting
 with no possible wake, the run stops with `Deadlock`.

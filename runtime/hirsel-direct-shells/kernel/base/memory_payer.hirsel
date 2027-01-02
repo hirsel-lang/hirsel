@@ -148,24 +148,29 @@ fn drain_chain(first: u64, last: u64) noalloc {
 pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
     let flag = ctx + rt.offset_of(DirectContext, refund_flag)
     if rt.atomic_load64(flag, Relaxed) != 0 {
-        let seen = rt.atomic_exchange64(flag, 0, SeqCst)
-        if seen != 0 {
-            let cx = rt.borrow(DirectContext, ctx)
-            let mut first = cx.payer
-            let mut fs = cx.finalizer_state
-            while fs != 0 {
-                let scope = rt.borrow(RefundScope, fs)
-                // A cancellation shield has no grant and leaves the chain intact.
-                if scope.grant != 0 {
-                    drain_chain(first, scope.grant)
-                    first = scope.payer
-                }
-                fs = scope.previous
+        drain_refunds(ctx, flag)
+    }
+}
+
+@private_kernel
+fn drain_refunds(ctx: u64, flag: u64) noalloc {
+    let seen = rt.atomic_exchange64(flag, 0, SeqCst)
+    if seen != 0 {
+        let cx = rt.borrow(DirectContext, ctx)
+        let mut first = cx.payer
+        let mut fs = cx.finalizer_state
+        while fs != 0 {
+            let scope = rt.borrow(RefundScope, fs)
+            // A cancellation shield has no grant and leaves the chain intact.
+            if scope.grant != 0 {
+                drain_chain(first, scope.grant)
+                first = scope.payer
             }
-            drain_chain(first, cx.root_payer)
-            if seen > 1 {
-                drain_slab_inboxes(cx.unit_root)
-            }
+            fs = scope.previous
+        }
+        drain_chain(first, cx.root_payer)
+        if seen > 1 {
+            drain_slab_inboxes(cx.unit_root)
         }
     }
 }
@@ -221,7 +226,7 @@ fn open_payer(first: u64, n: u64) -> u64 noalloc {
 pub fn hirsel_core_refund(first: u64, n: u64) noalloc {
     let mut p = open_payer(first, n)
     while p != 0 {
-        p = if owner_credit(p, n) || join_batch(p, n) || post_credit(p, n) {
+        p = if owner_credit(p, n) || join_batch(p, n) || post_credit(p, n, true) {
             0
         } else {
             open_payer(p, n)
@@ -229,9 +234,9 @@ pub fn hirsel_core_refund(first: u64, n: u64) noalloc {
     }
 }
 
-// A nonempty batch has already signalled its owner under the payer
-// lock. Draining (including at close) takes it back to zero. A
-// successful publication can surrender the last pin on the payer.
+// A nonempty batch has a publisher responsible for signalling its owner.
+// Draining (including at close) takes it back to zero. A successful
+// publication can surrender the last pin on the payer.
 @private_kernel
 fn join_batch(p: u64, n: u64) -> bool noalloc {
     let addr = p + rt.offset_of(DirectPayer, refunds)
@@ -245,7 +250,7 @@ fn join_batch(p: u64, n: u64) -> bool noalloc {
 
 // False, with nothing changed, when the payer closed first.
 @private_kernel
-fn post_credit(p: u64, n: u64) -> bool noalloc {
+fn post_credit(p: u64, n: u64, slots: bool) -> bool noalloc {
     let mutex = p + rt.offset_of(DirectPayer, mutex)
     lock(mutex)
     let account = rt.borrow(DirectPayer, p)
@@ -253,7 +258,7 @@ fn post_credit(p: u64, n: u64) -> bool noalloc {
     let tls = rt.tls_get()
     if open && tls != account.owner {
         let flag = account.refund_flag
-        if tls == 0 {
+        if slots && tls == 0 {
             rt.atomic_store8(flag + 1, 1, Release)
         }
         rt.atomic_store8(flag, 1, Release)
@@ -411,6 +416,11 @@ fn settle_credit(ctx: u64) noalloc {
 // Hands the unspent room to the parent, which holds what is still out already.
 @private_kernel
 fn close_payer(p: u64) noalloc {
+    close_account(p, 0)
+}
+
+@private_kernel
+fn close_account(p: u64, waiter: u64) noalloc {
     let mutex = p + rt.offset_of(DirectPayer, mutex)
     // Only the owner writes an open balance. Even a queued refund still counts
     // against it, so an empty embedded payer has no other writer or pending credit.
@@ -438,5 +448,18 @@ fn close_payer(p: u64) noalloc {
             release_payer(p, left, 1)
         }
     }
-    hirsel_core_refund(parent, room)
+    if room != 0 && parent != 0 {
+        // The joiner's loan holds its root payer open through both stores.
+        if waiter != 0 && rt.borrow(DirectContext, waiter).root_payer == parent {
+            let prior = rt.atomic_fetch_add64(
+                parent + rt.offset_of(DirectPayer, refunds),
+                room,
+                AcqRel,
+            )
+            rt.atomic_store8(waiter + rt.offset_of(DirectContext, refund_flag), 1, Release)
+        } else if shared || rt.tls_get() != 0
+            || (!join_batch(parent, room) && !post_credit(parent, room, false)) {
+            hirsel_core_refund(parent, room)
+        }
+    }
 }

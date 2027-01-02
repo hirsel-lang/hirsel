@@ -61,7 +61,7 @@ fn item_pool_closed(p: u64, joining: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn item_pool_ready(ctx: u64, p: u64) noalloc {
+fn item_pool_wake(ctx: u64, p: u64) -> u64 noalloc {
     let q = rt.borrow(ItemPoolState, p)
     let head = q.takers
     let mut owed = 0
@@ -75,7 +75,12 @@ fn item_pool_ready(ctx: u64, p: u64) noalloc {
             t = rt.borrow(RingTicket, t).next
         }
     }
-    notify_owed(owed)
+    owed
+}
+
+@private_kernel
+fn item_pool_ready(ctx: u64, p: u64) noalloc {
+    notify_owed(item_pool_wake(ctx, p))
 }
 
 @private_kernel
@@ -91,19 +96,29 @@ fn item_pool_append(p: u64, slot: u64) noalloc {
 }
 
 @private_kernel
-fn item_pool_give(ctx: u64, p: u64, data: u64) -> Outcome noalloc {
+fn item_pool_store(p: u64, data: u64) noalloc {
     let q = rt.borrow_mut(ItemPoolState, p)
+    if q.size != 0 {
+        let slot = q.vacant
+        q.vacant = rt.load64(slot)
+        copy_item(slot + 8, data, q.size)
+        item_pool_append(p, slot)
+    }
+    q.available = q.available + 1
+}
+
+@private_kernel
+fn item_pool_give(ctx: u64, p: u64, data: u64) -> Outcome noalloc {
+    let q = rt.borrow(ItemPoolState, p)
     if q.available + q.held == q.capacity {
-        outcome(1, 0, 0u8)
-    } else {
-        if q.size != 0 {
-            let slot = q.vacant
-            q.vacant = rt.load64(slot)
-            copy_item(slot + 8, data, q.size)
-            item_pool_append(p, slot)
+        if q.watch != 0 {
+            shared_pool_give(ctx, p, data)
+        } else {
+            outcome(1, 0, 0u8)
         }
-        q.available = q.available + 1
-        if q.takers != 0 || q.observers != 0 || q.watch != 0 {
+    } else {
+        item_pool_store(p, data)
+        if q.takers != 0 || q.observers != 0 {
             item_pool_ready(ctx, p)
         }
         outcome(0, 0, 0u8)
@@ -128,7 +143,6 @@ fn item_pool_claim(p: u64, n: u64) -> Outcome noalloc {
 fn item_pool_wait(
     ctx: u64, p: u64, n: u64, until: u64, full: bool, site: u64,
 ) -> Outcome noalloc {
-    let q = rt.borrow_mut(ItemPoolState, p)
     let timed = until != 0 && rt.load64(until) != 0
     let clock = if timed { rt.load64(until + 8) } else { 0 }
     let at = if timed { rt.load64(until + 16) } else { 0xffffffffffffffff }
@@ -140,40 +154,59 @@ fn item_pool_wait(
     rt.store64(ticket + rt.offset_of(RingTicket, ctx), ctx)
     rt.store64(ticket + rt.offset_of(RingTicket, data), n)
     let word = ticket + rt.offset_of(RingTicket, word)
-    let head = if full {
-        p + rt.offset_of(ItemPoolState, observers)
+    let list = if full {
+        rt.offset_of(ItemPoolState, observers)
     } else {
-        p + rt.offset_of(ItemPoolState, takers)
+        rt.offset_of(ItemPoolState, takers)
     }
-    dlist_push(head, ticket, rt.offset_of(RingTicket, prev))
-    q.waiting = q.waiting + 1
+    // The pool can turn from local to shared during any wait of this task.
+    begin_pool_turn(ctx, p)
+    let mut q = enter_item_pool(p)
+    dlist_push(q + list, ticket, rt.offset_of(RingTicket, prev))
+    let joined = rt.borrow_mut(ItemPoolState, q)
+    joined.waiting = joined.waiting + 1
+    end_pool_turn(ctx, p, q)
     let mut result = outcome(1, 0, 0u8)
     let mut pending = true
     while pending {
         pending = false
         let status = hirsel_core_poll_cancel(ctx, site)
+        begin_pool_turn(ctx, p)
+        q = enter_item_pool(p)
+        q = pool_turn_state(ctx, p, q, word)
+        let state = rt.borrow(ItemPoolState, q)
         if status != 0u8 {
             result.status = status
-        } else if full && (q.available == q.capacity || rt.load64(word) != 0) {
+        } else if full && (state.available == state.capacity || rt.load64(word) != 0) {
             result.value = 0
-        } else if !full && q.takers == ticket && q.available >= n {
-            result = item_pool_claim(p, n)
-        } else if !full && item_pool_closed(p, 0) {
+        } else if !full && state.takers == ticket && state.available >= n {
+            result = item_pool_claim(q, n)
+        } else if !full && item_pool_closed(q, 0) {
             result.value = 2
-        } else if !timed || item_pool_time(ctx, virtual, clock, site) < at {
-            let stopped = trace_stop(ctx, 2, 1)
-            park_predicate(ctx, word, mark, at)
-            trace_run(ctx)
-            pending = true
+        } else {
+            rt.atomic_store64(word, 0, Release)
+            leave_item_pool(p, q)
+            if !timed || item_pool_time(ctx, virtual, clock, site) < at {
+                let stopped = trace_stop(ctx, 2, 1)
+                park_item_pool(ctx, p, q, word, mark, at)
+                trace_run(ctx)
+                pending = true
+            } else {
+                begin_pool_turn(ctx, p)
+                q = enter_item_pool(p)
+            }
         }
     }
-    dlist_unlink(head, ticket, rt.offset_of(RingTicket, prev))
-    q.waiting = q.waiting - 1
+    dlist_unlink(q + list, ticket, rt.offset_of(RingTicket, prev))
+    let left = rt.borrow_mut(ItemPoolState, q)
+    left.waiting = left.waiting - 1
+    let owed = item_pool_wake(ctx, q)
+    end_pool_turn(ctx, p, q)
     if virtual != 0 {
         retire(virtual, timer)
         hirsel_core_provider_unpin(virtual)
     }
-    item_pool_ready(ctx, p)
+    notify_owed(owed)
     result
 }
 
@@ -189,11 +222,15 @@ fn item_pool_take(ctx: u64, p: u64, data: u64, mode: u8, site: u64) -> Outcome n
     } else if mode == 8u8 {
         if q.available == q.capacity {
             outcome(0, 0, 0u8)
+        } else if q.watch != 0 {
+            shared_pool_take(ctx, p, 0, data, mode, site)
         } else {
             item_pool_wait(ctx, p, 0, data, true, site)
         }
     } else if q.takers == 0 && q.available >= n {
         item_pool_claim(p, n)
+    } else if q.watch != 0 {
+        shared_pool_take(ctx, p, n, data, mode, site)
     } else if item_pool_closed(p, 1) {
         outcome(2, 0, 0u8)
     } else if mode == 5u8 {
@@ -205,7 +242,7 @@ fn item_pool_take(ctx: u64, p: u64, data: u64, mode: u8, site: u64) -> Outcome n
 }
 
 @private_kernel
-fn item_pool_destroy(ctx: u64, p: u64) -> u8 noalloc {
+fn item_pool_clear(ctx: u64, p: u64) -> u8 noalloc {
     let q = rt.borrow_mut(ItemPoolState, p)
     let mut status = 0u8
     if q.clean != 0 {
@@ -217,14 +254,13 @@ fn item_pool_destroy(ctx: u64, p: u64) -> u8 noalloc {
             }
         }
     }
-    hirsel_core_free(p, q.charge)
     status
 }
 
+// Gives up one handle or one lease. `gone` leaves the slot of an item vacant.
 @private_kernel
-fn item_pool_release(ctx: u64, p: u64, value: u64, mode: u8) -> Outcome noalloc {
+fn item_pool_return(p: u64, value: u64, mode: u8, gone: bool) noalloc {
     let q = rt.borrow_mut(ItemPoolState, p)
-    let mut status = 0u8
     if mode == 11u8 {
         q.handles = q.handles - 1
     } else if q.size == 0 {
@@ -232,10 +268,7 @@ fn item_pool_release(ctx: u64, p: u64, value: u64, mode: u8) -> Outcome noalloc 
         if mode == 9u8 { q.available = q.available + value }
     } else {
         let slot = value - 8
-        if mode == 10u8 || rt.borrow(DirectContext, ctx).causes != 0 {
-            if mode != 10u8 && cleanup(ctx, p + rt.offset_of(ItemPoolState, clean), value) {
-                status = 1u8
-            }
+        if gone {
             rt.store64(slot, q.vacant)
             q.vacant = slot
         } else {
@@ -244,13 +277,28 @@ fn item_pool_release(ctx: u64, p: u64, value: u64, mode: u8) -> Outcome noalloc 
         }
         q.held = q.held - 1
     }
-    if q.handles == 0 && q.held == 0 {
-        let failed = item_pool_destroy(ctx, p)
-        if failed != 0u8 { status = failed }
-    } else if q.takers != 0 || q.observers != 0 || q.watch != 0 {
-        item_pool_ready(ctx, p)
+}
+
+@private_kernel
+fn item_pool_release(ctx: u64, p: u64, value: u64, mode: u8) -> Outcome noalloc {
+    let q = rt.borrow(ItemPoolState, p)
+    if q.watch != 0 {
+        shared_pool_release(ctx, p, value, mode)
+    } else {
+        let dirty = mode == 9u8 && q.size != 0 && rt.borrow(DirectContext, ctx).causes != 0
+        let mut status = 0u8
+        if dirty && cleanup(ctx, p + rt.offset_of(ItemPoolState, clean), value) {
+            status = 1u8
+        }
+        item_pool_return(p, value, mode, dirty || mode == 10u8)
+        if q.handles == 0 && q.held == 0 {
+            if item_pool_clear(ctx, p) != 0u8 { status = 1u8 }
+            hirsel_core_free(p, q.charge)
+        } else if q.takers != 0 || q.observers != 0 {
+            item_pool_ready(ctx, p)
+        }
+        outcome(0, 0, status)
     }
-    outcome(0, 0, status)
 }
 
 @private_kernel
@@ -261,7 +309,11 @@ pub fn hirsel_core_pool_io(ctx: u64, p: u64, data: u64, mode: u8, site: u64) -> 
         outcome(0, 0, 0u8)
     } else if mode == 2u8 {
         let q = rt.borrow_mut(ItemPoolState, p)
-        q.handles = q.handles + 1
+        if q.watch != 0 {
+            shared_pool_handle(ctx, p)
+        } else {
+            q.handles = q.handles + 1
+        }
         outcome(p, 0, 0u8)
     } else if mode == 3u8 {
         item_pool_give(ctx, p, data)

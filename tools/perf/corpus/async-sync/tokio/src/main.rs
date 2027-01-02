@@ -25,6 +25,62 @@ struct Case {
     has_latency: u64,
 }
 
+async fn selected(ch: &mut [(mpsc::Sender<u64>, mpsc::Receiver<u64>); 4], next: &mut usize) -> u64 {
+    use std::task::Poll;
+    std::future::poll_fn(|cx| {
+        for offset in 0..4 {
+            let i = (*next + offset) % 4;
+            if let Poll::Ready(value) = ch[i].1.poll_recv(cx) {
+                *next = (i + 1) % 4;
+                return Poll::Ready((i as u64 + 1) * 1000003 + value.unwrap());
+            }
+        }
+        Poll::Pending
+    }).await
+}
+
+async fn select_four(rounds: u64, producers: bool) -> BenchResult {
+    let mut ch = std::array::from_fn(|_| mpsc::channel::<u64>(8));
+    let mut next = 0;
+    let mut digest = 0u64;
+    let start = Instant::now();
+    if producers {
+        let jobs = std::array::from_fn::<_, 4, _>(|i| {
+            let tx = ch[i].0.clone();
+            tokio::spawn(async move {
+                for j in 0..rounds {
+                    tx.send(j + 1).await.unwrap();
+                }
+            })
+        });
+        for _ in 0..rounds * 4 {
+            digest = digest.wrapping_add(selected(&mut ch, &mut next).await);
+        }
+        for job in jobs {
+            job.await.unwrap();
+        }
+    } else {
+        for i in 0..rounds {
+            for (tx, _) in &ch {
+                tx.send(i + 1).await.unwrap();
+            }
+            for _ in 0..4 {
+                digest = digest.wrapping_add(selected(&mut ch, &mut next).await);
+            }
+        }
+    }
+    let elapsed = start.elapsed().as_nanos() as u64;
+    BenchResult { elapsed_ns: elapsed, ops: rounds * 4, digest, p50_ns: 0, p99_ns: 0, p999_ns: 0 }
+}
+
+async fn run_select_ready_4src_c1(rounds: u64) -> BenchResult {
+    select_four(rounds, false).await
+}
+
+async fn run_select_prodcons_4src_c1(rounds: u64) -> BenchResult {
+    select_four(rounds, true).await
+}
+
 const CASES: &[Case] = &[
     Case { name: "pool_semaphore_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
     Case { name: "pool_mutex_ready_c1", rounds: 500000, cores: 1, has_latency: 0 },
@@ -36,6 +92,8 @@ const CASES: &[Case] = &[
     Case { name: "chan_spsc_stream_word_c1", rounds: 4000, cores: 1, has_latency: 0 },
     Case { name: "chan_mpsc_contended_word_c1", rounds: 2000, cores: 1, has_latency: 0 },
     Case { name: "chan_oneshot_reqreply_c1", rounds: 20000, cores: 1, has_latency: 1 },
+    Case { name: "select_ready_4src_c1", rounds: 50000, cores: 1, has_latency: 0 },
+    Case { name: "select_prodcons_4src_c1", rounds: 50000, cores: 1, has_latency: 0 },
     Case { name: "chan_create_drop_c1", rounds: 50000, cores: 1, has_latency: 0 },
     Case { name: "chan_recv_timeout_ready_c1", rounds: 50000, cores: 1, has_latency: 0 },
     Case { name: "timer_cancel_before_fire_c1", rounds: 100, cores: 1, has_latency: 0 },
@@ -949,6 +1007,8 @@ fn main() {
             "chan_spsc_stream_word_c1" => run_chan_spsc_stream_word_c1(rounds).await,
             "chan_mpsc_contended_word_c1" => run_chan_mpsc_contended_word_c1(rounds).await,
             "chan_oneshot_reqreply_c1" => run_chan_oneshot_reqreply_c1(rounds).await,
+            "select_ready_4src_c1" => run_select_ready_4src_c1(rounds).await,
+            "select_prodcons_4src_c1" => run_select_prodcons_4src_c1(rounds).await,
             "chan_create_drop_c1" => run_chan_create_drop_c1(rounds).await,
             "chan_recv_timeout_ready_c1" => run_chan_recv_timeout_ready_c1(rounds).await,
             "timer_cancel_before_fire_c1" => run_timer_cancel_before_fire_c1(rounds).await,

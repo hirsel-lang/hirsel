@@ -727,10 +727,35 @@ static uint8_t held(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static uint8_t fresh_values(Word ctx, Word *result, Word *input) {
+    Word n = input[0], grant = input[1];
+    assert(budget(ctx) == grant);
+    for (Word j = 0; j < n; ++j) {
+        assert(result[j] == 0);
+        result[j] = grant + j;
+    }
+    assert(input[0] == n && input[1] == grant);
+    return 0;
+}
+
 // Units that follow one another leave workers of a wide pool without a thread.
 static uint8_t one_by_one(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     for (Word i = 0; i < 64; ++i) assert(collect(ctx, launch(ctx, echo, i, 4096)) == i);
+    Word before = budget(ctx);
+    for (Word n = 1; n <= 9; ++n) {
+        for (Word m = 2; m <= 9; ++m) {
+            Word grant = 1024 + n * 10 + m, input[9] = {n, grant}, result[9] = {0};
+            Word in = m * sizeof(Word), out_size = n * sizeof(Word);
+            Unit unit = {.bridge=fresh_values, .layout={{in, 8, in, 0}, {out_size, 8, out_size, 0}},
+                         .input={in}, .output={out_size}};
+            UnitSpawn child = hirsel_core_spawn_unit(ctx, 10, grant, input, &unit, 0);
+            assert(child.task && !child.status);
+            Join join = hirsel_core_join(ctx, child.task, result, 0);
+            assert(!join.kind && !join.status && budget(ctx) == before);
+            for (Word j = 0; j < n; ++j) assert(result[j] == grant + j);
+        }
+    }
     return 0;
 }
 

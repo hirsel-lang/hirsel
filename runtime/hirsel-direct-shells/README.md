@@ -212,7 +212,7 @@ operations. The request words below are 64 bits each.
 | 249 | Cores | 1 | unsigned 32-bit count | new split handle |
 | 249 | split Cores | 2 | 0 | 0 |
 | 249 | Cores | 3 | address of `[tasks, budget, input, entry]` | task handle |
-| 255 | 0 | 0–7 | completion operands below | outcome tag |
+| 255 | 0 | 0–14 | completion operands below | outcome tag |
 
 Op 255 uses `[handle, argument, timed, clock, deadline, destination]`. Only
 the words required by a mode need be present. Mode 0 takes capacity in word
@@ -224,13 +224,21 @@ Mode 3 requests cancellation of all members. Modes 4 and 5 take a ready result
 without and with waiting. Mode 6 waits on a single task. A take writes the
 ordinal to word zero and uses the ordinary join tags and result layout.
 Tags 3, 4 and 5 mean pending, empty and expired. Mode 7 takes the set address
-itself and abandons it. All modes refuse recording with the unsupported error.
+itself and abandons it. Mode 8 returns the member count.
+Mode 9 creates a WaitSet using the same operands as mode 0. Modes 10, 11 and 12
+take `[set, source, key]` for a receiver, inbox and task set respectively. Mode
+13 takes the set and deadline words. Its tags 0, 1 and 2 mean ready (key in
+`written`), timed out and empty. Mode 14 takes the WaitSet address itself and
+retires the registrations.
 
-The run registry lock protects both ends of a registration. Before completion
-the task's end word is zero or its unique slot address. Publication posts the
-slot to the set's inbox, signals the waiter and stores one. The owner splices
-the inbox into the ready queue at a take point under the same lock. Withdrawal
-under that lock retires the wake loan before stack or slot reuse.
+Publication and withdrawal of task slots share the registry lock. Each ready
+queue is intrusive and reuses its reserved slots. A watched source holds one
+word under its own lock or unit ownership. A nonzero word points at a slot
+until cleanup unlinks it. Plain channels alone need no queue lock. The first
+source that can post from another unit activates the guard before publishing
+its slot. Producers take the source lock before the queue guard. Selection
+only takes the queue guard. A recording shell drains pending helper arrivals
+in registry order at registrations, local publications and wait decisions.
 
 Op 32 reads return the count in both `value` and `written`. The reactor
 watches fd 0 for readiness without changing descriptor flags. Copies of

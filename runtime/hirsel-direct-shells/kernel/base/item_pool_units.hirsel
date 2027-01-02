@@ -1,0 +1,137 @@
+// A pool whose handle has reached another unit. The slots stay where they are, so a
+// lease keeps its address. Counts, order and waiters move here. `capacity`, `size` and
+// `clean` in the first header never change again. Its `available` stays 0 and its `held`
+// stays at the capacity, so each test of a local pool ends at `watch`, which leads here.
+type SharedItemPool {
+    state: ItemPoolState,
+    lock: u64,
+}
+
+// The caller's unit still is the only one that can reach the pool.
+@private_kernel
+fn share_item_pool(ctx: u64, p: u64) noalloc {
+    if p != 0 && rt.borrow(ItemPoolState, p).watch == 0 {
+        let s = block(ctx, 0, shared_pool_bytes(), 16, 0)
+        rt.copy(s, p, bytes[ItemPoolState])
+        rt.store64(s + rt.offset_of(SharedItemPool, lock), 0)
+        name_item_pool(ctx, s)
+        let q = rt.borrow_mut(ItemPoolState, p)
+        q.available = 0
+        q.held = q.capacity
+        q.first = 0
+        q.last = 0
+        q.vacant = 0
+        q.takers = 0
+        q.observers = 0
+        q.waiting = 0
+        q.watch = s
+    }
+}
+
+// The state to read and change, with its lock held when units share it.
+@private_kernel
+fn enter_item_pool(p: u64) -> u64 noalloc {
+    let s = rt.borrow(ItemPoolState, p).watch
+    if s == 0 {
+        p
+    } else {
+        spin_lock(s + rt.offset_of(SharedItemPool, lock))
+        s
+    }
+}
+
+@private_kernel
+fn leave_item_pool(p: u64, q: u64) noalloc {
+    if q != p {
+        spin_unlock(q + rt.offset_of(SharedItemPool, lock))
+    }
+}
+
+@private_kernel
+fn shared_pool_handle(ctx: u64, p: u64) noalloc {
+    begin_pool_turn(ctx, p)
+    let s = enter_item_pool(p)
+    let q = rt.borrow_mut(ItemPoolState, s)
+    q.handles = q.handles + 1
+    end_pool_turn(ctx, p, s)
+}
+
+@private_kernel
+fn shared_pool_give(ctx: u64, p: u64, data: u64) -> Outcome noalloc {
+    begin_pool_turn(ctx, p)
+    let s = enter_item_pool(p)
+    let q = rt.borrow(ItemPoolState, s)
+    let full = q.available + q.held == q.capacity
+    let mut owed = 0
+    if !full {
+        item_pool_store(s, data)
+        progress(ctx)
+        owed = item_pool_wake(ctx, s)
+    }
+    end_pool_turn(ctx, p, s)
+    notify_owed(owed)
+    outcome(rt.u64(full), 0, 0u8)
+}
+
+// The first attempt of a request, before it owns a ticket.
+@private_kernel
+fn shared_pool_take(ctx: u64, p: u64, n: u64, data: u64, mode: u8, site: u64) -> Outcome noalloc {
+    begin_pool_turn(ctx, p)
+    let s = enter_item_pool(p)
+    let q = rt.borrow(ItemPoolState, s)
+    let full = mode == 8u8
+    let mut result = outcome(1, 0, 0u8)
+    if full && q.available == q.capacity {
+        result.value = 0
+    } else if !full && q.takers == 0 && q.available >= n {
+        result = item_pool_claim(s, n)
+        progress(ctx)
+    } else if !full && item_pool_closed(s, 1) {
+        result.value = 2
+    }
+    end_pool_turn(ctx, p, s)
+    if result.value == 1 && mode != 5u8 {
+        let until = if full || mode == 6u8 {
+            data
+        } else {
+            0
+        }
+        item_pool_wait(ctx, p, n, until, full, site)
+    } else {
+        result
+    }
+}
+
+// A dirty item is cleaned before its slot is vacant and outside the lock.
+@private_kernel
+fn shared_pool_release(ctx: u64, p: u64, value: u64, mode: u8) -> Outcome noalloc {
+    let clean = p + rt.offset_of(ItemPoolState, clean)
+    let item = mode != 11u8 && rt.borrow(ItemPoolState, p).size != 0
+    let dirty = item && mode == 9u8 && rt.borrow(DirectContext, ctx).causes != 0
+    let mut status = 0u8
+    if dirty && cleanup(ctx, clean, value) {
+        status = 1u8
+    }
+    begin_pool_turn(ctx, p)
+    let s = enter_item_pool(p)
+    item_pool_return(s, value, mode, dirty || mode == 10u8)
+    progress(ctx)
+    let q = rt.borrow(ItemPoolState, s)
+    let last = q.handles == 0 && q.held == 0
+    let owed = if last {
+        0
+    } else {
+        item_pool_wake(ctx, s)
+    }
+    end_pool_turn(ctx, p, s)
+    if last {
+        if item_pool_clear(ctx, s) != 0u8 {
+            status = 1u8
+        }
+        discard(s)
+        hirsel_core_free(p, rt.borrow(ItemPoolState, p).charge)
+    } else {
+        notify_owed(owed)
+    }
+    outcome(0, 0, status)
+}

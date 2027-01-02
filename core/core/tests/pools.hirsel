@@ -248,3 +248,146 @@ fn empty_record_and_owned_item_are_not_permits(tasks: Tasks) {
         fail("missed cleanup")
     }
 }
+
+// A unit that gets an item marks it, lets the others run and finds its own mark. The
+// entries an item gathers come from every unit that had it.
+type Shelf: cross {
+    owner: u64,
+    seen: List[u64]
+}
+
+fn shelf_rounds(take p: ItemPool[Shelf], id: u64, rounds: u64) -> u64 {
+    for i in 0u64 .. rounds {
+        let mut l = result.unwrap(pools.acquire(p))
+        assert(l.owner == 0)
+        l.owner = id
+        task.yield()
+        assert(l.owner == id)
+        list.push(mut l.seen, id)
+        l.owner = 0
+        drop(take l)
+    }
+    id
+}
+
+fn contend(tasks: Tasks, units: u64) {
+    let p = pools.new([Shelf(owner: 0, seen: []), Shelf(owner: 0, seen: [])])
+    let first = result.unwrap(pools.acquire(p))
+    let mut running: List[Task[u64]] = []
+    for id in 1u64 ..= units {
+        list.push(
+            mut running,
+            task.spawn_unit(tasks, bytes 262144, pools.handle(p), id, 40u64, shelf_rounds),
+        )
+    }
+    drop(take first)
+    for take t in take running {
+        let _ = result.unwrap(task.join(take t))
+    }
+    assert(pools.full_until(p, Never))
+    let a_lease = result.unwrap(pools.try_acquire(p))
+    let a = pools.keep(take a_lease)
+    let b_lease = result.unwrap(pools.try_acquire(p))
+    let b = pools.keep(take b_lease)
+    let mut counts = [0u64, 0u64, 0u64, 0u64, 0u64]
+    for id in a.seen {
+        counts[id] += 1
+    }
+    for id in b.seen {
+        counts[id] += 1
+    }
+    for id in 1u64 ..= units {
+        assert(counts[id] == 40)
+    }
+    assert(list.len(a.seen) + list.len(b.seen) == units * 40)
+}
+
+@test
+fn units_share_items(tasks: Tasks) {
+    contend(tasks, 2)
+    contend(tasks, 4)
+}
+
+fn take_permits(take p: ItemPool[()], count: u64, take ready: Client[u64]) -> u64 {
+    result.unwrap(conn.send(ready, count))
+    let l = result.unwrap(pools.acquire_many(p, count))
+    count
+}
+
+fn trap_holding(take p: ItemPool[Shelf], take sem: ItemPool[()]) {
+    let mut item = result.unwrap(pools.acquire(p))
+    let permit = result.unwrap(pools.acquire(sem))
+    item.owner = 9
+    fail("broken")
+}
+
+@test
+fn units_lose_no_permit(tasks: Tasks) {
+    let sem = pools.permits(2)
+    let held = result.unwrap(pools.acquire(sem))
+    let (ready, inbox) = result.unwrap(conn.new::[u64](2, bytes 0))
+    let mut large = task.spawn_unit(
+        tasks,
+        bytes 262144,
+        pools.handle(sem),
+        2u64,
+        conn.client(ready),
+        take_permits,
+    )
+    assert(result.unwrap(conn.receive(inbox)) == 2)
+    task.cancel(mut large)
+    let Error(Cancelled(_)) = task.join(take large) else {
+        fail("did not cancel a waiting unit")
+    }
+    let free = result.unwrap(pools.try_acquire(sem))
+    drop(take free)
+    drop(take held)
+    let p = pools.new([Shelf(owner: 0, seen: [])])
+    let broken = task.spawn_unit(
+        tasks,
+        bytes 262144,
+        pools.handle(p),
+        pools.handle(sem),
+        trap_holding,
+    )
+    let Error(Failed(_)) = task.join(take broken) else {
+        fail("success")
+    }
+    let Error(Closed) = pools.try_acquire(p) else {
+        fail("reused the item of a broken unit")
+    }
+    assert(pools.full_until(sem, Never))
+}
+
+type Parcel: cross {
+    label: String,
+    pool: Option[ItemPool[Shelf]]
+}
+
+fn make_pool(take out: Client[Parcel]) -> ItemPool[Shelf] {
+    let p = pools.new([Shelf(owner: 0, seen: [1, 2, 3])])
+    let parcel = Parcel(label: "one", pool: Some(pools.handle(p)))
+    result.unwrap(conn.send(out, take parcel))
+    p
+}
+
+@test
+fn pool_outlives_its_unit(tasks: Tasks) {
+    let (out, inbox) = result.unwrap(conn.new::[Parcel](1, bytes 65536))
+    let maker = task.spawn_unit(tasks, bytes 262144, take out, make_pool)
+    let p = result.unwrap(task.join(take maker))
+    let Parcel(label: label, pool: Some(q)) = result.unwrap(conn.receive(inbox)) else {
+        fail("no pool")
+    }
+    assert(label == "one")
+    let mut l = result.unwrap(pools.acquire(p))
+    let Error(Empty) = pools.try_acquire(q) else {
+        fail("two pools")
+    }
+    list.push(mut l.seen, 4)
+    drop(take p)
+    drop(take l)
+    let kept_lease = result.unwrap(pools.acquire(q))
+    let kept = pools.keep(take kept_lease)
+    assert(list.len(kept.seen) == 4 && kept.seen[3] == 4)
+}

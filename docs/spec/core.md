@@ -42,6 +42,7 @@ fn unknown() -> u64 { missing() }                       // refused: LANG-7, miss
 | `hashbank` | [hashbank](../../core/core/hashbank.hirsel) | Hash bank, MEM-30 |
 | `seq`, `indexed`, `writer` | [seq](../../core/core/seq.hirsel), [indexed](../../core/core/indexed.hirsel), [writer](../../core/core/writer.hirsel) | MEM-4, MEM-12 |
 | `task`, `channel` | [task](../../core/core/task.hirsel), [channel](../../core/core/channel.hirsel) | CONC-1 to CONC-11, CONC-15 |
+| `wait` | [wait](../../core/core/wait.hirsel) | CONC-7, CONC-10, CONC-12 |
 | `conn` | [conn](../../core/core/conn.hirsel) | CONC-17 |
 | `latest` | [latest](../../core/core/latest.hirsel) | CONC-13 |
 | `shared` | [shared](../../core/core/shared.hirsel) | CONC-15 |
@@ -111,6 +112,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Child[T]` | plain | `shareable`, `send`, `key` | 16 | nothing |
 | `SpanBuilder[T, in r]`, `Builder[T, in r]` | own, affine | none | 16 | region reference, opaque owner |
 | `Unique` | plain | `shareable`, `send`, `key` | 8 | nothing |
+| `WaitSet` | resource, mechanical | none | 8 | resource |
 | `Task[R]`, `TaskSet[R]` | resource, mechanical | none | 8 | resource, and R's |
 | `Sender[T]`, `Receiver[T]` | resource, mechanical | `send` | 24 | communication resource (LANG-14), and T's |
 | `ItemPool[T]` ([CONC-18](tasks.md#conc-18-item-pools)) | resource, mechanical | `send` | 8 | communication resource and T's |
@@ -158,7 +160,7 @@ cells, which were charged when each cause was raised
 ([SEM-6](semantics.md#sem-6-iteration)), primary cause first, binding a view of each cause as
 a `Cause`, whose `kind` is a `CauseKind`. The core declarations
 that have bodies (`Option`, `Result`, `Capacity`, `OutOfTime`, the error types) have the summaries OWN-2
-computes, with `Option` and `Result` taking bounds as tuples do. `Task[R]` and `TaskSet[R]` are never `send`
+computes, with `Option` and `Result` taking bounds as tuples do. `WaitSet`, `Task[R]` and `TaskSet[R]` are never `send`
 ([CONC-2](tasks.md#conc-2-the-send-bound)); `R: send` constrains the
 result stored by a handle or set. `Cell[T]` is a handle to a separately admitted node that owns a
 cell's payload, and `Log[E: inert]` is the `log` module's opaque library type over a
