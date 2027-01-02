@@ -67,3 +67,102 @@ fn settle_unit(unit: u64) noalloc {
         }
     }
 }
+
+// A pooled child keeps what it did not spend of its grant until its join, so a finished child
+// does not write to an account that its spawner and its siblings use. The spawner collects it
+// earlier when it lacks the room for an admission, so each refusal still counts every child
+// that had ended. The children spawned next, as many as that pass visited, return their room
+// as they end, so refusals in a row don't each visit every task.
+@private_kernel
+fn lend_room(ctx: u64, child: u64) noalloc {
+    if plain(ctx) {
+        let unit = rt.borrow(DirectContext, ctx).unit_root
+        let state = rt.borrow_mut(IdleTask, idle_task(unit))
+        if state.ext.refused != 0 {
+            state.ext.refused = state.ext.refused - 1
+        } else {
+            rt.atomic_store64(room_keeper(child), unit, Relaxed)
+            state.ext.waiting = state.ext.waiting + 1
+        }
+    }
+}
+
+@private_kernel
+fn room_keeper(unit: u64) -> u64 noalloc {
+    idle_task(unit) + rt.offset_of(IdleTask, ext) + rt.offset_of(IdleTaskExt, keeper)
+}
+
+@private_kernel
+fn keeps_room(ctx: u64) -> bool noalloc {
+    rt.borrow(DirectContext, ctx).unit_root == ctx
+        && rt.atomic_load64(room_keeper(ctx), Relaxed) != 0
+}
+
+// Under the child's wait guard, which collect_kept takes as well.
+@private_kernel
+fn leave_room(ctx: u64, p: u64) noalloc {
+    let word = room_keeper(ctx)
+    let keeper = rt.atomic_load64(word, Relaxed)
+    if keeper != 0 {
+        rt.atomic_store64(word, keeper + 1, Relaxed)
+    } else {
+        let account = rt.borrow_mut(DirectPayer, p)
+        let room = account.room
+        account.room = 0
+        hirsel_core_refund(account.parent, room)
+    }
+}
+
+// The task record names the same account, so one credit returns both.
+@private_kernel
+fn take_room(t: u64, child: u64) noalloc {
+    let word = room_keeper(child)
+    if rt.atomic_load64(word, Relaxed) != 0 {
+        let account = rt.borrow_mut(DirectPayer, context_payer(child, false))
+        let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
+        header.charge = header.charge + account.room
+        account.room = 0
+        rt.atomic_store64(word, 0, Relaxed)
+    }
+}
+
+@private_kernel
+fn collect_rooms(ctx: u64) noalloc {
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    if unit != 0
+        && rt.borrow(IdleTask, idle_task(unit)).ext.waiting != 0
+        && bound_unit() == unit {
+        collect_kept(unit)
+    }
+}
+
+@private_kernel
+fn collect_kept(unit: u64) noalloc {
+    let root = rt.borrow(DirectContext, unit).root
+    let mut visited = 0
+    lock_registry(root)
+    let mut at = root
+    while at != 0 {
+        if rt.borrow(DirectContext, at).unit_root == at {
+            let word = room_keeper(at)
+            if (rt.atomic_load64(word, Relaxed) & 0xfffffffffffffffe) == unit {
+                spin_lock(guard(at))
+                let ended = (rt.atomic_load64(word, Relaxed) & 1) != 0
+                rt.atomic_store64(word, 0, Relaxed)
+                spin_unlock(guard(at))
+                if ended {
+                    let account = rt.borrow_mut(DirectPayer, context_payer(at, false))
+                    let room = account.room
+                    account.room = 0
+                    hirsel_core_refund(account.parent, room)
+                }
+            }
+        }
+        visited = visited + 1
+        at = rt.load64(task_wait(at))
+    }
+    unlock_registry(root)
+    let state = rt.borrow_mut(IdleTask, idle_task(unit))
+    state.ext.waiting = 0
+    state.ext.refused = visited
+}
