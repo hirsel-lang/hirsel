@@ -14,7 +14,8 @@ fn journal_projector_prefix(
 ) -> Result[(), Error] {
     let dir = disk_test_directory(d)
     let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
-    let limits = Limits(rows: 16, byte_limit: 65536, postings: 4096)
+    // One row a page, so the pass is open with its target held before its image.
+    let limits = Limits(rows: 1, byte_limit: 65536, postings: 4096)
     let mut db = open_funded(tasks, dir, c, r, options)?
     let single = single_projector_fixture(mut db, Migrate, cadence())?
     let zero = pages.projector_pin_name("fixture", 0)
@@ -34,20 +35,17 @@ fn journal_projector_prefix(
     let seq = file_seq(db)
     let start = file_end(db)
     bounded_put(mut db, single.source_table, 2, 20)?
+    bounded_put(mut db, single.source_table, 3, 30)?
     let target = snapshot(db)
-    let wanted = step_until_pin_request(mut db, limits)?
-    assert(wanted == next)
-    assert(relief_gate(db) == ReleaseWrites)
-    let before = file_end(db)
-    let held = tend(mut db, limits) ?=> projector_refusal
-    if let Cut(Install) = held.did {} else {
-        fail("the live target did not install in one holder quantum")
-    }
-    assert(file_end(db) == before + 35 + string.byte_len(next))
+    open_held_pass(mut db)?
     assert(projector_pin_count(db) == 2 && !has_tend_flight(db))
     assert(version(option.unwrap(owned_pin(db, ProjectorPin, next))) == version(target))
     if prefix >= 1 {
-        let _ = project_step_law(mut db, limits)?
+        for _ in 0u64 .. 4 {
+            if let Folded(_) = project_step_law(mut db, limits)? {
+                break
+            }
+        }
         assert(pin_release_queued(db.tend.pin_releases, old))
         if prefix == 2 {
             let after_image = file_end(db)
@@ -62,12 +60,12 @@ fn journal_projector_prefix(
     assert(file_seq(db) == seq && db.accounting.checkpointed == gen)
     assert(journal.first_live(disk_state(db).retention) == first && file_end(db) > start)
     let expected: List[(u64, Option[u64])] = if prefix == 0 {
-        [(2u64, Some(20u64))]
+        [(2u64, Some(20u64)), (3u64, Some(30u64))]
     } else {
         list.new()
     }
     let old_tail = read_single_tail(reader(db)?, target, single.decl, single.source_table, None)?
-    assert(old_tail == Some([(2u64, Some(20u64))]))
+    assert(old_tail == Some([(2u64, Some(20u64)), (3u64, Some(30u64))]))
     close_without_cut(take db)?
     let checked = scrub_directory(dir, c)?
     assert(checked.faults == 0 && checked.journal > 0)
@@ -116,6 +114,7 @@ fn journal_projector_prefix(
     let latest = single_projector_fixture(mut final_db, Open, cadence())?
     let committed = read_projection(final_db, latest.decl)?
     assert(projected_row(final_db, latest.image_table, committed.generations, 2)? == Some(20u64))
+    assert(projected_row(final_db, latest.image_table, committed.generations, 3)? == Some(30u64))
     assert(projector_pin_count(final_db) == 1 && option.is_some(pinned(final_db, zero)))
     close(take final_db)
 }
@@ -1065,4 +1064,134 @@ fn test_projector_pin_work_starves_no_projector(
         fail("TEND-9 turns: the history published too little to take turns")
     }
     close(take db)
+}
+
+// Writes land before every quantum, so a pin taken from a cut would meet a
+// target main has left and owe a checkpoint to every image. A pass holds its
+// target as it opens, so cuts answer only to the bytes written: each resets
+// `since_cut`, which one of them must carry past `checkpoint_bytes`. Images
+// keep publishing, and the floor of the journal keeps moving, throughout.
+fn law_constant_writes_cut_by_bytes(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    rows: u64,
+) -> Result[(), Error] {
+    let limits = Limits(rows, byte_limit: 65536, postings: 4096)
+    let mut settings = default_settings()
+    settings.checkpoint_bytes = Some(65536u64)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, settings))
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let quick = Cadence(tail: 2, ratio: 1, generations: 4)
+    let fixture = projector_fixture(mut db, Migrate, Own, quick)?
+    project_until_idle(mut db, limits)?
+    let _ = tend_until_idle(mut db)?
+    let quarter = 400u64
+    let mut images = 0u64
+    let mut cuts = 0u64
+    let mut written = 0u64
+    for part in 0u64 .. 4 {
+        let images_before = images
+        let floor = journal.first_live(disk_state(db).retention).n
+        for n in 0 .. quarter {
+            let generation = db.accounting.checkpointed
+            let (seq, end) = (file_seq(db).n, file_end(db))
+            churn(mut db, fixture.source_table, part * quarter + n)?
+            let debt = tend(mut db, limits) ?=> projector_refusal
+            if let Projected(name, Folded(_)) = debt.did {
+                if name == "fixture" {
+                    images += 1
+                }
+            }
+            if db.accounting.checkpointed != generation {
+                cuts += 1
+            }
+            written += if file_seq(db).n == seq {
+                file_end(db) - end
+            } else {
+                file_end(db)
+            }
+        }
+        if images == images_before {
+            fail("constant writes: no image published in quarter \(part) at \(rows) rows")
+        }
+        if journal.first_live(disk_state(db).retention).n == floor {
+            fail("constant writes: no checkpoint covered quarter \(part) at \(rows) rows")
+        }
+        if !projection_matches_rebuild(mut db, fixture, 24)? {
+            fail("constant writes: the image and its tail differ from the source")
+        }
+    }
+    if cuts > written / options.checkpoint_bytes {
+        fail("constant writes: \(cuts) cuts for \(written) bytes and \(images) images")
+    }
+    let _ = tend_until_idle(mut db)?
+    if projector_pin_count(db) != 2 || !projection_matches_rebuild(mut db, fixture, 24)? {
+        fail("constant writes: the settled projectors kept a hold or lost a change")
+    }
+    close_without_cut(take db)?
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let loaded = projector_fixture(mut reopened, Open, Own, quick)?
+    if !projection_matches_rebuild(mut reopened, loaded, 24)? {
+        fail("constant writes: the recovered image differs from the source")
+    }
+    close(take reopened)
+}
+
+// A fold refused on its opening page, or on a later page of an open pass,
+// leaves only the pin of the image before it, and `rebuild` publishes again.
+fn law_refused_fold_keeps_no_hold(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    opened: bool,
+) -> Result[(), Error] {
+    let limits = Limits(rows: 1, byte_limit: 65536, postings: 4096)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, disk_test_directory(d), c, r, options)?
+    let fixture = owed_projector_declare(mut db, Migrate, true)?
+    bounded_put(mut db, fixture.source, 1, 1)?
+    project_until_idle(mut db, limits)?
+    let _ = tend_until_idle(mut db)?
+    for key in 2u64 .. 6 {
+        bounded_put(mut db, fixture.source, key, key)?
+    }
+    if opened {
+        open_held_pass(mut db)?
+    }
+    owed_gate(mut db, fixture, 6, true)?
+    if !owed_project_refused(mut db, limits)? {
+        fail("refused fold: the closed gate did not refuse the fold")
+    }
+    let _ = tend_until_idle(mut db)?
+    if projector_pin_count(db) != 1 {
+        fail("refused fold: the projector kept its hold of a pass that ended")
+    }
+    owed_gate(mut db, fixture, 6, false)?
+    let _ = rebuild(mut db, "fixture")?
+    project_until_idle(mut db, limits)?
+    let _ = tend_until_idle(mut db)?
+    if projector_pin_count(db) != 1 {
+        fail("refused fold: the rebuilt image does not hold exactly its pin")
+    }
+    close(take db)
+}
+
+@test
+fn projector_passes_hold_targets_without_cuts(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] {
+    for rows in [2u64, 64u64] {
+        law_constant_writes_cut_by_bytes(d, c, r, tasks, rows)?
+    }
+    for opened in [false, true] {
+        law_refused_fold_keeps_no_hold(d, c, r, tasks, opened)?
+    }
+    Ok(())
 }

@@ -315,11 +315,7 @@ fn projected_row_at(
 
 // The source's changes after the projection's position, read from its pin as
 // a reader reads the tail: key to Some(value) or None for a delete.
-fn tail_rows(
-    db: Db,
-    fixture: ProjectorFixture,
-    slot: u8,
-) -> Result[Map[u64, Option[u64]], Error] {
+fn tail_rows(db: Db, fixture: ProjectorFixture, slot: u8) -> Result[Map[u64, Option[u64]], Error] {
     let mut rows: Map[u64, Option[u64]] = map.new()
     let Some(
         take base,
@@ -923,12 +919,7 @@ fn declare_projector_source(mut d: Declare) -> Result[Table[u64, u64], Error] {
 }
 
 @test
-fn read_only_projector_limits_law(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-) -> Result[(), Error] {
+fn read_only_projector_limits_law(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] {
     let directory = disk_test_directory(d)
     let mut sizing = default_settings()
     sizing.limits = Some(small_place_limits())
@@ -1220,12 +1211,7 @@ fn first_follower_versions(
 // A follower source holds no pin: the projection keeps its position as a
 // checkpoint, and folds the whole source again when that checkpoint is gone.
 @test
-fn test_follower_projector_floor(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-) -> Result[(), Error] {
+fn test_follower_projector_floor(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] {
     manifest.disk_io(host.mkdir(d, "follower-projector"))?
     let directory = (manifest.disk_io(host.open_dir(d, "follower-projector")))?
     let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
@@ -1475,9 +1461,22 @@ fn projector_pin_count(db: Db) -> u64 {
     total
 }
 
+// A pass takes its pin from a cut only where its opening step cannot journal
+// the hold. Every quantum that may open one here runs with the journal full,
+// so `limits` must fold the pass in one page.
 fn step_until_pin_request(mut db: Db, limits: Limits) -> Result[String, Error] {
     for _ in 0u64 .. 256 {
-        let _ = tend(mut db, limits) ?=> projector_refusal
+        let mut bound = true
+        for held in db.projectors {
+            bound = bound && option.is_some(read_admitted_projection(db, held.state.decl)?.binding)
+        }
+        let credit = db.call_streams.keyed_credit.journal
+        if bound {
+            db.call_streams.keyed_credit.journal = 18446744073709551615
+        }
+        let stepped = tend(mut db, limits)
+        db.call_streams.keyed_credit.journal = credit
+        let _ = stepped ?=> projector_refusal
         if let Some((asked, _)) = db.tend.pin_request {
             return Ok(clone(asked))
         }
@@ -1565,7 +1564,47 @@ fn test_projector_redeclare_invalidates_pin_request(
         }
         close(take db)?
     }
+    // Case 4: an open pass holds its target through the journal, then is
+    // re-declared without the projector.
+    {
+        let dir = disk_test_directory(d)
+        let mut db = open_funded(tasks, dir, c, r, options)?
+        let fixture = projector_fixture(mut db, Migrate, Own, cadence())?
+        for key in 0u64 .. 4 {
+            bounded_put(mut db, fixture.source_table, key, key)?
+        }
+        open_held_pass(mut db)?
+        declare_tables_without_projectors(mut db)?
+        let _ = tend_until_idle(mut db)?
+        if projector_pin_count(db) != 0 {
+            fail("re-declaration kept the hold of a pass it dropped")
+        }
+        close(take db)?
+    }
     Ok(())
+}
+
+// Steps "fixture" until a pass is open past its first page, with its target
+// held ahead of any image and no cut behind the hold.
+fn open_held_pass(mut db: Db) -> Result[(), Error] {
+    let before = db.accounting.checkpointed
+    let held = projector_pin_count(db)
+    for _ in 0u64 .. 64 {
+        let stepped = project_step_law(mut db, Limits(rows: 1, byte_limit: 4096, postings: 4096))?
+        if let Paged(rows) = stepped {
+            if rows == 0 {
+                continue
+            }
+            if projector_pin_count(db) <= held
+                || has_tend_flight(db)
+                || option.is_some(db.tend.pin_request)
+                || db.accounting.checkpointed != before {
+                fail("an opening pass did not hold its target through the journal")
+            }
+            return Ok(())
+        }
+    }
+    fail("projector: no pass stayed open past its first page")
 }
 
 type SingleProjector {
@@ -1574,11 +1613,7 @@ type SingleProjector {
     image_table: Table[(u32, u64), Slot]
 }
 
-fn single_projector_fixture(
-    mut db: Db,
-    mode: Mode,
-    c: Cadence,
-) -> Result[SingleProjector, Error] {
+fn single_projector_fixture(mut db: Db, mode: Mode, c: Cadence) -> Result[SingleProjector, Error] {
     let mut d = declare(db, mode)?
     let key = std.codec.key_u64()
     let value = std.codec.of_u64()
@@ -1779,15 +1814,18 @@ fn test_projector_stale_pin_release_keeps_snapshot(
 }
 
 // A publishing pin installed ahead of its commit sits in the slot the image
-// does not name. A new registration's first step queues that pin for release,
-// and with the head unmoved its publish then reuses the same pin. `in_flight`
-// re-registers once more after the release's cut has pinned.
+// does not name. A new registration's first step queues that pin for release.
+// A cut's pin leaves the head unmoved, so the next publish reuses it; `paged`
+// holds the pin of an open pass instead, whose page moved the head, so the
+// next pass needs the slot again. `in_flight` re-registers once more after
+// the release's cut has pinned.
 fn law_reused_pin_outlives_its_release(
     d: Dir,
     c: Clock,
     r: Random,
     tasks: Tasks,
     in_flight: bool,
+    paged: bool,
 ) -> Result[(), Error] {
     let limits = Limits(rows: 8, byte_limit: 4096, postings: 4096)
     let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
@@ -1798,13 +1836,19 @@ fn law_reused_pin_outlives_its_release(
     let _ = tend_until_idle(mut db)?
     bounded_put(mut db, single.source_table, 2, 20)?
     let wanted = pages.projector_pin_name("fixture", 1)
-    let mut installed = false
+    if paged {
+        bounded_put(mut db, single.source_table, 3, 30)?
+        open_held_pass(mut db)?
+    } else {
+        let _ = step_until_pin_request(mut db, limits)?
+    }
+    let mut installed = option.is_some(owned_pin(db, ProjectorPin, wanted))
     for _ in 0u64 .. 256 {
-        let _ = tend(mut db, limits) ?=> projector_refusal
-        if option.is_some(owned_pin(db, ProjectorPin, wanted)) {
-            installed = true
+        if installed {
             break
         }
+        let _ = tend(mut db, limits) ?=> projector_refusal
+        installed = option.is_some(owned_pin(db, ProjectorPin, wanted))
     }
     let Some(before) = read_projection(db, single.decl)?.image else {
         fail("reused pin law: first image did not publish")
@@ -1862,8 +1906,11 @@ fn test_projector_reused_pin_outlives_its_release(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] {
-    law_reused_pin_outlives_its_release(d, c, r, tasks, false)?
-    law_reused_pin_outlives_its_release(d, c, r, tasks, true)
+    for paged in [false, true] {
+        law_reused_pin_outlives_its_release(d, c, r, tasks, false, paged)?
+        law_reused_pin_outlives_its_release(d, c, r, tasks, true, paged)?
+    }
+    Ok(())
 }
 
 fn bytes_projector_apply_law(
@@ -1914,12 +1961,7 @@ fn fill_bytes_rows(
     Ok(())
 }
 
-fn delete_bytes_rows(
-    mut db: Db,
-    t: Table[u64, Bytes],
-    start: u64,
-    end: u64,
-) -> Result[(), Error] {
+fn delete_bytes_rows(mut db: Db, t: Table[u64, Bytes], start: u64, end: u64) -> Result[(), Error] {
     let mut at = start
     while at < end limit end - start {
         let stop = order.min(at + 64, end)
@@ -2196,14 +2238,13 @@ fn test_projector_refused_pin_cut_returns_refusal(
 }
 
 // TEND-9: a projector whose step waits on pin work (its own requested pin or
-// the cut carrying it, another projector's request, or a cut releasing the
-// pin of the slot it publishes into) is served no quantum until that work
-// ends. So a projector waits at most twice in a row before it publishes: once
-// on a pin another projector requested, once on its own. Two Local projectors
-// publish over a churned source on a Directory store, whose cuts take several
-// quanta, with commits landing between quanta. Without the skip, each
-// projector quantum during a pin cut builds the publishing page again and
-// waits again.
+// the cut carrying it, another projector's request, or the slot its opening
+// pass holds its target in) is served no quantum until that work ends. So a
+// projector waits once before it publishes. Two Local projectors publish over
+// a churned source on a Directory store, whose cuts take several quanta, with
+// commits landing between quanta. Even rounds open during a cut; odd rounds
+// open with a pin requested from one. Without the skip, each projector
+// quantum during that cut builds its page again and waits again.
 @test
 fn test_projector_pin_wait_takes_no_quanta(
     d: Dir,
@@ -2214,6 +2255,7 @@ fn test_projector_pin_wait_takes_no_quanta(
     let directory = disk_test_directory(d)
     let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
     let narrow = Limits(rows: 2, byte_limit: 4096, postings: 4096)
+    let wide = Limits(rows: 64, byte_limit: 65536, postings: 4096)
     let quick = Cadence(tail: 1, ratio: 1, generations: 16)
     let mut db = open_funded(tasks, directory, c, r, options)?
     let fixture = projector_fixture(mut db, Migrate, Own, quick)?
@@ -2226,6 +2268,32 @@ fn test_projector_pin_wait_takes_no_quanta(
     for round in 0u64 .. 12 {
         churn(mut db, fixture.source_table, round)?
         let mut quanta = 0u64
+        let limits = if round % 2 == 0 {
+            narrow
+        } else {
+            wide
+        }
+        if round % 2 == 0 {
+            // A cut that no due bytes put ahead of the projectors, as one for
+            // another projector's pin.
+            let _ = tend2_pin(mut db)?
+            if let Some(take flight) = replace(mut db.tend.flight, None) {
+                let mut beside = take flight
+                beside.commit_pin = false
+                db.tend.flight = Some(take beside)
+            }
+        } else {
+            let asked = step_until_pin_request(mut db, limits)?
+            let asker = if asked == pages.projector_pin_name("fixture", 0)
+                || asked == pages.projector_pin_name("fixture", 1) {
+                "fixture"
+            } else {
+                "whole"
+            }
+            map.insert(mut waiting, string.from(asker), 1)
+            // Main leaves the requested version, so its cut takes many quanta.
+            bounded_put(mut db, fixture.second_table, round, round)?
+        }
         loop forever {
             if quanta == 4096 {
                 fail("TEND-9 law: tend never went idle")
@@ -2233,13 +2301,13 @@ fn test_projector_pin_wait_takes_no_quanta(
             if quanta < 40 && quanta % 5 == 4 {
                 churn(mut db, fixture.source_table, 1000 + round * 64 + quanta)?
             }
-            let debt = tend(mut db, narrow) ?=> projector_refusal
+            let debt = tend(mut db, limits) ?=> projector_refusal
             quanta += 1
             match debt.did {
                 Projected(name, Paged(0)) => {
                     waits += 1
                     let streak = option.unwrap_or(option.copied(map.get(waiting, name)), 0u64) + 1
-                    if streak > 2 {
+                    if streak > 1 {
                         fail("TEND-9 law: a projector waiting on pin work was served again")
                     }
                     map.insert(mut waiting, clone(name), streak)
@@ -2272,8 +2340,10 @@ fn test_projector_pin_wait_takes_no_quanta(
             }
         }
     }
-    if publishes < 12 || waits < publishes {
-        fail("TEND-9 law: the history published too little to exercise pin waits")
+    if publishes < 12 || waits < 5 {
+        fail(
+            "TEND-9 law: the history published too little to exercise pin waits: \(publishes) images, \(waits) waits",
+        )
     }
     if !projection_matches_rebuild(mut db, fixture, 24)? {
         fail("TEND-9 law: the projection no longer matches the source")

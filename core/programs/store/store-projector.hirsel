@@ -447,11 +447,7 @@ type ProjectorState {
 type DeclaredProjector {
     source: u32,
     state: ProjectorState,
-    run: own[send] fn(
-        mut ProjectorState,
-        mut Db,
-        Limits,
-    ) -> Result[Stepped, ProjectError[Error]]
+    run: own[send] fn(mut ProjectorState, mut Db, Limits) -> Result[Stepped, ProjectError[Error]]
 }
 
 // Registers `decl` as the projection of `source` by `fold`, at cadence `c`,
@@ -553,11 +549,7 @@ fn register_projector[K, V, E: inert + send](
 fn projector_run[K, V, E: inert + send](
     take source: Table[K, V],
     take fold: Fold[E, K, V, Error],
-) -> own[send] fn(
-    mut ProjectorState,
-    mut Db,
-    Limits,
-) -> Result[Stepped, ProjectError[Error]] {
+) -> own[send] fn(mut ProjectorState, mut Db, Limits) -> Result[Stepped, ProjectError[Error]] {
     let stepper: own[send] fn(
         mut ProjectorState,
         mut Db,
@@ -686,10 +678,7 @@ pub fn projection_row(tx: Tx, decl: ProjectionDecl) -> Result[Projection, Error]
 
 // The row is read from the projection's Memory table, so this reader needs
 // no pager pool (§1.14 "The row").
-fn read_admitted_projection(
-    db: Db,
-    decl: ProjectionDecl,
-) -> Result[AdmittedProjection, Error] {
+fn read_admitted_projection(db: Db, decl: ProjectionDecl) -> Result[AdmittedProjection, Error] {
     let current = snapshot(db)
     match get(plain_reader(db.store, open_token(db))?, current, decl.rows, decl.name)? {
         Some(take row) => admit_projection(take row),
@@ -776,10 +765,7 @@ fn held_projection_target[K, V](
     }
 }
 
-fn exact_follower_checkpoint(
-    mut remote: Follower,
-    wanted: u64,
-) -> Result[Option[Snapshot], Error] {
+fn exact_follower_checkpoint(mut remote: Follower, wanted: u64) -> Result[Option[Snapshot], Error] {
     match follower_floor(mut remote, wanted) {
         Ok(Some(take captured)) if version(captured) == wanted => Ok(Some(take captured)),
         Ok(None | Some(..)) => Ok(None),
@@ -826,6 +812,10 @@ fn projection_page[K, V](
 // requests go one at a time. PinOpen: no request is pending, so the step
 // requests the pin.
 type PinWork = PinReleasing | PinHolds | PinArriving | PinRefused | PinAsked | PinTaken | PinOpen
+
+// What a Local projector's last step waited for: the pin of a publishing
+// page's target, or the slot an opening pass holds its target in.
+type PinWait = ImagePin(String, Snapshot) | FreeSlot(String)
 
 fn projector_pin_work(db: Db, name: String, target: Snapshot) -> PinWork {
     if pin_release_in_flight(db, name) {
@@ -875,20 +865,17 @@ fn pin_projection_target[K, V](
     row: AdmittedProjection,
     target: Snapshot,
 ) -> Result[Option[PinSlot], Error] {
-    let slot = match view row.published {
-        PublishedCoverage(image) => other_pin_slot(image.slot),
-        UnpublishedCoverage(_) => Slot0,
-    }
     let Local = p.from else {
         return Ok(Some(Slot0))
     }
+    let slot = publishing_slot(row)
     let name = pages.projector_pin_name(p.decl.name, pin_slot_byte(slot))
     let found = projector_pin_work(db, name, target)
     // The image is about to name this slot, so its pin is no longer stale. A
     // release already in a cut drops the pin at its install, and the pin is
     // requested again after it; a release still queued is withdrawn.
     if let PinReleasing = found {
-        map.insert(mut db.tend.pinning, clone(p.decl.name), (take name, clone(target)))
+        map.insert(mut db.tend.pinning, clone(p.decl.name), ImagePin(take name, clone(target)))
         return Ok(None)
     }
     cancel_pin_release(mut db, name)
@@ -902,7 +889,7 @@ fn pin_projection_target[K, V](
         }
         return Error(take problem)
     }
-    map.insert(mut db.tend.pinning, clone(p.decl.name), (clone(name), clone(target)))
+    map.insert(mut db.tend.pinning, clone(p.decl.name), ImagePin(clone(name), clone(target)))
     // One request at a time: another projector's waits for its cut.
     let free = match found {
         PinAsked => true,
@@ -917,6 +904,87 @@ fn pin_projection_target[K, V](
         db.tend.pin_request = Some((take name, clone(target)))
     }
     Ok(None)
+}
+
+// Holds a Local pass's target when the pass opens. Main still stands at the
+// target, so one journal record holds it, and later writes leave the pass its
+// version. Ok(false) is a wait for the slot: a cut in flight would leave the
+// pass to a second cut, and the slot's old pin is released first. A store
+// that cannot journal the hold, or a release the cut class refused, leaves
+// the pin to the publishing step's request.
+fn hold_projection_target[K, V](
+    p: Projector[K, V],
+    mut db: Db,
+    row: AdmittedProjection,
+    target: Snapshot,
+) -> Result[bool, Error] {
+    let Local = p.from else {
+        return Ok(true)
+    }
+    if option.is_some(p.target) || !directory_journal(db) || atomic_cut(db) {
+        return Ok(true)
+    }
+    let name = publishing_pin_name(p.decl.name, row)
+    if !has_tend_flight(db) {
+        if projector_pin_holds(db, name, target) {
+            cancel_pin_release(mut db, name)
+            return Ok(true)
+        }
+        if pin_index(db, ProjectorPin, name) == list.len(pages.holder_pins(db.holders)) {
+            let delta = pin_delta(mut db, ProjectorPin, name, target)?
+            let _ = journal_projector_delta(mut db, delta)?
+            return Ok(true)
+        }
+        request_pin_release(mut db, name)
+    }
+    if !slot_work_stands(db, name) {
+        return Ok(true)
+    }
+    map.insert(mut db.tend.pinning, clone(p.decl.name), FreeSlot(take name))
+    Ok(false)
+}
+
+// A cut in flight, or the queued release of the slot's old pin, still keeps
+// an opening pass from holding its target there. The cut class is owed for
+// either, so the wait ends.
+fn slot_work_stands(db: Db, name: String) -> bool {
+    has_tend_flight(db)
+        || if let QueuedReleases(names) = view db.tend.pin_releases {
+            contains_name(names, name)
+                && pin_index(db, ProjectorPin, name) != list.len(pages.holder_pins(db.holders))
+        } else {
+            false
+        }
+}
+
+// A refused step turns its projector off until the Db reopens or `rebuild`
+// names it, and either starts its pass again. So the pass's target is let go:
+// nothing else would stop it from keeping main's old pages.
+fn end_refused_pass(mut p: ProjectorState, mut db: Db) {
+    p.target = None
+    if let Ok(row) = read_admitted_projection(db, p.decl) {
+        release_pass_hold(mut db, p.decl, p.from, row)
+    }
+}
+
+// The slot the next image publishes into: the one the image does not name.
+fn publishing_slot(row: AdmittedProjection) -> PinSlot {
+    match view row.published {
+        PublishedCoverage(image) => other_pin_slot(image.slot),
+        UnpublishedCoverage(_) => Slot0,
+    }
+}
+
+fn publishing_pin_name(name: String, row: AdmittedProjection) -> String {
+    pages.projector_pin_name(name, pin_slot_byte(publishing_slot(row)))
+}
+
+// A pass's hold ends with the pass. One that ended without its image, in this
+// open or before a crash, leaves a pin in the slot no image names.
+fn release_pass_hold(mut db: Db, decl: ProjectionDecl, from: Source, row: AdmittedProjection) {
+    if let Local = from {
+        request_pin_release(mut db, publishing_pin_name(decl.name, row))
+    }
 }
 
 // The projector pin `name` holds `target`: its branch at its version. A
@@ -1170,10 +1238,14 @@ fn project_commit[K, V, E: inert + send, A](
     }
 }
 
-fn forget_projector[K, V](mut p: Projector[K, V]) -> Stepped {
+fn forget_projector[K, V](mut p: Projector[K, V], mut db: Db) -> Stepped {
     p.base = None
     p.target = None
     p.tail = None
+    // Without a row, the next step reads it and releases the hold.
+    if let Some(row) = view p.observed {
+        release_pass_hold(mut db, p.decl, p.from, row)
+    }
     Reloaded
 }
 
@@ -1191,7 +1263,7 @@ fn discard_projection_pass[K, V, E: inert + send, A](
     list.push(mut ready.retiring, pass.generation)
     ready.again = row.again || !pass.delta
     let _ = project_commit(mut p, mut db, row, take ready, SetProjection, fold)?
-    Ok(forget_projector(mut p))
+    Ok(forget_projector(mut p, mut db))
 }
 
 fn discard_merge[K, V, E: inert + send, A](
@@ -1205,7 +1277,7 @@ fn discard_merge[K, V, E: inert + send, A](
     admitted_set_merge(mut ready, None) ?=> Store
     list.push(mut ready.retiring, merge.into)
     let _ = project_commit(mut p, mut db, row, take ready, SetProjection, fold)?
-    Ok(forget_projector(mut p))
+    Ok(forget_projector(mut p, mut db))
 }
 
 fn retire_projection[K, V, E: inert + send, A](
@@ -1219,7 +1291,7 @@ fn retire_projection[K, V, E: inert + send, A](
     if project_commit(mut p, mut db, row, clone(row), DropGeneration(generation, limits), fold)? {
         return Ok(Dropped(generation))
     }
-    Ok(forget_projector(mut p))
+    Ok(forget_projector(mut p, mut db))
 }
 
 fn rebind_projection[K, V, E: inert + send, A](
@@ -1258,7 +1330,7 @@ fn rebind_projection[K, V, E: inert + send, A](
     }
     ready.published = UnpublishedCoverage(None)
     let _ = project_commit(mut p, mut db, row, take ready, SetProjection, fold)?
-    Ok(forget_projector(mut p))
+    Ok(forget_projector(mut p, mut db))
 }
 
 // Folds one page of a pass into its generation. The last page publishes it:
@@ -1283,6 +1355,9 @@ fn publish_projection_page[K, V, E: inert + send, A](
     let rows = int.saturating_add(folded, n)
     let mut ready: AdmittedProjection = clone(row)
     if opening {
+        if !hold_projection_target(p, mut db, row, target) ?=> Store {
+            return Ok(Paged(0))
+        }
         let Some(next_generation) = int.checked_add(row.next, 1u32) else {
             return Error(Store(Limit(Ids)))
         }
@@ -1366,7 +1441,7 @@ fn publish_projection_page[K, V, E: inert + send, A](
         paged: take paged,
     )
     if !project_commit(mut p, mut db, row, take ready, ApplyPage(take work), fold)? {
-        return Ok(forget_projector(mut p))
+        return Ok(forget_projector(mut p, mut db))
     }
     // A page the postings stopped early leaves its pass open (TEND-3); a pin
     // it took of the other image slot is replaced when the pass publishes.
@@ -1479,7 +1554,7 @@ fn merge_projection[K, V, E: inert + send, A](
         None => return Error(Store(pages.malformed(0))),
     }
     if !project_commit(mut p, mut db, row, take ready, MergePage(limits), fold)? {
-        return Ok(forget_projector(mut p))
+        return Ok(forget_projector(mut p, mut db))
     }
     match p.observed {
         Some(current) if option.is_none(admitted_merge(current)) => Ok(Merged(into)),
@@ -1532,7 +1607,7 @@ fn step_projector[K, V, E: inert + send, A](
     }
     p.observed = Some(clone(row))
     if moved {
-        return Ok(forget_projector(mut p))
+        return Ok(forget_projector(mut p, mut db))
     }
     let source_binding = project_binding(p, db) ?=> Store
     if row.binding != Some(source_binding) {
@@ -1541,17 +1616,7 @@ fn step_projector[K, V, E: inert + send, A](
     // After reopen or re-declaration, release any stale pin left in the
     // inactive slot by a crash before the release became durable.
     if first_step {
-        if let Local = p.from {
-            if let PublishedCoverage(image) = view row.published {
-                request_pin_release(
-                    mut db,
-                    pages.projector_pin_name(
-                        p.decl.name,
-                        pin_slot_byte(other_pin_slot(image.slot)),
-                    ),
-                )
-            }
-        }
+        release_pass_hold(mut db, p.decl, p.from, row)
     }
     if let Some(pass) = admitted_pass(row) {
         return continue_projection(mut p, mut db, row, source_binding, pass, limits, fold)

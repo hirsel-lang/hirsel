@@ -851,18 +851,16 @@ fn publication_charges_return_to_fresh_twin(tasks: Tasks) -> Result[(), Error] {
 
 // The points: 0 after merge page 2, 1 at the merge's (unawaited) publish, 2
 // between a durable publish and the first retire page, 3 after the first
-// retire page of a durable publish, 4 after the cut class installed a requested publishing pin and
-// before the publishing page, with commits landing between the request and
-// the install.
-const O5_PROJECTOR_POINTS: u64 = 5
+// retire page of a durable publish, 4 after the first page of a pass whose
+// target the journal holds, 5 after the cut class installed a requested
+// publishing pin and before the publishing page, with commits landing between
+// the request and the install.
+const O5_PROJECTOR_POINTS: u64 = 6
 
 // Seeded crashes each point may try for one that leaves its work open.
 const O5_PROJECTOR_CRASHES: u64 = 8
 
 fn o5_projector_hit(db: Db, point: u64, stepped: Stepped, mut merge_pages: u64) -> bool {
-    if point == 4 {
-        return option.is_some(db.tend.pin_request)
-    }
     match stepped {
         Merging => {
             merge_pages += 1
@@ -870,6 +868,7 @@ fn o5_projector_hit(db: Db, point: u64, stepped: Stepped, mut merge_pages: u64) 
         },
         Merged(_) => point == 1 || point == 2,
         Dropped(_) => point == 3,
+        Paged(rows) if rows > 0 => point == 4,
         store.Folded(..)
             | store.Paged(..)
             | store.Published(..)
@@ -924,6 +923,7 @@ fn o5_projector_point(tasks: Tasks, point: u64, attempt: u64) -> Result[bool, Er
     let r = provide.random(3700 + point)
     let mut options = csim_publication_options()
     let narrow = Limits(rows: 1, byte_limit: 4096, postings: 4096)
+    let wide = Limits(rows: 64, byte_limit: 65536, postings: 4096)
     let quick = Cadence(tail: 1, ratio: 1, generations: 16)
     let (
         root,
@@ -941,6 +941,11 @@ fn o5_projector_point(tasks: Tasks, point: u64, attempt: u64) -> Result[bool, Er
     let mut merged_into: Option[u32] = None
     for round in 0u64 .. 64 {
         churn(mut db, fixture.source_table, round)?
+        if point == 5 {
+            let _ = step_until_pin_request(mut db, wide)?
+            hit = true
+            break
+        }
         for _ in 0u64 .. 256 {
             let stepped = project_step_law(mut db, narrow)?
             if o5_projector_hit(db, point, stepped, mut merge_pages) {
@@ -976,16 +981,16 @@ fn o5_projector_point(tasks: Tasks, point: u64, attempt: u64) -> Result[bool, Er
     // The state the merge's publish commits; point 1 cuts before it is
     // awaited, so recovery may hold it or the open merge before it.
     let published = read_projection(db, fixture.decl)?
-    if point == 2 {
+    if point == 2 || point == 4 {
         o5_barrier(mut db, fixture.source_table)?
     }
-    if point == 4 {
+    if point == 5 {
         // TEND-5: the projector quantum only requested the pin. Commits land
         // between the cut's quanta, and power is cut right after its install.
         let mut installed = false
         for round in 0u64 .. 4096 {
             churn(mut db, fixture.source_table, 1000 + round)?
-            let debt = tend(mut db, narrow) ?=> projector_refusal
+            let debt = tend(mut db, wide) ?=> projector_refusal
             // A due cut already in flight may install first.
             if let Cut(Install) = debt.did {
                 if o5_pin_ahead_of_image(db, read_projection(db, fixture.decl)?) {
@@ -1023,7 +1028,7 @@ fn o5_projector_point(tasks: Tasks, point: u64, attempt: u64) -> Result[bool, Er
             }
             true
         },
-        4 => o5_pin_ahead_of_image(reopened, torn),
+        4 | 5 => o5_pin_ahead_of_image(reopened, torn),
         _ => list.len(torn.retiring) != 0,
     }
     project_until_idle(mut reopened, narrow)?
@@ -1047,8 +1052,8 @@ fn o5_projector_point(tasks: Tasks, point: u64, attempt: u64) -> Result[bool, Er
     Ok(open_work)
 }
 
-// The recovered store holds the requested pin in the slot the image does
-// not use, past the image: the cut published it and the page never did.
+// The recovered store holds a publishing pin in the slot the image does not
+// use, past the image that never followed it.
 fn o5_pin_ahead_of_image(db: Db, row: Projection) -> bool {
     let (slot, imaged) = match row.image {
         Some(image) => (1u8 - image.slot, image.position),
@@ -1062,8 +1067,8 @@ fn o5_pin_ahead_of_image(db: Db, row: Projection) -> bool {
 
 // O5 (STORE-SPEC TEND-4, TEND-5, TEND-8; L72): a power cut after merge page
 // n, at the merge's publish, between a durable publish and the first retire
-// page, mid-retire, and between a requested pin's install and its publishing
-// page. Oracle: the source table at the recovered head (O2) and the
+// page, mid-retire, and between a pass's pin, journaled or installed by a
+// cut, and its publishing page. Oracle: the source table at the recovered head (O2) and the
 // directory listing.
 @test
 fn projector_survives_power_cut_in_merge_and_retire(tasks: Tasks) -> Result[(), Error] {
@@ -1146,6 +1151,8 @@ fn o5_release_cut_point(tasks: Tasks, point: u64) -> Result[bool, Error] {
     if first.slot != 0 {
         fail("O5 release: first image did not use slot 0")
     }
+    // The crash may lose the second publish, never the first.
+    o5_barrier(mut db, fixture.source_table)?
     // Mutate and drive until the second image-publishing commit succeeds,
     // without awaiting durability (Condition 1: Pin makes it durable).
     churn(mut db, fixture.source_table, 7)?
@@ -1189,7 +1196,11 @@ fn o5_release_cut_point(tasks: Tasks, point: u64) -> Result[bool, Error] {
         let mut release_started = false
         let mut release_installed = false
         for _ in 0u64 .. 4096 {
-            let debt = tend(mut db, narrow) ?=> projector_refusal
+            let debt = if release_started {
+                tend(mut db, narrow) ?=> projector_refusal
+            } else {
+                tend_release_with_checkpoint(mut db, narrow)?
+            }
             if !release_started {
                 if !has_queued_pin_release_entries(db.tend.pin_releases)
                     && pin_release_in_flight(db, pages.projector_pin_name("fixture", 0)) {
@@ -1270,9 +1281,7 @@ fn o5_release_cut_point(tasks: Tasks, point: u64) -> Result[bool, Error] {
 // 14 stages of a stale-slot projector pin release cut. After recovery, the
 // image is readable and, once idle, no pin remains that no projector owns.
 @test
-fn projector_stale_pin_release_survives_power_cut_at_each_stage(
-    tasks: Tasks,
-) -> Result[(), Error] {
+fn projector_stale_pin_release_survives_power_cut_at_each_stage(tasks: Tasks) -> Result[(), Error] {
     let mut missed = string.new()
     // This warm release has no reopen-only Load or Hydrate stage.
     for point in 0u64 ..= o5_stage_rank(Remove) + 1 {
@@ -1410,9 +1419,7 @@ fn o5_drop_cut_point(tasks: Tasks, point: u64) -> Result[bool, Error] {
 // drops a projector and after each stage of the cut releasing its pin. After
 // recovery and the same declaration, no pin remains that no projector owns.
 @test
-fn dropped_projector_release_survives_power_cut_at_each_stage(
-    tasks: Tasks,
-) -> Result[(), Error] {
+fn dropped_projector_release_survives_power_cut_at_each_stage(tasks: Tasks) -> Result[(), Error] {
     let mut missed = string.new()
     // This warm release has no reopen-only Load or Hydrate stage.
     for point in 0u64 ..= o5_stage_rank(Remove) + 1 {
@@ -1422,6 +1429,81 @@ fn dropped_projector_release_survives_power_cut_at_each_stage(
     }
     if string.byte_len(missed) != 0 {
         fail("O5 drop: the release cut never reached points\(missed)")
+    }
+    Ok(())
+}
+
+// Commits land between any two quanta and power is cut after any of them, so
+// the cut falls around every holder record, image commit and release.
+fn o5_projector_sweep(tasks: Tasks, seed: u64, mut held: u64) -> Result[(), Error] {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(5100 + seed)
+    let mut options = csim_publication_options()
+    let page = Limits(rows: 1 + seed % 3, byte_limit: 4096, postings: 4096)
+    let quick = Cadence(tail: 1 + seed % 2, ratio: 1, generations: 2 + seed % 4)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5200 + seed), 16777216)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let fixture = projector_fixture(mut db, Migrate, Own, quick)?
+    project_until_idle(mut db, page)?
+    o5_barrier(mut db, fixture.source_table)?
+    let mut state = seed + 1
+    let quanta = 20 + seed * 7 % 180
+    for n in 0u64 .. quanta {
+        state = splitmix64(state)
+        let pick = (state >> 20) % 8
+        if pick < 4 {
+            bounded_put(mut db, fixture.source_table, (state >> 33) % 9, n)?
+        }
+        if pick == 7 {
+            o5_barrier(mut db, fixture.source_table)?
+        }
+        let _ = tend(mut db, page) ?=> projector_refusal
+    }
+    if projector_pin_count(db) > 2 {
+        held += 1
+    }
+    drop(take db)
+    let mut image = sim_disk_unmount(take root, take server)
+    let mut plan = std.sim.world.plan(5300 + seed)
+    std.sim.fs.crash(mut image, mut plan)
+    let (
+        again,
+        restarted,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(5400 + seed), 16777216)
+    let dir_again = host.open_dir(again, "store") ?=> Io
+    options.create = false
+    let mut reopened = open_funded(tasks, dir_again, c, r, options)?
+    let loaded = projector_fixture(mut reopened, Open, Own, quick)?
+    if !projection_matches_rebuild(mut reopened, loaded, 32)? {
+        fail("O5 sweep: recovered image differs at seed \(seed)")
+    }
+    bounded_put(mut reopened, loaded.source_table, 3, 777)?
+    project_until_idle(mut reopened, page)?
+    let _ = tend_until_idle(mut reopened)?
+    if projector_pin_count(reopened) != 2 {
+        fail("O5 sweep: \(projector_pin_count(reopened)) pins after settling at seed \(seed)")
+    }
+    if !projection_matches_rebuild(mut reopened, loaded, 32)? {
+        fail("O5 sweep: settled image differs at seed \(seed)")
+    }
+    let _ = checkpoint(mut reopened)?
+    close(take reopened)?
+    let _ = sim_disk_unmount(take again, take restarted)
+    Ok(())
+}
+
+@test
+fn projector_survives_power_cut_at_random_quanta(tasks: Tasks) -> Result[(), Error] {
+    let mut held = 0u64
+    for seed in 0u64 .. 300 {
+        o5_projector_sweep(tasks, seed, mut held)?
+    }
+    if held < 10 {
+        fail("O5 sweep: only \(held) crashes held both pins")
     }
     Ok(())
 }

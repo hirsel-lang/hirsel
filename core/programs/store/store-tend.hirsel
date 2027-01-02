@@ -86,15 +86,16 @@ type TendState {
     quiet: Map[String, u64],
     // Projectors whose step was refused; skipped until reopen or `rebuild`.
     refused: Map[String, ()],
-    // A Local projector's publishing pin (§1.14 "Publishing"): its quantum
-    // requests the pin and ends, and the cut class takes it (TEND-5).
+    // A Local projector's publishing pin (§1.14 "Publishing") that no journal
+    // frame held as its pass opened: its quantum requests the pin and ends,
+    // and the cut class takes it (TEND-5).
     pin_request: Option[(String, Snapshot)],
     // Requested pins the cut class refused, by pin name: each waits for the
     // projector that asked for it, whose next step returns it once.
     pin_refusals: Map[String, Error],
-    // Local projectors whose last step waited on pin work, with the pin and
-    // target it waited for (TEND-9): skipped while that step would wait again.
-    pinning: Map[String, (String, Snapshot)],
+    // Local projectors whose last step waited on pin work, with what it
+    // waited for (TEND-9): skipped while that step would wait again.
+    pinning: Map[String, PinWait],
     // Stale-slot projector pins queued for release after an image-publishing
     // commit (or observed on reopen); the cut class drops them after Pin makes
     // the image commit durable (§1.14 "Publishing", TEND-5).
@@ -519,9 +520,7 @@ fn join_cut_worker[R: send](take worker: Task[Result[R, Error]]) -> Result[R, Er
     }
 }
 
-fn hydrate_worker(
-    take cursor: manifest.CutHydration,
-) -> Result[manifest.CutHydration, Error] {
+fn hydrate_worker(take cursor: manifest.CutHydration) -> Result[manifest.CutHydration, Error] {
     let mut walk = take cursor
     while !list.is_empty(walk.stack) forever {
         task.check_cancel()
@@ -3632,13 +3631,15 @@ fn queue_unowned_pin_releases(mut db: Db, previous: List[DeclaredProjector]) {
 
 // TEND-9: a projector that owes a step, and whose step would not just wait
 // again on the pin work it last waited on. Another projector's cut in flight
-// never holds it, and another's request only until the cut class takes it.
+// holds only a pass it would open, and another's request a pass that needs a
+// cut's pin, until the cut class takes it.
 fn projector_runnable(db: Db, held: DeclaredProjector) -> bool {
     if !projector_owes(db, held) {
         return false
     }
     match map.get(db.tend.pinning, held.state.decl.name) {
-        Some((name, target)) => !pin_work_stands(projector_pin_work(db, name, target)),
+        Some(ImagePin(name, target)) => !pin_work_stands(projector_pin_work(db, name, target)),
+        Some(FreeSlot(name)) => !slot_work_stands(db, name),
         None => true,
     }
 }
@@ -3747,6 +3748,9 @@ fn tend_projector(mut db: Db, limits: Limits) -> Result[Tended, ProjectError[Err
         let _ = map.remove(mut db.tend.pinning, name)
         let mut held = list.remove(mut db.projectors, k)
         let stepped = (held.run)(mut held.state, mut db, limits)
+        if result.is_err(stepped) {
+            end_refused_pass(mut held.state, mut db)
+        }
         list.insert(mut db.projectors, k, take held)
         return match take stepped {
             Ok(take done) => {
@@ -3755,7 +3759,10 @@ fn tend_projector(mut db: Db, limits: Limits) -> Result[Tended, ProjectError[Err
                     map.insert(mut db.tend.quiet, clone(name), db.accounting.changes)
                     Ok(Projected(take name, Idle))
                 } else {
-                    set_projector_owed(mut db, name, None)
+                    // A step that only waits for its pin pays nothing.
+                    if option.is_none(map.get(db.tend.pinning, name)) {
+                        set_projector_owed(mut db, name, None)
+                    }
                     let _ = map.remove(mut db.tend.quiet, name)
                     Ok(Projected(take name, take done))
                 }
