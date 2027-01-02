@@ -46,7 +46,7 @@ within its package. The laws of both live in
 
 **Naming std from another package.** There are no imports. A module that extends core
 (`arc`, `argon2`, `char`, `check`, `clock`, `crc32`, `cred`, `exec`, `float`, `int`, `list`, `map`,
-`net`, `order`, `process`, `rc`, `result`, `sha1`, `sha256`, `sha512`, `string`, `task`, `telemetry` —
+`net`, `option`, `order`, `process`, `rc`, `result`, `sha1`, `sha256`, `sha512`, `string`, `task`, `telemetry` —
 see the `Extends` column in [API-INDEX.md](API-INDEX.md)) merges into core's name, so `list.sort` and
 `string.find` are written bare everywhere. Core collections use bare names: `Deque[T]`, `deque.push_back`, `Heap[T]`,
 `heap.pop`, `list.swap` and `list.sort_stable`. The stable sort's scratch is specified

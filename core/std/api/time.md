@@ -33,7 +33,9 @@ pub type Tick { deadline: u64, dropped: u64 }
   is the range RFC 3339 text can write. The derived order is time order.
 - `Date` is a proleptic Gregorian date with year 0 to 9999. Year 0 is 1 BCE, as in ISO 8601
   and RFC 3339. Every value is a real date, so there is no 2023-02-29. Order is
-  chronological.
+  chronological. `weekday_iso(w)` maps `Weekday` to ISO 8601 numbers 1 (Monday) through
+  7 (Sunday) without allocating. `format_date(d)` returns a newly allocated `YYYY-MM-DD`
+  String; `push_date(mut out, d)` appends to an existing String.
 - `Civil` is a date and a time of day: `hour < 24`, `minute < 60`, `second < 60`,
   `nanos < 10^9`. It has no offset. It means a reading on some wall clock, and becomes an
   instant only with one.

@@ -44,12 +44,14 @@ past the end or inside a scalar.
 
 `string.each_line` visits the same spans as `string.next_line`. LF and CRLF end a
 line, a lone CR stays in its line, and a final line ending adds no empty line.
+`string.lines(s)` collects those spans into an owned `List[String]`.
 
 `string.each_split(s, sep, visit)` scans once, reusing the search state for
 `sep`. Each field borrows from `s` for the duration of the call. The scan
 allocates nothing. Like `string.next_split`, it consumes nonoverlapping
 matches, visits a final empty field after a trailing separator and raises
 Fail for an empty separator. Empty input yields one empty field.
+`string.split_owned(s, sep)` collects those fields into an owned `List[String]`.
 Use `next_split` to stop early and `split` for indexed access.
 
 `string.push_char_upper` and `string.push_char_lower` append one scalar's full Unicode 18.0.0
@@ -83,6 +85,8 @@ can raise Capacity for the growth of `out` or scratch storage used to order comb
 checked arithmetic, reserves it in `out` and appends the joined parts. It inserts
 separators between adjacent parts, including empty parts. An empty
 separator concatenates the parts, and an empty list contributes no bytes.
+`string.joined(parts, sep)` allocates a single `String` of the exact joined
+byte length and returns it.
 
 `string.join_with` calls a scoped producer once with a scoped consumer. Each
 consumer call borrows the item for that call and inserts the separator after

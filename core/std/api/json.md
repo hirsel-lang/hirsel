@@ -167,12 +167,17 @@ uses that element type's input error, with its index in the JSON Pointer.
 `from_string(format, input, byte_limit)` applies the same bound to a borrowed
 String. `from_string_in_scope(format, input)` uses the caller's current
 allocation budget and raises Capacity if that budget refuses an allocation.
+`from_str(input)` prepares `typed()` and decodes one strict JSON value for any
+`codec` type from a borrowed String in one call under the caller's current
+allocation budget (no `buildable` bound required).
 
-`text(value)` returns the `typed()` JSON of one value in a new String. It
-prepares the format and writes the value, and its `TextError` keeps both errors:
-`Unprepared` holds the `TypedError` of a type with no such profile, `Unwritten`
-the `TypedWriteError` of a value that cannot be written. Prepare a Format once
-for repeated calls or another profile, and use the functions below.
+`text(value)` (for `codec + readable` types) and `to_string(value)` (for any
+`codec` type, with no `readable` bound required) return the `typed()` JSON of
+one value in a new String. They prepare the format and write the value, and
+their `TextError` keeps both errors: `Unprepared` holds the `TypedError` of a
+type with no such profile, `Unwritten` the `TypedWriteError` of a value that
+cannot be written. Prepare a Format once for repeated calls or another profile,
+and use the functions below.
 
 `push_typed(mut out, format, value)` measures the value and reserves room for
 all of it before appending the JSON text to `out`. An error leaves `out` at its

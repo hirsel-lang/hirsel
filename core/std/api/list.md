@@ -58,6 +58,10 @@ during the window drops the backing and leaves the destination empty.
 ## Byte ranges
 
 ```hirsel
+pub fn u32_be(b: Bytes, at: u64) -> Option[u32] noalloc
+pub fn u32_le(b: Bytes, at: u64) -> Option[u32] noalloc
+pub fn u64_be(b: Bytes, at: u64) -> Option[u64] noalloc
+pub fn u64_le(b: Bytes, at: u64) -> Option[u64] noalloc
 pub fn find_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noalloc
 pub fn find_byte2(xs: Bytes, start: u64, end: u64, a: u8, b: u8) -> Option[u64] noalloc
 pub fn find_byte3(xs: Bytes, start: u64, end: u64, a: u8, b: u8, c: u8) -> Option[u64] noalloc
@@ -66,6 +70,12 @@ pub fn byte_mask(xs: Bytes, start: u64, end: u64, byte: u8) -> u64 noalloc
 pub fn byte_mask4(xs: Bytes, start: u64, end: u64, a: u8, b: u8, c: u8, d: u8) -> u64 noalloc
 pub fn append_byte_offsets(mut out: List[u64], xs: Bytes, start: u64, end: u64, byte: u8)
 ```
+
+`list.u32_be`, `list.u32_le`, `list.u64_be`, and `list.u64_le` read a big- or
+little-endian integer starting at `b[at]` from owned `Bytes` or a borrowed
+`View[Bytes]`. Unlike core `list.word_be` and `list.word_le`, they return `None`
+when fewer than 4 (or 8) bytes remain or `at` is out of range, without raising
+`Bounds` or allocating.
 
 These operations check the entire half-open range `xs[start..end]` before
 returning a match or appending anything. They raise `Bounds` if `start > end`

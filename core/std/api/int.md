@@ -2,14 +2,22 @@
 
 [API overview](../API.md). [Operations and contracts](../int.hirsel).
 
-This module extends core's integer operations. Radix parsers operate at u64
-and i64, with bases 2 through 36; callers use `int.try_narrow` for narrower values.
+This module extends core's integer operations. `int.parse_u32`, `int.parse_u64`,
+and `int.parse_i64` are monomorphic decimal wrappers over core `int.parse`,
+checking the full decimal grammar before reporting `OutOfRange`. Radix parsers
+`int.parse_uint` and `int.parse_int` operate at u64 and i64 with bases 2 through
+36; callers use `int.try_narrow` for narrower values.
 Parsing rejects signs where disallowed, prefixes, separators and out-of-range
-digits. The std parsers report the first invalid or overflowing digit. Core
+digits. The radix parsers report the first invalid or overflowing digit. Core
 `int.parse` checks the whole grammar before reporting OutOfRange.
 The parsers take O(input length) time and skip per-digit overflow checks when
 the digit count guarantees that all prefixes fit. They and the ASCII
 helpers declare `noalloc`.
+
+`int.hex_u32(value)` and `int.hex_u64(value)` format unsigned integers as
+minimal lowercase hexadecimal ASCII without a `"0x"` prefix or leading zeros
+(`0` formats as `"0"`). Use `std.hex.encode_u64_padded` or `:08x`/`:016x`
+interpolation for zero-padded fixed widths.
 
 The byte helpers follow Rust's `u8` ASCII methods. `int.is_ascii_digit`,
 `int.is_ascii_alpha`, `int.is_ascii_alnum` and `int.is_ascii_hex` classify one

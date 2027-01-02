@@ -205,6 +205,9 @@ operations it names; nothing else about them may be inferred from an implementat
   `result.unwrap_or(take r, take default)` does the same with the `Ok` payload, and drops
   the error. Both move their arguments without the word `take`. One that owns and is only
   lent, such as a field or a view, is refused: read it with `match`, or pass a `clone`.
+  The `std` extensions `option.unwrap_or_else(take x, f)` and `result.unwrap_or_else(take r, f)`
+  evaluate a scoped callback lazily on `None` or `Error` (passing `take e` to `f`),
+  requiring no `noalloc_drop` bound.
 - **Assert.** `assert(cond: bool) noalloc` returns when `cond` is true and otherwise fails with
   `Fail("assert")` at the call ([FAIL-2](failure.md#fail-2-causes)), whose site is the
   assertion's own. The check is part of the program in every build
