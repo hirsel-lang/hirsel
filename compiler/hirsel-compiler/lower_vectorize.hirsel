@@ -35,6 +35,8 @@ type LaneInput: plain =
 
 type LaneMap: plain + key =
     IntegerMap(op: ir.BinaryOp, ty: ir.Int)
+    // The low 64 bits of a product, and how many operands, the right one first, fit in 32 bits.
+    | ProductMap(u64)
     | LookupMap(header: u64, high: bool)
     | FloatMap(op: machine.FloatOp, reverse: bool)
     | LimitMap(maximum: bool, keep_nan: bool)
@@ -2454,9 +2456,24 @@ fn lane_tree(
             ShiftedLane(op, kind, source, s.offset[by])
         } else {
             let arithmetic = machine.inline_float(b, def_in(u, v)) != None
-            let (math, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, arithmetic)?
-            let left = lane_tree(b, s, u, c, g, width, arithmetic, l, depth - 1, mut nodes)?
-            let right = lane_tree(b, s, u, c, g, width, arithmetic, r, depth - 1, mut nodes)?
+            let (kind, l, r) = lane_node_math(b, u, inst, def_in(u, v), width, arithmetic)?
+            let mut left = lane_tree(b, s, u, c, g, width, arithmetic, l, depth - 1, mut nodes)?
+            let mut right = lane_tree(b, s, u, c, g, width, arithmetic, r, depth - 1, mut nodes)?
+            let mut math = kind
+            if width == 8 && !arithmetic && is_product(kind) {
+                if lane_short(s, nodes[left]) && !lane_short(s, nodes[right]) {
+                    let other = left
+                    left = right
+                    right = other
+                }
+                math = if !lane_short(s, nodes[right]) {
+                    ProductMap(0)
+                } else if lane_short(s, nodes[left]) {
+                    ProductMap(2)
+                } else {
+                    ProductMap(1)
+                }
+            }
             LaneMath(math: math, left: left, right: right, checked: ir.fail_of(b, inst) != None)
         }
     }
@@ -2465,6 +2482,25 @@ fn lane_tree(
     }
     ir.push(mut nodes, LaneNode(value: v, made: made))
     Some(list.len(nodes) - 1)
+}
+
+fn is_product(math: LaneMap) -> bool {
+    if let IntegerMap(op: ir.Mul, ..) = math {
+        true
+    } else {
+        false
+    }
+}
+
+// Whether the high half of every 64-bit lane is zero.
+fn lane_short(s: Sums, node: LaneNode) -> bool {
+    if let LoadedLane(src) = node.made {
+        return src.width <= 4 && !src.signed
+    }
+    if let ShiftedLane(op, ty, _, n) = node.made && op == ir.Shr && ty == ir.U64 {
+        return n >= 32
+    }
+    s.root[node.value] == PR_NONE && s.offset[node.value] >> 32 == 0
 }
 
 fn lane_node_math(
@@ -2504,7 +2540,7 @@ fn lane_node_math(
         || op == ir.BitAnd
         || op == ir.BitOr
         || op == ir.BitXor
-        || op == ir.Mul && width < 8
+        || op == ir.Mul && (width < 8 || fail == None)
     if !fits || rw_width(ty) < width * 8 {
         return None
     }
@@ -3672,6 +3708,21 @@ fn lane_apply(
                 return fold_binary(mut w, mut g, op, ty, x, factor)
             }
             return lane_binary(mut w, mut g, lane_name(op, ty), x, factor)
+        }
+        ProductMap(short) => {
+            let low = lane_binary(mut w, mut g, "wide_u32", x, factor)
+            if short == 2 {
+                return low
+            }
+            let upper = width_shifted(mut w, mut g, "shr_i64", x, 32)
+            let mut cross = lane_binary(mut w, mut g, "wide_u32", upper, factor)
+            if short == 0 {
+                let above = width_shifted(mut w, mut g, "shr_i64", factor, 32)
+                let other = lane_binary(mut w, mut g, "wide_u32", x, above)
+                cross = lane_binary(mut w, mut g, "add_i64", cross, other)
+            }
+            let high = width_shifted(mut w, mut g, "shl_i64", cross, 32)
+            return lane_binary(mut w, mut g, "add_i64", low, high)
         }
         FloatMap(op: op, ..) => match op {
             machine.FAdd => "add",
@@ -5388,7 +5439,7 @@ fn vector_groups(
             extra = lane_broadcast(mut w, mut g, lo, 2)
         }
         MapLanes(
-            math: IntegerMap(..) | FloatMap(..) | LimitMap(..) | ByteOrder(..),
+            math: IntegerMap(..) | ProductMap(..) | FloatMap(..) | LimitMap(..) | ByteOrder(..),
             input: ReadLanes(..) | ReadLanes2(..) | SameLanes,
         ) => {}
     }
@@ -5653,7 +5704,7 @@ fn vector_groups(
                 }
             }
             MapLanes(
-                math: IntegerMap(..) | FloatMap(..) | LimitMap(..) | ByteOrder(..),
+                math: IntegerMap(..) | ProductMap(..) | FloatMap(..) | LimitMap(..) | ByteOrder(..),
                 input: BroadcastLane(..) | ReadLanes(..) | ReadLanes2(..) | SameLanes,
             ) => {
                 if let MapLanes(math: math, input: input) = work {
