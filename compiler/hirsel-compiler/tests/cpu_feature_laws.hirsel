@@ -186,8 +186,7 @@ fn instructions_beyond_the_base_isa_run_only_behind_the_start_gate() -> Result[(
         #|fn g() -> bool { h(simd.splat(2u8)) }
         #|
     let plain_main = "fn main() -> i64 { 0 }\n"
-    let task_main =
-        "pub fn main(t: Tasks) -> Result[(), Exit] {\n    let _ = t\n    Ok(())\n}\n"
+    let task_main = "pub fn main(t: Tasks) -> Result[(), Exit] {\n    let _ = t\n    Ok(())\n}\n"
     let float_main = "fn main() -> i64 { f(2.5, 2.5f32) }\n"
     let gate_main = "fn main() -> i64 { if g() { 1 } else { 0 } }\n"
     let lookup_main = "fn main() -> i64 { if h(simd.splat(2u8)) { 1 } else { 0 } }\n"
@@ -291,12 +290,19 @@ fn instructions_beyond_the_base_isa_run_only_behind_the_start_gate() -> Result[(
 }
 
 // The processor `move_bytes` and `fill_bytes` run on: `probe` is the kept answer about the wide
-// registers, or 4 when the start has checked for them and the code must not ask, and `dirty` whether their upper halves are in use. A read outside `src` or a write outside `dst`,
-// each `n` bytes of `mem`, stops the law.
+// registers, or 4 when the start has checked for them and the code must not ask, and `dirty` whether
+// their upper halves are in use. A read outside `src` or a write outside `dst`, each `n` bytes of
+// `mem`, stops the law. `missing` says which pages of `mem` are not there yet, `faults` counts the
+// writes that made one, `calls` those to Linux, which refuses the call numbered `refused`.
 type MoveCpu {
     regs: List[u64],
     vectors: List[u8],
+    stack: List[u64],
     mem: Bytes,
+    missing: List[bool],
+    faults: u64,
+    calls: u64,
+    refused: u64,
     src: u64,
     dst: u64,
     n: u64,
@@ -309,10 +315,58 @@ type MoveCpu {
 
 const MOVE_BASE: u64 = 0x10000000
 
+// Which entry of the stack is at `addr`.
+fn move_stack_slot(c: MoveCpu, addr: u64, width: u64) -> Option[u64] {
+    let deep = int.wrapping_sub(addr, c.regs[int.widen(machine.RSP)])
+    if deep >= 8 * list.len(c.stack) {
+        return None
+    }
+    assert(width == 8 && deep % 8 == 0)
+    Some(list.len(c.stack) - 1 - deep / 8)
+}
+
+fn move_push(mut c: MoveCpu, v: u64) {
+    c.regs[int.widen(machine.RSP)] -= 8
+    list.push(mut c.stack, v)
+}
+
+// mincore of one page, or madvise(MADV_POPULATE_WRITE).
+fn move_syscall(mut c: MoveCpu) {
+    let at = c.regs[int.widen(machine.RDI)] - MOVE_BASE
+    let pages = (c.regs[int.widen(machine.RSI)] + 4095) / 4096
+    let advice = c.regs[int.widen(machine.RDX)]
+    let call = c.regs[int.widen(machine.RAX)]
+    assert(at % 4096 == 0 && pages > 0 && at / 4096 >= c.dst / 4096)
+    assert(at / 4096 + pages <= (c.dst + c.n - 1) / 4096 + 1)
+    c.calls += 1
+    c.regs[int.widen(machine.RCX)] = 0xBAD0
+    c.regs[int.widen(machine.R11)] = 0xBAD1
+    c.regs[int.widen(machine.RAX)] = 0
+    if call == c.refused {
+        c.regs[int.widen(machine.RAX)] = int.wrapping_sub(0, 22)
+    } else if call == 27 {
+        let slot = option.unwrap(move_stack_slot(c, advice, 8))
+        let there = if c.missing[at / 4096] {
+            0u64
+        } else {
+            1
+        }
+        c.stack[slot] = c.stack[slot] >> 8 << 8 | there
+    } else {
+        assert(call == 28 && advice == 23)
+        for page in at / 4096 .. at / 4096 + pages {
+            c.missing[page] = false
+        }
+    }
+}
+
 fn move_read(c: MoveCpu, addr: u64, width: u64) -> u64 {
     if addr == native.AVX2_PROBE {
         assert(width == 4 && (c.probe == 1 || c.probe == 3))
         return c.probe
+    }
+    if let Some(slot) = move_stack_slot(c, addr, width) {
+        return c.stack[slot]
     }
     let mut v = 0u64
     for k in 0u64 .. width {
@@ -324,9 +378,17 @@ fn move_read(c: MoveCpu, addr: u64, width: u64) -> u64 {
 }
 
 fn move_write(mut c: MoveCpu, addr: u64, v: u64, width: u64) {
+    if let Some(slot) = move_stack_slot(c, addr, width) {
+        c.stack[slot] = v
+        return
+    }
     for k in 0u64 .. width {
         let at = addr - MOVE_BASE + k
         assert(at >= c.dst && at < c.dst + c.n)
+        if c.missing[at / 4096] {
+            c.missing[at / 4096] = false
+            c.faults += 1
+        }
         c.mem[at] = int.truncate(v >> 8 * k)
     }
 }
@@ -400,8 +462,6 @@ fn move_vector(code: Bytes, pc: u64, mut c: MoveCpu) -> u64 {
 
 fn move_exec(code: Bytes, mut c: MoveCpu) -> u64 {
     let mut pc = 0u64
-    let mut saved: Option[u64] = None
-    let bp: u64 = int.widen(machine.RBP)
     let sp: u64 = int.widen(machine.RSP)
     for step in 0u64 .. 100000 {
         if list.contains([0x66u8, 0xC4u8, 0xC5u8, 0xF3u8], code[pc]) {
@@ -427,17 +487,24 @@ fn move_exec(code: Bytes, mut c: MoveCpu) -> u64 {
         pc += 1
         let long = op == 0x0F && code[pc] >> 4 == 8
         if op == 0xC3 {
-            assert(saved == None)
-            return step + 1
-        } else if op == 0x55 {
-            assert(saved == None)
-            saved = Some(c.regs[bp])
-            c.regs[sp] -= 8
-        } else if op == 0x5D {
-            assert(c.regs[sp] == c.regs[bp])
-            c.regs[bp] = option.unwrap(saved)
+            let Some(back) = list.pop(mut c.stack) else {
+                return step + 1
+            }
             c.regs[sp] += 8
-            saved = None
+            pc = back
+        } else if op >> 3 == 0x50 >> 3 {
+            let pushed = c.regs[int.widen(op & 7 | (rex & 1) << 3)]
+            move_push(mut c, pushed)
+        } else if op >> 3 == 0x58 >> 3 {
+            c.regs[sp] += 8
+            c.regs[int.widen(op & 7 | (rex & 1) << 3)] = option.unwrap(list.pop(mut c.stack))
+        } else if op == 0xE8 {
+            // The one call is to the routine itself; the linker fills in the distance.
+            move_push(mut c, pc + 4)
+            pc = 0
+        } else if op == 0x0F && code[pc] == 5 {
+            move_syscall(mut c)
+            pc += 1
         } else if op == 0x99 {
             assert(width == 4)
             c.regs[int.widen(machine.RDX)] = if c.regs[int.widen(machine.RAX)] & 0x80000000 == 0 {
@@ -502,11 +569,18 @@ fn move_exec(code: Bytes, mut c: MoveCpu) -> u64 {
             }
         } else {
             let m = code[pc]
-            assert(m >> 6 == 3)
-            pc += 1
             let r: u64 = int.widen(m & 7 | (rex & 1) << 3)
             let s: u64 = int.widen((m >> 3) & 7 | ((rex >> 2) & 1) << 3)
-            let a = c.regs[r] & mask
+            let mut place: Option[u64] = None
+            let mut a = c.regs[r] & mask
+            if m >> 6 == 3 {
+                pc += 1
+            } else {
+                let (_, addr, len) = copy_operand(code, pc, rex, c.regs)
+                pc += len
+                place = Some(addr)
+                a = move_read(c, addr, width)
+            }
             // The operation of an immediate form is its register field.
             let mut b = c.regs[s] & mask
             let mut what = op
@@ -520,6 +594,9 @@ fn move_exec(code: Bytes, mut c: MoveCpu) -> u64 {
                     assert(b < 0x80000000)
                     pc += 4
                 }
+            } else if op == 0xC1 {
+                b = int.widen(code[pc])
+                pc += 1
             }
             let (v, keep) = match what {
                 0x01 => (int.wrapping_add(a, b) & mask, true),
@@ -533,10 +610,32 @@ fn move_exec(code: Bytes, mut c: MoveCpu) -> u64 {
                     assert(m >> 3 & 7 == 5)
                     (a >> 1, true)
                 }
+                0xC1 => {
+                    assert(m >> 4 & 3 == 2)
+                    (
+                        if m >> 3 & 1 == 0 {
+                            a << b & mask
+                        } else {
+                            a >> b
+                        },
+                        true,
+                    )
+                }
                 _ => fail("unexpected instruction \(op) at \(pc)")
             }
-            if keep {
+            if let Some(addr) = place {
+                if keep {
+                    move_write(mut c, addr, v, width)
+                }
+            } else if keep {
                 c.regs[r] = v
+                if r == sp {
+                    // Only whole entries leave the stack this way.
+                    assert(what == 0x01 && b % 8 == 0)
+                    for _ in 0u64 .. b / 8 {
+                        let _ = option.unwrap(list.pop(mut c.stack))
+                    }
+                }
             }
             if what != 0x89 {
                 c.zero = v == 0
@@ -587,61 +686,95 @@ fn move_bytes_moves_every_length_with_and_without_wide_registers() -> Result[(),
                 n + 70,
             ] {
                 for up in [false, true] {
-                    let base = 1 + (n + gap) % 32
-                    let (src, dst) = if up {
-                        (base, base + gap)
-                    } else {
-                        (base + gap, base)
-                    }
-                    let mut mem: Bytes = list.new()
-                    let mut x = 1u32
-                    for _ in 0u64 .. n + gap + base + 6 {
-                        x = int.wrapping_add(int.wrapping_mul(x, 1103515245), 12345)
-                        list.push(mut mem, int.truncate(x >> 16))
-                    }
-                    let mut want = clone(mem)
-                    for k in 0u64 .. n {
-                        want[dst + k] = mem[src + k]
-                    }
-                    let mut regs: List[u64] = list.new()
-                    for r in 0u64 .. 16 {
-                        list.push(mut regs, copy_reg_start(r))
-                    }
-                    let kept = clone(regs)
-                    regs[int.widen(machine.RDI)] = MOVE_BASE + dst
-                    regs[int.widen(machine.RSI)] = MOVE_BASE + src
-                    regs[int.widen(machine.RDX)] = n
-                    let mut c = MoveCpu(
-                        regs: take regs,
-                        vectors: [0u8; 192],
-                        mem: take mem,
-                        src: src,
-                        dst: dst,
-                        n: n,
-                        probe: probe,
-                        dirty: false,
-                        wide: false,
-                        zero: false,
-                        below: false,
-                    )
-                    let steps = move_exec(member.bytes, mut c)
-                    assert(c.mem == want && !c.dirty)
-                    assert(c.wide == (probe >= 3 && n >= 256))
-                    if c.wide && n >= 8192 && (dst < src || gap >= n) {
-                        // The old two-vector loop needed seven instructions per 64 bytes.
-                        assert(steps < n / 10)
-                    }
-                    assert(
-                        c.regs[int.widen(machine.RAX)] == 0 && c.regs[int.widen(machine.RDX)] == 0,
-                    )
-                    for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
-                        assert(c.regs[r] == kept[r])
+                    check_move(member.bytes, n, gap, up, probe, false, 0)
+                }
+            }
+        }
+        if probe >= 3 {
+            for n in [0x1FFFFu64, 0x20000u64, 270000u64] {
+                for gap in [7u64, n + 70] {
+                    for up in [false, true] {
+                        for (
+                            cold,
+                            refused,
+                        ) in [(false, 0u64), (true, 0u64), (true, 27u64), (true, 28u64)] {
+                            check_move(member.bytes, n, gap, up, probe, cold, refused)
+                        }
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+// Move `n` bytes up or down by `gap`, where `cold` says that no page is there yet.
+fn check_move(code: Bytes, n: u64, gap: u64, up: bool, probe: u64, cold: bool, refused: u64) {
+    let base = 1 + (n + gap) % 32
+    let (src, dst) = if up {
+        (base, base + gap)
+    } else {
+        (base + gap, base)
+    }
+    let mut mem: Bytes = list.new()
+    let mut x = 1u32
+    for _ in 0u64 .. n + gap + base + 6 {
+        x = int.wrapping_add(int.wrapping_mul(x, 1103515245), 12345)
+        list.push(mut mem, int.truncate(x >> 16))
+    }
+    let mut want = clone(mem)
+    for k in 0u64 .. n {
+        want[dst + k] = mem[src + k]
+    }
+    let mut regs: List[u64] = list.new()
+    for r in 0u64 .. 16 {
+        list.push(mut regs, copy_reg_start(r))
+    }
+    let kept = clone(regs)
+    regs[int.widen(machine.RDI)] = MOVE_BASE + dst
+    regs[int.widen(machine.RSI)] = MOVE_BASE + src
+    regs[int.widen(machine.RDX)] = n
+    let mut missing: List[bool] = list.new()
+    list.fill(mut missing, list.len(mem) / 4096 + 1, cold)
+    let mut c = MoveCpu(
+        regs: take regs,
+        vectors: [0u8; 192],
+        stack: [],
+        mem: take mem,
+        missing: take missing,
+        faults: 0,
+        calls: 0,
+        refused: refused,
+        src: src,
+        dst: dst,
+        n: n,
+        probe: probe,
+        dirty: false,
+        wide: false,
+        zero: false,
+        below: false,
+    )
+    let steps = move_exec(code, mut c)
+    assert(c.mem == want && !c.dirty)
+    assert(c.wide == (probe >= 3 && n >= 256))
+    let forward = dst < src || gap >= n
+    if c.wide && n >= 8192 && forward {
+        // The old two-vector loop needed seven instructions per 64 bytes.
+        assert(steps < n / 10)
+    }
+    let asks = c.wide && n >= 0x20000 && forward
+    if !asks {
+        assert(c.calls == 0)
+    } else if !cold || refused == 27 {
+        assert(c.calls == 1)
+    } else if refused == 0 {
+        // Only the bytes before the first batch meet pages that are not there.
+        assert(c.faults <= 2)
+    }
+    assert(c.regs[int.widen(machine.RAX)] == 0 && c.regs[int.widen(machine.RDX)] == 0)
+    for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+        assert(c.regs[r] == kept[r])
+    }
 }
 
 @test
@@ -768,6 +901,11 @@ fn fill_bytes_fills_every_length_with_and_without_wide_registers() -> Result[(),
                         regs: take regs,
                         vectors: [0u8; 192],
                         mem: clone(mem),
+                        stack: [],
+                        missing: [false; 17],
+                        faults: 0,
+                        calls: 0,
+                        refused: 0,
                         // A fill reads no memory but the probe.
                         src: int.U64_MAX,
                         dst: dst,

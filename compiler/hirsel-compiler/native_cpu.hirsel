@@ -451,7 +451,8 @@ fn x86_byte_frame(markers: bool) -> (Bytes, Bytes) {
 // move_bytes(dst, src, n): up to 64 bytes are all loaded before the first store. A longer copy
 // loads its first and last 32 bytes first, then moves 32 at a time, backwards when dst is inside src.
 // From 256 bytes it moves 64 at a time in wide registers where the processor has them, storing at
-// multiples of 32. Forward copies of at least 512 bytes group four such steps per branch.
+// multiples of 32. Forward copies of at least 512 bytes group four such steps per branch, and those
+// of at least 128 KiB fault in the pages they write many at a time.
 // A closed component has nowhere to cache a probe and keeps the plain loop.
 pkg fn move_bytes_member(closed: bool, v3: bool, markers: bool) -> Result[member.Member, String] {
     let (mut code, finish) = x86_byte_frame(markers)
@@ -552,7 +553,9 @@ pkg fn move_bytes_member(closed: bool, v3: bool, markers: bool) -> Result[member
             b"\xc5\xfe\x6f\x24\x0e\xc5\xfe\x6f\x6c\x0e\x20\xc5\xfe\x7f\x24\x0f\xc5\xfe\x7f\x6c\x0f\x20\x48\x83\xc1\x40\x4c\x39\xc9\x72\xe1\xc5\xf8\x77",
         )
         x86_jump(mut code, narrow)
-        x86_long_copy(mut code, pairs)
+        let (cold, warm) = x86_long_copy(mut code, pairs)
+        x86_cold_copy(mut code, cold, warm)
+        ir.put_bytes(mut code, finish)
         // cmp eax, 3; lea rcx, [rdx - 32]; jne narrow_back
         x86_wide_copy_start(
             mut code,
@@ -570,7 +573,16 @@ pkg fn move_bytes_member(closed: bool, v3: bool, markers: bool) -> Result[member
         )
         x86_jump(mut code, narrow_back)
     }
-    routine(direct.FIRST_RUNTIME + 8, take code, None)
+    let own = direct.FIRST_RUNTIME + 8
+    routine(
+        own,
+        take code,
+        if closed {
+            None
+        } else {
+            Some(member.Runtime(own))
+        },
+    )
 }
 
 // Pad before the probe so the loop immediately after the setup is 32-byte aligned.
@@ -613,13 +625,20 @@ fn x86_wide_copy_start(
 // rcx is 129..160 on entry. Bias both pointers by 128 for signed byte offsets.
 // Each round needs 256 bytes plus 96 for the pair and narrow loops, so the first
 // fits at n >= 512 and another fits while rcx <= dst + (n - 96) - 128.
-fn x86_long_copy(mut code: Bytes, pairs: u64) {
+// Returns where the distance to `x86_cold_copy` goes, and where that may return to.
+fn x86_long_copy(mut code: Bytes, pairs: u64) -> (u64, u64) {
+    // cmp rdx, 0x20000; jae cold
+    let large = b"\x48\x81\xfa\x00\x00\x02\x00\x0f\x83"
     // rax = src + rcx + 128; rcx += dst + 128; r10 = dst + r9 - 128.
     let start = b"\x48\x83\xe9\x80\x48\x8d\x04\x0e\x48\x01\xf9\x4e\x8d\x54\x0f\x80"
-    while (list.len(code) + list.len(start)) % 32 != 0 {
+    while (list.len(code) + list.len(large) + 4 + list.len(start)) % 32 != 0 {
         ir.put_byte(mut code, 0x90)
     }
     x86_patch_rel8(mut code, pairs - 1, list.len(code))
+    ir.put_bytes(mut code, large)
+    let cold = list.len(code)
+    ir.put_word_le(mut code, 0u32)
+    let warm = list.len(code)
     ir.put_bytes(mut code, start)
     let again = list.len(code)
     for offset in [0x80u8, 0xC0u8, 0u8, 0x40u8] {
@@ -641,6 +660,34 @@ fn x86_long_copy(mut code: Bytes, pairs: u64) {
     x86_rel8(mut code, again)
     ir.put_bytes(mut code, b"\x48\x29\xf9\x48\x81\xe9\x80\x00\x00\x00")
     x86_jump(mut code, pairs)
+    (cold, warm)
+}
+
+// A first write to each page of new memory costs Linux more than the copy of that page. Where the
+// last page is not there yet, have Linux make the pages of 124 KiB at a time and copy those while
+// the cache still holds them. A call that Linux refuses leaves its pages to the first writes.
+fn x86_cold_copy(mut code: Bytes, from: u64, warm: u64) {
+    let at = list.len(code)
+    x86_patch_rel32(mut code, from, at)
+    // vzeroupper; r10 = rcx; push rdi, rsi, rdx and a 1, which mincore(the last page, 1) replaces
+    // by whether the page is there; pop rcx; if there, pop the rest; rcx = r10; jmp warm.
+    ir.put_bytes(
+        mut code,
+        b"\xc5\xf8\x77\x49\x89\xca\x57\x56\x52\x48\x8d\x7c\x17\xff\x48\xc1\xef\x0c\x48\xc1\xe7\x0c\xbe\x01\x00\x00\x00\x56\x48\x89\xe2\xb8\x1b\x00\x00\x00\x0f\x05\x59\x83\xe1\x01\x74\x0b\x5a\x5e\x5f\x4c\x89\xd1",
+    )
+    x86_jump(mut code, warm)
+    // Store the first 32 bytes, as all before r10 is copied then and, where dst is below src,
+    // may no longer be read. The stack holds what is left: move it past r10 bytes.
+    ir.put_bytes(
+        mut code,
+        b"\x48\x8b\x7c\x24\x10\xf3\x0f\x7f\x07\xf3\x0f\x7f\x57\x10\x4c\x01\x54\x24\x10\x4c\x01\x54\x24\x08\x4c\x29\x14\x24",
+    )
+    // r8 = min(124 KiB, n); madvise(the pages of r8 bytes from dst, MADV_POPULATE_WRITE);
+    // move all three past r8 bytes and copy those; again until n is 0.
+    ir.put_bytes(
+        mut code,
+        b"\x48\x8b\x7c\x24\x10\x89\xfe\x81\xe6\xff\x0f\x00\x00\x41\xb8\x00\xf0\x01\x00\x48\x8b\x14\x24\x4c\x39\xc2\x73\x03\x49\x89\xd0\x4c\x01\xc6\x48\xc1\xef\x0c\x48\xc1\xe7\x0c\xba\x17\x00\x00\x00\xb8\x1c\x00\x00\x00\x0f\x05\x48\x8b\x7c\x24\x10\x48\x8b\x74\x24\x08\x4c\x89\xc2\x4c\x01\x44\x24\x10\x4c\x01\x44\x24\x08\x4c\x29\x04\x24\xe8\x00\x00\x00\x00\x48\x83\x3c\x24\x00\x75\xa3\x48\x83\xc4\x18",
+    )
 }
 
 // fill_bytes(dst, word, n): the low byte of `word`, which all eight of its bytes equal, over n bytes.
