@@ -58,7 +58,7 @@ static Word join(Context *ctx, HirselCoreTask *task) {
 // One task's 16 MiB, and room above it for the frames of its joiners.
 enum { Stack = 17 << 20, Guard = 65536 };
 
-static Word check_guard(void) {
+static Word guard_for(Word stack, Word guard) {
     FILE *maps = fopen("/proc/self/maps", "r");
     assert(maps);
     char line[512], mode[5];
@@ -68,13 +68,13 @@ static Word check_guard(void) {
         if (start <= here && here < end) {
             assert(!strcmp(mode, "rw-p"));
             assert(!fclose(maps));
-            Word top = end - (end - here - 1) / (Stack + Guard) * (Stack + Guard);
-            Word low = top - Stack;
+            Word top = end - (end - here - 1) / (stack + guard) * (stack + guard);
+            Word low = top - stack;
             assert(low >= start && low <= here);
             unsigned char byte;
             struct iovec dst = {&byte, 1}, src = {(void *)low, 1};
             assert(process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == 1);
-            for (Word p = low - Guard; p < low; p += sysconf(_SC_PAGESIZE)) {
+            for (Word p = low - guard; p < low; p += sysconf(_SC_PAGESIZE)) {
                 src.iov_base = (void *)p;
                 assert(process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == -1 && errno == EFAULT);
             }
@@ -83,6 +83,49 @@ static Word check_guard(void) {
     }
     assert(0);
 }
+
+static Word check_guard(void) { return guard_for(Stack, Guard); }
+
+#if defined(__linux__) && defined(__x86_64__)
+// Same skipped bound and callback descriptor as the compiler. One byte too
+// many, and a missing proof, must both leave the full guard below the task.
+extern uint8_t bounded_entry(Context *, void *, void *);
+extern uint8_t large_entry(Context *, void *, void *);
+extern uint8_t unknown_entry(Context *, void *, void *);
+__asm__(".pushsection .text\n"
+        ".long 520128; .byte 0x48, 0xba; .quad 8; bounded_entry: jmp bounded_owner\n"
+        ".long 520129; .byte 0x48, 0xba; .quad 8; large_entry: jmp bounded_owner\n"
+        ".long 0; .byte 0x48, 0xba; .quad 8; unknown_entry: jmp bounded_owner\n"
+        ".popsection\n");
+
+uint8_t bounded_owner(Context *ctx, void *result, void *input) {
+    Word id = *(Word *)input;
+    Word top = id % 3 == 0 ? guard_for(508 << 10, 4096) : check_guard();
+    volatile Word *deep = (void *)(top - (448 << 10));
+    *deep = id;
+    assert(hirsel_core_direct_yield(ctx));
+    assert(*deep == id);
+    *(Word *)result = id + 1;
+    return 0;
+}
+
+static void bounded_stacks(Context *ctx) {
+    HirselCoreTaskBody entries[] = {bounded_entry, large_entry, unknown_entry};
+    HirselCoreValueLayout in = {8, 8, 8, (HirselCoreDropRecipe)2}, out = {8, 8, 8, NULL};
+    enum { Count = 3 * 129 };
+    HirselCoreTask *tasks[Count];
+    for (Word pass = 0; pass < 3; ++pass) {
+        for (Word i = 0; i < Count; ++i) {
+            Word id = pass * Count + i;
+            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 1024, &id, entries[i % 3],
+                                                   (HirselCoreTaskLayout){in, out}, 0);
+            assert(s.task && !s.status);
+            tasks[i] = s.task;
+        }
+        for (Word i = 0; i < Count; ++i) assert(join(ctx, tasks[i]) == pass * Count + i + 1);
+    }
+}
+#endif
 
 enum { Live = 1152 };
 static Word tops[Live];
@@ -1615,6 +1658,9 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     assert(join(ctx, spawn(ctx, tiny_slab_payers, 0)) == 1);
     freed_by_another_task(ctx);
     live_stacks(ctx);
+#if defined(__linux__) && defined(__x86_64__)
+    bounded_stacks(ctx);
+#endif
     return 0;
 }
 

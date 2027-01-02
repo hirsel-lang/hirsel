@@ -59,6 +59,12 @@ type StackArenas {
     warm: u64
 }
 
+type SmallStacks {
+    arenas: StackArenas,
+    head: u64,
+    count: u64
+}
+
 // What a run knows of its freed blocks over 128 KiB, oldest first. A row is a
 // mapping and its extent. A row without a mapping remembers a block that was
 // given back. If a request finds such a row, keeping the block would have paid,
@@ -116,7 +122,17 @@ fn stack_arenas(root: u64) -> u64 noalloc {
 
 @private_kernel
 fn root_size() -> u64 noalloc {
-    stack_arenas(0) + bytes[StackArenas]
+    small_stacks(0) + bytes[SmallStacks]
+}
+
+@private_kernel
+fn small_stacks(root: u64) -> u64 noalloc {
+    stack_arenas(root) + bytes[StackArenas]
+}
+
+@private_kernel
+fn small_stride() -> u64 noalloc {
+    524288
 }
 
 @private_kernel
@@ -584,9 +600,8 @@ fn linux_stacks() -> bool noalloc {
 }
 
 @private_kernel
-fn guard_stacks(bin: u64, base: u64, count: u64, stride: u64) -> bool noalloc {
+fn guard_stacks(bin: u64, base: u64, count: u64, stride: u64, guard: u64) -> bool noalloc {
     let cache = rt.borrow_mut(StackArenas, bin)
-    let guard = stack_guard()
     let mut i = 0
     if cache.guards == 0 {
         if linux_stacks() && rt.syscall(28, base, guard, 102) == 0 {
@@ -646,10 +661,9 @@ fn try_stack_arena(size: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn grow_stacks(root: u64, bin: u64) noalloc {
+fn grow_stacks(bin: u64, stride: u64, guard: u64) noalloc {
     let cache = rt.borrow_mut(StackArenas, bin)
     let page = guard_size()
-    let stride = aligned(mapping_size(root, 6), page)
     let mut count = if cache.arenas == 0 || stride > 67108864 + stack_guard() {
         1
     } else if rt.borrow(StackArena, cache.arenas).next == 0 {
@@ -661,7 +675,7 @@ fn grow_stacks(root: u64, bin: u64) noalloc {
     while p == 0 {
         let extent = page + count * stride
         p = if count == 1 { stack_pages(extent) } else { try_stack_arena(extent) }
-        if p != 0 && !guard_stacks(bin, p + page, count, stride) {
+        if p != 0 && !guard_stacks(bin, p + page, count, stride, guard) {
             unmap(p, extent)
             p = 0
             if count == 1 {
@@ -688,10 +702,10 @@ fn grow_stacks(root: u64, bin: u64) noalloc {
 // Faults in the top pages of the next 32 cold stacks with one call. A run that needs this many
 // at once writes each of them next.
 @private_kernel
-fn touch_tops(root: u64, arena: u64) noalloc {
+fn touch_tops(stride: u64, arena: u64) noalloc {
     let v = rt.stack_alloc(512, 8)
     let page = guard_size()
-    let top = mapping_size(root, 6) - page
+    let top = stride - page
     let slots = arena
         + rt.offset_of(StackArena, slots)
         + (rt.borrow(StackArena, arena).count - 32) * 8
@@ -707,17 +721,24 @@ fn touch_tops(root: u64, arena: u64) noalloc {
 @private_kernel
 fn arena_stack(root: u64) -> u64 noalloc {
     let bin = stack_arenas(root)
-    let cache = rt.borrow_mut(StackArenas, bin)
     lock(bin)
+    let stack = cold_stack(bin, aligned(mapping_size(root, 6), guard_size()), stack_guard())
+    unlock(bin)
+    stack
+}
+
+@private_kernel
+fn cold_stack(bin: u64, stride: u64, guard: u64) -> u64 noalloc {
+    let cache = rt.borrow_mut(StackArenas, bin)
     if cache.cold == 0 {
-        grow_stacks(root, bin)
+        grow_stacks(bin, stride, guard)
     }
     let p = cache.cold
     let mut stack = 0
     if p != 0 {
         let arena = rt.borrow_mut(StackArena, p)
         if arena.count == 32 || arena.count == 64 {
-            touch_tops(root, p)
+            touch_tops(stride, p)
         }
         arena.count = arena.count - 1
         stack = rt.load64(p + rt.offset_of(StackArena, slots) + arena.count * 8)
@@ -727,13 +748,11 @@ fn arena_stack(root: u64) -> u64 noalloc {
             cache.empty = p
         }
     }
-    unlock(bin)
     stack
 }
 
 @private_kernel
-fn store_cold_stacks(root: u64, v: u64, n: u64) noalloc {
-    let bin = stack_arenas(root)
+fn store_cold_stacks(bin: u64, guard: u64, v: u64, n: u64) noalloc {
     let cache = rt.borrow_mut(StackArenas, bin)
     lock(bin)
     let mut i = 0
@@ -747,7 +766,7 @@ fn store_cold_stacks(root: u64, v: u64, n: u64) noalloc {
         }
         let list = rt.borrow_mut(StackArena, cache.cold)
         let slot = cache.cold + rt.offset_of(StackArena, slots) + list.count * 8
-        rt.store64(slot, rt.load64(v + i * 16) - stack_guard())
+        rt.store64(slot, rt.load64(v + i * 16) - guard)
         list.count = list.count + 1
         i = i + 1
     }
@@ -793,7 +812,93 @@ fn discard_stacks(root: u64, stack: u64, count: u64) noalloc {
         }
     }
     reset_all(v, count)
-    store_cold_stacks(root, v, count)
+    store_cold_stacks(stack_arenas(root), stack_guard(), v, count)
+}
+
+@private_kernel
+fn take_small_stack(root: u64, obs: u64) -> u64 noalloc {
+    let bin = small_stacks(root)
+    let cache = rt.borrow_mut(SmallStacks, bin)
+    lock(bin)
+    let head = cache.head
+    let stack = if head == 0 {
+        cold_stack(bin, small_stride(), 4096)
+    } else {
+        cache.head = rt.load64(head + small_stride() - 8)
+        cache.count = cache.count - 1
+        head
+    }
+    unlock(bin)
+    if obs != 0 {
+        observe_lifecycle(
+            obs,
+            if head == 0 {
+                rt.offset_of(LifecycleCounters, stack_maps)
+            } else {
+                rt.offset_of(LifecycleCounters, stack_reuses)
+            },
+            1,
+        )
+    }
+    stack
+}
+
+// Bound the resident cache even if every task uses its full stack. Release a batch
+// without holding the arena lock, then reuse the cold addresses just like large stacks.
+@private_kernel
+fn shed_small_stacks(bin: u64, stack: u64) noalloc {
+    let v = rt.stack_alloc(512, 8)
+    let mut cur = stack
+    let mut i = 0
+    while i < 32 {
+        rt.store64(v + i * 16, cur + 4096)
+        rt.store64(v + i * 16 + 8, small_stride() - 4096)
+        cur = rt.load64(cur + small_stride() - 8)
+        i = i + 1
+    }
+    reset_all(v, 32)
+    store_cold_stacks(bin, 4096, v, 32)
+}
+
+@private_kernel
+fn keep_small_stack(root: u64, stack: u64, obs: u64) noalloc {
+    let bin = small_stacks(root)
+    let cache = rt.borrow_mut(SmallStacks, bin)
+    lock(bin)
+    rt.store64(stack + small_stride() - 8, cache.head)
+    cache.head = stack
+    cache.count = cache.count + 1
+    let full = cache.count == 96
+    if full {
+        let mut i = 0
+        while i < 32 {
+            cache.head = rt.load64(cache.head + small_stride() - 8)
+            i = i + 1
+        }
+        cache.count = 64
+    }
+    unlock(bin)
+    if full {
+        shed_small_stacks(bin, stack)
+    }
+    if obs != 0 {
+        observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+        observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), small_stride() - 4096)
+        if full {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 32)
+        }
+    }
+}
+
+@private_kernel
+fn drain_stack_arenas(bin: u64) noalloc {
+    let mut p = rt.borrow(StackArenas, bin).arenas
+    while p != 0 {
+        let arena = rt.borrow(StackArena, p)
+        let next = arena.next
+        unmap(p, arena.extent)
+        p = next
+    }
 }
 
 @private_kernel
@@ -801,13 +906,8 @@ fn drain_mappings(root: u64) noalloc {
     let mut i = 0
     while i <= 9 {
         if i == 6 {
-            let mut p = rt.borrow(StackArenas, stack_arenas(root)).arenas
-            while p != 0 {
-                let arena = rt.borrow(StackArena, p)
-                let next = arena.next
-                unmap(p, arena.extent)
-                p = next
-            }
+            drain_stack_arenas(stack_arenas(root))
+            drain_stack_arenas(small_stacks(root))
         } else {
             let n = mapping_size(root, i)
             let mut p = take_mapping(root, i)

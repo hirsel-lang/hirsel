@@ -362,36 +362,71 @@ fn shed_stacks(root: u64, stack: u64) noalloc {
     discard_stacks(root, stack, n)
 }
 
+// Only a compiler entry has a skipped stack word before its eight-byte callback
+// descriptor. The bound includes all frames below the initial stack pointer.
+@private_kernel
+fn small_entry(t: u64) -> bool noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    if rt.arm64() == 0 && (tv.clean_fn & 2) != 0 {
+        let need = rt.load32(tv.body - 14)
+        need != 0 && need <= small_stride() - 4096 - bytes[StackHeader]
+    } else {
+        false
+    }
+}
+
 // A queued task owns no stack until its first claim. Its stack can hold what earlier tasks
 // wrote, so everything that the first switch restores is set here.
 @private_kernel
 fn start_stack(t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     let cx = rt.borrow_mut(DirectContext, tv.child)
-    let reserve = rt.borrow(DirectContext, cx.root).stack_reserve
-    let stack = take_stack(tv.child)
-    let top = stack_header(stack, reserve)
-    // Written before it is read: a new page that is read first faults twice.
-    let header = rt.borrow_mut(StackHeader, top)
-    header.link = 0
-    if header.kept == 0 {
-        mark_stack(top, guard_size())
+    let top = if small_entry(t) {
+        let stack = take_small_stack(cx.root, rt.borrow(DirectContext, cx.root).block_observer)
+        tv.stack = stack | 64
+        stack + small_stride() - bytes[StackHeader]
+    } else {
+        let reserve = rt.borrow(DirectContext, cx.root).stack_reserve
+        let stack = take_stack(tv.child)
+        tv.stack = stack
+        let at = stack_header(stack, reserve)
+        // Written before it is read: a new page that is read first faults twice.
+        let header = rt.borrow_mut(StackHeader, at)
+        header.link = 0
+        if header.kept == 0 {
+            mark_stack(at, guard_size())
+        }
+        at
     }
     cx.stack_limit = top - 7864320
     rt.zero(top - switch_size(), switch_size())
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_task
     tv.sp = top - switch_size()
-    tv.stack = stack
 }
 
-// The low five bits of a task's stack address hold its deepest suspension in
-// whole pages.
+// The low five bits hold the deepest suspension in whole pages, bit 5 records
+// a trim, and bit 6 identifies the arena whose slots need neither.
 @private_kernel
 fn stack_top(t: u64) -> u64 noalloc {
     let tv = rt.borrow(DirectTask, t)
     let stack = tv.stack
-    stack - (stack & 4095) + stack_guard() + rt.borrow(DirectContext, rt.borrow(DirectContext, tv.child).root).stack_reserve
+    let base = stack - (stack & 4095)
+    if (stack & 64) != 0 {
+        base + small_stride()
+    } else {
+        base + stack_guard() + rt.borrow(DirectContext, rt.borrow(DirectContext, tv.child).root).stack_reserve
+    }
+}
+
+@private_kernel
+fn task_reserve(ctx: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    if cx.task != 0 && (rt.borrow(DirectTask, cx.task).stack & 64) != 0 {
+        small_stride() - 4096
+    } else {
+        rt.borrow(DirectContext, cx.root).stack_reserve
+    }
 }
 
 // Linux flushes every core's TLB when two threads discard pages at once, even
@@ -423,7 +458,7 @@ fn trim_own_stack(ctx: u64) noalloc {
     let word = rt.borrow(DirectTask, t).stack
     let start = word - (word & 4095) + stack_guard()
     let here = rt.stack_alloc(8, 8)
-    if here > start + 8192 && here < stack_top(t) {
+    if (word & 64) == 0 && here > start + 8192 && here < stack_top(t) {
         let end = here - 1024
         let bin = task_stack_cache(cx.root)
         let n = end - (end & 4095) - start
@@ -585,7 +620,7 @@ fn deepen(stack: u64, depth: u64) -> u64 noalloc {
 fn note_depth(t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     let stack = tv.stack
-    let depth = (stack_top(t) - tv.sp) >> 12
+    let depth = if (stack & 64) == 0 { (stack_top(t) - tv.sp) >> 12 } else { 0 }
     if stack != 0 && depth > (stack & 31) {
         tv.stack = deepen(stack, depth)
     } else if (stack & 63) == 31 {
@@ -799,7 +834,9 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
     let reserve = rt.borrow(DirectContext, cx.root).stack_reserve
     let root = cx.root
     let obs = rt.borrow(DirectContext, cx.root).block_observer
-    if reserve > 67108864 {
+    if (word & 64) != 0 {
+        keep_small_stack(root, stack, obs)
+    } else if reserve > 67108864 {
         discard_stacks(root, stack, 1)
         if obs != 0 {
             observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)

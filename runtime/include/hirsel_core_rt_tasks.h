@@ -2,9 +2,9 @@
 #define HIRSEL_CORE_TASKS_H
 #include "hirsel_core_rt.h"
 /* clean: the value's resumable cleanup in place, run on the active drain;
-   for a task input, which the child body always cleans, not a recipe but
-   nonzero when that cleanup runs no program code, never waits and nests to
-   a fixed depth, so a task cancelled before entry needs no stack. */
+   for a task input, which the child body always cleans, flags instead.
+   Bit 0 allows cleanup of a cancelled task on the dispatcher stack.
+   Bit 1 is reserved for compiler-generated callback descriptors. */
 typedef struct {
     size_t bytes, alignment;
     uint64_t logical;
