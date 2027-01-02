@@ -43,10 +43,11 @@ type PlainChannel {
 }
 
 // Connections derive their write slot from (head + depth) % capacity and place
-// `limit` at offset 48 instead of carrying a stale `tail` field. Senders that pack an item take
-// `transfer_lock`, which also keeps new room waiters out, and write at `tail`, so they need the
-// ring lock only to publish. A receive never takes `transfer_lock`. A send that packs while
-// others wait for room lowers `capacity` meanwhile, so `slots` keeps the size of the ring.
+// `limit` at offset 48 instead of carrying a stale `tail` field. A sender that packs an item holds
+// `transfer_lock`, which also keeps new room waiters out, and the ring lock only to reserve and to
+// publish. It takes its slot and room off `capacity` and `room` first, so `slots` keeps the size of
+// the ring. Receives meanwhile move the head and the depth together, which leaves its slot in place.
+// A receive never takes `transfer_lock`.
 type ConnChannel {
     common: ChannelCommon,
     limit: u64,
@@ -56,7 +57,7 @@ type ConnChannel {
     transfer_lock: u64,
     room: u64,
     copy_only: u32,
-    tail: u32,
+    padding: u32,
     slots: u64,
     source_watch: u64,
 }
@@ -121,7 +122,7 @@ fn channel_layout_ok() -> bool noalloc {
         && rt.offset_of(ConnChannel, transfer_lock) == 96
         && rt.offset_of(ConnChannel, room) == 104
         && rt.offset_of(ConnChannel, copy_only) == 112
-        && rt.offset_of(ConnChannel, tail) == 116
+        && rt.offset_of(ConnChannel, padding) == 116
         && rt.offset_of(ConnChannel, slots) == 120
         && bytes[RingTicket] == 56
         && rt.offset_of(RingTicket, next) == 0
@@ -301,8 +302,8 @@ fn copy_only_rows(rows: u64) -> u32 noalloc {
 }
 
 // A copy runs entirely under the ring lock, just like a plain channel.
-// Only packing or admitting outside that lock needs a second lock across
-// the transfer. Each connection uses the same protocol for its lifetime.
+// So does an item that needs no packing. Only packing outside that lock
+// needs a second lock across the transfer. Each connection uses the same protocol for its lifetime.
 @private_kernel
 fn lock_connection(ctx: u64, p: u64) noalloc {
     if rt.borrow(ConnChannel, p).copy_only == 0u32 {
@@ -331,19 +332,6 @@ fn unlock_connection(p: u64, owed: u64) noalloc {
     if owed != 0 {
         notify_pool(owed)
     }
-}
-
-// The slot of the next packed item. Only a sender with `transfer_lock` moves it.
-@private_kernel
-fn packed_slot(p: u64) -> u64 noalloc {
-    let conn = rt.borrow_mut(ConnChannel, p)
-    let i = rt.load32(p + rt.offset_of(ConnChannel, tail))
-    conn.tail = if i + 1 == conn.slots {
-        0u32
-    } else {
-        conn.tail + 1u32
-    }
-    ring_slot(p, i, bytes[ConnChannel])
 }
 
 // True when a try has nothing to take, or no slot to fill, at one instant of this call.
@@ -708,6 +696,11 @@ fn copy_short_item(to: u64, from: u64, n: u64) -> bool noalloc {
     } else if n == 16 {
         rt.store64(to, rt.load64(from))
         rt.store64(to + 8, rt.load64(from + 8))
+        true
+    } else if n == 24 {
+        rt.store64(to, rt.load64(from))
+        rt.store64(to + 8, rt.load64(from + 8))
+        rt.store64(to + 16, rt.load64(from + 16))
         true
     } else {
         false
@@ -1210,8 +1203,94 @@ fn takes_item(at: u64, unit: u64) -> bool noalloc {
         && (rt.borrow(DirectContext, ctx).unit_root != unit || test_sim(ctx) == 0)
 }
 
+// What the receiver pays for an item. Bit 0 is set when something in it must be packed first:
+// a nested list, or a sequence whose block can't change hands or isn't on the sender's account.
+@private_kernel
+fn item_cost(ctx: u64, rows: u64, data: u64) -> u64 noalloc {
+    let mut row = rt.load64(rows)
+    let end = row + 32 * rt.load64(rows + 8)
+    let mut total = 0
+    let mut packs = 0
+    while row < end && rt.load32(row + 8) != 9 {
+        let kind = rt.load32(row + 8)
+        let slot = data + rt.load64(row)
+        if kind == 0 {
+            let held = rt.load64(slot + 8) | rt.load64(slot + 16)
+            let charge = if held == 0 { 0 } else { whole_sequence(ctx, row, slot) }
+            total = if charge == 0 { cross_charge(ctx, 0, slot, row, total) } else { total + charge }
+            if charge == 0 && held != 0 {
+                packs = 1
+            }
+            row = row + 32 + rt.load32(row + 12)
+        } else {
+            total = if (kind & 255) == 2 {
+                walk_list(ctx, rows, data, row, 0, total, 0)
+            } else {
+                cross_charge(ctx, kind, slot, row, total)
+            }
+            if (kind & 255) == 2 || kind == 7 || kind == 64 || kind == 131 {
+                packs = 1
+            }
+            row = live_next(data, row)
+        }
+    }
+    total | packs
+}
+
+// The charge of a sequence whose block can go to the receiver as it is, or 0.
+@private_kernel
+fn whole_sequence(ctx: u64, row: u64, slot: u64) -> u64 noalloc {
+    let block = rt.load64(slot)
+    let len = rt.load64(slot + 8)
+    let cap = rt.load64(slot + 16)
+    if cap == 0 || !plain(ctx) {
+        0
+    } else {
+        let charge = aligned(len * rt.load64(row + 24), 8)
+        let physical = len * rt.load64(row + 16)
+        if crossing_storage(ctx, block, len, cap, physical, charge) == 0
+            && hirsel_core_block_payer(block) == rt.borrow(DirectContext, ctx).payer {
+            charge
+        } else {
+            0
+        }
+    }
+}
+
+// The blocks of an item without nested lists lose their payer until a receiver pays.
+@private_kernel
+fn detach_rows(rows: u64, data: u64) noalloc {
+    let mut row = rt.load64(rows)
+    let end = row + 32 * rt.load64(rows + 8)
+    while row < end && rt.load32(row + 8) != 9 {
+        if rt.load32(row + 8) == 0 {
+            let slot = data + rt.load64(row)
+            if rt.load64(slot + 16) != 0 {
+                let block = rt.load64(slot)
+                trace_sequence(0, 0, rt.load64(slot + 8) * rt.load64(row + 16), block)
+                rt.store64(block - 8, 0)
+            }
+            row = row + 32 + rt.load32(row + 12)
+        } else {
+            row = live_next(data, row)
+        }
+    }
+}
+
+// Under the ring lock, while no other sender packs: that one has counted on its slot and room.
+@private_kernel
+fn admits_whole(p: u64, cost: u64) -> bool noalloc {
+    let conn = rt.borrow_mut(ConnChannel, p)
+    let fits = cost <= conn.room
+        && rt.atomic_load64(p + rt.offset_of(ConnChannel, transfer_lock), SeqCst) == 0
+    if fits {
+        conn.room = conn.room - cost
+    }
+    fits
+}
+
 // Both shells take the same admission and transfer path. Only the trace
-// hooks differ. Copy-only envelopes need just the ring lock. A posted
+// hooks differ. An item that needs no packing goes under the ring lock alone. A posted
 // refund, a sender ahead in the queue, or a full ring takes send_item.
 @private_kernel
 pub fn hirsel_core_conn_send(
@@ -1223,28 +1302,18 @@ pub fn hirsel_core_conn_send(
 ) -> SendOutcome noalloc {
     let conn = rt.borrow(ConnChannel, p)
     let copy_only = conn.copy_only
-    let cost = if copy_only == 2u32 {
+    let cost = if copy_only != 1u32 {
         0
     } else {
         content_charge(ctx, conn.common.rows, data)
     }
     let depth = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed)
-    if !wait
-        && depth == conn.slots
-        && cost <= conn.limit
-        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
-        && ring_full(p, conn.slots) {
-        let info = rt.borrow_mut(TaskDetails, task_details(ctx))
-        let tries = info.refused_tries + 1
-        info.refused_tries = tries
-        if tries == 64 {
-            yield_refused(ctx)
-        }
-        trace_refused(0)
+    if copy_only == 0u32 {
+        send_sequences(ctx, p, data, site, wait, depth)
+    } else if !wait && depth == conn.slots && refuses_try(ctx, p, cost) {
         SendOutcome(kind: 2u8, status: 0u8)
     } else {
-        let moved = if copy_only != 0u32
-            && (!wait || depth < conn.slots)
+        let moved = if (!wait || depth < conn.slots)
             && (
                 !wait
                     || rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
@@ -1288,20 +1357,10 @@ pub fn hirsel_core_conn_send(
                 false
             }
         } else {
-            copy_only == 0u32
-                && depth < conn.slots
-                && (
-                    !wait
-                        || rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire)
-                            == 0
-                        || hirsel_core_cancel_visible(ctx) == 0u8
-                )
-                && send_packed(ctx, p, data, cost)
+            false
         }
         if moved {
-            if copy_only != 0u32 {
-                trace_envelope(0, conn.common.stride - 8)
-            }
+            trace_envelope(0, conn.common.stride - 8)
             SendOutcome(kind: 0u8, status: 0u8)
         } else {
             send_item(ctx, p, data, site, wait, conn.common.rows, cost)
@@ -1309,41 +1368,87 @@ pub fn hirsel_core_conn_send(
     }
 }
 
-// Packs an item when a slot and room are free and no send waits for them. Only the transfer
-// lock is held until publication: other senders and new waiters need it, as does close, and
-// receives only add slots and room. Anything else, such as a refund to take first, is left to
-// send_item.
+// A try that finds the ring full leaves without the lock.
 @private_kernel
-fn send_packed(ctx: u64, p: u64, data: u64, cost: u64) -> bool noalloc {
-    let conn = rt.borrow_mut(ConnChannel, p)
-    let depth = p + rt.offset_of(ChannelCommon, depth)
-    lock(p + rt.offset_of(ConnChannel, transfer_lock))
-    let open = rt.atomic_load64(depth, Acquire) < conn.common.capacity
-        && cost <= rt.atomic_load64(p + rt.offset_of(ConnChannel, room), Acquire)
-        && rt.atomic_load64(p + rt.offset_of(ConnChannel, room_waiters), Acquire) == 0
-        && conn.common.open != 0
+fn refuses_try(ctx: u64, p: u64, cost: u64) -> bool noalloc {
+    let conn = rt.borrow(ConnChannel, p)
+    let full = cost <= conn.limit
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
-    if open {
-        let item = packed_slot(p)
-        rt.store64(item, cost)
+        && ring_full(p, conn.slots)
+    if full {
+        let info = rt.borrow_mut(TaskDetails, task_details(ctx))
+        let tries = info.refused_tries + 1
+        info.refused_tries = tries
+        if tries == 64 {
+            yield_refused(ctx)
+        }
+        trace_refused(0)
+    }
+    full
+}
+
+@private_kernel
+fn send_sequences(ctx: u64, p: u64, data: u64, site: u64, wait: bool, depth: u64) -> SendOutcome noalloc {
+    let conn = rt.borrow(ConnChannel, p)
+    let whole = item_cost(ctx, conn.common.rows, data)
+    let cost = whole >> 1 << 1
+    if !wait && depth == conn.slots && refuses_try(ctx, p, cost) {
+        SendOutcome(kind: 2u8, status: 0u8)
+    } else if whole == cost
+        && depth < conn.slots
+        && (
+            !wait
+                || rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+                || hirsel_core_cancel_visible(ctx) == 0u8
+        )
+        && send_whole(ctx, p, data, cost) {
         trace_envelope(0, conn.common.stride - 8)
-        pack_cross(ctx, conn.common.rows, data, item + 8, conn.common.stride - 8, 0)
-        spin_lock(channel_lock(p))
-        conn.room = conn.room - cost
-        rt.atomic_store64(depth, conn.common.depth + 1, Release)
-        progress(ctx)
-        let mut owed = 0
-        if conn.ring.receivers != 0 {
-            owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
-        }
-        if (conn.watch | conn.source_watch) != 0 {
-            owed = owed | wake_watch(p)
-        }
-        unlock_connection(p, owed)
+        SendOutcome(kind: 0u8, status: 0u8)
     } else {
-        unlock(p + rt.offset_of(ConnChannel, transfer_lock))
+        send_item(ctx, p, data, site, wait, conn.common.rows, whole)
+    }
+}
+
+// Hands over an item that needs no packing when a slot and room are free and no send waits for
+// them. Anything else, such as a refund to take first, is left to send_item.
+@private_kernel
+fn send_whole(ctx: u64, p: u64, data: u64, cost: u64) -> bool noalloc {
+    let conn = rt.borrow(ConnChannel, p)
+    spin_lock(channel_lock(p))
+    let n = conn.common.depth
+    let open = n < conn.common.capacity
+        && conn.common.open != 0
+        && conn.room_waiters == 0
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+        && cost <= rt.borrow(DirectPayer, rt.borrow(DirectContext, ctx).payer).outstanding
+        && admits_whole(p, cost)
+    if open {
+        put_whole(p, n, data, cost)
+        progress(ctx)
+        if (conn.ring.receivers | conn.watch | conn.source_watch) != 0 {
+            wake_after_send(ctx, p)
+        } else {
+            spin_unlock(channel_lock(p))
+        }
+        if cost != 0 {
+            credit_balance(rt.borrow(DirectContext, ctx).payer, cost)
+        }
+    } else {
+        spin_unlock(channel_lock(p))
     }
     open
+}
+
+@private_kernel
+fn put_whole(p: u64, n: u64, data: u64, cost: u64) noalloc {
+    let item = connection_slot(p, n)
+    let common = rt.borrow(ChannelCommon, p)
+    rt.store64(item, cost)
+    if cost != 0 {
+        detach_rows(common.rows, data)
+    }
+    copy_item(item + 8, data, common.stride - 8)
+    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
 }
 
 // Takes the first of `n` packed items. Only receives of this unit take items or move the
@@ -1354,10 +1459,10 @@ fn take_packed(ctx: u64, p: u64, data: u64, n: u64) -> ReceiveOutcome noalloc {
     let item = ring_slot(p, conn.ring.head, bytes[ConnChannel])
     let cost = rt.load64(item)
     let payer = rt.borrow(DirectContext, ctx).payer
-    let admission = if cost != 0 {
-        debit(payer, cost, false)
-    } else {
+    let admission = if cost == 0 || take_charge(ctx, cost) != 0 {
         Allocation(ptr: payer, requested: 0, available: 0)
+    } else {
+        debit(payer, cost, false)
     }
     let taken = admission.ptr != 0
     if taken {

@@ -1039,6 +1039,51 @@ static void budget_wait(Context *ctx) {
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
 }
 
+static void send_owned(Context *ctx, Channel *to, const char *text) {
+    assert(hirsel_core_limit_enter(ctx, 8).pointer);
+    HirselCoreAllocation a = hirsel_core_alloc(ctx, NULL, 8, 16, 8, false, 0);
+    assert(a.pointer);
+    memcpy(a.pointer, text, 8);
+    Word buffer[] = {(Word)a.pointer, 8, 8};
+    assert(!hirsel_core_frame_admit(ctx, 1, false).pointer);
+    assert(!hirsel_core_conn_send(ctx, to, buffer, 0, true).kind);
+    HirselCoreAllocation over = hirsel_core_frame_admit(ctx, 9, false);
+    assert(!over.pointer && over.capacity.available == 8);
+    hirsel_core_limit_exit(ctx);
+}
+
+static uint8_t send_two(Context *ctx, void *result, void *input) {
+    send_owned(ctx, (Channel *)*(Word *)input, "second 8");
+    send_owned(ctx, (Channel *)*(Word *)input, "third: 8");
+    *(Word *)result = 0;
+    return 0;
+}
+
+static void owned_wait(Context *ctx) {
+    Word row[] = {0, 0, 1, 1}, cross[] = {24, (Word)row, 1};
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 8, cross, 24, 0);
+    assert(c.sender && !c.status);
+    send_owned(ctx, c.sender, "first: 8");
+    HirselCoreTask *t = blocked(ctx, send_two, c.sender);
+    const char *want[] = {"first: 8", "second 8", "third: 8"};
+    assert(hirsel_core_limit_enter(ctx, 16).pointer);
+    for (unsigned i = 0; i < 3; ++i) {
+        Word out[3];
+        assert(!hirsel_core_conn_receive(ctx, c.receiver, out, 0, true).kind);
+        assert(out[1] == 8 && out[2] == 8 && !memcmp((void *)out[0], want[i], 8));
+        HirselCoreAllocation over = hirsel_core_frame_admit(ctx, 9, false);
+        assert(!over.pointer && over.capacity.available == 8);
+        hirsel_core_free((void *)out[0], 8);
+        over = hirsel_core_frame_admit(ctx, 17, false);
+        assert(!over.pointer && over.capacity.available == 16);
+    }
+    hirsel_core_limit_exit(ctx);
+    assert(!join(ctx, t));
+    send_owned(ctx, c.sender, "unread 8");
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+}
+
 static uint8_t supply(Context *ctx, void *result, void *input) {
     HirselCoreHostOutcome port = hirsel_core_provide_net(ctx, *(Word *)input, 0);
     assert(port.value && port.written && !port.status);
@@ -1647,6 +1692,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     staggered_timers(ctx);
     busy_descriptors(ctx);
     budget_wait(ctx);
+    owned_wait(ctx);
     port_limits(ctx);
     idle_stack(ctx, false);
     idle_stack(ctx, true);
