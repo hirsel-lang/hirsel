@@ -141,6 +141,186 @@ fn bounded_packet_writes_once_without_filling_or_growing() {
 }
 
 @test
+fn bounded_packet_loops_carry_the_length_and_keep_the_first_failure() {
+    let source =
+        #|fn packets(mut out: List[u32], input: List[u32], n: u64) -> bool noalloc {
+        #|    for i in 0u64 .. n {
+        #|        let v: Simd[u32, 8] = list.lanes(input, i * 8)
+        #|        if !list.put_lanes_within(mut out, v, 8) { return false }
+        #|    }
+        #|    true
+        #|}
+        #|
+    for width in [3u64, 8u64] {
+        let raw = cost_bodies(swap(source, "v, 8)", "v, \(width))"))
+        let fast = do_rewrite_bodies("bounded packets", raw)
+        assert(loop_length_reads(fast[0]) == 0, graph.print(fast[0]))
+        assert(!calls_runtime(fast[0], "list_reserve") && !makes_a_list(fast[0]))
+        for n in [0u64, 3u64] {
+            for available in [0u64, 2u64, 3u64] {
+                for spare in [0u64, width - 1, width, width * 2, width * 3] {
+                    let mut vm = vm_with_room(0)
+                    let src = rn_alloc(mut vm, 96)
+                    for j in 0u64 .. 12 {
+                        rn_store(mut vm, src + j * 8, (2 * j + 1) | ((2 * j + 2) << 32))
+                    }
+                    let input = loop_list(mut vm, src, 8 * available)
+                    let data = rn_alloc(mut vm, 128)
+                    for j in 0u64 .. 16 {
+                        rn_store(mut vm, data + j * 8, 0xdeadbeefdeadbeef)
+                    }
+                    let start = if spare == 0 {
+                        0u64
+                    } else {
+                        3u64
+                    }
+                    let out = if spare == 0 {
+                        native.EMPTY_LIST
+                    } else {
+                        rn_alloc_words(mut vm, [data, start, start + spare])
+                    }
+                    let handle = rn_alloc_words(mut vm, [out])
+                    let got = do_ir_exec(mut vm, fast, 0, [handle, input, n])
+                    let count = order.min(n, order.min(available, spare / width))
+                    if count == n {
+                        assert(got == Some([1]) && vm.status == 0)
+                    } else if count == available {
+                        assert(got == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+                    } else {
+                        assert(got == Some([0]) && vm.status == 0)
+                    }
+                    assert(vm.reserve_calls == 0 && rn_load(vm, native.LIMIT) == RN_NONE)
+                    assert(rn_load(vm, handle) == out && rn_load(vm, out + 16) == start + spare)
+                    assert(rn_load(vm, out + 8) == start + count * width)
+                    for j in 0u64 .. 32 {
+                        let expected = if j >= start && j < start + count * width {
+                            let at = j - start
+                            1 + at / width * 8 + at % width
+                        } else {
+                            0xdeadbeefu64
+                        }
+                        assert(rn_read_bytes(vm, data + 4 * j, 4) == expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn packet_appends_require_a_live_header_on_every_entry_path() {
+    let body =
+        #|graph v1
+        #|values 15
+        #|addr a0 = v4 field 1
+        #|addr a1 = v4 field 0
+        #|addr a2 = v4 field 1
+        #|addr a3 = v6 byte v12
+        #|addr a4 = v4 field 1
+        #|addr a5 = v4 field 1
+        #|addr a6 = v6 byte v8
+        #|b0(v0, v1):
+        #|  v2 = const 8
+        #|  v3 = const 0
+        #|  v5 = const 1
+        #|  v4 = call rt.list_one_block (v5, v2, v5, v5) fail b6
+        #|  address a0
+        #|  store a0, v3
+        #|  address a1
+        #|  v6 = read a1
+        #|  v7 = const 2
+        #|  branch v1, b1, b2
+        #|b1:
+        #|  call rt.free_list (v4)
+        #|  jump b2
+        #|b2:
+        #|  jump b3(v3, v3)
+        #|b3(v9, v10):
+        #|  v11 = lt u64 v9, v0
+        #|  branch v11, b4, b5
+        #|b4:
+        #|  address a2
+        #|  v12 = read a2
+        #|  address a3
+        #|  store a3, v9
+        #|  v8 = add v12, v5
+        #|  address a6
+        #|  store a6, v9
+        #|  v13 = add v12, v7
+        #|  address a4
+        #|  store a4, v13
+        #|  v14 = add v9, v5
+        #|  jump b3(v14, v13)
+        #|b5:
+        #|  return v10
+        #|b6:
+        #|  propagate
+        #|
+    header_graphs("one entry frees the list", [clone(body)], 0, [([0, 1], 0), ([3, 0], 6)])
+    let live = swap(body, "call rt.free_list (v4)", "address a5\n  store a5, v5")
+    header_graphs("one entry changes the length", [clone(live)], 0, [([3, 1], 7), ([3, 0], 6)])
+    let fast = do_rewrite_bodies("joined lengths", [header_graph(live)])
+    assert(loop_length_reads(fast[0]) == 0, graph.print(fast[0]))
+}
+
+@test
+fn bounded_packet_loop_keeps_the_dispatched_wide_multiply_and_store() {
+    let source =
+        #|fn packets(mut out: List[u32], input: List[u32], n: u64) -> bool noalloc {
+        #|    let factor: Simd[u32, 8] = list.lanes(input, 0)
+        #|    for i in 0u64 .. n {
+        #|        let v: Simd[u32, 8] = list.lanes(input, i * 8)
+        #|        let packet = simd.wrapping_mul(v, factor)
+        #|        CHECK
+        #|    }
+        #|    true
+        #|}
+        #|
+    for guard in [
+        "if !list.put_lanes_within(mut out, packet, 8) { return false }",
+        "assert(list.put_lanes_within(mut out, packet, 8))",
+    ] {
+        let b = compiled_packed_body(swap(source, "CHECK", guard))
+        let (take plan, _, take live) = result.unwrap(direct.native_selection(b))
+        let code = result.unwrap(x86_64.encode_target(b, live, take plan, 0, false))
+        let ops = ymm_opcodes(code)
+        assert(list.contains(ops, 0x240) && list.contains(ops, 0x17F), graph.print(b))
+    }
+}
+
+@test
+fn packet_appends_publish_each_length_before_the_next_row_read() {
+    let source =
+        #|fn packets(mut out: List[u32], rows: List[List[u32]], n: u64) -> bool noalloc {
+        #|    for i in 0u64 .. n {
+        #|        let v: Simd[u32, 8] = list.lanes(rows[i], 0)
+        #|        if !list.put_lanes_within(mut out, v, 8) { return false }
+        #|    }
+        #|    true
+        #|}
+        #|
+    let raw = cost_bodies(source)
+    let fast = do_rewrite_bodies("read appended rows", raw)
+    let images = [take raw, take fast]
+    for bodies in view images {
+        let mut vm = vm_with_room(0)
+        let words: List[u64] = [11, 13, 17, 23]
+        let first = rn_alloc_words(mut vm, words)
+        let seed = loop_list(mut vm, first, 8)
+        let data = rn_alloc(mut vm, 320)
+        let out = rn_alloc_words(mut vm, [data, 0, 80])
+        let handle = rn_alloc_words(mut vm, [out])
+        let table = rn_alloc_words(mut vm, [seed, out, out, out, out, out, out, out, out, out])
+        let rows = loop_list(mut vm, table, 10)
+        assert(do_ir_exec(mut vm, bodies, 0, [handle, rows, 10]) == Some([1]))
+        assert(rn_load(vm, out + 8) == 80 && vm.reserve_calls == 0)
+        for i in 0u64 .. 40 {
+            assert(rn_load(vm, data + 8 * i) == words[i % 4])
+        }
+    }
+}
+
+@test
 fn bounded_nine_bit_unpack_preserves_dirty_spare_storage_and_tails() {
     let source =
         #|fn unpack(mut out: List[u32], b: Bytes, count: u64) -> bool noalloc {
