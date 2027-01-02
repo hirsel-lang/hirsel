@@ -235,15 +235,21 @@ rounding 1 + x can lose it. `atanh` applies the same series to the quotient
 of (1 + x)/(1 − x) and a power of two. Below magnitude 2⁻¹³, the cubic
 correction to `asinh` is smaller than half a binary32 ulp.
 
-Binary64 `expm1`, `log2`, `log1p`, `sinh`, `cosh`, `tanh`, `asinh` and `acosh`
-use the same reductions, also without tables. They carry the low word of each
-leading sum and product, and correct each quotient and square root with its
-fused remainder, so only the last addition rounds. Arguments outside the
-common range, such as those whose result overflows or equals x, take a second
-path. Against a binary128 reference the largest error was 0.60 ulp for
-`expm1`, 0.58 for `sinh` and `tanh`, 0.55 for `log2` and 0.54 for the other
-four, over at least a million arguments each. `exp`, `exp2`, `ln`, `log10`,
-`pow` and `atanh` use tables.
+Binary64 `log2` uses the 128 intervals of the power logarithm. Each supplies
+a reciprocal and a two-part logarithm. The high part adds exactly to every
+binary exponent, including those of subnormals. The product of the reduced
+input and the reciprocal minus one is exact in a fused operation and below
+0.006 in magnitude. A degree-seven polynomial gives its logarithm.
+
+Binary64 `log1p`, `asinh` and `acosh` keep the leading terms of the logarithm
+and their rounding remainders separately. Only the smaller terms need the
+quotient in the atanh series. For magnitudes below one, `sinh` and `cosh`
+use their Taylor series directly. Larger inputs use the reduction by ln 2.
+Against a binary128 reference over at least two million inputs each, the
+largest measured errors were below 0.51 ulp for `log2`, 0.53 for `sinh`,
+0.58 for `cosh` and 0.56 for `log1p`, `asinh` and `acosh`. The table-free
+`expm1` and `tanh` measured below 0.60 and 0.58 ulp respectively.
+`exp`, `exp2`, `ln`, `log10`, `pow` and `atanh` use tables.
 
 The unary binary32 functions above, and `sin`, `cos`, `tan` and `cbrt`, were
 compared for every binary32 input with a reference of at least binary64
