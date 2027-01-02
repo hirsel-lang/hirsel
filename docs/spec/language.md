@@ -749,7 +749,7 @@ type Nest[T] = Leaf(T) | Deeper(List[Nest[(T, T)]])      // refused: LANG-12, at
 #### Structural iteration
 
 A generic function can inspect a type parameter with the `readable` bound and
-construct it with `buildable` ([OWN-4](ownership.md#own-4-bounds)). The following
+construct it with `buildable`. `codec` implies both ([OWN-4](ownership.md#own-4-bounds)). The following
 forms use ordinary `for` syntax. The binder names a token only in that body.
 A token cannot be passed, stored, returned or captured. The checker validates
 the body with a fresh member type under the declared structural bounds, even

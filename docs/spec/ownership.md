@@ -178,18 +178,24 @@ The bounds are:
   decoding never builds authority, and a body may rely on `inert` for `T: codec`.
 - `readable` and `buildable` independently admit structural borrowing and
   construction ([LANG-12](language.md#lang-12-generics)). Each implies `inert`.
+  `codec` implies both, on a type declaration and on a type parameter: a codec
+  already reads and builds its type in every module. Such a type never needs to
+  write them, and a body may use structural operations on `T: codec`.
   Inference requires public transparent data with the same grant for every
   field, variant payload and collection element. A private or `pkg` type remains
-  refused unless its owner explicitly declares the requested grant. Explicit
+  refused unless its owner declares the requested grant or `codec`. Declared
   grants use the same inertness and field checks as inference. For example,
   `type Hit: readable { id: u64 }` permits reading alone. A map requires
   the grant on both key and value, and building it also requires `key` on
-  the key type. Neither a description nor a codec supplies either grant.
+  the key type. A description supplies neither grant.
   Resources, capabilities and `Secret` are excluded. For a transparent type
   with `via`, structural access follows its published representation and
-  construction applies its validator. An opaque type must declare each
+  construction applies its validator. An opaque type that declares `codec`
+  without `via` admits structural access to its fields, as its codec does. Written
+  field access, construction and patterns outside its module stay refused. Without
+  `codec`, an opaque type must declare each
   grant explicitly and publish a representation with
-  `via R(to: expose, from: admit)`. The hooks must be non-generic so that
+  `via R(to: expose, from: admit)`, whose hooks must be non-generic so that
   the owner publishes a closed representation. The ordinary projection and validation signatures of
   [SEM-10](semantics.md#sem-10-codecs) apply. The representation must itself
   admit the requested operation. The projection lends the representation and
