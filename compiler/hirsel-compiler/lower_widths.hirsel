@@ -79,6 +79,7 @@ type WidthOp: plain =
     | WidthProduct(RoundedProduct)
     | WidthPower(u64)
     | WidthShiftBy(u64, u64)
+    | WidthHigh(u64, i64, bool)
     | WidthCompare(ir.CompareOp, u64, u64)
     | WidthChoice(u64, u64, u64)
     | WidthIndex(u64, Option[u64])
@@ -672,7 +673,7 @@ fn width_shift_input(nodes: List[WidthNode], at: u64) -> bool {
                 shifted = shifted || l == at && extracts
                 l == at && !extracts
             }
-            WidthPrior(l, _) | WidthShiftBy(l, _) => l == at,
+            WidthPrior(l, _) | WidthShiftBy(l, _) | WidthHigh(l, _, _) => l == at,
             WidthBinary(_, l, r) | WidthCompare(_, l, r) => l == at || r == at,
             WidthChoice(cond, l, r) => cond == at || l == at || r == at,
             WidthProduct(p) => p.left == at,
@@ -720,6 +721,7 @@ fn width_ranges(
             WidthProduct(_) => (-2147483648i64, 2147483647i64),
             WidthPower(_) => (2i64, 1073741824i64),
             WidthShiftBy(l, _) => signed_right(ranges[l], 1, 30),
+            WidthHigh(..) => (-32768i64, 32767i64),
             WidthCompare(_, a, d) => {
                 let ir.Compare(ty: ty, ..) = lane_def(b, u, v)? else {
                     return None
@@ -1511,6 +1513,7 @@ fn width_plan(
         ranges: take ranges,
     )
     plan.flat = width_flat(plan)
+    width_highs(mut plan)
     if plan.flat && target.step % 2 == 0 {
         let group = order.max(turns, 32 / target.width)
         plan.turns = order.max(16 / width_unit(plan), group / target.step)
@@ -1549,7 +1552,7 @@ fn width_adjacent(
             op == op2 && width_adjacent(nodes, a, c, tap, mut budget)
                 && width_adjacent(nodes, b, d, tap, mut budget)
         }
-        WidthPrior(..) | WidthPower(..) | WidthShiftBy(..) | WidthIndex(..)
+        WidthPrior(..) | WidthPower(..) | WidthShiftBy(..) | WidthHigh(..) | WidthIndex(..)
             | WidthCompare(..) | WidthChoice(..) | WidthProduct(..) => false,
     }
 }
@@ -1653,6 +1656,7 @@ fn width_arithmetic(
                 | WidthChoice(..)
                 | WidthIndex(..)
                 | WidthShiftBy(..)
+                | WidthHigh(..)
                 | WidthScale(..)
                 | WidthProduct(..) => return None,
         }
@@ -1803,6 +1807,101 @@ fn width_high_product(plan: WidthPlan) -> Option[(u64, u64, u64)] {
     Some((a, b, bits))
 }
 
+fn width_live(nodes: List[WidthNode], stores: List[(LaneStream, WidthResult)]) -> List[bool] {
+    let mut live: List[bool] = []
+    ir.fill(mut live, list.len(nodes), false)
+    for (_, out) in stores {
+        live[out.root] = true
+    }
+    for back in 0u64 .. list.len(nodes) {
+        let i = list.len(nodes) - 1 - back
+        if !live[i] {
+            continue
+        }
+        match nodes[i].op {
+            WidthBinary(_, l, r) | WidthCompare(_, l, r) => {
+                live[l] = true
+                live[r] = true
+            }
+            WidthChoice(test, l, r) => {
+                live[test] = true
+                live[l] = true
+                live[r] = true
+            }
+            WidthScale(_, _, l, _)
+                | WidthPrior(l, _)
+                | WidthShiftBy(l, _)
+                | WidthHigh(l, _, _) => {
+                live[l] = true
+            }
+            WidthProduct(p) => {
+                live[p.left] = true
+            }
+            WidthRead(..) | WidthInput | WidthPower(..) | WidthIndex(..) => {}
+        }
+    }
+    take live
+}
+
+// (x * c + half) >> n is the high half of x * (c << (16 - n)) and the top bit of its low half,
+// so the product never has to leave its halfword.
+fn width_highs(mut plan: WidthPlan) {
+    if plan.target.width != 2 || list.is_empty(plan.ranges) || width_unit(plan) == 2 {
+        return
+    }
+    let nodes = clone(plan.nodes)
+    let ranges = clone(plan.ranges)
+    let mut spare = PR_NONE
+    for i in 0u64 .. list.len(nodes) {
+        let WidthScale(ir.Shr, ir.I32, top, by) = nodes[i].op else {
+            continue
+        }
+        if by == 0 || by > 16 {
+            continue
+        }
+        let mut product = top
+        if let WidthBinary(ir.Add, l, r) = nodes[top].op {
+            let half = 1i64 << rw_si(by - 1)
+            if ranges[r] == (half, half) {
+                product = l
+            } else if ranges[l] == (half, half) {
+                product = r
+            }
+        }
+        let WidthBinary(ir.Mul, l, r) = nodes[product].op else {
+            continue
+        }
+        for (x, factor) in [(l, r), (r, l)] {
+            let WidthInput = nodes[factor].op else {
+                continue
+            }
+            let (c, high) = ranges[factor]
+            let scale = 1i64 << rw_si(16 - by)
+            if c != high || !within((c, c), ir.I16) || !within((c * scale, c * scale), ir.I16)
+                || !within(ranges[x], ir.I16) {
+                continue
+            }
+            plan.nodes[i].op = WidthHigh(x, c * scale, product != top)
+            spare = nodes[factor].value
+            break
+        }
+    }
+    if spare == PR_NONE {
+        return
+    }
+    let live = width_live(plan.nodes, plan.stores)
+    for i in 0u64 .. list.len(nodes) {
+        if let WidthBinary(..) = nodes[i].op && !live[i] {
+            plan.nodes[i] = WidthNode(value: spare, op: WidthInput)
+            plan.ranges[i] = (0, 0)
+        }
+    }
+    if width_unit(plan) != 2 {
+        plan.nodes = take nodes
+        plan.ranges = take ranges
+    }
+}
+
 fn width_half_products(
     mut w: ir.Body,
     mut g: Front,
@@ -1930,6 +2029,18 @@ fn width_results(
                     let x = data[l * pairs + i]
                     lane_op2(mut w, mut g, "sar_i32", [x.lo, x.hi, value_of(bases[j])])
                 }
+                WidthHigh(l, gain, rounded) => {
+                    let x = data[l * pairs + i]
+                    let by = fold_splat(mut w, mut g, int.truncate(gain), 2)
+                    let high = lane_binary(mut w, mut g, "mulhi_i16", x, by)
+                    if rounded {
+                        let low = lane_binary(mut w, mut g, "mul_i16", x, by)
+                        let half = width_shifted(mut w, mut g, "shr_i16", low, 15)
+                        lane_binary(mut w, mut g, "add_i16", high, half)
+                    } else {
+                        high
+                    }
+                }
                 WidthIndex(mask, Some(start)) => {
                     let mut bits = [0u64, 0u64]
                     for lane in 0u64 .. 16 / unit {
@@ -2030,6 +2141,9 @@ fn width_results(
                     let x = data[l * pairs + i]
                     if op == ir.Div {
                         width_quotient(mut w, mut g, x, kind, by, plan.ranges[l].0 < 0)
+                    } else if by == 0 && op == ir.Shl && rw_signed(ty)
+                        && !list.is_empty(plan.ranges) && width_fits(plan.ranges[l], ty) {
+                        x
                     } else if rw_signed(ty) && rw_width(ty) < unit * 8 {
                         let top = unit * 8 - rw_width(ty)
                         let y = width_shifted(mut w, mut g, lane_name(ir.Shl, kind), x, top + by)
@@ -2194,7 +2308,7 @@ fn width_unit(plan: WidthPlan) -> u64 {
             WidthBinary(ir.Min | ir.Max, l, r) | WidthCompare(_, l, r)
                 if !within(plan.ranges[l], ir.I16) || !within(plan.ranges[r], ir.I16) => return 4,
             WidthInput | WidthBinary(..) | WidthCompare(..) | WidthChoice(..)
-                | WidthPrior(..) | WidthIndex(..) => {}
+                | WidthPrior(..) | WidthIndex(..) | WidthHigh(..) => {}
             WidthScale(op, _, _, d) if op == ir.Div && (d <= 255 || int.count_ones(d) == 1) => {}
             WidthScale(_, _, _, amount) if amount < 16 => {}
             WidthRead(..)
