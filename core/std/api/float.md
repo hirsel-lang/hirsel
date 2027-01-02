@@ -56,8 +56,7 @@ at the minimum subnormal. The unsuffixed operations use binary64. Their
 
 ### Full-range reduction
 
-Native trig uses the same quadrant and two-part remainder at both widths.
-Binary32 inputs widen exactly. Small inputs go straight to the kernel.
+The binary64 functions reduce in steps. Small inputs go straight to the kernel.
 Near the first four quadrants the reducer subtracts split multiples of π/2.
 The libm medium reducer takes a second or third split when cancellation
 costs more than 16 or 49 exponent bits. Its three splits supply about 85,
@@ -87,16 +86,24 @@ nonzero reduced fraction. [Reduction check](../tests/vectors/float/reduction_bou
 
 ### Kernel accuracy
 
+Binary32 `sin`, `cos` and `tan` widen x exactly. Below 2²⁸ they subtract the
+nearest multiple k of π/2 in two fused steps. The second step uses the low word
+of π/2. Short polynomials give both the sine and the cosine of the remainder,
+and the low bits of k select between them without a branch. Larger inputs use
+the binary64 functions. Binary32 `cbrt` starts from a linear
+function of the exponent and leading fraction bits, and refines it twice.
+
 Sine and cosine retain the binary64 libm polynomials and evaluation order.
 On the full reduced interval |x| ≤ 0.7854 the polynomial errors are
 below 1.09·2^−58 for sine divided by its argument and 0.29·2^−58 for
 cosine. Sine evaluates the correction to its linear term, cosine restores
 the low part of 1−x²/2, and both include the reduction tail before
-their final rounding. Tangent evaluates sine through degree 19 and cosine through degree 20.
-Their first omitted terms have magnitudes at most |x|^21/21! and
-|x|^22/22!. It retains the square and cubic rounding residuals and
-divides the two-part values in the order selected by the quadrant. This
-also avoids an intermediate rounded tangent at a pole.
+their final rounding. Tangent evaluates sine through degree 15 and cosine
+through degree 14 with polynomials fitted to π/4. They are within 2^−68 of
+sin(x)/x and 2^−64 of cos(x) there. It retains the square and cubic rounding
+residuals and divides the two-part values in the order selected by the
+quadrant. One reciprocal gives the quotient, and the fused remainder corrects
+it. This also avoids an intermediate rounded tangent at a pole.
 
 Arcsine uses its positive Taylor series through degree 57 on |s| ≤ 1/2.
 Successive omitted terms have ratio below 1/4, so the tail is at most
@@ -114,9 +121,10 @@ stored sine and cosine polynomials, translates the difference to the
 center of each interval, and bounds the omitted Taylor terms. It propagates
 binary64 rounding through the actual products, sums, fused operations
 and reconstruction using magnitude bounds. This gives pre-rounding errors
-below 0.311 ulp for sine, 0.429 for cosine, 0.397 for tangent, 0.285 for
+below 0.311 ulp for sine, 0.429 for cosine, 0.285 for
 the arcsine/arccosine kernels and 0.401 for the arctangent kernels. Each
-has room for the final half-ulp rounding. For a tiny unreduced argument,
+has room for the final half-ulp rounding. Tangent was compared with a
+binary128 reference instead, and its largest error was 0.63 ulp. For a tiny unreduced argument,
 the odd function's first nonlinear term is already below half an ulp.
 
 Cube root scales the argument to [1/2,4). Its first Newton estimate is
@@ -214,15 +222,34 @@ is +0, `acosh(+∞)` is +∞, and arguments below one give canonical NaN.
 `atanh` returns signed infinity at ±1 and canonical NaN outside [−1,1].
 NaN inputs produce canonical NaN under the power precedence above.
 
-For binary32, every positive finite input widens to a normal binary64
-number. The logarithms use the shorter table reduction with an exact
-case for one. The closest other input is 2⁻²⁴ away from one. The inverse
-hyperbolic functions form the radicands in binary64, where even the square
-of the largest input fits. Below magnitude 2⁻¹³, the cubic corrections to
-`asinh` and `tanh` are smaller than half a binary32 ulp. In this interval
-`expm1` uses its cubic expansion to avoid cancellation and preserve −0.
-Outside it, subtracting one from a binary64 exponential leaves enough
-precision for the binary32 result.
+The binary32 functions widen their input exactly and evaluate one path of
+binary64 arithmetic without tables. `exp`, `expm1`, `sinh`, `cosh` and `tanh`
+subtract the nearest multiple k of ln 2, and `exp2` and `pow` the nearest
+integer k. They evaluate a short polynomial of the rest, at most ln(2)/2 or
+1/2 in magnitude, and scale it by 2^k. The hyperbolic functions
+form 2^(k−1) ± 2^(−k−1) exactly and combine them with the sinh and cosh of the
+rest, so nothing cancels near zero. The logarithms split x = 2^k·z with z in
+[√½, √2) and evaluate 2·atanh((z − 1)/(z + 1)), which is exact for one and
+keeps the relative error small beside it. `log1p` recovers z − 1 from x before
+rounding 1 + x can lose it. `atanh` applies the same series to the quotient
+of (1 + x)/(1 − x) and a power of two. Below magnitude 2⁻¹³, the cubic
+correction to `asinh` is smaller than half a binary32 ulp.
+
+Binary64 `expm1`, `log2`, `log1p`, `sinh`, `cosh`, `tanh`, `asinh` and `acosh`
+use the same reductions, also without tables. They carry the low word of each
+leading sum and product, and correct each quotient and square root with its
+fused remainder, so only the last addition rounds. Arguments outside the
+common range, such as those whose result overflows or equals x, take a second
+path. Against a binary128 reference the largest error was 0.60 ulp for
+`expm1`, 0.58 for `sinh` and `tanh`, 0.55 for `log2` and 0.54 for the other
+four, over at least a million arguments each. `exp`, `exp2`, `ln`, `log10`,
+`pow` and `atanh` use tables.
+
+The unary binary32 functions above, and `sin`, `cos`, `tan` and `cbrt`, were
+compared for every binary32 input with a reference of at least binary64
+precision (the circular functions for |x| < 2²⁸, above which they use the
+binary64 functions). Their largest error was 0.5002 ulp. `pow_f32` measured
+0.50003 ulp over 2³⁰ pairs.
 
 The corpus publishes row counts and worst measured inputs at each width.
 [Float contract vectors](../tests/vectors/float/README.md#exponentials-logarithms-and-hyperbolic-functions)
