@@ -512,6 +512,25 @@ static int space_case(void) {
     List absent = TEXT("/tests/9");
     CALL(36,ARG(absent));
     assert(r.tag == 1 && !r.a);
+    // A regular file owned by neither the caller nor root cannot be inherited as a lease.
+    struct stat other;
+    if (!lstat("/usr/bin/true",&other) && other.st_uid != 0 && other.st_uid != geteuid()
+        && other.st_nlink == 1 && (other.st_mode & 0xf012) == 0x8000) {
+        List udir = TEXT("/usr/bin"), uleaf = TEXT("true");
+        W fields[3];
+        List meta = {fields,3,3}, *m = &meta;
+        CALL(13,ARG(udir));
+        W dir = ok();
+        CALL(31,dir,ARG(uleaf));
+        W ofile = ok();
+        assert(fcntl((int)ofile,F_GETFD) == FD_CLOEXEC);
+        CALL(33,ARG(ofile),ARG(m));
+        assert(!ok() && fields[0] == 0 && (fields[1] & 0xf012) == 0x8000 && fields[2] == 1);
+        CALL(34,ARG(ofile));
+        assert(r.tag == 1 && r.a == 1 && fcntl((int)ofile,F_GETFD) == FD_CLOEXEC);
+        close((int)ofile);
+        close((int)dir);
+    }
     puts("test spaces passed");
     return 0;
 }
@@ -593,9 +612,19 @@ int main(int argc, char **argv, char **envp) {
     assert(!ok() && !fchmod((int)file, 0600));
     CALL(34,ARG(file));
     assert(r.tag == 1 && r.a == 1 && fcntl((int)file,F_GETFD) == FD_CLOEXEC);
+    assert(!fchmod((int)file, 0620));
+    CALL(33,ARG(file),ARG(m));
+    assert(!ok() && fields[0] == 1 && fields[1] == (S_IFREG | 0620) && fields[2] == 1);
+    CALL(34,ARG(file));
+    assert(r.tag == 1 && r.a == 1 && fcntl((int)file,F_GETFD) == FD_CLOEXEC);
+    assert(!fchmod((int)file, 0602));
+    CALL(33,ARG(file),ARG(m));
+    assert(!ok() && fields[0] == 1 && fields[1] == (S_IFREG | 0602) && fields[2] == 1);
+    CALL(34,ARG(file));
+    assert(r.tag == 1 && r.a == 1 && fcntl((int)file,F_GETFD) == FD_CLOEXEC);
     assert(!fchmod((int)file, 0400));
     CALL(33,ARG(file),ARG(m));
-    assert(!ok() && fields[0] && fields[1] == (S_IFREG | 0400) && fields[2] == 1);
+    assert(!ok() && fields[0] == 1 && fields[1] == (S_IFREG | 0400) && fields[2] == 1);
     CALL(4);
     W live_view = ok();
     launcher_unit_laws(hirsel_launcher_abi.slot, cpus, live_view, file);
@@ -608,6 +637,36 @@ int main(int argc, char **argv, char **envp) {
     CALL(34,ARG(file));
     assert(r.tag == 1 && r.a == 1);
     close((int)file);
+    if (geteuid() != 0) {
+        // A system-wide install is owned by root while services run as their own user.
+        char *roots[][2] = {{"/usr/bin","true"},{"/etc","passwd"},{"/bin","true"}};
+        int tested = 0;
+        for (size_t i = 0; i < sizeof roots / sizeof *roots; ++i) {
+            char full[64];
+            struct stat rst;
+            snprintf(full,sizeof full,"%s/%s",roots[i][0],roots[i][1]);
+            if (lstat(full,&rst) || rst.st_uid != 0 || rst.st_nlink != 1
+                || (rst.st_mode & 0xf012) != 0x8000) continue;
+            List rdir = {roots[i][0],strlen(roots[i][0]),strlen(roots[i][0])};
+            List rleaf = {roots[i][1],strlen(roots[i][1]),strlen(roots[i][1])};
+            CALL(13,ARG(rdir));
+            W dir = ok();
+            CALL(31,dir,ARG(rleaf));
+            W rfile = ok();
+            assert(fcntl((int)rfile,F_GETFD) == FD_CLOEXEC);
+            CALL(33,ARG(rfile),ARG(m));
+            assert(!ok() && fields[0] == 2 && (fields[1] & 0xf012) == 0x8000 && fields[2] == 1);
+            CALL(34,ARG(rfile));
+            assert(!ok() && !fcntl((int)rfile,F_GETFD));
+            CALL(34,ARG(rfile));
+            assert(r.tag == 1 && r.a == 1);
+            close((int)rfile);
+            close((int)dir);
+            tested = 1;
+            break;
+        }
+        assert(tested);
+    }
     CALL(4);
     W view = ok();
     List sub = TEXT("lsp");
