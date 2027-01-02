@@ -1407,6 +1407,23 @@ fn compact_walk_forged_bytes_trap_with_bounds() -> Result[(), ()] {
     Ok(())
 }
 
+// Blocks reached after leaving `from`, without passing through a block of `stop`.
+fn cl_reached(b: ir.Body, from: u64, stop: List[bool]) -> List[bool] {
+    let mut seen: List[bool] = list.new()
+    list.fill(mut seen, list.len(b.blocks), false)
+    let mut work: List[u64] = list.new()
+    ir.successors(b, from, mut work)
+    while let Some(block) = list.pop(mut work) {
+        if !seen[block] {
+            seen[block] = true
+            if list.is_empty(stop) || !stop[block] {
+                ir.successors(b, block, mut work)
+            }
+        }
+    }
+    seen
+}
+
 @test
 fn compact_walk_ir_hoists_header_and_selects_cleanly_on_x64_and_arm64() -> Result[(), ()] {
     // 1. Pure scalar compact array walk: loop body has ZERO checked binary ops, at most 1
@@ -1435,72 +1452,18 @@ fn compact_walk_ir_hoists_header_and_selects_cleanly_on_x64_and_arm64() -> Resul
         assert(idx != RN_NONE)
         let b = compiled[idx]
 
-        // Identify all blocks on a CFG cycle (each block reachable from itself via successors).
         let nblocks = list.len(b.blocks)
         let mut in_loop: List[bool] = list.new()
-        list.fill(mut in_loop, nblocks, false)
         for bi in 0u64 .. nblocks {
-            let mut work: List[u64] = list.new()
-            let mut seen: List[bool] = list.new()
-            list.fill(mut seen, nblocks, false)
-            // Start from successors of bi; if bi is reached again, bi is on a cycle.
-            match b.blocks[bi].term {
-                ir.Jump(e) => {
-                    let t: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
-                    list.push(mut work, t)
-                    seen[t] = true
-                }
-                ir.Branch(yes: y, no: n, ..) => {
-                    let ty: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
-                    let tn: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
-                    list.push(mut work, ty)
-                    seen[ty] = true
-                    if !seen[tn] {
-                        list.push(mut work, tn)
-                        seen[tn] = true
-                    }
-                }
-                ir.Switch(..) | ir.Return(_) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
-            }
-            let mut head = 0u64
-            while head < list.len(work) {
-                let cur = work[head]
-                head += 1
-                if cur == bi {
-                    in_loop[bi] = true
-                    break
-                }
-                match b.blocks[cur].term {
-                    ir.Jump(e) => {
-                        let t: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
-                        if !seen[t] {
-                            seen[t] = true
-                            list.push(mut work, t)
-                        }
-                    }
-                    ir.Branch(yes: y, no: n, ..) => {
-                        let ty: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
-                        let tn: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
-                        if !seen[ty] {
-                            seen[ty] = true
-                            list.push(mut work, ty)
-                        }
-                        if !seen[tn] {
-                            seen[tn] = true
-                            list.push(mut work, tn)
-                        }
-                    }
-                    ir.Switch(..)
-                        | ir.Return(_)
-                        | ir.Raise(..)
-                        | ir.Propagate
-                        | ir.Unreachable => {}
-                }
-            }
+            let after = cl_reached(b, bi, [])
+            list.push(mut in_loop, after[bi])
         }
 
         let mut loop_checked_binops = 0u64
-        let mut loop_table_loads = 0u64
+        let mut tables: List[u64] = list.new()
+        list.fill(mut tables, nblocks, 0)
+        let mut items: List[bool] = list.new()
+        list.fill(mut items, nblocks, false)
         let mut preheader_shr = 0u64
         let mut seen_loop_blocks = 0u64
         for bi in 0u64 .. nblocks {
@@ -1519,11 +1482,13 @@ fn compact_walk_ir_hoists_header_and_selects_cleanly_on_x64_and_arm64() -> Resul
                 } else if let ir.Read(address: a, ..) = b.insts[k] && in_loop[bi] {
                     let row = b.addresses[int.widen(a.id)]
                     if row.steps.len == 1 {
-                        if let ir.Lane(
-                            width: lw,
-                            ..,
-                        ) = b.steps[int.widen(row.steps.start)] && lw == w {
-                            loop_table_loads += 1
+                        if let ir.Lane(width: lw, ..) = b.steps[int.widen(row.steps.start)] {
+                            if lw == w {
+                                tables[bi] += 1
+                            }
+                            if lw == 1 {
+                                items[bi] = true
+                            }
                         }
                     }
                 }
@@ -1531,10 +1496,21 @@ fn compact_walk_ir_hoists_header_and_selects_cleanly_on_x64_and_arm64() -> Resul
         }
         assert(seen_loop_blocks >= 1, graph.print(b))
         assert(loop_checked_binops == 0, "\(name): checked binops in loop:\n\(graph.print(b))")
-        assert(
-            loop_table_loads
-                == 1, "\(name): expected 1 width-\(w) load in loop, got \(loop_table_loads):\n\(graph.print(b))",
-        )
+        let mut found = false
+        for bi in 0u64 .. nblocks {
+            if tables[bi] == 0 {
+                continue
+            }
+            found = true
+            let after = cl_reached(b, bi, items)
+            for other in 0u64 .. nblocks {
+                assert(
+                    tables[bi] == 1 && (items[bi] || !after[other] || tables[other] == 0),
+                    "\(name): blocks \(bi) and \(other) read the table twice for one item:\n\(graph.print(b))",
+                )
+            }
+        }
+        assert(found, "\(name): no table read in the loop:\n\(graph.print(b))")
         assert(preheader_shr >= 1, "\(name): missing preheader unchecked Shr:\n\(graph.print(b))")
     }
 

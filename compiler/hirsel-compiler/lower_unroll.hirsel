@@ -1196,6 +1196,17 @@ fn short_direct_call(b: ir.Body, c: ir.CallId, plan: UnrollPlan) -> bool {
     true
 }
 
+fn shared_call_arguments(b: ir.Body, u: Turned, c: ir.CallId) -> bool {
+    let args = b.calls[int.widen(c.id)].args
+    let mut fixed = 0u64
+    for i in int.widen(args.start) .. ir.end(args) {
+        if let ir.ByValue(v) = b.args[i] && !made_in(u, ir.value_name(v)) {
+            fixed += 1
+        }
+    }
+    fixed >= 2 && fixed + 1 == int.widen(args.len)
+}
+
 fn unroll_body_cost(
     b: ir.Body,
     f: PrFlow,
@@ -1333,7 +1344,9 @@ fn unroll_body_cost(
                     && short_direct_call(b, c, plan)
                     && list.len(q.back) == 1
                     && q.inside[t]
-                    && (plan.mode == RelativeTurns || !pr_dominates(f.idom, t, f.src[q.back[0]])) => {
+                    && (plan.mode == RelativeTurns
+                        || !pr_dominates(f.idom, t, f.src[q.back[0]])
+                        || plan.trip <= 4 && shared_call_arguments(b, u, c)) => {
                     called = true
                     size += 4
                     raw += 1
@@ -1486,130 +1499,113 @@ fn unroll_block(b: ir.Body, t: u64, term: ir.Terminator, mut k: Copied, mut w: i
     ir.push(mut w.raises, b.raises[t])
 }
 
-// Unswitch repeated tests of one external flag when the disabled path is a
-// small call-free loop. Copy through returns so even implicit live-outs get
-// fresh names, and never speculate a load, store or fault across the test.
-fn unswitch_flag(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[ir.Body] {
-    if list.len(q.into) != 1 || !natural_loop(f, q) || list.len(q.blocks) > UNROLL_MAX_INSTS {
-        return None
+fn unswitched_loop(b: ir.Body, known: Known, input: LoopInput) -> Option[ir.Body] {
+    let WithLoops(loops, _) = view input else { return None }
+    let Some(f) = view known.flow else { return None }
+    let mut u = empty_turn()
+    for q in view loops {
+        if list.len(q.into) != 1 || list.len(q.blocks) > UNROLL_MAX_INSTS {
+            continue
+        }
+        scan_turn(b, q, None, mut u)
+        if let Some(take w) = unswitch_flag(b, f, q, u) {
+            return Some(take w)
+        }
     }
+    None
+}
+
+fn unswitch_flag(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[ir.Body] {
     let entry = f.src[q.into[0]]
     let ir.Jump(first) = b.blocks[entry].term else {
         return None
     }
     let mut flags: List[ir.ValueId] = []
-    let mut repeated: Option[ir.ValueId] = None
+    let mut flag: Option[ir.ValueId] = None
+    let mut repeated = false
     for t in q.blocks {
-        if let ir.Branch(condition: v, ..) = b.blocks[t].term && !made_in(u, ir.value_name(v)) {
+        if let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[t].term
+            && !made_in(u, ir.value_name(v)) {
+            if t == q.head && (!q.inside[lane_target(b, yes)] || !q.inside[lane_target(b, no)]) {
+                continue
+            }
             if list.contains(flags, v) {
-                repeated = Some(v)
+                flag = Some(v)
+                repeated = true
                 break
             }
-            ir.push(mut flags, v)
+            if option.is_none(flag) {
+                flag = Some(v)
+            }
+            list.push(mut flags, v)
         }
     }
-    let flag = repeated?
-    let mut pending: List[u64] = [q.head]
-    let mut keep: List[bool] = []
-    ir.fill(mut keep, list.len(b.blocks), false)
-    let mut size = 0u64
-    let mut tests = 0u64
-    let mut back = false
-    while let Some(t) = ir.pop(mut pending) {
-        if keep[t] {
-            back = back || t == q.head
-            continue
-        }
+    let test = flag?
+    if !natural_loop(f, q) {
+        return None
+    }
+    let depth = pr_depths(f, list.len(b.blocks))
+    let mut benefit = 0u64
+    let mut raw = 0u64
+    for t in q.blocks {
         let blk = b.blocks[t]
-        size += 1 + int.widen::[u32, u64](blk.insts.len)
-        if size > UNROLL_MAX_INSTS || f.exc[t] || (t != q.head && f.headers[t]) {
-            return None
+        if let ir.Branch(condition: v, ..) = blk.term && v == test {
+            benefit += order.min(depth[t], 3)
         }
-        keep[t] = true
+        raw += 1 + int.widen::[u32, u64](blk.insts.len)
         for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            if let ir.Call(..) | ir.Tick(..) | ir.Drop(..) = b.insts[i] {
-                return None
-            } else if ir.fail_of(b, b.insts[i]) != None {
+            if let ir.Drop(..) | ir.Tick(..) = b.insts[i] {
                 return None
             }
-        }
-        match blk.term {
-            ir.Branch(condition: v, no: no, ..) if v == flag => {
-                if q.inside[t] {
-                    tests += 1
-                }
-                ir.push(mut pending, int.widen(b.edges[int.widen(no.id)].target.id))
-            }
-            ir.Jump(..) | ir.Branch(..) => {
-                for next in f.succs[t] {
-                    ir.push(mut pending, next)
+            if let ir.Call(call: c) = b.insts[i] {
+                let row = b.calls[int.widen(c.id)]
+                if !repeated && pr_pure_call(b, i, row) == PR_NONE { return None }
+                if let ir.Indirect(..) | ir.Closure(..) = row.callee {
+                    return None
                 }
             }
-            ir.Return(..) => {}
-            ir.Switch(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => return None,
         }
     }
-    if tests < 2 || !back || keep[entry] {
+    let cap = order.min(benefit * 64, UNROLL_MAX_INSTS)
+    if raw > cap * 3 || loop_size(b, q) > cap {
         return None
     }
     let _ = bound_defs(b, f)?
-    let dom = pr_idoms(f, list.len(b.blocks))
-    for t in f.order {
-        if keep[t] && !pr_dominates(dom, q.head, t) {
-            return None
-        }
+    let mut skip: List[bool] = []
+    ir.fill(mut skip, list.len(b.blocks), false)
+    let merges = unroll_exits(b, f, q, u, skip, true)?
+    let closed = if list.is_empty(merges) {
+        None
+    } else {
+        Some(unroll_bind_exits(b, f, merges))
     }
-    let mut w = ir.dup(b)
+    let source = match view closed {
+        Some(body) => body,
+        None => view b,
+    }
+    let mut w = ir.dup(source)
     let mut k = Copied(value: [], address: [], block: [], out: [], flushes: PR_NONE)
-    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.value, int.widen(source.values))
     pr_grow(mut k.address, list.len(b.addresses))
     pr_grow(mut k.block, list.len(b.blocks))
-    let mut next = list.len(w.blocks)
-    let mut uses: List[u64] = []
-    let mut defs: List[u64] = []
-    for t in f.order {
-        if !keep[t] {
-            continue
-        }
-        k.block[t] = next
-        next += 1
-        let blk = b.blocks[t]
-        for i in int.widen(blk.params.start) .. ir.end(blk.params) {
-            ir.push(mut defs, ir.value_name(b.pool[i]))
-        }
-        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            ir.operands(b, b.insts[i], mut uses, mut defs)
-        }
-    }
-    for v in defs {
-        if v < int.widen(b.values) {
+    for v in 0u64 .. int.widen(b.values) {
+        if made_in(u, v) {
             k.value[v] = ir.value_name(fresh_value(mut w))
         }
     }
-    for t in f.order {
-        if !keep[t] {
-            continue
-        }
-        let cur_term = b.blocks[t].term
-        let term = match cur_term {
-            ir.Branch(condition: v, no: no, ..) if v == flag => ir.Jump(no),
-            ir.Jump(..)
-                | ir.Branch(..)
-                | ir.Switch(..)
-                | ir.Raise(..)
-                | ir.Return(..)
-                | ir.Propagate
-                | ir.Unreachable => cur_term,
-        }
-        unroll_block(b, t, term, mut k, mut w)
+    for i in 0u64 .. list.len(q.blocks) {
+        k.block[q.blocks[i]] = list.len(w.blocks) + i
     }
-    let no = unroll_edge(b, k, first, mut w)
-    w.blocks[entry].term = ir.Branch(condition: flag, yes: first, no: no)
     for t in q.blocks {
-        if let ir.Branch(condition: v, yes: yes, ..) = b.blocks[t].term && v == flag {
+        let mut term = source.blocks[t].term
+        if let ir.Branch(condition: v, yes: yes, no: no) = term && v == test {
             w.blocks[t].term = ir.Jump(yes)
+            term = ir.Jump(no)
         }
+        unroll_block(source, t, term, mut k, mut w)
     }
+    let no = unroll_edge(source, k, first, mut w)
+    w.blocks[entry].term = ir.Branch(condition: test, yes: first, no: no)
     Some(take w)
 }
 
@@ -2372,6 +2368,24 @@ fn unroll_loops(
         return None
     }
     inspect_loops(b, mut known, mut input)
+    if !after_lanes && b.task_base == 0 {
+        if let Some(take split) = unswitched_loop(b, known, input) {
+            let w = option.unwrap_or(without_unreached(split, mut known), split)
+            input = NeedFlow
+            inspect_loops(w, mut known, mut input)
+            return Some(option.unwrap_or(expand_loops(w, mut known, mut input, false, mut pending), w))
+        }
+    }
+    expand_loops(b, mut known, mut input, after_lanes, mut pending)
+}
+
+fn expand_loops(
+    b: ir.Body,
+    mut known: Known,
+    mut input: LoopInput,
+    after_lanes: bool,
+    mut pending: bool,
+) -> Option[ir.Body] {
     let WithLoops(loops, _) = view input else {
         return None
     }
@@ -2403,9 +2417,6 @@ fn unroll_loops(
                 owned = split_ranges(b, f, q, u)
                 if option.is_none(view owned) {
                     owned = unroll_affine(b, f, s, q, u, mut notes)
-                }
-                if option.is_none(view owned) {
-                    owned = unswitch_flag(b, f, q, u)
                 }
                 if option.is_none(view owned) {
                     owned = unroll_divisors(b, f, s, q, u)
