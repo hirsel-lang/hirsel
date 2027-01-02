@@ -2067,9 +2067,9 @@ fn typed_stream_field[S: send](
     Ok(())
 }
 
-// The spare two bytes let the socket's owner end the chunk in place.
+// The spare seven bytes let the socket's owner end the chunk and the body in place.
 fn chunk_bytes(b: Bytes) -> Bytes {
-    let mut copied: Bytes = list.with_capacity(list.len(b) + 2)
+    let mut copied: Bytes = list.with_capacity(list.len(b) + 7)
     let _ = list.append(mut copied, b)
     take copied
 }
@@ -2137,9 +2137,11 @@ fn render_body(
 const GATHER_NS: u64 = 1000000
 
 // What a worker's reply has laid in the connection's scratch buffer and not sent. It goes out once
-// the handler waits for something else, when a block does not fit, and at the end.
+// the handler waits for something else, when a second block does not fit, and at the end. The first
+// one that does not fit stays in `tail`, so what ends the body can leave with it.
 type Gathered: send {
     wire: Bytes,
+    tail: Bytes,
     body_bytes: u64,
     sent_ns: u64
 }
@@ -2152,23 +2154,21 @@ fn commit_blocks(mut o: OutputState, status: u16, n: u64) noalloc {
     }
 }
 
-// Sends what is gathered and `block` after it. The buffer is empty afterwards, sent or not.
+// Sends what is gathered. Nothing is held afterwards, sent or not.
 fn send_gathered(
     mut b: WireBody,
     mut held: Gathered,
-    block: Bytes,
-    block_bytes: u64,
     status: u16,
     deadline: u64,
     mut started: bool,
 ) -> bool {
-    if list.len(held.wire) == 0 && list.len(block) == 0 {
+    if !has_gathered(held) {
         return true
     }
     let sent = write_succeeded(http_writer.write_guarded_progress(
         mut b.writer,
         held.wire,
-        block,
+        held.tail,
         b.clock,
         deadline,
         b.stop,
@@ -2177,25 +2177,32 @@ fn send_gathered(
         mut started,
     ))
     if sent {
-        commit_blocks(mut b.exchange.output, status, held.body_bytes + block_bytes)
+        commit_blocks(mut b.exchange.output, status, held.body_bytes)
     }
     list.clear(mut held.wire)
+    held.tail = list.new()
     held.body_bytes = 0
     sent
+}
+
+fn has_gathered(held: Gathered) -> bool noalloc {
+    list.len(held.wire) != 0 || list.len(held.tail) != 0
 }
 
 fn gather_block(
     mut b: WireBody,
     mut held: Gathered,
-    mut block: Bytes,
+    take piece: Bytes,
     status: u16,
     chunked: bool,
     deadline: u64,
     mut started: bool,
 ) -> bool {
+    let mut block = take piece
     let size = list.len(block)
-    if list.capacity(held.wire) - list.len(held.wire) < http_writer.CHUNK_PREFIX_BYTES {
-        if !send_gathered(mut b, mut held, b"", 0, status, deadline, mut started) {
+    if list.len(held.tail) != 0
+        || list.capacity(held.wire) - list.len(held.wire) < http_writer.CHUNK_PREFIX_BYTES {
+        if !send_gathered(mut b, mut held, status, deadline, mut started) {
             return false
         }
     }
@@ -2203,11 +2210,20 @@ fn gather_block(
         http_writer.append_chunk_prefix(mut held.wire, size)
         list.append(mut block, b"\r\n")
     }
+    held.body_bytes += size
     if bytebuf.append_within(mut held.wire, block) {
-        held.body_bytes += size
         return true
     }
-    send_gathered(mut b, mut held, block, size, status, deadline, mut started)
+    held.tail = take block
+    size <= list.capacity(held.wire)
+        || send_gathered(mut b, mut held, status, deadline, mut started)
+}
+
+fn append_terminal(mut to: Bytes, terminals: Bytes) -> bool noalloc {
+    list.len(terminals) + 5 <= list.capacity(to) - list.len(to)
+        && bytebuf.append_within(mut to, b"0\r\n")
+        && bytebuf.append_within(mut to, terminals)
+        && bytebuf.append_within(mut to, b"\r\n")
 }
 
 fn end_gathered(
@@ -2219,14 +2235,19 @@ fn end_gathered(
     deadline: u64,
     mut started: bool,
 ) -> bool {
-    if chunked {
-        let size = list.len(terminals) + 5
-        if size > list.capacity(held.wire) - list.len(held.wire) {
-            if !send_gathered(mut b, mut held, b"", 0, status, deadline, mut started) {
-                return false
+    let ended = !chunked
+        || (
+            if list.len(held.tail) != 0 {
+                append_terminal(mut held.tail, terminals)
+            } else {
+                append_terminal(mut held.wire, terminals)
             }
+        )
+    if !ended {
+        if !send_gathered(mut b, mut held, status, deadline, mut started) {
+            return false
         }
-        if size > list.capacity(held.wire) {
+        if !append_terminal(mut held.wire, terminals) {
             return write_succeeded(http_writer.write_trailer_block(
                 mut b.writer,
                 terminals,
@@ -2236,11 +2257,8 @@ fn end_gathered(
                 None,
             ))
         }
-        let _ = bytebuf.append_within(mut held.wire, b"0\r\n")
-            && bytebuf.append_within(mut held.wire, terminals)
-            && bytebuf.append_within(mut held.wire, b"\r\n")
     }
-    send_gathered(mut b, mut held, b"", 0, status, deadline, mut started)
+    send_gathered(mut b, mut held, status, deadline, mut started)
 }
 
 fn write_worker_body[S: send, E: send](
@@ -2266,6 +2284,7 @@ fn write_worker_body[S: send, E: send](
         } else {
             list.new()
         },
+        tail: list.new(),
         body_bytes: 0,
         sent_ns: host.mono_ns(b.clock),
     )
@@ -2284,7 +2303,7 @@ fn write_worker_body[S: send, E: send](
     )
     if gathers {
         if !finished {
-            let _ = send_gathered(mut b, mut held, b"", 0, status, deadline, mut started)
+            let _ = send_gathered(mut b, mut held, status, deadline, mut started)
         }
         b.scratch = BodyStage(buf: replace(mut held.wire, list.new()), at: 0)
     }
@@ -2331,7 +2350,7 @@ fn write_worker_blocks[S: send, E: send](
     }
     let mut ok = true
     loop {
-        if gathers && list.len(held.wire) != 0 {
+        if gathers && has_gathered(held) {
             let now = host.mono_ns(b.clock)
             let due = now - held.sent_ns >= GATHER_NS
             if !due {
@@ -2339,7 +2358,7 @@ fn write_worker_blocks[S: send, E: send](
                 task.yield()
             }
             if due || channel.depth(pipe.commands) == 0 {
-                ok = send_gathered(mut b, mut held, b"", 0, status, deadline, mut started)
+                ok = send_gathered(mut b, mut held, status, deadline, mut started)
                 held.sent_ns = now
             }
         }
@@ -2359,7 +2378,7 @@ fn write_worker_blocks[S: send, E: send](
                         ok = gather_block(
                             mut b,
                             mut held,
-                            mut block,
+                            take block,
                             status,
                             chunked,
                             deadline,
