@@ -366,8 +366,10 @@ The controller records `registry-deferred` in the receipt and `promotion.json`.
 A network error, another package error or an incomplete walkthrough fails
 the cut. Run the public walkthrough once the package has been published.
 
-After promoting the `pre` and `latest` channels, `cut promote` dispatches the
-Homebrew tap's refresh workflow. When the workflow has published the formula, run
+After promoting the `pre` and `latest` channels, `cut promote` requests a
+Homebrew tap refresh. An active refresh is reused. A completed run at the same
+tap commit may predate the new release, so it cannot satisfy this request.
+When the workflow has published the formula, run
 `tools/toolchain-dist/stranger-cold-start TAG --receipt /path/to/stranger-public.json`.
 This uses the tagged GitHub installer and the public tap. Once the install guide
 selects the tag, repeat with `--installer-url https://hirsel.ai/install.sh` and a
