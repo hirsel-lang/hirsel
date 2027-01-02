@@ -551,28 +551,99 @@ pkg fn compare_row_versions(first: page_walk.Walk, second: page_walk.Walk) -> Or
     list.compare_bytes(a, b)
 }
 
-fn count_row_versions(walks: List[page_walk.Walk], mut group: List[u64], key_width: u64) -> u64 {
-    list.sort(
-        mut group,
-        scoped fn(a: u64, b: u64) -> Order {
-            compare_row_versions(walks[a], walks[b])
-        },
-    )
-    let mut charge = 0u64
-    for slot in 0 .. list.len(group) {
-        let current = group[slot]
-        if slot != 0 && compare_row_versions(walks[current], walks[group[slot - 1]]) == Equal {
-            continue
-        }
-        let Some(raw) = page_walk.value(walks[current]) else {
-            fail("store: missing row version")
-        }
-        charge = int.saturating_add(
-            charge,
-            62 + format.round8(key_width) + format.round8(list.len(raw)),
+fn compare_versions(a: Bytes, stamp: u64, b: Bytes, other: u64) -> Order noalloc {
+    if stamp != 0 && stamp == other {
+        return Equal
+    }
+    list.compare_bytes(a, b)
+}
+
+fn count_row_versions(
+    walks: List[page_walk.Walk],
+    mut group: List[u64],
+    offset: u64,
+    key_width: u64,
+) -> u64 {
+    let sorted = list.len(group) > 3
+    if sorted {
+        list.sort(
+            mut group,
+            scoped fn(a: u64, b: u64) -> Order {
+                let (raw, stamp) = page_walk.row_version(walks[a], offset)
+                let (prior, other) = page_walk.row_version(walks[b], offset)
+                compare_versions(raw, stamp, prior, other)
+            },
         )
     }
+    let mut charge = 0u64
+    for slot in 0 .. list.len(group) {
+        let (raw, stamp) = page_walk.row_version(walks[group[slot]], offset)
+        let from = if sorted {
+            int.saturating_sub(slot, 1)
+        } else {
+            0u64
+        }
+        let mut seen = false
+        for i in from .. slot {
+            let (prior, other) = page_walk.row_version(walks[group[i]], offset)
+            if compare_versions(raw, stamp, prior, other) == Equal {
+                seen = true
+                break
+            }
+        }
+        if seen {
+            continue
+        }
+        charge = int.saturating_add(charge, page_layout.row_charge(key_width, list.len(raw)))
+    }
     charge
+}
+
+fn next_group_width(
+    walks: List[page_walk.Walk],
+    group: List[u64],
+    ready: Heap[(Bytes, u64)],
+    offset: u64,
+) -> Option[u64] {
+    let (image, slot) = page_walk.row_position(walks[group[0u64]], offset)?
+    if let Some((following, _)) = heap.peek(ready) {
+        let raw = page_layout.payload(image)
+        if page_inline.compare_key(raw, page_layout.count(image), slot, following) != Less {
+            return None
+        }
+    }
+    let (prefix, suffix) = page_inline.leaf_key_parts(image, slot)
+    for i in 1 .. list.len(group) {
+        let (other, at) = page_walk.row_position(walks[group[i]], offset)?
+        let (head, tail) = page_inline.leaf_key_parts(other, at)
+        if page_inline.compare_leaf_suffixes(suffix, tail, prefix, head) != Equal {
+            return None
+        }
+    }
+    Some(list.len(prefix) + list.len(suffix))
+}
+
+fn account_leaf_run(
+    walks: List[page_walk.Walk],
+    mut group: List[u64],
+    ready: Heap[(Bytes, u64)],
+    first_width: u64,
+    prefix_width: u64,
+) -> (u64, u64) {
+    let mut width = first_width
+    let mut charge = 0u64
+    let mut offset = 0u64
+    loop forever {
+        charge = int.saturating_add(
+            charge,
+            count_row_versions(walks, mut group, offset, prefix_width + width),
+        )
+        offset += 1
+        let Some(next) = next_group_width(walks, group, ready, offset) else {
+            return (charge, offset)
+        }
+        width = next
+    }
 }
 
 pkg fn row_version_union(roots: List[Arc[page_layout.Page]], prefix_width: u64) -> u64 {
@@ -649,12 +720,13 @@ pkg fn row_version_union(roots: List[Arc[page_layout.Page]], prefix_width: u64) 
                 account_frontier(mut ready, walks, slot)
             }
         } else {
-            charge = int.saturating_add(
-                charge,
-                count_row_versions(walks, mut group, prefix_width + list.len(key)),
-            )
+            let (
+                subtotal,
+                rows,
+            ) = account_leaf_run(walks, mut group, ready, list.len(key), prefix_width)
+            charge = int.saturating_add(charge, subtotal)
             for slot in group {
-                page_walk.next(mut walks[slot])
+                page_walk.advance_rows(mut walks[slot], rows)
                 account_frontier(mut ready, walks, slot)
             }
         }
