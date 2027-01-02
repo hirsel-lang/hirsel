@@ -110,7 +110,7 @@ pub fn read_line(mut l: Lines, mut line: String) -> Result[bool, Error] {
                     return Ok(false)
                 }
                 l.completed = true
-                copy_prefix(mut l, mut line, false)?
+                copy_prefix(l, mut line, false)?
                 return Ok(true)
             }
             list.clear(mut l.buffer)
@@ -139,10 +139,10 @@ pub fn read_line(mut l: Lines, mut line: String) -> Result[bool, Error] {
                     let _ = list.pop(mut l.pending)
                 }
                 l.completed = true
-                copy_prefix(mut l, mut line, false)?
+                copy_prefix(l, mut line, false)?
                 return Ok(true)
             }
-            if let Error(e) = copy_prefix(mut l, mut line, true) {
+            if let Error(e) = copy_prefix(l, mut line, true) {
                 discard_line(mut l)?
                 l.completed = true
                 return Error(e)
@@ -180,59 +180,19 @@ fn newline_or_end(b: Bytes, start: u64, end: u64) -> u64 noalloc {
     }
 }
 
-fn copy_prefix(mut l: Lines, mut line: String, partial: bool) -> Result[(), Error] {
-    let mut end = list.len(l.pending)
-    if partial && end > 0 {
-        // Find the last lead byte; only a scalar cut by the cap is left pending.
-        let mut lead = end - 1
-        while lead > 0 && (l.pending[lead] & 0xC0) == 0x80 {
-            lead -= 1
-        }
-        let x = l.pending[lead]
-        let width: u64 = if x < 0x80 {
-            1
-        } else if x < 0xE0 {
-            2
-        } else if x < 0xF0 {
-            3
-        } else {
-            4
-        }
-        let valid_lead = x >= 0xC2 && x <= 0xF4
-        let second_ok = if end - lead < 2 {
-            true
-        } else if x == 0xE0 {
-            l.pending[lead + 1] >= 0xA0
-        } else if x == 0xED {
-            l.pending[lead + 1] < 0xA0
-        } else if x == 0xF0 {
-            l.pending[lead + 1] >= 0x90
-        } else if x == 0xF4 {
-            l.pending[lead + 1] < 0x90
-        } else {
-            true
-        }
-        if valid_lead && second_ok && end - lead < width {
-            end = lead
+fn copy_prefix(l: Lines, mut line: String, partial: bool) -> Result[(), Error] {
+    if string.try_append_utf8(mut line, l.pending) {
+        return Ok(())
+    }
+    if partial {
+        if let Error(e) = string.validate_utf8(l.pending) {
+            if option.is_none(e.error_len) {
+                let _ = string.try_append_utf8(mut line, list.slice(l.pending, 0, e.valid_up_to))
+                return Ok(())
+            }
         }
     }
-    // Validate with the ordinary public UTF-8 constructor, retaining raw input.
-    // The copy is exactly one line and reuses the caller's admitted storage.
-    let mut raw = string.into_bytes(replace(mut line, string.new()))
-    list.append(mut raw, list.slice(l.pending, 0, end))
-    match string.from_utf8(take raw) {
-        Ok(take s) => {
-            line = s;
-            Ok(())
-        },
-        Error(take b) => {
-            // Keep line valid, with its capacity, even when source bytes are invalid.
-            let mut empty = b
-            list.clear(mut empty)
-            line = result.unwrap(string.from_utf8(take empty))
-            Error(NotUtf8)
-        },
-    }
+    Error(NotUtf8)
 }
 
 /// Explicitly flushed stdout buffer. Drop only releases memory; it never hides I/O errors.
@@ -280,23 +240,21 @@ pub fn write(mut w: Out, s: String) -> Result[(), WriteError] {
     write_bytes(mut w, string.as_bytes(s))
 }
 
-pkg fn write_bytes(mut w: Out, b: Bytes) -> Result[(), WriteError] {
-    let cap = list.capacity(w.buffer)
-    if cap == 0 {
-        return stdout.write_bytes(w.output, b)
-    }
+// Buffers b while keeping len(w.buffer) <= limit after each chunk; limit > 0.
+fn write_chunked(mut w: Out, b: Bytes, limit: u64) -> Result[(), WriteError] {
+    let used = list.len(w.buffer)
     // Keep the common whole-input copy outside the split/refill loop. Passing
     // the original view also preserves a caller's known copy length.
-    if list.len(b) <= cap - list.len(w.buffer) {
+    if used <= limit && list.len(b) <= limit - used {
         let _ = list.append(mut w.buffer, b)
         return Ok(())
     }
     let mut at: u64 = 0
     while at < list.len(b) {
-        if list.len(w.buffer) == cap {
+        if list.len(w.buffer) >= limit {
             flush(mut w)?
         }
-        let spare = cap - list.len(w.buffer)
+        let spare = limit - list.len(w.buffer)
         let count = if list.len(b) - at < spare {
             list.len(b) - at
         } else {
@@ -306,6 +264,14 @@ pkg fn write_bytes(mut w: Out, b: Bytes) -> Result[(), WriteError] {
         at += count
     }
     Ok(())
+}
+
+pkg fn write_bytes(mut w: Out, b: Bytes) -> Result[(), WriteError] {
+    let cap = list.capacity(w.buffer)
+    if cap == 0 {
+        return stdout.write_bytes(w.output, b)
+    }
+    write_chunked(mut w, b, cap)
 }
 
 /// Appends s and then LF, flushing only whole buffers. Zero allocation. The LF is
@@ -319,23 +285,9 @@ pub fn write_line(mut w: Out, s: String) -> Result[(), WriteError] {
         write(mut w, s)?
         return write(mut w, "\n")
     }
-    let b = string.as_bytes(s)
-    let mut at: u64 = 0
     // One byte stays spare until the LF lands, so the line is never split across
     // two host writes: a buffer holding cap - 1 is flushed before more text enters.
-    while at < list.len(b) {
-        if list.len(w.buffer) >= cap - 1 {
-            flush(mut w)?
-        }
-        let spare = cap - 1 - list.len(w.buffer)
-        let count = if list.len(b) - at < spare {
-            list.len(b) - at
-        } else {
-            spare
-        }
-        let _ = list.append(mut w.buffer, list.slice(b, at, at + count))
-        at += count
-    }
+    write_chunked(mut w, string.as_bytes(s), cap - 1)?
     // The loop leaves at most cap - 1 bytes, so only a buffer another writer filled to
     // cap can make the LF grow storage.
     if list.len(w.buffer) >= cap {
@@ -474,11 +426,7 @@ pkg fn copy_file_n(
 /// Returns bytes committed to dst. On CopyWrite(e, copied), copied is the exact
 /// committed byte prefix of the whole copy, including e.written. Alloc: at most
 /// the initial scratch reserve. Scratch contents may change. Cost: O(bytes copied).
-pub fn copy_all(
-    mut src: Input,
-    mut dst: Output,
-    mut scratch: Bytes,
-) -> Result[u64, CopyError] {
+pub fn copy_all(mut src: Input, mut dst: Output, mut scratch: Bytes) -> Result[u64, CopyError] {
     copy_limited(mut src, mut dst, mut scratch, None, read_input, write_output)
 }
 
