@@ -23,13 +23,28 @@ type SlabPageCache {
     padding: Inline[u64, 2]
 }
 
+type StackArena {
+    next: u64,
+    extent: u64,
+    link: u64,
+    count: u64,
+    slots: Inline[u64, 64]
+}
+
 type TaskStackCache {
     clean: MappingList,
     scrub: u64,
     deep: u64,
-    dirty_head: u64,
-    dirty_count: u64,
+    padding: Inline[u64, 2],
     lent: u64
+}
+
+type StackArenas {
+    mutex: u64,
+    arenas: u64,
+    cold: u64,
+    empty: u64,
+    guards: u64
 }
 
 // What a run knows of its freed blocks over 128 KiB, oldest first. A row is a
@@ -82,8 +97,13 @@ fn root_caches(root: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn stack_arenas(root: u64) -> u64 noalloc {
+    root_caches(root) + bytes[RootPageCaches]
+}
+
+@private_kernel
 fn root_size() -> u64 noalloc {
-    root_caches(0) + bytes[RootPageCaches]
+    stack_arenas(0) + bytes[StackArenas]
 }
 
 @private_kernel
@@ -255,9 +275,6 @@ fn refill_locked(root: u64, index: u64, bin: u64, local: u64) -> u64 noalloc {
         }
         let state = rt.borrow(CacheState, bin)
         let mut room = shared_limit(bin, index) - state.count
-        if index == 6 {
-            room = room - rt.borrow(TaskStackCache, bin).dirty_count
-        }
         let have = rt.atomic_load32(local, Relaxed)
         let mut n = 0
         while n < 3 && have + n < target && state.count != 0 {
@@ -385,12 +402,7 @@ fn take_locked(root: u64, index: u64, bin: u64) -> u64 noalloc {
 @private_kernel
 fn keep_locked(root: u64, index: u64, bin: u64, p: u64) -> bool noalloc {
     let state = rt.borrow(CacheState, bin)
-    let total = if index == 6 {
-        state.count + rt.borrow(TaskStackCache, bin).dirty_count
-    } else {
-        state.count
-    }
-    let kept = total < shared_limit(bin, index)
+    let kept = state.count < shared_limit(bin, index)
     if kept {
         if linked_bin(index) {
             let entries = rt.borrow_mut(MappingList, bin)
@@ -429,28 +441,222 @@ fn mapping_size(root: u64, index: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn linux_stacks() -> bool noalloc {
+    resets_in_place() || rt.linux_arm64() == 1
+}
+
+@private_kernel
+fn guard_stacks(bin: u64, base: u64, count: u64, stride: u64) -> bool noalloc {
+    let cache = rt.borrow_mut(StackArenas, bin)
+    let guard = stack_guard()
+    let mut i = 0
+    if cache.guards == 0 {
+        if linux_stacks() && rt.syscall(28, base, guard, 102) == 0 {
+            cache.guards = 1
+            i = 1
+        } else {
+            cache.guards = 3
+        }
+    }
+    if cache.guards == 1 && count - i > 1 {
+        let v = rt.stack_alloc(1024, 8)
+        let mut j = i
+        while j < count {
+            rt.store64(v + (j - i) * 16, base + j * stride)
+            rt.store64(v + (j - i) * 16 + 8, guard)
+            j = j + 1
+        }
+        let done = rt.syscall(440, 0xffffffffffffd8ef, v, count - i, 102, 0)
+        if done == (count - i) * guard {
+            i = count
+        } else {
+            cache.guards = 2
+        }
+    }
+    let mut ok = true
+    while ok && i < count {
+        let stack = base + i * stride
+        if cache.guards != 3 && rt.syscall(28, stack, guard, 102) != 0 {
+            cache.guards = 3
+        }
+        if cache.guards == 3 {
+            ok = protect(stack, guard) == 0
+        }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn try_stack_arena(size: u64) -> u64 noalloc {
+    if linux_stacks() {
+        try_stack_pages(size)
+    } else {
+        let p = find_pages(size)
+        if p == 0 {
+            0
+        } else {
+            let held = hold(p, size)
+            if open_pages(p, size) {
+                p
+            } else {
+                unmap(p, size)
+                0
+            }
+        }
+    }
+}
+
+@private_kernel
+fn grow_stacks(root: u64, bin: u64) noalloc {
+    let cache = rt.borrow_mut(StackArenas, bin)
+    let page = guard_size()
+    let stride = aligned(mapping_size(root, 6), page)
+    let mut count = if cache.arenas == 0 || stride > 67108864 + stack_guard() {
+        1
+    } else if rt.borrow(StackArena, cache.arenas).next == 0 {
+        8
+    } else {
+        64
+    }
+    let mut p = 0
+    while p == 0 {
+        let extent = page + count * stride
+        p = if count == 1 { stack_pages(extent) } else { try_stack_arena(extent) }
+        if p != 0 && !guard_stacks(bin, p + page, count, stride) {
+            unmap(p, extent)
+            p = 0
+            if count == 1 {
+                stop_memory()
+            }
+        }
+        if p == 0 {
+            count = count >> 1
+        }
+    }
+    let arena = rt.borrow_mut(StackArena, p)
+    arena.extent = page + count * stride
+    arena.next = cache.arenas
+    cache.arenas = p
+    arena.count = count
+    let mut i = 0
+    while i < count {
+        rt.store64(p + rt.offset_of(StackArena, slots) + i * 8, p + page + i * stride)
+        i = i + 1
+    }
+    cache.cold = p
+}
+
+@private_kernel
+fn arena_stack(root: u64) -> u64 noalloc {
+    let bin = stack_arenas(root)
+    let cache = rt.borrow_mut(StackArenas, bin)
+    lock(bin)
+    if cache.cold == 0 {
+        grow_stacks(root, bin)
+    }
+    let p = cache.cold
+    let mut stack = 0
+    if p != 0 {
+        let arena = rt.borrow_mut(StackArena, p)
+        arena.count = arena.count - 1
+        stack = rt.load64(p + rt.offset_of(StackArena, slots) + arena.count * 8)
+        if arena.count == 0 {
+            cache.cold = arena.link
+            arena.link = cache.empty
+            cache.empty = p
+        }
+    }
+    unlock(bin)
+    stack
+}
+
+@private_kernel
+fn store_cold_stacks(root: u64, v: u64, n: u64) noalloc {
+    let bin = stack_arenas(root)
+    let cache = rt.borrow_mut(StackArenas, bin)
+    lock(bin)
+    let mut i = 0
+    while i < n {
+        if cache.cold == 0 || rt.borrow(StackArena, cache.cold).count == 64 {
+            let p = cache.empty
+            let list = rt.borrow_mut(StackArena, p)
+            cache.empty = list.link
+            list.link = cache.cold
+            cache.cold = p
+        }
+        let list = rt.borrow_mut(StackArena, cache.cold)
+        let slot = cache.cold + rt.offset_of(StackArena, slots) + list.count * 8
+        rt.store64(slot, rt.load64(v + i * 16) - stack_guard())
+        list.count = list.count + 1
+        i = i + 1
+    }
+    unlock(bin)
+}
+
+// Gives back the pages of `count` ranges, one by one where a call for all of them falls short.
+// A refusal leaves them resident, which a stack can bear.
+@private_kernel
+fn reset_all(v: u64, count: u64) noalloc {
+    let done = if count > 1 && batch_reset_enabled() {
+        reset_stacks(v, count)
+    } else {
+        0
+    }
+    let mut seen = 0
+    let mut i = 0
+    while i < count {
+        let n = rt.load64(v + i * 16 + 8)
+        seen = seen + n
+        if seen > done {
+            let given = reset_stack(rt.load64(v + i * 16), n)
+        }
+        i = i + 1
+    }
+}
+
+// Gives back all pages of up to 32 linked stacks and keeps their addresses.
+@private_kernel
+fn discard_stacks(root: u64, stack: u64, count: u64) noalloc {
+    let v = rt.stack_alloc(512, 8)
+    let reserve = rt.borrow(DirectContext, root).stack_reserve
+    let mut cur = stack
+    let mut i = 0
+    while i < count {
+        rt.store64(v + i * 16, cur + stack_guard())
+        rt.store64(v + i * 16 + 8, reserve)
+        i = i + 1
+        if i < count {
+            cur = rt.load64(mapping_link(root, 6, cur))
+        }
+    }
+    reset_all(v, count)
+    store_cold_stacks(root, v, count)
+}
+
+@private_kernel
 fn drain_mappings(root: u64) noalloc {
     let mut i = 0
     while i <= 9 {
-        let n = mapping_size(root, i)
-        let mut p = take_mapping(root, i)
-        while p != 0 {
-            unmap(p, n)
-            p = take_mapping(root, i)
+        if i == 6 {
+            let mut p = rt.borrow(StackArenas, stack_arenas(root)).arenas
+            while p != 0 {
+                let arena = rt.borrow(StackArena, p)
+                let next = arena.next
+                unmap(p, arena.extent)
+                p = next
+            }
+        } else {
+            let n = mapping_size(root, i)
+            let mut p = take_mapping(root, i)
+            while p != 0 {
+                unmap(p, n)
+                p = take_mapping(root, i)
+            }
         }
         i = i + 1
     }
     let released = return_blocks(root)
-    let stacks = rt.borrow_mut(TaskStackCache, task_stack_cache(root))
-    let mut dirty = stacks.dirty_head
-    stacks.dirty_head = 0
-    stacks.dirty_count = 0
-    let sn = mapping_size(root, 6)
-    while dirty != 0 {
-        let next = rt.load64(mapping_link(root, 6, dirty))
-        unmap(dirty, sn)
-        dirty = next
-    }
 }
 
 // A final refund or remote drop may outlive its originating run. Only

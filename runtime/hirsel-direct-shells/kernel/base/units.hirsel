@@ -28,9 +28,7 @@ type Worker {
     ext: WorkerExt,
     registry: TaskShard,
     registry_padding: Inline[u64, 5],
-    pages: Inline[WorkerPages, 7],
-    dirty_stacks: u64,
-    dirty_count: u64
+    pages: Inline[WorkerPages, 7]
 }
 
 @private_kernel
@@ -220,7 +218,6 @@ fn dedicated_main(t: u64) -> u64 noalloc {
         let ran = run_one(q)
     }
     finish_unit(t, 0)
-    0
 }
 
 // A general unit has one claim at +192. Bits 0..15 select the owner,
@@ -1133,14 +1130,160 @@ fn pop_expired_timers(pool: u64, w: u64, index: u64) -> u64 noalloc {
 // finishing child takes that loan (1) before publishing completion and
 // releases it (2) after the wake. Cancellation can withdraw it first.
 @private_kernel
-fn finish_unit(t: u64, returning: u64) noalloc {
+fn finish_unit(t: u64, returning: u64) -> u64 noalloc {
     let join_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
     let waiter = rt.atomic_exchange64(join_slot, 1, AcqRel)
     complete_task(t)
+    let mut next = 0
     if waiter != 0 {
-        notify_from(waiter, returning)
+        if returning != 0 {
+            next = claim_joiner(returning, waiter)
+        }
+        if next == 0 {
+            notify_from(waiter, returning)
+        }
         rt.atomic_store64(join_slot, 2, Release)
     }
+    next
+}
+
+@private_kernel
+fn spare_unit_limit() -> u64 noalloc {
+    64
+}
+
+@private_kernel
+fn spare_units(ctx: u64) -> u64 noalloc {
+    rt.borrow(DirectContext, ctx).unit_root + rt.offset_of(DirectContext, spare_units)
+}
+
+// Keeps the record, context and payer of a unit that ended normally for the
+// next child of this unit. Only the thread that runs this unit uses the list.
+// A unit that failed, was cancelled, still owes a credit or holds anything
+// else goes through free_context. `waiter` counts the units from here on.
+@private_kernel
+fn keep_unit(ctx: u64, t: u64, child: u64) -> bool noalloc {
+    let tv = rt.borrow_mut(DirectTask, t)
+    let ch = rt.borrow_mut(DirectContext, child)
+    let head = spare_units(ctx)
+    let first = rt.load64(head)
+    let count = if first == 0 {
+        0
+    } else {
+        rt.borrow(DirectTask, first).waiter
+    }
+    let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
+    let kept = ch.unit_root == child
+        && plain(ctx)
+        && unwatched(ctx)
+        && count < spare_unit_limit()
+        && (
+            tv.status
+                | tv.cores
+                | header.flags
+                | ch.causes
+                | ch.cancel_cause
+                | ch.shared_sets
+                | ch.wasm_task
+                | ch.step_account
+                | ch.glue_depth
+                | ch.frame_record
+                | ch.owned_cells
+                | rt.load64(foreign_state(child))
+        )
+            == 0
+        && rt.atomic_load8(child + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
+        && rt.atomic_load64(binding_claim(child), Acquire) == 0
+        && !any_readers()
+    if kept {
+        settle_unit(child)
+    }
+    // The last byte is the context's own. Any other one still names this payer.
+    if kept
+        && rt.atomic_load64(
+            context_payer(child, false) + rt.offset_of(DirectPayer, outstanding),
+            Acquire,
+        )
+            == 1 {
+        if ch.spare_units != 0 {
+            drop_spare_units(child)
+        }
+        if ch.has_slabs != 0 {
+            close_slabs(child)
+        }
+        credit_running(ctx, header.payer, header.charge)
+        tv.next = first
+        tv.waiter = count + 1
+        rt.store64(head, t)
+        true
+    } else {
+        false
+    }
+}
+
+// Nothing of the last child remains. Every byte of both records is cleared.
+@private_kernel
+fn take_unit(ctx: u64, payer: u64, charge: u64) -> u64 noalloc {
+    let head = spare_units(ctx)
+    let t = rt.load64(head)
+    if t != 0 {
+        let tv = rt.borrow_mut(DirectTask, t)
+        let child = tv.child
+        rt.store64(head, tv.next)
+        clear_payload(child, rt.offset_of(DirectContext, binding_head))
+        clear_payload(t, bytes[DirectTask])
+        tv.child = child
+        let header = rt.borrow_mut(BlockHeader, t - bytes[BlockHeader])
+        header.charge = charge
+        header.payer = payer
+    }
+    t
+}
+
+@private_kernel
+fn drop_spare_units(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    while cx.spare_units != 0 {
+        let t = cx.spare_units
+        let tv = rt.borrow(DirectTask, t)
+        cx.spare_units = tv.next
+        rt.wipe(tv.child + rt.offset_of(DirectContext, entropy), 96)
+        let child = tv.child - bytes[BlockHeader]
+        recycle_slot(rt.borrow(BlockHeader, child).base, child)
+        let task = t - bytes[BlockHeader]
+        recycle_slot(rt.borrow(BlockHeader, task).base, task)
+    }
+}
+
+// With nothing queued here the joiner would be the next handoff. Claim it
+// without the queue, but count its turn so older work still gets its share.
+@private_kernel
+fn claim_joiner(w: u64, ctx: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let task = rt.borrow(DirectContext, unit).task
+    let mut next = 0
+    if task != 0
+        && rt.borrow(DirectTask, task).cores == 0
+        && a.handoff_budget < handoff_limit()
+        && rt.atomic_load64(w + rt.offset_of(Worker, handoffs), Acquire) == 0
+        && rt.atomic_load64(w + rt.offset_of(Worker, queued), Acquire) == 0 {
+        let claim_slot = task + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+        let claim = rt.atomic_load64(claim_slot, Acquire)
+        if (claim & 0xf0000) == (1 << 19) {
+            post_child(ctx)
+            let running = ((claim & 0xfffffffffff00000) + (1 << 20)) | (1 << 17) | a.index
+            if rt.atomic_cas64(claim_slot, claim, running, AcqRel) == claim {
+                a.handoff_budget = a.handoff_budget + 1u32
+                if a.handoff_moved != 0u32 {
+                    a.handoff_moved = a.handoff_moved - 1u32
+                }
+                trace_resume(w, task, claim)
+                next = task
+            }
+        }
+    }
+    next
 }
 
 @private_kernel

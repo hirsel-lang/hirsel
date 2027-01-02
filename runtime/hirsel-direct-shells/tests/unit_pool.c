@@ -274,6 +274,39 @@ static __attribute__((noinline)) uint8_t sparse_frame(Word ctx, Word *result, Wo
     return 0;
 }
 
+static uint8_t leave_charge(Word ctx, Word *result, Word *input) {
+    Word grant = 64 + *input;
+    assert(budget(ctx) == grant);
+    assert(!sparse_frame(ctx, result, input));
+    Allocation a = hirsel_core_alloc(ctx, 0, 64, 8, 64, false, 0);
+    assert(a.ptr && budget(ctx) == grant - 64);
+    for (unsigned j = 0; j < 8; ++j) {
+        assert(!((Word *)a.ptr)[j]);
+        ((Word *)a.ptr)[j] = grant + j;
+    }
+    *result = a.ptr;
+    return 0;
+}
+
+static void unit_refunds(Word ctx) {
+    hirsel_core_refunds_drain(ctx);
+    Word before = budget(ctx), held[16];
+    for (Word wave = 0; wave < 4; ++wave) {
+        for (Word i = 0; i < 16; ++i) {
+            Word n = wave * 16 + i;
+            held[i] = collect(ctx, launch(ctx, leave_charge, n, 64 + n));
+            assert(budget(ctx) == before - 64 * (i + 1));
+        }
+        for (Word i = 16; i-- > 0;) {
+            for (unsigned j = 0; j < 8; ++j)
+                assert(((Word *)held[i])[j] == 64 + wave * 16 + i + j);
+            hirsel_core_free_value(ctx, held[i], 64);
+            hirsel_core_refunds_drain(ctx);
+            assert(budget(ctx) == before - 64 * i);
+        }
+    }
+}
+
 enum { BURST = 48, WAVES = 8 };
 static atomic_uint burst[4];
 
@@ -560,7 +593,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     assert(!s.task && !s.status && s.requested == 16 && s.available == 7);
     assert(seq[1] == 9 && !seq[2] && !memcmp((void *)seq[0], "preserved", 9));
     assert(!created && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
-    args[0] = 3;
+    args[0] = 0;
     assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
     Outcome limited = hirsel_core_host_io(ctx, 98, 10, 3, 1, 11);
     assert(!limited.error && !limited.status && limited.value != 10);
@@ -2117,6 +2150,7 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     assert(collect(ctx, pre_peer) == 42);
     conn_close(ctx, pre_req);
     conn_close(ctx, pre_rep);
+    unit_refunds(ctx);
 
     for (unsigned i = 0; i < RING_UNITS; ++i) {
         ring_ch[i] = conn_open(ctx);

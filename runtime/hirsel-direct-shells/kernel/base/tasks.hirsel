@@ -168,364 +168,67 @@ fn stack_guard() -> u64 noalloc {
 }
 
 @private_kernel
-fn map_stack(reserve: u64) -> u64 noalloc {
-    let stack = stack_pages(reserve + stack_guard())
-    if protect(stack, stack_guard()) != 0 {
-        stop_memory()
-    }
-    stack
-}
-
-@private_kernel
-fn stack_dirty_batch() -> u64 noalloc {
-    32
-}
-
-@private_kernel
-fn stack_dirty_head(bin: u64) -> u64 noalloc {
-    bin + rt.offset_of(TaskStackCache, dirty_head)
-}
-
-@private_kernel
-fn stack_dirty_count(bin: u64) -> u64 noalloc {
-    bin + rt.offset_of(TaskStackCache, dirty_count)
-}
-
-@private_kernel
 fn stack_cached_count(bin: u64) -> u64 noalloc {
     rt.atomic_load64(bin + rt.offset_of(CacheState, count), Relaxed)
-        + rt.atomic_load64(stack_dirty_count(bin), Relaxed)
+}
+
+// The top of a stack, above the task's own frames. The pages below `kept` bytes from the top
+// were given back when a task last wrote over the mark there. `uses` counts the tasks since
+// the last discard. Both are zero when the top page is new.
+type StackHeader {
+    kept: u64,
+    uses: u64,
+    padding: Inline[u64, 5],
+    link: u64
 }
 
 @private_kernel
-fn stack_link(stack: u64, reserve: u64) -> u64 noalloc {
-    stack + stack_guard() + reserve - 8
+fn stack_header(stack: u64, reserve: u64) -> u64 noalloc {
+    stack + stack_guard() + reserve - bytes[StackHeader]
 }
 
 @private_kernel
-fn push_dirty_locked(bin: u64, stack: u64, reserve: u64, warm: u64) -> u64 noalloc {
-    let limit = shared_limit(bin, 6)
-    let clean = rt.load64(bin + rt.offset_of(CacheState, count))
-    let dirty_slot = stack_dirty_count(bin)
-    let dirty = rt.load64(dirty_slot)
-    if clean + dirty < limit {
-        let head_slot = stack_dirty_head(bin)
-        let link = stack_link(stack, reserve)
-        rt.store64(link - 8, warm)
-        rt.store64(link, rt.load64(head_slot))
-        rt.store64(head_slot, stack)
-        rt.atomic_store64(dirty_slot, dirty + 1, Relaxed)
-        dirty + 1
-    } else {
-        0
-    }
+fn stack_mark(at: u64) -> u64 noalloc {
+    at ^ 0xa5a5a5a5a5a5a5a5
 }
 
+// Marks the last 256 bytes of what a stack keeps. Deeper frames write a return address or
+// saved registers over some of it, unless one frame steps over all of it.
 @private_kernel
-fn pop_dirty_locked(bin: u64, reserve: u64, limit: u64, out_head: u64) -> u64 noalloc {
-    let dirty_slot = stack_dirty_count(bin)
-    let dirty = rt.load64(dirty_slot)
-    if dirty == 0 {
-        rt.store64(out_head, 0)
-        0
-    } else {
-        let head_slot = stack_dirty_head(bin)
-        let head = rt.load64(head_slot)
-        if dirty <= limit {
-            rt.store64(head_slot, 0)
-            rt.atomic_store64(dirty_slot, 0, Relaxed)
-            rt.store64(out_head, head)
-            dirty
-        } else {
-            let mut cur = head
-            let mut i = 1
-            while i < limit {
-                cur = rt.load64(stack_link(cur, reserve))
-                i = i + 1
-            }
-            let last_link = stack_link(cur, reserve)
-            let rest = rt.load64(last_link)
-            rt.store64(last_link, 0)
-            rt.store64(head_slot, rest)
-            rt.atomic_store64(dirty_slot, dirty - limit, Relaxed)
-            rt.store64(out_head, head)
-            limit
-        }
+fn mark_stack(header: u64, kept: u64) noalloc {
+    let h = rt.borrow_mut(StackHeader, header)
+    h.kept = kept
+    let mut at = header + bytes[StackHeader] - kept
+    let end = at + 256
+    while at < end {
+        rt.store64(at, stack_mark(at))
+        rt.store64(at + 8, stack_mark(at + 8))
+        rt.store64(at + 16, stack_mark(at + 16))
+        rt.store64(at + 24, stack_mark(at + 24))
+        at = at + 32
     }
 }
 
 @private_kernel
-fn splice_clean_locked(bin: u64, reserve: u64, head: u64, tail: u64, n: u64) -> u64 noalloc {
-    let limit = shared_limit(bin, 6)
-    let clean = rt.load64(bin + rt.offset_of(CacheState, count))
-    let dirty = rt.load64(stack_dirty_count(bin))
-    let slots = bin + rt.offset_of(TaskStackCache, clean) + rt.offset_of(MappingList, head)
-    let have = clean + dirty
-    if have + n <= limit {
-        rt.store64(stack_link(tail, reserve), rt.load64(slots))
-        rt.store64(slots, head)
-        rt.atomic_store64(bin + rt.offset_of(CacheState, count), clean + n, Relaxed)
-        0
-    } else {
-        let mut room = if have < limit {
-            limit - have
-        } else {
-            0
-        }
-        let mut cur = head
-        while cur != 0 && room != 0 {
-            let link = stack_link(cur, reserve)
-            let next = rt.load64(link)
-            rt.store64(link, rt.load64(slots))
-            rt.store64(slots, cur)
-            rt.atomic_store64(
-                bin + rt.offset_of(CacheState, count),
-                rt.load64(bin + rt.offset_of(CacheState, count)) + 1,
-                Relaxed,
-            )
-            cur = next
-            room = room - 1
-        }
-        cur
+fn stack_marked(header: u64, kept: u64) -> bool noalloc {
+    let mut at = header + bytes[StackHeader] - kept
+    let end = at + 256
+    let mut differs = 0
+    while at < end {
+        differs = differs
+            | (rt.load64(at) ^ stack_mark(at))
+            | (rt.load64(at + 8) ^ stack_mark(at + 8))
+            | (rt.load64(at + 16) ^ stack_mark(at + 16))
+            | (rt.load64(at + 24) ^ stack_mark(at + 24))
+        at = at + 32
     }
+    differs == 0
 }
 
+// How many tasks a stack serves before it gives back pages that no mark showed.
 @private_kernel
-fn discard_cold_batch(turn: u64, iovs: u64, count: u64) -> u64 noalloc {
-    let mut spins = 0
-    let mut held = rt.atomic_cas64(turn, 0, 1, Acquire) == 0
-    while !held && spins < 1024 {
-        spins = spins + 1
-        if rt.atomic_load64(turn, Relaxed) == 0 {
-            held = rt.atomic_cas64(turn, 0, 1, Acquire) == 0
-        }
-    }
-    let advised = reset_stacks(iovs, count)
-    if held {
-        rt.atomic_store64(turn, 0, Release)
-    }
-    advised
-}
-
-@private_kernel
-fn flush_dirty_batch(
-    root: u64,
-    head: u64,
-    count: u64,
-    obs: u64,
-    want_one: bool,
-    local: u64,
-) -> u64 noalloc {
-    let iovs = rt.stack_alloc(512, 8)
-    let stacks = rt.stack_alloc(256, 8)
-    let guard = stack_guard()
-    let reserve = rt.borrow(DirectContext, root).stack_reserve
-    let mut cur = head
-    let mut tail = 0
-    let mut second = 0
-    let mut n = 0
-    let mut total_cold = 0
-    while cur != 0 && n < count {
-        let link = stack_link(cur, reserve)
-        let next = rt.load64(link)
-        let warm = rt.load64(link - 8)
-        rt.store64(link - 8, 0)
-        if n == 0 {
-            second = next
-        }
-        tail = cur
-        let cold = reserve - warm
-        rt.store64(stacks + n * 8, cur)
-        rt.store64(iovs + n * 16, cur + guard)
-        rt.store64(iovs + n * 16 + 8, cold)
-        total_cold = total_cold + cold
-        cur = next
-        n = n + 1
-    }
-    let bin = task_stack_cache(root)
-    let single = rt.borrow(DirectContext, root).owns_pool == 0
-    let turn = bin + rt.offset_of(TaskStackCache, scrub)
-    let mut advised = 0
-    if n == 1 {
-        if obs != 0 {
-            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
-        }
-        let p = rt.load64(iovs)
-        let len = rt.load64(iovs + 8)
-        let ok = if single {
-            reset_stack(p, len)
-        } else {
-            discard_cold(turn, p, len)
-        }
-        if ok {
-            advised = total_cold
-        }
-    } else if n > 1 {
-        if obs != 0 {
-            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
-        }
-        advised = if single {
-            reset_stacks(iovs, n)
-        } else {
-            discard_cold_batch(turn, iovs, n)
-        }
-    }
-    let mut picked = 0
-    let mut clean_head = 0
-    let mut clean_tail = 0
-    let mut clean_n = 0
-    if advised == total_cold {
-        if want_one && n != 0 {
-            picked = head
-            rt.store64(stack_link(head, reserve), 0)
-            if n > 1 {
-                clean_head = second
-                clean_tail = tail
-                clean_n = n - 1
-            }
-        } else if n != 0 {
-            clean_head = head
-            clean_tail = tail
-            clean_n = n
-        }
-    } else {
-        let mut done = 0
-        let mut i = 0
-        while i < n {
-            let s = rt.load64(stacks + i * 8)
-            rt.store64(stack_link(s, reserve), 0)
-            let p = rt.load64(iovs + i * 16)
-            let len = rt.load64(iovs + i * 16 + 8)
-            let mut ok = done + len <= advised
-            done = done + len
-            if !ok && n > 1 {
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
-                }
-                ok = if single {
-                    reset_stack(p, len)
-                } else {
-                    discard_cold(turn, p, len)
-                }
-            }
-            if ok {
-                if want_one && picked == 0 {
-                    picked = s
-                } else {
-                    if clean_head == 0 {
-                        clean_head = s
-                        clean_tail = s
-                    } else {
-                        rt.store64(stack_link(clean_tail, reserve), s)
-                        clean_tail = s
-                    }
-                    clean_n = clean_n + 1
-                }
-            } else {
-                unmap(s, reserve + guard)
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 0 - 1)
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
-                }
-            }
-            i = i + 1
-        }
-    }
-    if clean_n != 0 {
-        rt.store64(stack_link(clean_tail, reserve), 0)
-        let overflow = if local != 0 {
-            let list = rt.borrow_mut(WorkerPages, local)
-            rt.store64(stack_link(clean_tail, reserve), list.head)
-            list.head = clean_head
-            rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) + clean_n, Relaxed)
-            0
-        } else if single {
-            splice_clean_locked(bin, reserve, clean_head, clean_tail, clean_n)
-        } else {
-            lock(bin)
-            let extra = splice_clean_locked(bin, reserve, clean_head, clean_tail, clean_n)
-            unlock(bin)
-            extra
-        }
-        let mut drop_s = overflow
-        while drop_s != 0 {
-            let next = rt.load64(stack_link(drop_s, reserve))
-            unmap(drop_s, reserve + guard)
-            if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 0 - 1)
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
-            }
-            drop_s = next
-        }
-    }
-    picked
-}
-
-@private_kernel
-fn flush_worker_stacks(root: u64, w: u64) noalloc {
-    let owner = rt.borrow_mut(Worker, w)
-    let n = owner.dirty_count
-    if n != 0 {
-        let local = worker_pages(w, 6)
-        let head = owner.dirty_stacks
-        owner.dirty_stacks = 0
-        owner.dirty_count = 0
-        let obs = rt.borrow(DirectContext, root).block_observer
-        rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) - n, Relaxed)
-        let ignored = flush_dirty_batch(root, head, n, obs, false, local)
-    }
-}
-
-// Units that finish back to back take no stacks, so their worker's list fills
-// up. Reset the quarantined stacks with one call and share them. With none,
-// share clean ones, or borrow slots again after a sleep returned them.
-@private_kernel
-fn spill_worker_stacks(root: u64, w: u64) noalloc {
-    let owner = rt.borrow_mut(Worker, w)
-    let n = owner.dirty_count
-    let local = worker_pages(w, 6)
-    if n != 0 {
-        let head = owner.dirty_stacks
-        owner.dirty_stacks = 0
-        owner.dirty_count = 0
-        let obs = rt.borrow(DirectContext, root).block_observer
-        rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) - n, Relaxed)
-        let ignored = flush_dirty_batch(root, head, n, obs, false, 0)
-    } else {
-        let bin = task_stack_cache(root)
-        let list = rt.borrow_mut(WorkerPages, local)
-        lock(bin)
-        if list.head != 0 {
-            let mut moved = 0
-            let mut more = true
-            while moved < 4 && list.head != 0 && more {
-                let stack = pop_page(root, 6, local)
-                more = keep_locked(root, 6, bin, stack)
-                if more {
-                    moved = moved + 1
-                } else {
-                    push_page(root, 6, local, stack)
-                }
-            }
-        } else if list.limit == 0u32 {
-            let used = stack_cached_count(bin)
-            let limit = shared_limit(bin, 6)
-            let room = if used < limit {
-                limit - used
-            } else {
-                0
-            }
-            let grant = if room < 8 {
-                room
-            } else {
-                8
-            }
-            let lent = lent_slot(bin, 6)
-            rt.store64(lent, rt.load64(lent) + grant)
-            list.limit = rt.u32(grant)
-        }
-        unlock(bin)
-    }
+fn stack_uses() -> u64 noalloc {
+    256
 }
 
 @private_kernel
@@ -537,16 +240,80 @@ fn keep_stack(root: u64, stack: u64, local: u64) -> bool noalloc {
     }
 }
 
-// A queued task owns no stack until its first claim. A worker can defer one
-// bounded batch of cold resets while it has runnable siblings.
+// Gives back what the cached stacks hold below their marks. Stacks are taken and returned at
+// the head, so those used since the last sweep come first. A worker can return a few unused
+// ones above them.
+@private_kernel
+fn sweep_stacks(root: u64) noalloc {
+    let bin = task_stack_cache(root)
+    let reserve = rt.borrow(DirectContext, root).stack_reserve
+    let v = rt.stack_alloc(512, 8)
+    lock(bin)
+    let mut stack = rt.load64(
+        bin + rt.offset_of(TaskStackCache, clean) + rt.offset_of(MappingList, head),
+    )
+    let mut unused = 0
+    while stack != 0 && unused < 32 {
+        let mut n = 0
+        while stack != 0 && n < 32 && unused < 32 {
+            let header = rt.borrow_mut(StackHeader, stack_header(stack, reserve))
+            if header.uses == 0 {
+                unused = unused + 1
+            } else {
+                unused = 0
+                header.uses = 0
+                rt.store64(v + n * 16, stack + stack_guard())
+                rt.store64(v + n * 16 + 8, reserve - header.kept)
+                n = n + 1
+            }
+            stack = header.link
+        }
+        reset_all(v, n)
+    }
+    unlock(bin)
+}
+
+// For a stack that finds the cache full: gives back all pages of 32 stacks in one call, which
+// makes room for the next ones.
+@private_kernel
+fn shed_stacks(root: u64, stack: u64) noalloc {
+    let bin = task_stack_cache(root)
+    let reserve = rt.borrow(DirectContext, root).stack_reserve
+    let mut tail = rt.borrow_mut(StackHeader, stack_header(stack, reserve))
+    let mut n = 1
+    lock(bin)
+    let mut next = take_locked(root, 6, bin)
+    while next != 0 {
+        tail.link = next
+        tail = rt.borrow_mut(StackHeader, stack_header(next, reserve))
+        n = n + 1
+        next = if n < 32 {
+            take_locked(root, 6, bin)
+        } else {
+            0
+        }
+    }
+    unlock(bin)
+    discard_stacks(root, stack, n)
+}
+
+// A queued task owns no stack until its first claim. Its stack can hold what earlier tasks
+// wrote, so everything that the first switch restores is set here.
 @private_kernel
 fn start_stack(t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     let cx = rt.borrow_mut(DirectContext, tv.child)
     let reserve = cx.stack_reserve
     let stack = take_stack(tv.child)
-    let top = stack + stack_guard() + reserve
+    let top = stack_header(stack, reserve)
+    // Written before it is read: a new page that is read first faults twice.
+    let header = rt.borrow_mut(StackHeader, top)
+    header.link = 0
+    if header.kept == 0 {
+        mark_stack(top, guard_size())
+    }
     cx.stack_limit = top - 7864320
+    rt.zero(top - switch_size(), switch_size())
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_task
     tv.sp = top - switch_size()
@@ -682,63 +449,43 @@ fn trim_blocks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
     idle && rt.atomic_load64(deep_stacks(task_stack_cache(root)), Acquire) == 0
 }
 
-// Cached stacks are already clean, so this only frees memory. Hold them all
-// meanwhile, and put the rest back untrimmed as soon as there is work.
+// Hold all cached stacks while giving back what they keep beyond 16 KiB, and put the rest
+// back untrimmed as soon as there is work.
 @private_kernel
 fn trim_stacks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
     let bin = task_stack_cache(root)
     let slots = bin + rt.offset_of(TaskStackCache, clean) + rt.offset_of(MappingList, head)
-    let dirty_head_slot = stack_dirty_head(bin)
-    let dirty_count_slot = stack_dirty_count(bin)
     let reserve = rt.borrow(DirectContext, root).stack_reserve
+    let shallow = aligned(16384, guard_size())
     lock(bin)
     let mut stack = rt.load64(slots)
     rt.store64(slots, 0)
     rt.atomic_store64(bin + rt.offset_of(CacheState, count), 0, Relaxed)
-    let mut dirty = rt.load64(dirty_head_slot)
-    rt.store64(dirty_head_slot, 0)
-    rt.atomic_store64(dirty_count_slot, 0, Relaxed)
     unlock(bin)
     let mut idle = true
     while stack != 0 {
-        let next = rt.load64(mapping_link(root, 6, stack))
+        let at = stack_header(stack, reserve)
+        let header = rt.borrow_mut(StackHeader, at)
+        let next = header.link
         idle = idle
             && rt.atomic_load32(signal, Acquire) == ticket
             && (p == 0 || !poll_backend(p, 0))
-        if (idle && !reset_stack(stack + stack_guard(), reserve - 16384))
-            || !keep_mapping(root, 6, stack) {
-            unmap(stack, reserve + stack_guard())
+        if idle && (header.uses != 0 || header.kept > shallow) {
+            let kept = if header.kept > shallow {
+                shallow
+            } else {
+                header.kept
+            }
+            let given = reset_stack(stack + stack_guard(), reserve - kept)
+            if kept != header.kept {
+                mark_stack(at, kept)
+            }
+            header.uses = 0
+        }
+        if !keep_mapping(root, 6, stack) {
+            discard_stacks(root, stack, 1)
         }
         stack = next
-    }
-    while dirty != 0 {
-        let link = mapping_link(root, 6, dirty)
-        let next = rt.load64(link)
-        let warm = rt.load64(link - 8)
-        idle = idle
-            && rt.atomic_load32(signal, Acquire) == ticket
-            && (p == 0 || !poll_backend(p, 0))
-        if idle {
-            let keep_warm = if warm < 16384 {
-                warm
-            } else {
-                16384
-            }
-            rt.store64(link - 8, 0)
-            rt.store64(link, 0)
-            if (reserve > keep_warm && !reset_stack(dirty + stack_guard(), reserve - keep_warm))
-                || !keep_mapping(root, 6, dirty) {
-                unmap(dirty, reserve + stack_guard())
-            }
-        } else {
-            lock(bin)
-            let kept = push_dirty_locked(bin, dirty, reserve, warm)
-            unlock(bin)
-            if kept == 0 {
-                unmap(dirty, reserve + stack_guard())
-            }
-        }
-        dirty = next
     }
     idle
 }
@@ -938,77 +685,32 @@ fn resume_offset() -> u64 noalloc {
 fn take_stack(ctx: u64) -> u64 noalloc {
     let cx = rt.borrow(DirectContext, ctx)
     let root = cx.root
-    let obs = cx.block_observer
-    let w = returning_worker(cx.unit_root)
     let bin = task_stack_cache(root)
-    let rcx = rt.borrow(DirectContext, root)
-    let single = rcx.owns_pool == 0
-    let reserve = rcx.stack_reserve
-    let batch_head = rt.stack_alloc(8, 8)
-    let mut picked = 0
-    let mut local = 0
-    if w != 0 {
-        local = worker_pages(w, 6)
-        let list = rt.borrow(WorkerPages, local)
-        if list.head == 0 && rt.borrow(Worker, w).dirty_count != 0 {
-            let next = rt.borrow(TaskQueue, queue(ctx)).head
-            let burst = next != 0 && next != rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked
-            if !burst
-                || !batch_reset_enabled()
-                || rt.atomic_load32(local, Relaxed) >= rt.u64(list.limit) {
-                flush_worker_stacks(root, w)
-            }
-        }
-        picked = pop_page(root, 6, local)
+    let w = returning_worker(cx.unit_root)
+    let local = if w != 0 {
+        worker_pages(w, 6)
+    } else {
+        0
     }
-    let mut fresh = false
-    let mut again = picked == 0
-    while again {
-        again = false
-        let mut popped = 0
-        if single {
+    let mut picked = if local != 0 {
+        pop_page(root, 6, local)
+    } else {
+        0
+    }
+    if picked == 0 {
+        if rt.borrow(DirectContext, root).owns_pool == 0 {
             picked = take_locked(root, 6, bin)
-            if picked == 0 {
-                let dirty = rt.load64(stack_dirty_count(bin))
-                // A nested join can use up the clean list between two
-                // leaves. Let half a batch accumulate when space permits.
-                if dirty != 0
-                    && dirty < stack_dirty_batch() >> 1
-                    && reserve == 16777216 + joined_room()
-                    && rt.borrow(DirectTask, cx.task).waiter != 0
-                    && batch_reset_enabled() {
-                    let n = reserve + stack_guard()
-                    picked = try_stack_pages(n)
-                    if picked != 0 {
-                        if protect(picked, stack_guard()) == 0 {
-                            fresh = true
-                        } else {
-                            unmap(picked, n)
-                            picked = 0
-                        }
-                    }
-                }
-                if picked == 0 {
-                    popped = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
-                }
-            }
         } else {
             lock(bin)
             picked = refill_locked(root, 6, bin, local)
-            if picked == 0 {
-                popped = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
-            }
             unlock(bin)
         }
-        if picked == 0 && popped != 0 {
-            picked = flush_dirty_batch(root, rt.load64(batch_head), popped, obs, true, 0)
-            again = picked == 0
-        }
     }
+    let obs = cx.block_observer
     if obs != 0 {
         observe_lifecycle(
             obs,
-            if picked != 0 && !fresh {
+            if picked != 0 {
                 rt.offset_of(LifecycleCounters, stack_reuses)
             } else {
                 rt.offset_of(LifecycleCounters, stack_maps)
@@ -1019,43 +721,69 @@ fn take_stack(ctx: u64) -> u64 noalloc {
     if picked != 0 {
         picked
     } else {
-        map_stack(reserve)
+        arena_stack(root)
     }
 }
 
-@private_kernel
-fn nothing_ready(ctx: u64, t: u64) -> bool noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
-    let q_head = rt.borrow(TaskQueue, queue(ctx)).head
-    q_head == 0
-        || (
-            cx.test_run == 0
-                && rt.borrow(DirectTask, t).waiter == 0
-                && q_head == rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked
-        )
-}
-
+// The next task on this stack sees what this one left. Only memory is at stake: the pages that
+// a task touched below the mark go back at once, and the stack then keeps the next size up, so
+// tasks of one depth soon stop giving pages back. A frame that stepped over the mark shows
+// after at most `stack_uses` tasks or when the run goes idle.
 @private_kernel
 fn retire_stack(ctx: u64, t: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
-    let tv = rt.borrow(DirectTask, t)
-    let word = tv.stack
-    let depth = word & 31
+    let word = rt.borrow(DirectTask, t).stack
     let stack = word - (word & 4095)
     let reserve = cx.stack_reserve
-    let guard = stack_guard()
     let root = cx.root
     let obs = cx.block_observer
-    let bin = task_stack_cache(root)
-    let cached = stack_cached_count(bin)
-    let page = guard_size()
-    let warm = if cached < 128 && depth > 0 {
-        aligned((depth + 1) << 12, page)
+    if reserve > 67108864 {
+        discard_stacks(root, stack, 1)
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+        }
     } else {
-        page
-    }
-    if reserve <= 67108864 && cached < page_bin_limit(6) {
-        let w = if warm <= 16384 {
+        let bin = task_stack_cache(root)
+        let at = stack_header(stack, reserve)
+        let header = rt.borrow_mut(StackHeader, at)
+        let shallow = aligned(16384, guard_size())
+        let most = if stack_cached_count(bin) < 128 {
+            131072
+        } else {
+            shallow
+        }
+        let before = header.kept
+        let depth = word & 31
+        let passed = depth == 31 || (depth << 12) >= before || !stack_marked(at, before)
+        let kept = if before > most || (passed && before >= shallow) {
+            most
+        } else if passed {
+            shallow
+        } else {
+            before
+        }
+        let uses = header.uses + 1
+        header.uses = uses
+        if passed || kept != before || uses >= stack_uses() {
+            let given = discard_cold(
+                bin + rt.offset_of(TaskStackCache, scrub),
+                stack + stack_guard(),
+                reserve - kept,
+            )
+            mark_stack(at, kept)
+            header.uses = 1
+            if obs != 0 {
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+            }
+            if uses >= stack_uses() {
+                sweep_stacks(root)
+            }
+        }
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), kept)
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+        }
+        let w = if kept <= shallow {
             returning_worker(cx.unit_root)
         } else {
             0
@@ -1065,133 +793,13 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
         } else {
             0
         }
-        let batch = reserve > warm && batch_reset_enabled()
-        if batch
-            && depth == 0
-            && local != 0
-            && rt.atomic_load32(local, Relaxed) >= rt.u64(rt.borrow(WorkerPages, local).limit)
-            && nothing_ready(ctx, t) {
-            spill_worker_stacks(root, w)
-        }
-        // Suspension depth cannot rule out a deep, already returned frame.
-        // Quarantine shallow stacks until reset succeeds, even at depth zero.
-        if reserve > warm
-            && depth == 0
-            && local != 0
-            && (batch || rt.borrow(Worker, w).dirty_count == 0)
-            && rt.atomic_load32(local, Relaxed) < rt.u64(rt.borrow(WorkerPages, local).limit) {
-            let owner = rt.borrow_mut(Worker, w)
-            let link = stack_link(stack, reserve)
-            rt.zero(stack + guard + reserve - warm, warm)
-            rt.store64(link - 8, warm)
-            rt.store64(link, owner.dirty_stacks)
-            owner.dirty_stacks = stack
-            owner.dirty_count = owner.dirty_count + 1
-            rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) + 1, Relaxed)
+        if !keep_stack(root, stack, local) {
+            shed_stacks(root, stack)
             if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
             }
-        } else if batch {
-            let cold = reserve - warm
-            rt.zero(stack + guard + cold, warm)
-            if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
-            }
-            let single = rt.borrow(DirectContext, root).owns_pool == 0
-            let batch_head = rt.stack_alloc(8, 8)
-            let flush_now = nothing_ready(ctx, t)
-            let mut dirty_n = 0
-            let mut flush_n = 0
-            if single {
-                dirty_n = push_dirty_locked(bin, stack, reserve, warm)
-                if dirty_n >= stack_dirty_batch() || (flush_now && dirty_n != 0) {
-                    flush_n = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
-                }
-            } else {
-                lock(bin)
-                dirty_n = push_dirty_locked(bin, stack, reserve, warm)
-                if dirty_n >= stack_dirty_batch() || (flush_now && dirty_n != 0) {
-                    flush_n = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
-                }
-                unlock(bin)
-            }
-            if dirty_n == 0 {
-                unmap(stack, reserve + guard)
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
-                }
-            } else {
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
-                }
-                if warm > 16384 {
-                    cache_activity(bin)
-                }
-                if flush_n != 0 {
-                    let ignored = flush_dirty_batch(
-                        root,
-                        rt.load64(batch_head),
-                        flush_n,
-                        obs,
-                        false,
-                        0,
-                    )
-                }
-            }
-        } else {
-            let ok = if reserve > warm {
-                let cold = reserve - warm
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
-                }
-                let scrubbed = if rt.borrow(DirectContext, root).owns_pool == 0 {
-                    reset_stack(stack + guard, cold)
-                } else {
-                    discard_cold(bin + rt.offset_of(TaskStackCache, scrub), stack + guard, cold)
-                }
-                if scrubbed {
-                    rt.zero(stack + guard + cold, warm)
-                    if obs != 0 {
-                        observe_lifecycle(
-                            obs,
-                            rt.offset_of(LifecycleCounters, stack_warm_bytes),
-                            warm,
-                        )
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                rt.zero(stack + guard, reserve)
-                if obs != 0 {
-                    observe_lifecycle(
-                        obs,
-                        rt.offset_of(LifecycleCounters, stack_warm_bytes),
-                        reserve,
-                    )
-                }
-                true
-            }
-            if !ok || !keep_stack(root, stack, local) {
-                unmap(stack, reserve + guard)
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
-                }
-            } else {
-                if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
-                }
-                if warm > 16384 {
-                    cache_activity(bin)
-                }
-            }
-        }
-    } else {
-        unmap(stack, reserve + guard)
-        if obs != 0 {
-            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+        } else if kept > shallow || rt.atomic_load64(deep_stacks(bin), Relaxed) == 0 {
+            cache_activity(bin)
         }
     }
 }

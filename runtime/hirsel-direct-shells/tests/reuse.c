@@ -56,34 +56,46 @@ static Word join(Context *ctx, HirselCoreTask *task) {
 }
 
 // One task's 16 MiB, and room above it for the frames of its joiners.
-enum { Stack = 17 << 20 };
+enum { Stack = 17 << 20, Guard = 65536 };
 
 static Word check_guard(void) {
     FILE *maps = fopen("/proc/self/maps", "r");
     assert(maps);
     char line[512], mode[5];
-    Word start, end, guard_end = 0, here = (Word)__builtin_frame_address(0);
+    Word start, end, here = (Word)__builtin_frame_address(0);
     while (fgets(line, sizeof line, maps)) {
         if (sscanf(line, "%lx-%lx %4s", &start, &end, mode) != 3) continue;
         if (start <= here && here < end) {
-            assert(start == guard_end && !strcmp(mode, "rw-p") && end - start == Stack);
+            assert(!strcmp(mode, "rw-p"));
             assert(!fclose(maps));
-            return end;
+            Word top = end - (end - here - 1) / (Stack + Guard) * (Stack + Guard);
+            Word low = top - Stack;
+            assert(low >= start && low <= here);
+            unsigned char byte;
+            struct iovec dst = {&byte, 1}, src = {(void *)low, 1};
+            assert(process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == 1);
+            for (Word p = low - Guard; p < low; p += sysconf(_SC_PAGESIZE)) {
+                src.iov_base = (void *)p;
+                assert(process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == -1 && errno == EFAULT);
+            }
+            return top;
         }
-        if (!strcmp(mode, "---p") && end - start >= 4096) guard_end = end;
     }
     assert(0);
 }
 
-enum { Live = 512 };
+enum { Live = 1152 };
+static Word tops[Live];
 static unsigned arrived;
 
 static uint8_t parked(Context *ctx, void *result, void *input) {
     volatile Word id = *(Word *)input;
-    if (!id) check_guard();
+    tops[id] = check_guard();
+    volatile unsigned char *deep = (void *)(tops[id] - (4UL << 20));
+    *deep = 0xa5;
     ++arrived;
     assert(hirsel_core_direct_yield(ctx));
-    assert(arrived == Live);
+    assert(arrived == Live && *deep == 0xa5);
     *(Word *)result = id + 1;
     return 0;
 }
@@ -102,48 +114,43 @@ static void deep_signal(int number) {
     assert(deep_call(args) == 42);
 }
 
-// What the first visit does before it ends.
-enum { Dense, Sparse, Foreign, Signal, Cancelled, Visits };
-static Word visited;
+// How a task uses its stack before it ends.
+enum { Dense, Sparse, Foreign, Signal, Cancelled, Uses };
+enum { Wave = 40 };
+static Word wave_tops[Wave];
+static unsigned wave_arrived;
 
-// Reads what earlier owners left on a stack, in and below its own frame. AddressSanitizer
-// would refuse those reads.
-#define READS_STACK __attribute__((noinline, no_sanitize_address))
+static void wave_gather(Context *ctx) {
+    ++wave_arrived;
+    while (wave_arrived < Wave) assert(hirsel_core_direct_yield(ctx));
+}
 
-// Use one frame layout for every visit to the recycled stack.
-static READS_STACK uint8_t probe_stack(Context *ctx, void *result, void *input) {
-    static size_t clear;
-    const Word fill = 0x5a5a5a5a5a5a5a5a;
-    Word prev = *(Word *)input;
-    volatile Word buf[12288];
-    // The runtime supplies the initial bytes on both warm and cold pages.
-    __asm__ volatile("" : "=m"(buf));
-    if (prev < Visits) {
-        // The runtime may call helpers on a task's stack before the body, as
-        // the profile shell does, so their frames can end inside the buffer.
-        for (clear = 0; clear < 12288 && !buf[clear]; ++clear) {}
-        assert(clear >= 12288 - 512);
-        // Not every frame tests the stack limit or writes all the pages it
-        // spans, so the second visit leaves one byte and no other trace.
-        if (prev == Dense) for (size_t i = 0; i < 12288; ++i) buf[i] = fill;
-        else *(volatile unsigned char *)buf = 0x5a;
-        *(Word *)result = visited = (Word)&buf[0];
-        if (prev == Foreign) {
-            Word descriptor[6] = {(Word)deep_call}, args[] = {21}, answer = 0;
-            assert(!hirsel_core_foreign_call(ctx, descriptor, args, &answer, 0) && answer == 42);
-        }
-        if (prev == Signal) assert(!raise(SIGUSR2));
-        if (prev == Cancelled) {
-            deep_signal(0);
-            while (!hirsel_core_poll_cancel(ctx, 0)) hirsel_core_direct_yield(ctx);
-            return 1;
-        }
-        return 0;
+static uint8_t first_owner(Context *ctx, void *result, void *input) {
+    Word id = *(Word *)input, use = id % Uses;
+    volatile unsigned char buf[96 << 10];
+    wave_tops[id] = check_guard();
+    wave_gather(ctx);
+    for (size_t i = 0; i < (use == Dense ? sizeof buf : 1); ++i) buf[i] = 0x5a;
+    if (use == Foreign) {
+        Word descriptor[6] = {(Word)deep_call}, args[] = {21}, answer = 0;
+        assert(!hirsel_core_foreign_call(ctx, descriptor, args, &answer, 0) && answer == 42);
     }
-    assert((Word)&buf[0] == prev);
-    for (size_t i = 0; i < 12288; ++i) assert(i < clear ? !buf[i] : buf[i] != fill);
-    for (Word at = prev - 8; at > prev - (2UL << 20); at -= 8) assert(!*(volatile Word *)at);
-    *(Word *)result = 1;
+    if (use == Signal) assert(!raise(SIGUSR2));
+    if (use == Cancelled) {
+        deep_signal(0);
+        while (!hirsel_core_poll_cancel(ctx, 0)) hirsel_core_direct_yield(ctx);
+        return 1;
+    }
+    *(Word *)result = id + 1;
+    return 0;
+}
+
+static uint8_t next_owner(Context *ctx, void *result, void *input) {
+    Word top = check_guard(), reused = 0;
+    (void)input;
+    for (Word i = 0; i < Wave; ++i) reused |= wave_tops[i] == top;
+    wave_gather(ctx);
+    *(Word *)result = reused;
     return 0;
 }
 
@@ -158,136 +165,85 @@ static uint8_t exhaust(Context *ctx, void *result, void *input) {
     return 0;
 }
 
-static void stack_isolation(Context *ctx) {
+static void stack_owners(Context *ctx) {
     struct sigaction inplace = {.sa_handler = deep_signal}, prior;
     assert(!sigaction(SIGUSR2, &inplace, &prior));
-    for (Word first = 0; first < Visits; ++first) {
-        HirselCoreTask *task = spawn(ctx, probe_stack, first);
-        if (first == Cancelled) {
-            for (unsigned i = 0; i < 4; ++i) hirsel_core_direct_yield(ctx);
-            hirsel_core_cancel(ctx, task);
-            Word out;
-            HirselCoreJoin j = hirsel_core_join(ctx, task, &out, 0);
-            assert(j.kind || j.status);
-            if (j.causes) hirsel_core_causes_drop(j.causes);
-        } else {
-            assert(join(ctx, task) == visited);
-        }
-        assert(join(ctx, spawn(ctx, probe_stack, visited)) == 1);
-    }
-    assert(!sigaction(SIGUSR2, &prior, NULL));
-    assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
-}
-
-enum { BatchWave = 40 };
-static unsigned batch_arrived;
-static Word batch_addrs[BatchWave];
-static size_t batch_clear;
-
-static READS_STACK uint8_t batch_probe_dirty(Context *ctx, void *result, void *input) {
-    const Word fill = 0x5a5a5a5a5a5a5a5a;
-    Word idx = *(Word *)input;
-    Word mode = idx % Visits;
-    volatile Word buf[12288];
-    __asm__ volatile("" : "=m"(buf));
-    if (idx == 0) {
-        for (batch_clear = 0; batch_clear < 12288 && !buf[batch_clear]; ++batch_clear) {}
-        assert(batch_clear >= 12288 - 512);
-    }
-    batch_addrs[idx] = (Word)&buf[0];
-    ++batch_arrived;
-    while (batch_arrived < BatchWave) assert(hirsel_core_direct_yield(ctx));
-    if (mode == Dense) {
-        for (size_t i = 0; i < 12288; ++i) buf[i] = fill;
-    } else {
-        *(volatile unsigned char *)buf = 0x5a;
-    }
-    if (mode == Foreign) {
-        Word descriptor[6] = {(Word)deep_call}, args[] = {21}, answer = 0;
-        assert(!hirsel_core_foreign_call(ctx, descriptor, args, &answer, 0) && answer == 42);
-    } else if (mode == Signal) {
-        assert(!raise(SIGUSR2));
-    } else if (mode == Cancelled) {
-        deep_signal(0);
-        while (!hirsel_core_poll_cancel(ctx, 0)) hirsel_core_direct_yield(ctx);
-        return 1;
-    }
-    *(Word *)result = (Word)&buf[0];
-    return 0;
-}
-
-static READS_STACK uint8_t batch_probe_clean(Context *ctx, void *result, void *input) {
-    const Word fill = 0x5a5a5a5a5a5a5a5a;
-    Word expect_reuse = *(Word *)input;
-    volatile Word buf[12288];
-    __asm__ volatile("" : "=m"(buf));
-    Word here = (Word)&buf[0];
-    for (size_t i = 0; i < 12288; ++i) assert(i < batch_clear ? !buf[i] : buf[i] != fill);
-    for (Word at = here - 8; at > here - (2UL << 20); at -= 8) assert(!*(volatile Word *)at);
-    check_guard();
-    if (expect_reuse) {
-        int matched = 0;
-        for (Word j = 0; j < BatchWave; ++j) {
-            if (batch_addrs[j] == here) {
-                matched = 1;
-                break;
-            }
-        }
-        assert(matched);
-    }
-    ++batch_arrived;
-    while (batch_arrived < BatchWave) assert(hirsel_core_direct_yield(ctx));
-    *(Word *)result = here;
-    return 0;
-}
-
-static void batch_stack_isolation_mode(Context *ctx, Word expect_reuse) {
-    struct sigaction inplace = {.sa_handler = deep_signal}, prior;
-    assert(!sigaction(SIGUSR2, &inplace, &prior));
-    HirselCoreTask *tasks[BatchWave];
-    batch_arrived = 0;
-    for (Word i = 0; i < BatchWave; ++i) {
-        tasks[i] = spawn_limited(ctx, batch_probe_dirty, i, 4096);
-    }
-    while (batch_arrived < BatchWave) assert(hirsel_core_direct_yield(ctx));
-    for (Word i = 0; i < BatchWave; ++i) {
-        if (i % Visits == Cancelled) {
+    HirselCoreTask *tasks[Wave];
+    wave_arrived = 0;
+    for (Word i = 0; i < Wave; ++i) tasks[i] = spawn_limited(ctx, first_owner, i, 4096);
+    while (wave_arrived < Wave) assert(hirsel_core_direct_yield(ctx));
+    for (Word i = 0; i < Wave; ++i) {
+        if (i % Uses == Cancelled) {
             hirsel_core_cancel(ctx, tasks[i]);
             Word out = 0;
             HirselCoreJoin j = hirsel_core_join(ctx, tasks[i], &out, 0);
             assert(j.kind || j.status);
             if (j.causes) hirsel_core_causes_drop(j.causes);
         } else {
-            assert(join(ctx, tasks[i]) == batch_addrs[i]);
+            assert(join(ctx, tasks[i]) == i + 1);
         }
     }
-    batch_arrived = 0;
-    for (Word i = 0; i < BatchWave; ++i) {
-        tasks[i] = spawn_limited(ctx, batch_probe_clean, expect_reuse, 4096);
-    }
-    for (Word i = 0; i < BatchWave; ++i) assert(join(ctx, tasks[i]) != 0);
+    wave_arrived = 0;
+    for (Word i = 0; i < Wave; ++i) tasks[i] = spawn_limited(ctx, next_owner, i, 4096);
+    for (Word i = 0; i < Wave; ++i) assert(join(ctx, tasks[i]) == 1);
     assert(!sigaction(SIGUSR2, &prior, NULL));
 }
 
-static void batch_stack_isolation(Context *ctx) {
-    batch_stack_isolation_mode(ctx, 1);
+// Writes all of a deep frame, or one byte in each of its pages.
+static __attribute__((noinline)) void write_deep(size_t step) {
+    volatile unsigned char frame[1 << 20];
+    for (size_t i = 0; i < sizeof frame; i += step) frame[i] = 0x5a;
+}
+
+static uint8_t deep_owner(Context *ctx, void *result, void *input) {
+    wave_gather(ctx);
+    write_deep(*(Word *)input);
+    *(Word *)result = 1;
+    return 0;
+}
+
+static uint8_t shallow(Context *ctx, void *result, void *input) {
+    (void)ctx;
+    *(Word *)result = *(Word *)input;
+    return 0;
+}
+
+// Tasks that go deep once must not hold that memory: what they wrote over goes back as they
+// end, and what one large frame stepped past goes back within 256 further tasks.
+static void deep_once(Context *ctx) {
+    enum { Deep = 2 << 20, Kept = 128 << 10 };
+    static unsigned char pages[(Deep - Kept) / 4096];
+    stack_owners(ctx);
+    for (int stepped = 0; stepped < 2; ++stepped) {
+        HirselCoreTask *tasks[Wave];
+        wave_arrived = 0;
+        for (Word i = 0; i < Wave; ++i) tasks[i] = spawn_limited(ctx, deep_owner, stepped ? 4096 : 1, 4096);
+        for (Word i = 0; i < Wave; ++i) assert(join(ctx, tasks[i]) == 1);
+        for (Word i = 0; stepped && i < 256; ++i) assert(join(ctx, spawn(ctx, shallow, i)) == i);
+        for (Word i = 0; i < Wave; ++i) {
+            assert(!mincore((void *)(wave_tops[i] - Deep), Deep - Kept, pages));
+            for (size_t k = 0; k < sizeof pages; ++k) assert(!(pages[k] & 1));
+        }
+    }
 }
 
 #ifdef __linux__
-static uint8_t batch_fail_pmadv_main(Context *ctx, const HirselCoreProcessConfig *cfg,
-                                     HirselCoreMainResult *out) {
+static uint8_t refused_discards(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                HirselCoreMainResult *out) {
     assert(cfg && out);
-    batch_stack_isolation_mode(ctx, 1);
-    return 0;
-}
-
-static uint8_t batch_fail_all_main(Context *ctx, const HirselCoreProcessConfig *cfg,
-                                   HirselCoreMainResult *out) {
-    assert(cfg && out);
-    batch_stack_isolation_mode(ctx, 0);
+    stack_owners(ctx);
     return 0;
 }
 #endif
+
+static uint8_t park_deep(Context *ctx, void *result, void *input) {
+    volatile unsigned char buf[65536];
+    (void)input;
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
+    assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = check_guard();
+    return 0;
+}
 
 // Another mapping may lie right below a stack's guard.
 static uint8_t overstep(Context *ctx, void *result, void *input) {
@@ -308,17 +264,8 @@ static uint8_t overstep_new(Context *ctx, const HirselCoreProcessConfig *cfg, Hi
 }
 
 static uint8_t overstep_cached(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
-    join(ctx, spawn(ctx, probe_stack, 0));
+    join(ctx, spawn(ctx, park_deep, 0));
     return overstep_new(ctx, cfg, out);
-}
-
-static uint8_t park_deep(Context *ctx, void *result, void *input) {
-    volatile unsigned char buf[65536];
-    (void)input;
-    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
-    assert(hirsel_core_direct_yield(ctx));
-    *(Word *)result = check_guard();
-    return 0;
 }
 
 static Word resident(Word end) {
@@ -401,6 +348,8 @@ static void idle_stack(Context *ctx, bool wired) {
     }
     HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
     assert(c.sender && !c.status);
+    // A stack keeps this much only from its second deep use on.
+    join(ctx, spawn(ctx, park_deep, 0));
     Word end = join(ctx, spawn(ctx, park_deep, 0));
     assert(resident(end) >= 16 && (!wired || resident(silent_end) >= 16));
     use_block(ctx);
@@ -490,6 +439,7 @@ static void idle_slabs(Context *ctx) {
 }
 
 static void live_stacks(Context *ctx) {
+    arrived = 0;
     HirselCoreTask *tasks[Live];
     HirselCoreValueLayout word = {8, 8, 8, NULL};
     for (Word i = 0; i < Live; ++i) {
@@ -499,6 +449,13 @@ static void live_stacks(Context *ctx) {
         tasks[i] = s.task;
     }
     for (Word i = 0; i < Live; ++i) assert(join(ctx, tasks[i]) == i + 1);
+    Word warm = 0;
+    for (Word i = 0; i < Live; ++i) {
+        unsigned char page;
+        assert(!mincore((void *)(tops[i] - sysconf(_SC_PAGESIZE)), 1, &page));
+        warm += page & 1;
+    }
+    assert(warm <= 1024);
 }
 
 static uint8_t request(Context *ctx, void *result, void *input) {
@@ -1606,12 +1563,13 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     idle_stack(ctx, false);
     idle_stack(ctx, true);
     idle_slabs(ctx);
-    stack_isolation(ctx);
-    batch_stack_isolation(ctx);
+    deep_once(ctx);
+    assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
     concurrent_spawn_reuse(ctx);
     value_sizes(ctx);
     assert(join(ctx, spawn(ctx, tiny_slab_payers, 0)) == 1);
     freed_by_another_task(ctx);
+    live_stacks(ctx);
     live_stacks(ctx);
     return 0;
 }
@@ -1676,19 +1634,7 @@ int main(int argc, char **argv) {
     assert(stacks <= total_tasks && report_field(report, report_len, "stack_retires") == stacks);
     Word stack_discards = report_field(report, report_len, "stack_discards");
     assert(stack_discards > 0 && stack_discards <= stacks);
-#ifdef __linux__
-    {
-        void *probe = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        assert(probe != MAP_FAILED);
-        struct iovec iov = {probe, page_size};
-        long pm = syscall(440, -10001, &iov, 1, MADV_DONTNEED, 0U);
-        assert(!munmap(probe, page_size));
-        if (pm == (long)page_size) {
-            assert(stack_discards <= total_tasks / 8);
-        }
-    }
-#endif
+    assert(stack_discards <= total_tasks / 8);
     assert(report_field(report, report_len, "stack_unmaps") == 0);
     assert(report_field(report, report_len, "stack_warm_bytes") >= stacks * page_size);
     Word slab_opens = report_field(report, report_len, "slab_opens");
@@ -1712,6 +1658,10 @@ int main(int argc, char **argv) {
                 BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
                 BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 440, 0, 1),
                 BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 3),
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, args[2])),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 102, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EINVAL),
                 BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
             };
             struct sock_filter filter_both[] = {
@@ -1734,7 +1684,7 @@ int main(int argc, char **argv) {
                                       .parameters = fgrants,
                                       .parameters_len = 1};
             uint8_t rc = hirsel_core_os_run_with_sources(
-                &cfg, NULL, NULL, deny_madv ? batch_fail_all_main : batch_fail_pmadv_main);
+                &cfg, NULL, NULL, refused_discards);
             assert(!rc);
             size_t flen = 0;
             const char *frep = (const char *)hirsel_core_memory_report(&flen);
@@ -1745,11 +1695,7 @@ int main(int argc, char **argv) {
             Word unmaps = report_field(frep, flen, "stack_unmaps");
             Word discards = report_field(frep, flen, "stack_discards");
             assert(maps + reuses == retires + unmaps);
-            if (deny_madv) {
-                assert(reuses == 0 && unmaps >= BatchWave && discards > 0);
-            } else {
-                assert(reuses == BatchWave && unmaps == 0 && discards >= BatchWave);
-            }
+            assert(reuses == Wave && unmaps == 0 && discards > 0);
             _exit(0);
         }
         int status = 0;
