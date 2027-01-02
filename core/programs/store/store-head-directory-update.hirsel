@@ -31,6 +31,13 @@ fn tree_holds(tree: Option[Arc[page_layout.Page]], key: Bytes) -> bool {
     option.is_some(page_layout.walk_position(root, key))
 }
 
+fn same_keyed_kind(
+    before: page_descriptor.CollectionKind,
+    after: page_descriptor.CollectionKind,
+) -> bool noalloc {
+    before == after && (before == TableCollection || before == IndexCollection)
+}
+
 // Each coalesced put can add at most one row and cannot remove one. The
 // reverse holds for deletes. Only the two extremes identify every change.
 type Membership = InferredNoChange | InferredAdded | InferredGone | Fallback
@@ -43,10 +50,7 @@ fn infer_change(
     after_tree: Arc[page_layout.Page],
     after_kind: page_descriptor.CollectionKind,
 ) -> Membership noalloc {
-    if before_kind != after_kind {
-        return Fallback
-    }
-    if before_kind != TableCollection && before_kind != IndexCollection {
+    if !same_keyed_kind(before_kind, after_kind) {
         return Fallback
     }
     let (before_rows, _) = page_layout.totals(before_tree)
@@ -173,9 +177,22 @@ fn batch_hashes(mut hashes: List[u64], rows: pages.DataRows, id: u32) {
 }
 
 pkg fn collect_changes(
+    base: pages.PageTree,
+    root: Arc[page_layout.Page],
+    rows: pages.DataRows,
+    prior_stamp: u64,
+) -> HashBatch {
+    // As in the journal encoder, only the deciding tree can vouch for
+    // priors cached while the transaction was running.
+    let current = prior_stamp != 0 && prior_stamp == pages.tree_stamp(base)
+    collect_row_changes(base.root, root, rows, current)
+}
+
+fn collect_row_changes(
     base_root: Arc[page_layout.Page],
     root: Arc[page_layout.Page],
     rows: pages.DataRows,
+    current: bool,
 ) -> HashBatch {
     let count = pages.data_row_count(rows)
     if count == 0 {
@@ -266,8 +283,10 @@ pkg fn collect_changes(
             }
         }
     }
-    let ascending = map.len(trims) == 0 && pages.rows_ascending(rows)
+    let untrimmed = map.len(trims) == 0
+    let ascending = untrimmed && pages.rows_ascending(rows)
     let mut held: Option[u32] = None
+    let mut use_prior = false
     let mut before: Option[(Arc[page_layout.Page], page_descriptor.CollectionKind)] = None
     let mut after: Option[(Arc[page_layout.Page], page_descriptor.CollectionKind)] = None
     for i in 0 .. count {
@@ -280,6 +299,11 @@ pkg fn collect_changes(
             let prefix = list.slice(op.key, 0, 4)
             before = resident_collection_owned(base_root, prefix)
             after = resident_collection_owned(root, prefix)
+            use_prior = if let (Some((_, a)), Some((_, b))) = (view before, view after) {
+                current && untrimmed && same_keyed_kind(a, b)
+            } else {
+                false
+            }
             held = Some(id)
         }
         if ascending
@@ -313,18 +337,25 @@ pkg fn collect_changes(
             }
         }
         let key = list.slice(op.key, 4, list.len(op.key))
-        let was = match view before {
-            Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
-            None => false,
-        }
-        let now = match view after {
-            Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
-            None => false,
+        // A coalesced edit keeps the base row's prior and its final operation.
+        // Zero means absent. Even an empty value has prior one.
+        let (was, now) = if let Some(prior) = op.prior && use_prior {
+            (prior != 0, option.is_some(op.value))
+        } else {
+            let was = match view before {
+                Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
+                None => false,
+            }
+            let now = match view after {
+                Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
+                None => false,
+            }
+            (was, now)
         }
         if was != now {
             if !was {
                 list.push(mut added, key_hash_whole(id, key))
-            } else if map.len(trims) == 0 || !trimmed(trims, id, key) {
+            } else if untrimmed || !trimmed(trims, id, key) {
                 list.push(mut gone, key_hash_whole(id, key))
             }
         }
@@ -455,7 +486,7 @@ pkg fn prepare_edit(
     if !is_indexed(bank) {
         return Ok(EditKeep)
     }
-    let batch = collect_changes(base_root, root, rows)
+    let batch = collect_row_changes(base_root, root, rows, false)
     prepare_batch(mut bank, take batch)
 }
 
