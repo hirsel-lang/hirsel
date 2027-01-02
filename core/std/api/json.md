@@ -177,17 +177,15 @@ type with no such profile, `Unwritten` the `TypedWriteError` of a value that
 cannot be written. Prepare a Format once for repeated calls or another profile,
 and use the functions below.
 
-`push_typed(mut out, format, value)` measures the value and reserves room for
-all of it before appending the JSON text to `out`. An error leaves `out` at its
-entry length.
+`push_typed(mut out, format, value)` appends the JSON text to `out` in one pass
+that checks the value as it writes. An empty `out` is written in place, within
+the storage it has while that lasts. A text that holds something already is
+appended to from a second buffer, so the value is copied once. An error leaves
+`out` as it was: a non-finite float, a count the codec cannot represent, or
+nesting over 64.
 
-`encode_typed(format, value, start, send)` measures the value, passes the length
-to `start`, then passes the JSON to `send` one byte at a time. An error runs
-neither callback. It allocates no heap storage.
-
-These functions borrow the value using [structural operations](../../../docs/spec/language.md#lang-12-generics)
-and use the same prepared shapes for both passes. They write no codec bytes. The length pass checks the whole value: a non-finite float, a count the
-codec cannot represent, or nesting over 64 is refused before any output.
+It borrows the value using [structural operations](../../../docs/spec/language.md#lang-12-generics)
+and the same prepared shapes as the reader, and writes no codec bytes.
 
 For a value already encoded by the codec, `typed_length` and `write_typed`
 measure and write the same JSON from its bytes. Both use a fixed 64-entry
