@@ -74,6 +74,159 @@ fn refuses_scene(text: String, path: String, why: String) -> Result[(), String] 
 }
 
 @test
+fn half_map_keeps_rounding_boundaries_and_word_bindings() -> Result[(), String] {
+    let text =
+        #|fn adjust(x: f16) -> f16 {
+        #|    let mut y = x * 1.5f16
+        #|    y += 0.25f16
+        #|    y -= x
+        #|    y *= x
+        #|    if y < x || float.eq(y, x) { return -y }
+        #|    float.abs(y)
+        #|}
+        #|pub fn run(i: u32, words: gpu.Read) -> u32 {
+        #|    let x = float.narrow16(float.from_bits32(gpu.load(words, i)))
+        #|    float.to_bits32(float.widen16(adjust(x)))
+        #|}
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    let e = lower_scene(read_scene(text)?, "run", stage, true)?
+    assert(!shader.requires_f16(e.program))
+    assert(
+        e.bindings
+            == [
+                Binding(name: "words", kind: Read),
+                Binding(name: "map_output", kind: Write),
+                Binding(name: "map_count", kind: Word),
+            ],
+    )
+    let mut expanded = clone(text)
+    for op in ["+", "-", "*"] {
+        let mut next = string.new()
+        string.push_replaced(mut next, expanded, "y \(op)=", "y = y \(op)")
+        expanded = take next
+    }
+    let other = lower_scene(read_scene(expanded)?, "run", stage, true)?
+    for product in ["spirv", "msl", "wgsl"] {
+        let mut a: Bytes = []
+        let mut b: Bytes = []
+        emit(e, product, mut a)?
+        emit(other, product, mut b)?
+        assert(a == b)
+    }
+    Ok(())
+}
+
+@test
+fn packed_half_words_cross_helper_and_local_boundaries() -> Result[(), String] {
+    let text =
+        #|fn unpack(word: u32) -> f16 {
+        #|    let bits: u16 = int.truncate(word)
+        #|    float.from_bits16(bits)
+        #|}
+        #|fn pack(x: f16) -> u32 {
+        #|    let bits = float.to_bits16(x)
+        #|    int.widen(bits)
+        #|}
+        #|pub fn run(i: u32, words: gpu.Read) -> u32 {
+        #|    let word = gpu.load(words, i)
+        #|    let a = unpack(word)
+        #|    let b = unpack(word >> 16)
+        #|    pack(a + b) | (pack(a * b) << 16)
+        #|}
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    let e = lower_scene(read_scene(text)?, "run", stage, true)?
+    assert(!shader.requires_f16(e.program))
+    let direct =
+        #|pub fn run(i: u32, words: gpu.Read) -> u32 {
+        #|    let word = gpu.load(words, i)
+        #|    let a = float.from_bits16(int.truncate(word))
+        #|    let b = float.from_bits16(int.truncate(word >> 16))
+        #|    let low: u32 = int.widen(float.to_bits16(a + b))
+        #|    let high: u32 = int.widen(float.to_bits16(a * b))
+        #|    low | (high << 16)
+        #|}
+    let other = lower_scene(read_scene(direct)?, "run", stage, true)?
+    for product in ["spirv", "msl", "wgsl"] {
+        let mut a: Bytes = []
+        let mut b: Bytes = []
+        emit(e, product, mut a)?
+        emit(other, product, mut b)?
+        assert(a == b)
+    }
+    Ok(())
+}
+
+@test
+fn widened_half_words_keep_exactly_the_low_bits() -> Result[(), String] {
+    let stage = shader.Compute(x: 8, y: 1, z: 1)
+    for (
+        narrow,
+        wide,
+    ) in [
+        ("~x", "x ^ 65535u32"),
+        ("int.wrapping_add(x, 1u16)", "int.wrapping_add(x, 1u32) & 65535u32"),
+        ("x -% 1u16", "(x -% 1u32) & 65535u32"),
+        ("x *% x", "(x *% x) & 65535u32"),
+    ] {
+        let a = "pub fn run(i: u32) -> u32 { let x: u16 = int.truncate(i); int.widen(\(narrow)) }"
+        let b = "pub fn run(i: u32) -> u32 { let x = i & 65535u32; \(wide) }"
+        let actual = lower_scene(read_scene(a)?, "run", stage, true)?
+        let expected = lower_scene(read_scene(b)?, "run", stage, true)?
+        assert(emitted_metal(actual)? == emitted_metal(expected)?)
+    }
+    Ok(())
+}
+
+@test
+fn packed_words_refuse_traps_and_unrelated_integer_conversions() -> Result[(), String] {
+    for (
+        body,
+        why,
+    ) in [
+        ("let _ = x + 1u16", "may trap"),
+        ("let _ = int.wrapping_shr(x, i)", "unsupported wrapping operation"),
+        ("let _ = i >> i", "may trap"),
+        ("let _ = i << 32u32", "may trap"),
+        ("let _: u16 = int.narrow(i)", "unsupported device call"),
+        ("let _: u8 = int.truncate(i)", "unsupported device call"),
+        ("let _: i32 = int.widen(x)", "unsupported device call"),
+    ] {
+        let text = "pub fn run(i: u32) { let x: u16 = int.truncate(i); \(body) }"
+        refuses_scene(text, "run at scene.hirsel:", why)?
+    }
+    refuses_scene(
+        "pub fn run(i: u32, x: u16) {}",
+        "run at scene.hirsel:",
+        "unsupported push parameter u16",
+    )?
+    Ok(())
+}
+
+@test
+fn half_refuses_unavailable_operations_and_direct_bindings() -> Result[(), String] {
+    for (
+        body,
+        why,
+    ) in [
+        ("let _ = x / x", "unsupported f16 division"),
+        ("let mut y = x; y /= x", "unsupported f16 division"),
+        ("let _ = float.sqrt(x)", "unsupported float.sqrt on f16"),
+        ("let _ = float.mul_add(x, x, x)", "unsupported float.mul_add on f16"),
+        ("let _ = float.narrow64_to16(1.0f64)", "unsupported f64 operand"),
+    ] {
+        let child = "fn child(x: f16) { \(body) }\n"
+        let entry = "pub fn run(i: u32) { child(float.narrow16(float.from_bits32(i))) }"
+        refuses_scene("\(child)\(entry)", "run -> child at scene.hirsel:", why)?
+    }
+    refuses_scene(
+        "pub fn run(i: u32, x: f16) {}",
+        "run at scene.hirsel:",
+        "unsupported push parameter f16",
+    )?
+    Ok(())
+}
+
+@test
 fn lower_refuses_unsafe_or_host_only_paths_at_their_source() -> Result[(), String] {
     for (
         statement,
