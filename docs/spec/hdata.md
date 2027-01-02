@@ -336,7 +336,7 @@ First-party libraries outside the toolchain inventory use the `hirsel.ai/` scope
 | `stated_loops` | `Option[bool]` | With `Some(true)`, refuses a `loop` or `while` without `limit` or `forever` in this package's sources and `tests.sources` ([LANG-16](language.md#lang-16-loops)). It never applies to a dependency. This field is outside canonical library content. |
 | `comptime` | `Option[Comptime]` | Bounds on evaluating this package's computed constants and assertions (`steps`, `bytes`, `activations`, `package_steps`). |
 | `charge` | `Charge` | Optional. Selects the [charge policy](programs.md#prog-1-packages); defaults to `ChargeV1` when omitted. |
-| `sources` | `Map[String, String]` | Package-relative source file paths or glob/exclude patterns (`*`, `**`, `?`, `!exclude`) mapped to module paths (`""` derives the module path from standard `src/` layout). Glob traversal honors `.gitignore` and skips hidden dot-entries; expanded file sets and SHA-256 content hashes are pinned in `hirsel.lock`. Several files may share one module when mapped explicitly. At least one source is required. Published content uses the concrete expanded source inventory. The [path, glob, and file rules](packages.md#1-canonical-library-content) apply. |
+| `sources` | `Map[String, String]` | Package-relative source file paths or glob/exclude patterns (`*`, `**`, `?`, `!exclude`) mapped to module paths (`""` derives the module path from standard `src/` layout). Glob traversal honors `.gitignore`, skips hidden dot-entries, and resolves deterministically in bytewise path order without pinning local files in `hirsel.lock`. Several files may share one module when mapped explicitly. At least one source is required. Published content uses the concrete expanded source inventory. The [path, glob, and file rules](packages.md#1-canonical-library-content) apply. |
 | `assets` | `Option[List[String]]` | Literal package-relative companion files covered by the package root; exported explicitly via `hirsel assets export`. |
 | `dependencies` | `Map[String, Dependency]` | Source alias to [dependency binding](#dependency-bindings). Use `[]` when the package declares no bindings. |
 | `program` | `Option[Program]` | [Entry, grants, and exports](#program). |
@@ -513,7 +513,7 @@ the following fields.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `sources` | `Map[String, String]` | Additional source file paths or glob/exclude patterns (`*`, `**`, `?`, `!exclude`) mapped to module paths (`""` derives from `tests/` layout) for this package's own tests. Expanded glob sets and SHA-256 hashes are pinned in `hirsel.lock`. A test file can join a source module or form its own module. |
+| `sources` | `Map[String, String]` | Additional source file paths or glob/exclude patterns (`*`, `**`, `?`, `!exclude`) mapped to module paths (`""` derives from `tests/` layout) for this package's own tests. Glob traversal honors `.gitignore` and resolves deterministically without pinning local files in `hirsel.lock`. A test file can join a source module or form its own module. |
 | `dependencies` | `Option[Map[String, Dependency]]` | Additional bindings visible only in the files listed in `tests.sources`, including when production files share the module. Bindings use the [same forms](#dependency-bindings) as `dependencies`. An alias cannot be declared in both maps. |
 | `root_limit` | `Option[u64]` | [Root allowance for each test child](../launch-settings.md#tests-root-limit). |
 | `grants` | `List[Grant]` | [Execution grants](#grants) for the suite. |

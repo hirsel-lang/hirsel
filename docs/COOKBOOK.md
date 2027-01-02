@@ -1189,8 +1189,8 @@ with half-precision (`f16` / IEEE 754 binary16) data, exchange 16-bit bit
 patterns via `float.to_bits16` and `float.from_bits16` (see
 [Foreign calls](spec/foreign.md)). In `hirsel.hdata`, `sources` and
 `tests.sources` also accept deterministic globs such as
-`("src/**/*.hirsel", "")` that honor `.gitignore` and pin matched files via
-`LockedSource` SHA-256 entries in `hirsel.lock` ([Packages](packages.md)).
+`("src/**/*.hirsel", "")` that honor `.gitignore` without pinning local files in
+`hirsel.lock` ([Packages](packages.md)).
 
 ### Find the hot spot
 

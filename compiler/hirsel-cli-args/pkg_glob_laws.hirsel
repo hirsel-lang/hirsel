@@ -1,6 +1,6 @@
-// End-to-end tests for deterministic manifest source globs, .gitignore / !exclude,
-// lockfile pinning, --locked/--frozen drift detection, compiler SHA-256 verification,
-// and `hirsel new` / `hirsel init` standard glob defaults.
+// End-to-end laws for deterministic manifest source globs, .gitignore / !exclude,
+// dependency-only lockfiles under --locked/--frozen across local edits/adds/removes,
+// genuine dependency staleness refusal, and compiler @sources capture verification.
 
 fn glob_capture_record(mut out: Bytes, path: String, data: Bytes) {
     let pb = string.as_bytes(path)
@@ -11,6 +11,7 @@ fn glob_capture_record(mut out: Bytes, path: String, data: Bytes) {
 }
 
 fn glob_put(d: Dir, path: String, data: Bytes) {
+    let _ = std.file.remove(d, clone(path))
     result.unwrap(package_files.create_synced(d, path, data))
 }
 
@@ -19,7 +20,7 @@ fn glob_load_ws(d: Dir) -> Result[pkg_resolve.DepWorkspace, String] {
 }
 
 @test
-fn glob_workspace_expansion_gitignore_exclude_and_locked_drift(tasks: Tasks) -> Result[(), String] {
+fn glob_workspace_frozen_survives_local_edits_adds_and_removes(tasks: Tasks) -> Result[(), String] {
     let (clock, take hand) = provide.clock(0, 0)
     let (d, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
     let manifest =
@@ -57,56 +58,113 @@ fn glob_workspace_expansion_gitignore_exclude_and_locked_drift(tasks: Tasks) -> 
     )
 
     let ws1 = glob_load_ws(d)?
-    let (lock1, _, _) = pkg_resolve.build_lock(ws1, [], "hirsel.lock", false, map.new())?
-    let rows1 = source.lock.read(clone(lock1))?
-    assert(list.len(rows1) == 1)
-    let Some(srcs1) = view rows1[0].sources else {
-        fail("expected pinned sources in hirsel.lock")
-    }
-    assert(list.len(srcs1) == 3)
-    assert(srcs1[0].path == "src/a.hirsel" && srcs1[0].module == "a")
-    assert(srcs1[1].path == "src/gen/keep.hirsel" && srcs1[1].module == "kept")
-    assert(srcs1[2].path == "src/main.hirsel" && srcs1[2].module == "main")
-    let Some(tsrcs1) = view rows1[0].test_sources else {
-        fail("expected pinned test_sources in hirsel.lock")
-    }
-    assert(list.len(tsrcs1) == 1)
-    assert(tsrcs1[0].path == "tests/basic.hirsel" && tsrcs1[0].module == "basic")
+    assert(
+        ws1.members[0].sources
+            == [
+                ("src/a.hirsel", ["a"]),
+                ("src/gen/keep.hirsel", ["kept"]),
+                ("src/main.hirsel", ["main"]),
+            ],
+    )
+    assert(ws1.members[0].test_sources == [("tests/basic.hirsel", ["basic"])])
 
-    // Write hirsel.lock and verify locked mode succeeds with no drift.
+    let (lock1, _, _) = pkg_resolve.build_lock(ws1, [], "hirsel.lock", false, map.new())?
+    let lock1_text = result.unwrap(string.from_utf8(clone(lock1)))
+    assert(!string.contains(lock1_text, "LockedSource"))
+    assert(!string.contains(lock1_text, "src/main.hirsel"))
+    assert(!string.contains(lock1_text, "tests/basic.hirsel"))
+
     glob_put(d, "hirsel.lock", clone(lock1))
     assert(option.is_none(pkg_resolve.lock_change(d, "hirsel.lock", clone(lock1), true, true)?))
 
-    // 1. Adding a new matching file causes --locked / --frozen drift refusal naming the file.
-    glob_put(d, "src/extra.hirsel", b"pub fn three() -> u64 { 3 }\n")
-    let ws2 = glob_load_ws(d)?
-    let (lock2, _, _) = pkg_resolve.build_lock(ws2, [], "hirsel.lock", false, map.new())?
-    let Error(add_err) = pkg_resolve.lock_change(d, "hirsel.lock", clone(lock2), true, false) else {
-        fail("expected --locked refusal on added file")
-    }
-    assert(string.contains(add_err, "src/extra.hirsel"))
-    assert(string.contains(add_err, "added"))
+    // Editing a glob-matched local file never invalidates --locked / --frozen.
+    glob_put(d, "src/a.hirsel", b"pub fn one() -> u64 { 99 }\n")
+    let ws_edit = glob_load_ws(d)?
+    let (lock_edit, _, _) = pkg_resolve.build_lock(ws_edit, [], "hirsel.lock", false, map.new())?
+    assert(lock_edit == lock1)
+    assert(option.is_none(pkg_resolve.lock_change(d, "hirsel.lock", lock_edit, true, true)?))
 
-    // 2. Removing a pinned file causes --locked / --frozen drift refusal naming the file.
+    // Adding glob-matched source and test files expands deterministically and stays frozen.
+    glob_put(d, "src/extra.hirsel", b"pub fn three() -> u64 { 3 }\n")
+    glob_put(
+        d,
+        "tests/extra_test.hirsel",
+        b"@test\nfn check_extra() -> Result[(), ()] { Ok(()) }\n",
+    )
+    let ws_add = glob_load_ws(d)?
+    assert(
+        ws_add.members[0].sources
+            == [
+                ("src/a.hirsel", ["a"]),
+                ("src/extra.hirsel", ["extra"]),
+                ("src/gen/keep.hirsel", ["kept"]),
+                ("src/main.hirsel", ["main"]),
+            ],
+    )
+    assert(
+        ws_add.members[0].test_sources
+            == [("tests/basic.hirsel", ["basic"]), ("tests/extra_test.hirsel", ["extra_test"])],
+    )
+    let (lock_add, _, _) = pkg_resolve.build_lock(ws_add, [], "hirsel.lock", false, map.new())?
+    assert(lock_add == lock1)
+    assert(option.is_none(pkg_resolve.lock_change(d, "hirsel.lock", lock_add, true, true)?))
+
+    // Removing glob-matched local files stays frozen too.
     result.unwrap(std.file.remove(d, "src/extra.hirsel"))
     result.unwrap(std.file.remove(d, "src/a.hirsel"))
-    let ws3 = glob_load_ws(d)?
-    let (lock3, _, _) = pkg_resolve.build_lock(ws3, [], "hirsel.lock", false, map.new())?
-    let Error(rem_err) = pkg_resolve.lock_change(d, "hirsel.lock", clone(lock3), true, true) else {
-        fail("expected --frozen refusal on removed file")
-    }
-    assert(string.contains(rem_err, "src/a.hirsel"))
-    assert(string.contains(rem_err, "removed"))
+    result.unwrap(std.file.remove(d, "tests/extra_test.hirsel"))
+    let ws_rem = glob_load_ws(d)?
+    assert(
+        ws_rem.members[0].sources
+            == [("src/gen/keep.hirsel", ["kept"]), ("src/main.hirsel", ["main"])],
+    )
+    let (lock_rem, _, _) = pkg_resolve.build_lock(ws_rem, [], "hirsel.lock", false, map.new())?
+    assert(lock_rem == lock1)
+    assert(option.is_none(pkg_resolve.lock_change(d, "hirsel.lock", lock_rem, true, true)?))
 
-    // 3. Modifying a pinned file's content causes --locked / --frozen sha256 drift refusal.
-    glob_put(d, "src/a.hirsel", b"pub fn one() -> u64 { 99 }\n")
-    let ws4 = glob_load_ws(d)?
-    let (lock4, _, _) = pkg_resolve.build_lock(ws4, [], "hirsel.lock", false, map.new())?
-    let Error(mod_err) = pkg_resolve.lock_change(d, "hirsel.lock", clone(lock4), true, true) else {
-        fail("expected --frozen refusal on modified file bytes")
+    // Genuine manifest dependency change without re-locking MUST still fail under --frozen.
+    let changed_manifest =
+        #|pkg_v1.Package(
+        #|    name: "local/demo",
+        #|    version: "1.0.0",
+        #|    min_hirsel: "0.6.0",
+        #|    sources: [
+        #|        ("src/**/*.hirsel", ""),
+        #|        ("!src/gen/**", ""),
+        #|        ("src/gen/keep.hirsel", "kept"),
+        #|    ],
+        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|    tests: Some(Tests(
+        #|        sources: [("tests/**/*.hirsel", "")],
+        #|        root_limit: Some(67108864),
+        #|        grants: [],
+        #|        runs: [],
+        #|    )),
+        #|)
+        #|
+    glob_put(d, "hirsel.hdata", clone(string.as_bytes(changed_manifest)))
+    let ws_dep = glob_load_ws(d)?
+    let std_row = source.lock.LockRow(
+        id: "std@1",
+        kind: source.lock.Toolchain,
+        version: "",
+        dir: "",
+        root: None,
+        tested: [],
+        edges: [],
+    )
+    let (lock_dep, _, _) = pkg_resolve.build_lock(
+        ws_dep,
+        [std_row],
+        "hirsel.lock",
+        false,
+        map.new(),
+    )?
+    let Error(dep_err) = pkg_resolve.lock_change(d, "hirsel.lock", lock_dep, true, true) else {
+        fail("expected --frozen refusal on dependency change")
     }
-    assert(string.contains(mod_err, "src/a.hirsel"))
-    assert(string.contains(mod_err, "sha256"))
+    assert(string.contains(dep_err, "stale"))
+    assert(string.contains(dep_err, "std@1"))
 
     drop(take d)
     let _ = task.join(take disk)
@@ -115,7 +173,7 @@ fn glob_workspace_expansion_gitignore_exclude_and_locked_drift(tasks: Tasks) -> 
 }
 
 @test
-fn compiler_verifies_glob_member_pinned_hashes_and_rejects_drift(tasks: Tasks) -> Result[(), String] {
+fn compiler_accepts_glob_edits_adds_removes_under_frozen_lock(tasks: Tasks) -> Result[(), String] {
     let (clock, take hand) = provide.clock(0, 0)
     let (d, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
     let manifest =
@@ -123,7 +181,7 @@ fn compiler_verifies_glob_member_pinned_hashes_and_rejects_drift(tasks: Tasks) -
         #|    name: "local/demo",
         #|    version: "1.0.0",
         #|    min_hirsel: "0.6.0",
-        #|    sources: [("src/**/*.hirsel", "")],
+        #|    sources: [("src/**/*.hirsel", ""), ("!src/gen/**", "")],
         #|    dependencies: [],
         #|    tests: Some(Tests(
         #|        sources: [("tests/**/*.hirsel", "")],
@@ -133,62 +191,131 @@ fn compiler_verifies_glob_member_pinned_hashes_and_rejects_drift(tasks: Tasks) -
         #|    )),
         #|)
         #|
-    let main_src = b"pub fn answer() -> u64 { 42 }\n"
-    let test_src = b"@test\nfn ok() -> Result[(), ()] { assert(main.answer() == 42)\n Ok(()) }\n"
+    let main_v1 = b"pub fn answer() -> u64 { 42 }\n"
+    let test_v1 = b"@test\nfn ok() -> Result[(), ()] { assert(main.answer() == 42)\n Ok(()) }\n"
     glob_put(d, "hirsel.hdata", clone(string.as_bytes(manifest)))
-    glob_put(d, "src/main.hirsel", clone(main_src))
-    glob_put(d, "tests/basic.hirsel", clone(test_src))
+    glob_put(d, "src/main.hirsel", clone(main_v1))
+    glob_put(d, "tests/basic.hirsel", clone(test_v1))
     let ws = glob_load_ws(d)?
     let (lock_bytes, _, _) = pkg_resolve.build_lock(ws, [], "hirsel.lock", false, map.new())?
 
-    // Round 1 capture (manifest only) must request `hirsel.lock` for glob expansion.
+    // Round 1 (manifest only) for a standalone globbed package needs no hirsel.lock.
     let mut r1: Bytes = list.new()
     glob_capture_record(mut r1, "hirsel.hdata", clone(string.as_bytes(manifest)))
     let paths_r1 = hcompiler.check.capture_paths(clone(r1), ".", false)?
-    assert(string.contains(paths_r1, "hirsel.lock"))
+    assert(!string.contains(paths_r1, "hirsel.lock"))
 
-    // Round 2 capture (manifest + hirsel.lock) must request concrete expanded sources.
+    // Round 2 with frozen hirsel.lock + @sources/. + @test-sources/. requests expanded files.
     let mut r2 = clone(r1)
     glob_capture_record(mut r2, "hirsel.lock", clone(lock_bytes))
+    glob_capture_record(
+        mut r2,
+        source.glob.sources_capture_key("."),
+        source.glob.encode_expanded([("src/main.hirsel", ["main"])]),
+    )
+    glob_capture_record(
+        mut r2,
+        source.glob.test_sources_capture_key("."),
+        source.glob.encode_expanded([("tests/basic.hirsel", ["basic"])]),
+    )
     let paths_r2 = hcompiler.check.capture_paths(clone(r2), ".", true)?
     assert(string.contains(paths_r2, "src/main.hirsel"))
     assert(string.contains(paths_r2, "tests/basic.hirsel"))
 
-    // Full capture with matching bytes must succeed through `read_member`.
-    let mut full = clone(r2)
-    glob_capture_record(mut full, "src/main.hirsel", clone(main_src))
-    glob_capture_record(mut full, "tests/basic.hirsel", clone(test_src))
-    let input = hcompiler.check.member_test_input(clone(full), ".", list.new())?
-    let mut next_reads = hcompiler.check.source_reads(false)
-    assert(
-        result.is_ok(
-            hcompiler.check.read_member(
-                input,
-                1048576,
-                hcompiler.check.source_reads(false),
-                mut next_reads,
-            ),
-        ),
+    // 1. Editing local source bytes succeeds with the unchanged frozen lock.
+    let mut edited = clone(r2)
+    glob_capture_record(mut edited, "src/main.hirsel", b"pub fn answer() -> u64 { 99 }\n")
+    glob_capture_record(
+        mut edited,
+        "tests/basic.hirsel",
+        b"@test\nfn ok() -> Result[(), ()] { assert(main.answer() == 99)\n Ok(()) }\n",
     )
+    let (prod_cap, _) = hcompiler.check.production_capture(clone(edited), ".")?
+    let prod_in = hcompiler.check.member_input(prod_cap, ".", list.new())?
+    let mut prod_reads = hcompiler.check.source_reads(false)
+    let prod_mod = hcompiler.check.read_member(
+        prod_in,
+        1048576,
+        hcompiler.check.source_reads(false),
+        mut prod_reads,
+    )
+        ?=> |_| "expected production_capture on glob member to check cleanly"
+    assert(list.is_empty(prod_mod.faults))
 
-    // Tampered source bytes (without updating hirsel.lock) must fail SHA-256 verification.
-    let mut tampered = clone(r2)
-    glob_capture_record(mut tampered, "src/main.hirsel", b"pub fn answer() -> u64 { 99 }\n")
-    glob_capture_record(mut tampered, "tests/basic.hirsel", clone(test_src))
-    let Error(why_hash) = hcompiler.check.member_test_input(tampered, ".", list.new()) else {
-        fail("expected pinned sha256 mismatch refusal")
-    }
-    assert(string.contains(why_hash, "content hash mismatch"))
-    assert(string.contains(why_hash, "src/main.hirsel"))
+    let input_edit = hcompiler.check.member_test_input(edited, ".", list.new())?
+    let mut reads_edit = hcompiler.check.source_reads(false)
+    let mod_edit = hcompiler.check.read_member(
+        input_edit,
+        1048576,
+        hcompiler.check.source_reads(false),
+        mut reads_edit,
+    )
+        ?=> |_| "expected edited glob source to check cleanly"
+    assert(list.is_empty(mod_edit.faults))
 
-    // Lockfile missing `sources` on a glob member must be refused cleanly.
-    let bad_lock =
+    // 2. Adding a new local source file succeeds with the unchanged frozen lock.
+    let mut added = clone(r1)
+    glob_capture_record(mut added, "hirsel.lock", clone(lock_bytes))
+    glob_capture_record(
+        mut added,
+        source.glob.sources_capture_key("."),
+        source.glob.encode_expanded([("src/extra.hirsel", ["extra"]), ("src/main.hirsel", ["main"])]),
+    )
+    glob_capture_record(
+        mut added,
+        source.glob.test_sources_capture_key("."),
+        source.glob.encode_expanded([("tests/basic.hirsel", ["basic"])]),
+    )
+    glob_capture_record(mut added, "src/extra.hirsel", b"pub fn bonus() -> u64 { 7 }\n")
+    glob_capture_record(
+        mut added,
+        "src/main.hirsel",
+        b"pub fn answer() -> u64 { 42 + extra.bonus() }\n",
+    )
+    glob_capture_record(
+        mut added,
+        "tests/basic.hirsel",
+        b"@test\nfn ok() -> Result[(), ()] { assert(main.answer() == 49)\n Ok(()) }\n",
+    )
+    let input_add = hcompiler.check.member_test_input(added, ".", list.new())?
+    let mut reads_add = hcompiler.check.source_reads(false)
+    let mod_add = hcompiler.check.read_member(
+        input_add,
+        1048576,
+        hcompiler.check.source_reads(false),
+        mut reads_add,
+    )
+        ?=> |_| "expected added glob source to check cleanly"
+    assert(list.is_empty(mod_add.faults))
+
+    // 3. Missing @sources/. record for a globbed manifest is refused.
+    let mut missing_sources = clone(r1)
+    glob_capture_record(mut missing_sources, "hirsel.lock", clone(lock_bytes))
+    assert(result.is_err(hcompiler.check.member_input(missing_sources, ".", list.new())))
+
+    // 4. Smuggled excluded file in @sources/. is refused.
+    let mut smuggled = clone(r1)
+    glob_capture_record(mut smuggled, "hirsel.lock", clone(lock_bytes))
+    glob_capture_record(
+        mut smuggled,
+        source.glob.sources_capture_key("."),
+        source.glob.encode_expanded([
+            ("src/gen/drop.hirsel", ["gen", "drop"]),
+            ("src/main.hirsel", ["main"]),
+        ]),
+    )
+    glob_capture_record(mut smuggled, "src/gen/drop.hirsel", b"pub fn bad() -> u64 { 0 }\n")
+    glob_capture_record(mut smuggled, "src/main.hirsel", clone(main_v1))
+    assert(result.is_err(hcompiler.check.member_input(smuggled, ".", list.new())))
+
+    // 5. Genuine lock version mismatch is still refused under frozen lock verification.
+    let stale_lock =
         #|// hirsel.lock: written by hirsel; do not edit.
         #|pkg_v1.Lock(
         #|    packages: [
         #|        ("local/demo@1", LockRow(
         #|            kind: Member(
-        #|                version: "1.0.0",
+        #|                version: "1.9.9",
         #|                dir: ".",
         #|            ),
         #|            edges: [],
@@ -196,12 +323,18 @@ fn compiler_verifies_glob_member_pinned_hashes_and_rejects_drift(tasks: Tasks) -
         #|    ],
         #|)
         #|
-    let mut missing_pins = clone(r1)
-    glob_capture_record(mut missing_pins, "hirsel.lock", clone(string.as_bytes(bad_lock)))
-    let Error(why_missing) = hcompiler.check.member_input(missing_pins, ".", list.new()) else {
-        fail("expected refusal when hirsel.lock omits pinned sources")
+    let mut stale_cap = clone(r1)
+    glob_capture_record(mut stale_cap, "hirsel.lock", clone(string.as_bytes(stale_lock)))
+    glob_capture_record(
+        mut stale_cap,
+        source.glob.sources_capture_key("."),
+        source.glob.encode_expanded([("src/main.hirsel", ["main"])]),
+    )
+    glob_capture_record(mut stale_cap, "src/main.hirsel", clone(main_v1))
+    let Error(why_stale) = hcompiler.check.member_input(stale_cap, ".", list.new()) else {
+        fail("expected frozen lock mismatch refusal")
     }
-    assert(string.contains(why_missing, "frozen member lock mismatch"))
+    assert(string.contains(why_stale, "frozen member lock mismatch"))
 
     drop(take d)
     let _ = task.join(take disk)

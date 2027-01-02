@@ -22,7 +22,7 @@ app/                        app/
 
 Both layouts are fully supported, and a flat package never needs to change. `hirsel new mylib --lib` adds `src/lib.hirsel`, or `lib.hirsel` with `--flat`.
 
-`hirsel.hdata` lists your source files or deterministic glob patterns with their modules. New projects use `sources: [("src/**/*.hirsel", "")]` (and `tests.sources: [("tests/**/*.hirsel", "")]`), respecting `.gitignore` and pinning matched source digests in `hirsel.lock` (`LockedSource`). You can also list explicit file-to-module pairs:
+`hirsel.hdata` lists your source files or deterministic glob patterns with their modules. New projects use `sources: [("src/**/*.hirsel", "")]` (and `tests.sources: [("tests/**/*.hirsel", "")]`), respecting `.gitignore` and discovering local files deterministically while `hirsel.lock` locks external dependencies. You can also list explicit file-to-module pairs:
 
 ```hdata
 sources: [("src/main.hirsel", "main"), ("src/parser.hirsel", "parser")],

@@ -26,7 +26,7 @@ Run the new test by its full name. Report what actually ran and any gaps.
 The test belongs in `tests/tests.hirsel`. It calls `main.append` because
 `hirsel.hdata` assigns the implementation and test to different modules (newly
 scaffolded manifests use `("src/**/*.hirsel", "")` and `("tests/**/*.hirsel", "")`
-globs pinned via `LockedSource` entries in `hirsel.lock`). Check the returned
+globs that honor `.gitignore` deterministically). Check the returned
 boolean **and** the final bytes. A test that checks only the boolean would miss
 a partial write.
 

@@ -1,5 +1,5 @@
 // Unit & property laws for deterministic manifest source globs, .gitignore, module derivation,
-// collision/symlink/non-regular/empty-match refusal, and LockedSource lockfile round-trip.
+// collision/symlink/non-regular/empty-match refusal, expanded capture verification, and lockfile rules.
 
 fn fake_tree(
     dirs: Map[String, List[DirEntry]],
@@ -328,10 +328,7 @@ fn glob_rejects_bad_spec_syntax() -> Result[(), String] {
 }
 
 @test
-fn lock_row_pinned_sources_canonical_round_trip() -> Result[(), String] {
-    let digest_a = std.sha256.hash(b"pub fn a() -> u64 { 1 }\n")
-    let digest_b = std.sha256.hash(b"pub fn main() -> () { () }\n")
-    let digest_t = std.sha256.hash(b"@test fn t() -> Result[(), ()] { Ok(()) }\n")
+fn lock_row_omits_local_sources_and_rejects_legacy_pinned_fields() -> Result[(), String] {
     let row = lock.LockRow(
         id: "local/demo@1",
         kind: lock.Member,
@@ -339,13 +336,6 @@ fn lock_row_pinned_sources_canonical_round_trip() -> Result[(), String] {
         dir: ".",
         root: None,
         tested: [],
-        sources: Some([
-            lock.LockedSource(path: "src/a.hirsel", module: "a", sha256: digest_a),
-            lock.LockedSource(path: "src/main.hirsel", module: "main", sha256: digest_b),
-        ]),
-        test_sources: Some([
-            lock.LockedSource(path: "tests/t.hirsel", module: "t", sha256: digest_t),
-        ]),
         edges: ["std@1"],
     )
     let std_row = lock.LockRow(
@@ -355,18 +345,17 @@ fn lock_row_pinned_sources_canonical_round_trip() -> Result[(), String] {
         dir: "",
         root: None,
         tested: [],
-        sources: None,
-        test_sources: None,
         edges: [],
     )
     let encoded = lock.encode([clone(row), clone(std_row)], "hirsel.lock")?
+    let text = result.unwrap(string.from_utf8(clone(encoded)))
+    assert(!string.contains(text, "LockedSource"))
+    assert(!string.contains(text, "sources:"))
     let decoded = lock.read(clone(encoded))?
     assert(decoded == [row, std_row])
-    // Re-encoding must be byte-for-byte identical.
     let reencoded = lock.encode(decoded, "hirsel.lock")?
     assert(encoded == reencoded)
 
-    // Also validate against lock-schema inventory!
     let lim = std.data.Limits(
         input_bytes: 1048576,
         depth: 64,
@@ -379,5 +368,128 @@ fn lock_row_pinned_sources_canonical_round_trip() -> Result[(), String] {
         validation_bytes: 1048576,
     )
     assert(result.is_ok(lock_inventory.inventory(clone(encoded), lim)))
+
+    let legacy =
+        #|// hirsel.lock: written by hirsel; do not edit.
+        #|pkg_v1.Lock(
+        #|    packages: [
+        #|        ("local/demo@1", LockRow(
+        #|            kind: Member(
+        #|                version: "1.0.0",
+        #|                dir: ".",
+        #|                sources: Some([
+        #|                    LockedSource(
+        #|                        path: "src/main.hirsel",
+        #|                        module: "main",
+        #|                        sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        #|                    ),
+        #|                ]),
+        #|            ),
+        #|            edges: [],
+        #|        )),
+        #|    ],
+        #|)
+        #|
+    assert(result.is_err(lock.read(clone(string.as_bytes(legacy)))))
+    assert(result.is_err(lock_inventory.inventory(clone(string.as_bytes(legacy)), lim)))
+    Ok(())
+}
+
+@test
+fn expanded_capture_codec_and_verification_laws() -> Result[(), String] {
+    let (specs, has_globs) = parse_specs(
+        [
+            ("src/**/*.hirsel", ""),
+            ("!src/gen/**", ""),
+            ("src/gen/keep.hirsel", "kept"),
+        ],
+        false,
+        "sources",
+    )?
+    assert(has_globs)
+
+    let expanded = expand_from_paths(
+        clone(specs),
+        false,
+        "sources",
+        [
+            "src/main.hirsel",
+            "src/a.hirsel",
+            "src/gen/drop.hirsel",
+            "src/gen/keep.hirsel",
+            "src/ignored/nope.hirsel",
+            ".git/hidden.hirsel",
+        ],
+        scoped fn(rel: String) -> Option[Bytes] {
+            if rel == ".gitignore" {
+                Some(b"src/ignored/\n")
+            } else {
+                None
+            }
+        },
+    )?
+    let pairs = expanded_pairs(expanded.sources)
+    assert(
+        pairs
+            == [
+                ("src/a.hirsel", ["a"]),
+                ("src/gen/keep.hirsel", ["kept"]),
+                ("src/main.hirsel", ["main"]),
+            ],
+    )
+
+    let wire = encode_expanded(clone(pairs))
+    let decoded = decode_expanded(clone(wire), "sources")?
+    assert(decoded == pairs)
+    verify_expanded(clone(specs), clone(decoded), false, "sources")?
+
+    assert(result.is_err(decode_expanded(b"src/b.hirsel\tb\nsrc/a.hirsel\ta\n", "sources")))
+    assert(result.is_err(decode_expanded(b"src/a.hirsel\ta", "sources")))
+    assert(result.is_err(decode_expanded(b"../escape.hirsel\ta\n", "sources")))
+
+    // Smuggled excluded path is refused.
+    assert(
+        result.is_err(
+            verify_expanded(
+                clone(specs),
+                [
+                    ("src/a.hirsel", ["a"]),
+                    ("src/gen/drop.hirsel", ["gen", "drop"]),
+                    ("src/gen/keep.hirsel", ["kept"]),
+                    ("src/main.hirsel", ["main"]),
+                ],
+                false,
+                "sources",
+            ),
+        ),
+    )
+    // Wrong derived module is refused.
+    assert(
+        result.is_err(
+            verify_expanded(
+                clone(specs),
+                [
+                    ("src/a.hirsel", ["wrong"]),
+                    ("src/gen/keep.hirsel", ["kept"]),
+                    ("src/main.hirsel", ["main"]),
+                ],
+                false,
+                "sources",
+            ),
+        ),
+    )
+    // Missing explicit literal entry is refused.
+    assert(
+        result.is_err(
+            verify_expanded(
+                clone(specs),
+                [("src/a.hirsel", ["a"]), ("src/main.hirsel", ["main"])],
+                false,
+                "sources",
+            ),
+        ),
+    )
+    // Empty production expansion is refused.
+    assert(result.is_err(verify_expanded(specs, [], false, "sources")))
     Ok(())
 }

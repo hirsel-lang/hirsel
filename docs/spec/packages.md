@@ -155,8 +155,9 @@ both binding tags from any source.
 **Inventory.** Include exactly the resolved `sources`, `assets` and `foreign` artifacts for all
 targets, with their original bytes and module assignments. When `sources` or `tests.sources`
 uses glob or exclusion patterns, expansion resolves them deterministically into a bytewise-sorted
-concrete file list before hashing or encoding `C` (and pins that list with SHA-256 content digests
-in `hirsel.lock`, §8). Test-only files are excluded even when they join a library module. Expand
+concrete file list before hashing or encoding `C`. Local workspace source inventories are never
+recorded in `hirsel.lock`, which locks only external dependencies and package graph topology (§8).
+Test-only files are excluded even when they join a library module. Expand
 inherited values (§4) and encode member bindings by root (§6). Only the manifest fields in items
 2–9 enter `C`. Permissions, timestamps, ownership, unlisted or ignored files, and directory
 enumeration order have no effect.
@@ -217,7 +218,8 @@ Glob expansion sorts the resolved files **bytewise** by normalized path and refu
   explicit non-empty module mappings in the manifest).
 
 `hirsel new` and `hirsel init` emit standard glob defaults (`sources: [("src/**/*.hirsel", "")]`
-and `tests.sources: [("tests/**/*.hirsel", "")]`) along with a matching pinned `hirsel.lock`.
+and `tests.sources: [("tests/**/*.hirsel", "")]`) along with a matching `hirsel.lock` for the
+workspace's dependencies.
 
 **Reading member files.** Resolve the manifest, sources, assets and foreign artifacts relative
 to the opened package directory. Resolve a member directory relative to the opened
@@ -1244,7 +1246,7 @@ A test-only alias cannot be used by a production file, even in a module shared w
 
 - `kind: LockRowKind`, an exhaustive sum eliminating cross-kind optional fields:
   - `Toolchain`, for an installed toolchain package (no version, root, source, or `tested`);
-  - `Member(version, dir, exact_root, sources, test_sources)`, for a workspace member: `version` from its manifest (section 1), `dir` relative to the workspace root (or `.` for the root), `exact_root: Some("sha256:...")` only when the member coalesced with an exact published binding (section 6), `sources: Some([LockedSource(path, module, sha256), ...])` iff the member's `sources` uses glob or exclusion patterns, and `test_sources: Some([LockedSource(path, module, sha256), ...])` iff `tests.sources` uses glob or exclusion patterns. Each `LockedSource` list is sorted bytewise by `path`, pins every resolved source's exact path, derived or explicit module, and `"sha256:<64 hex>"` content digest, and is omitted when the member lists only literal paths. The compiler verifies every pinned `LockedSource` path, module, and SHA-256 digest against the captured source bytes before compiling, and `--locked` / `--frozen` refuse any added, removed, renamed, or modified source file;
+  - `Member(version, dir, exact_root)`, for a workspace member: `version` from its manifest (section 1), `dir` relative to the workspace root (or `.` for the root), and `exact_root: Some("sha256:...")` only when the member coalesced with an exact published binding (section 6). Local workspace source files and glob expansions are never stored in `hirsel.lock`, so editing, adding, or removing local `.hirsel` files never invalidates `--locked` or `--frozen`;
   - `Published(version, root, source, tested)`, for a published library: `version` from its decoded `C`, `root` the identity resolved to (section 5), `source: LockSource`, and `tested: Some([TestedOverride(edge, root), ...])` only when its `C` records, for some edge, a root other than the one the edge's identity resolved to (sorted as the rows are, never `Some([])`).
 - `source: LockSource` on `Published` rows is one of:
   - `Archive(path)`, relative to the root;
@@ -1298,7 +1300,7 @@ pkg_v1.Lock(
 
 An empty lock writes `// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(packages: [])\n`.
 Every string uses the `.hdata` canonical escapes (`\"`, `\\`, and `\u{...}` for control and
-bidirectional-formatting code points). Absent optional fields (`exact_root`, `sources`, `test_sources`, `tested`, `Git.dir`)
+bidirectional-formatting code points). Absent optional fields (`exact_root`, `tested`, `Git.dir`)
 are omitted rather than written as `None`, and lines end with a line feed alone.
 
 **Inert inventory.** `hirsel.ai/source` (`lock_inventory.inventory`) reads
@@ -1320,7 +1322,7 @@ publication closure (including `Toolchain` rows and toolchain-only pins).
 `hirsel.lock`. Delete that file and run `hirsel lock` to write the current format.
 On a difference between current-format locks, report changed rows in lock order. Prefix each line
 with two spaces and `<id>: `, then `added`, `removed` or `<field> <old> -> <new>`. Within a row
-report `version`, `root`, `source`, `edges`, `tested`, `sources`, then `test_sources`. Render an absent version or root as
+report `version`, `root`, `source`, `edges`, then `tested`. Render an absent version or root as
 `none`. If the file cannot be parsed as a valid `pkg_v1.Lock` document or parses to equal rows
 with different bytes, print only `  hirsel.lock is not in the form this hirsel writes`.
 

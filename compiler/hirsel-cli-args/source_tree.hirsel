@@ -472,6 +472,230 @@ pub fn gather_from(mut tree: Tree, paths: List[String], pipes: Pipes) -> Result[
     )
 }
 
+pub type LinkResolution =
+    LinkAbsent
+    | LinkFile
+    | LinkDir(Digest)
+    | LinkEscapes
+
+fn pipes_exchange(
+    pipes: Pipes,
+    limit: u64,
+    request: Bytes,
+    tag: u8,
+) -> Result[Bytes, String] {
+    stdout.write_bytes(pipes.out, request) ?=> |_| "cannot write a source tree request"
+    receive(
+        tag,
+        limit,
+        scoped fn(mut buf: Bytes) -> Result[u64, String] {
+            Ok(
+                stdin.read(pipes.input, mut buf, Never)
+                    ?=> |_| "cannot read the source tree input",
+            )
+        },
+    )
+}
+
+fn ensure_node(
+    mut tree: Tree,
+    id: Digest,
+    claimed: Option[Summary],
+    path: String,
+    pipes: Pipes,
+) -> Result[(), String] {
+    let limit = tree.limits.frame
+    if option.is_none(map.get(tree.nodes, id)) {
+        fetch(
+            mut tree,
+            [Wanted(id, size: None, path: clone(path))],
+            true,
+            scoped fn(req: Bytes, tag: u8) -> Result[Bytes, String] {
+                pipes_exchange(pipes, limit, req, tag)
+            },
+        )?
+    }
+    if let Some(said) = claimed {
+        let Some(node) = map.get(tree.nodes, id) else {
+            return Error("missing source tree directory for \(path)")
+        }
+        if node.summary != said {
+            return Error(
+                "source tree directory \(std.digest.to_hex(id)) on the way to \(path) has another summary than its parent says",
+            )
+        }
+    }
+    Ok(())
+}
+
+fn ensure_file(
+    mut tree: Tree,
+    id: Digest,
+    size: u64,
+    path: String,
+    pipes: Pipes,
+) -> Result[(), String] {
+    let limit = tree.limits.frame
+    if map.get(tree.files, id) == None {
+        fetch(
+            mut tree,
+            [Wanted(id, size: Some(size), path: clone(path))],
+            false,
+            scoped fn(req: Bytes, tag: u8) -> Result[Bytes, String] {
+                pipes_exchange(pipes, limit, req, tag)
+            },
+        )?
+    }
+    Ok(())
+}
+
+fn walk_to_dir(
+    mut tree: Tree,
+    start: Digest,
+    path: String,
+    pipes: Pipes,
+) -> Result[Option[Digest], String] {
+    if string.starts_with(path, "/") {
+        return Error("\(path) is outside the source tree")
+    }
+    let mut pending: List[Bytes] = []
+    push_parts(mut pending, string.as_bytes(path))
+    let mut trail: List[(Digest, Option[Summary])] = [(start, None)]
+    let mut links = 0u64
+    while let Some(take part) = list.pop(mut pending) {
+        if list.is_empty(part) || part == b"." {
+            continue
+        }
+        if part == b".." {
+            let _ = list.pop(mut trail)
+            if list.is_empty(trail) {
+                return Error("\(path) is outside the source tree")
+            }
+            continue
+        }
+        let (id, claimed) = trail[list.len(trail) - 1]
+        ensure_node(mut tree, id, claimed, path, pipes)?
+        let Some(node) = map.get(tree.nodes, id) else {
+            return Ok(None)
+        }
+        match find(node, part) {
+            None => return Ok(None),
+            Some(Folder(id: below, summary: said)) => list.push(mut trail, (below, Some(said))),
+            Some(Leaf(kind: Link, id: target, size: size)) => {
+                links += 1
+                if links > MOST_LINKS {
+                    return Error("\(path) leads through more than \(MOST_LINKS) links")
+                }
+                ensure_file(mut tree, target, size, path, pipes)?
+                let Some(aim) = map.get(tree.files, target) else {
+                    return Ok(None)
+                }
+                let aim_copy = clone(aim)
+                sized(aim_copy, size, path)?
+                if std.list.find_byte2(aim_copy, 0, list.len(aim_copy), 0, 0) != None {
+                    return Error("\(path) leads through a link whose target has a NUL byte")
+                }
+                if list.is_empty(aim_copy) || aim_copy[0] == b'/' {
+                    return Error("\(path) leads through a link out of the source tree")
+                }
+                push_parts(mut pending, aim_copy)
+            },
+            Some(Leaf(kind: Regular | Executable, ..)) => return Ok(None),
+        }
+    }
+    let (final_id, claimed) = trail[list.len(trail) - 1]
+    ensure_node(mut tree, final_id, claimed, path, pipes)?
+    Ok(Some(final_id))
+}
+
+/// Lists entries of directory `path` in `tree`, fetching any missing tree nodes over `pipes`.
+pub fn list_dir_from(
+    mut tree: Tree,
+    path: String,
+    pipes: Pipes,
+) -> Result[Option[List[(String, Entry)]], String] {
+    let Some(dir_id) = walk_to_dir(mut tree, tree.root, path, pipes)? else {
+        return Ok(None)
+    }
+    let Some(node) = map.get(tree.nodes, dir_id) else {
+        return Ok(None)
+    }
+    let mut out: List[(String, Entry)] = list.with_capacity(map.len(node.rows))
+    for (name_bytes, entry) in node.rows {
+        let Some(name) = string.view_utf8(name_bytes) else {
+            return Error("non-UTF-8 entry in source tree")
+        }
+        list.push(mut out, (clone(name), clone(entry)))
+    }
+    Ok(Some(take out))
+}
+
+/// Resolves symlink `rel` inside package directory `pkg_root` of `tree`.
+pub fn resolve_link_from(
+    mut tree: Tree,
+    pkg_root: String,
+    rel: String,
+    pipes: Pipes,
+) -> Result[LinkResolution, String] {
+    let Some(root_id) = walk_to_dir(mut tree, tree.root, pkg_root, pipes)? else {
+        return Ok(LinkAbsent)
+    }
+    if string.starts_with(rel, "/") {
+        return Ok(LinkEscapes)
+    }
+    let mut pending: List[Bytes] = []
+    push_parts(mut pending, string.as_bytes(rel))
+    let mut trail: List[(Digest, Option[Summary])] = [(root_id, None)]
+    let mut links = 0u64
+    while let Some(take part) = list.pop(mut pending) {
+        if list.is_empty(part) || part == b"." {
+            continue
+        }
+        if part == b".." {
+            if list.len(trail) == 1 {
+                return Ok(LinkEscapes)
+            }
+            let _ = list.pop(mut trail)
+            continue
+        }
+        let (id, claimed) = trail[list.len(trail) - 1]
+        ensure_node(mut tree, id, claimed, rel, pipes)?
+        let Some(node) = map.get(tree.nodes, id) else {
+            return Ok(LinkAbsent)
+        }
+        match find(node, part) {
+            None => return Ok(LinkAbsent),
+            Some(Folder(id: below, summary: said)) => list.push(mut trail, (below, Some(said))),
+            Some(Leaf(kind: Regular | Executable, ..)) => {
+                if list.is_empty(pending) {
+                    return Ok(LinkFile)
+                }
+                return Ok(LinkAbsent)
+            },
+            Some(Leaf(kind: Link, id: target, size: size)) => {
+                links += 1
+                if links > MOST_LINKS {
+                    return Ok(LinkEscapes)
+                }
+                ensure_file(mut tree, target, size, rel, pipes)?
+                let Some(aim) = map.get(tree.files, target) else {
+                    return Ok(LinkAbsent)
+                }
+                let aim_copy = clone(aim)
+                sized(aim_copy, size, rel)?
+                if list.is_empty(aim_copy)
+                    || aim_copy[0] == b'/'
+                    || std.list.find_byte2(aim_copy, 0, list.len(aim_copy), 0, 0) != None {
+                    return Ok(LinkEscapes)
+                }
+                push_parts(mut pending, aim_copy)
+            },
+        }
+    }
+    let (final_id, _) = trail[list.len(trail) - 1]
+    Ok(LinkDir(final_id))
+}
+
 type Answer: plain = Missing | Found(from: u64, to: u64) | Oversized(u64)
 
 fn answers(data: Bytes, count: u64) -> Result[List[Answer], String] {

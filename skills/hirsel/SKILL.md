@@ -5,7 +5,7 @@ description: Write, check, test and fix Hirsel programs with the installed hirse
 
 # Hirsel
 
-Read AGENTS.md and hirsel.hdata (new manifests use `("src/**/*.hirsel", "")` globs pinned by `LockedSource` in `hirsel.lock`; single-host Apps define `compose()` in `app.hirsel`). Start with `hirsel new app`, `hirsel new app --lib` or `hirsel new notes --place`. Work from the package directory.
+Read AGENTS.md and hirsel.hdata (new manifests use deterministic `("src/**/*.hirsel", "")` globs while `hirsel.lock` locks external dependencies; single-host Apps define `compose()` in `app.hirsel`). Start with `hirsel new app`, `hirsel new app --lib` or `hirsel new notes --place`. Work from the package directory.
 
 ## Find one answer offline
 

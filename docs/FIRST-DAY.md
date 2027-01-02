@@ -37,8 +37,8 @@ The test in `tests/tests.hirsel` passes and the program prints `Hello, Hirsel!`.
 Copy test names from `--list`. Here `local/app` is the package in `hirsel.hdata`
 and `hello` is the directory. Newly scaffolded manifests use deterministic source
 globs (`sources: [("src/**/*.hirsel", "")]` and `tests.sources: [("tests/**/*.hirsel", "")]`)
-that honor `.gitignore` and pin matched files via `LockedSource` SHA-256 digests in
-`hirsel.lock`. Inspect `main.twice` with `hirsel inspect --module main --interface`.
+that honor `.gitignore` and resolve deterministically while `hirsel.lock` locks
+external dependencies. Inspect `main.twice` with `hirsel inspect --module main --interface`.
 See [Package layout](packages.md#package-layout).
 
 ## Read a file

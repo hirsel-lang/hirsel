@@ -359,7 +359,7 @@ pkg_v1.Package(
 )
 ```
 
-`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, `min_hirsel` (`"0.6.0"` encoding-7 floor, `"0.7.1"` for `v0.7.1-pre` registry publish; encoding 8 for drivers/providers), `LockedSource` SHA-256 roots in `hirsel.lock` (including `("src/**/*.hirsel", "")` globs), and `authority` ceilings checked by `hirsel audit`. Tests use `@test`, `@sim` (`hirsel sim`), `@rule`, and `@prove` (`hirsel prove`), plus `tests.refusals` ([PROG-4](spec/programs.md#refusal-cases)).
+`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, `min_hirsel` (`"0.6.0"` encoding-7 floor, `"0.7.1"` for `v0.7.1-pre` registry publish; encoding 8 for drivers/providers), deterministic source globs (`("src/**/*.hirsel", "")`) with dependency SHA-256 roots in `hirsel.lock`, and `authority` ceilings checked by `hirsel audit`. Tests use `@test`, `@sim` (`hirsel sim`), `@rule`, and `@prove` (`hirsel prove`), plus `tests.refusals` ([PROG-4](spec/programs.md#refusal-cases)).
 
 ## 10. The loop
 
