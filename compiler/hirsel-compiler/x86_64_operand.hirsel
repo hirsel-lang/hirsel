@@ -298,9 +298,9 @@ fn tighten_with(
     }
     if any & ZERO_WORD != 0 {
         lift_zeros(mut p, kinds)
-        if any & BIT_RESULT != 0 {
-            widen_answers(mut p, kinds)
-        }
+    }
+    if any & BIT_RESULT != 0 {
+        widen_answers(mut p, kinds)
     }
     if any & WIDE_PRODUCT != 0 {
         keep_products(mut p, mut ins, mut scratch, kinds)
@@ -3252,6 +3252,106 @@ fn compared_before(p: machine.Plan, ops: List[machine.Op], z: u64, bit: u64) -> 
     None
 }
 
+fn bit_answer(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+    d: u8,
+    c: machine.Cond,
+) -> Option[(u64, machine.Op)] {
+    let z = preceding_op(ops, j)?
+    let machine.Imm(dst: r, bits: fill) = ops[z] else {
+        return None
+    }
+    if r != d || d >= 16 || fill > 255 || c != machine.NonZero && c != machine.Equal {
+        return None
+    }
+    let k = preceding_op(ops, z)?
+    let src = if let machine.ArithImm(op: machine.And, dst: x, imm: 1) = ops[k] {
+        x
+    } else if let machine.ShiftImm(
+        op: machine.ShiftRight,
+        dst: x,
+        count: n,
+    ) = ops[
+        k
+    ] && n > 0
+        && n < 64
+        && (n == 63 || bits_clear(p, ops, k, x, ~(int.U64_MAX >> (63 - int.widen(n))))) {
+        x
+    } else {
+        return None
+    }
+    if c == machine.Equal {
+        if d != src || !flags_dead(ops, j) {
+            return None
+        }
+        return Some((z, machine.ArithImm(op: machine.Xor, dst: d, imm: 1)))
+    }
+    let replacement = if d == src {
+        machine.Term
+    } else {
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(src))
+    }
+    Some((z, replacement))
+}
+
+fn byte_before(p: machine.Plan, ops: List[machine.Op], j: u64, x: u8) -> bool {
+    let Some((at, r)) = word_source(p, ops, j, x) else {
+        return false
+    }
+    if let machine.SetBit(dst: d, ..) = ops[at] && d == r {
+        return bits_clear(p, ops, at, r, ~255u64)
+    }
+    if let machine.BitCount(
+        op: machine.Clz | machine.Ctz | machine.Popcnt,
+        dst: d,
+        ..,
+    ) = ops[at] && d == r {
+        return true
+    }
+    clear_source(ops[at], r, ~255u64)
+}
+
+fn masked_answer(p: machine.Plan, ops: List[machine.Op], j: u64, d: u8) -> bool {
+    let at = past(ops, j + 1)
+    if at >= list.len(ops) {
+        return false
+    }
+    if let machine.Arith(op: machine.And, dst: x, src: y) = ops[at] {
+        return x == d && y != d && byte_before(p, ops, j, y)
+    }
+    let machine.ArithSlot(op: machine.And, dst: x, slot: s) = ops[at] else {
+        return false
+    }
+    if x != d || s % 8 != 0 {
+        return false
+    }
+    let mut k = j
+    for _ in 0u64 .. 20 {
+        if k == 0 {
+            return false
+        }
+        k -= 1
+        if let machine.Move(dst: machine.Slot(t), src: machine.Reg(r)) = ops[k] && t == s {
+            return r < 16 && byte_before(p, ops, k, r)
+        }
+        if let machine.Move(dst: machine.Slot(t), ..) = ops[k] && t % 8 != 0 {
+            return false
+        }
+        if let machine.Status(..)
+            | machine.KeepStatus
+            | machine.Site(..)
+            | machine.TaskSite(..) = ops[k] {
+            return false
+        }
+        if slot_or_control_barrier(ops[k], s) {
+            return false
+        }
+    }
+    false
+}
+
 // A comparison that reads the register its answer goes to leaves no room to clear it first.
 // Widening the answer's byte is shorter than a move that spares the flags.
 fn widen_answers(mut p: machine.Plan, kinds: List[u64]) {
@@ -3263,6 +3363,11 @@ fn widen_answers(mut p: machine.Plan, kinds: List[u64]) {
         while j > 0 {
             j -= 1
             let machine.SetBit(dst: d, cond: cond) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if let Some((at, replacement)) = bit_answer(p, p.blocks[i].ops, j, d, cond) {
+                p.blocks[i].ops[at] = machine.Term
+                p.blocks[i].ops[j] = replacement
                 continue
             }
             let Some(z) = late_zero(p, p.blocks[i].ops, j, d) else {
@@ -3282,6 +3387,9 @@ fn widen_answers(mut p: machine.Plan, kinds: List[u64]) {
                     p.blocks[i].ops[j] = machine.Term
                     continue
                 }
+            }
+            if byte_before(p, p.blocks[i].ops, j, d) || masked_answer(p, p.blocks[i].ops, j, d) {
+                continue
             }
             list.insert(
                 mut p.blocks[i].ops,
