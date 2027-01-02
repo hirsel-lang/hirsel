@@ -2254,6 +2254,21 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     conn_close(ctx, pre_rep);
     unit_refunds(ctx);
 
+    // Cross two publication boundaries and drain while other workers can
+    // still be returning unused grants. Each join must restore its own share.
+    Word children[2 * HANDOFF_CAPACITY + 1];
+    hirsel_core_refunds_drain(ctx);
+    Word available = budget(ctx);
+    for (Word wave = 0; wave < 6; ++wave) {
+        Word n = (1 + wave / 3) * HANDOFF_CAPACITY + wave % 3 - 1;
+        for (Word i = 0; i < n; ++i) children[i] = launch(ctx, spawn_leaf, i, 4096 + i);
+        for (Word i = n; i-- > 0;) {
+            assert(collect(ctx, children[i]) == i);
+            if (i % 17 == 0) hirsel_core_refunds_drain(ctx);
+        }
+        assert(budget(ctx) == available);
+    }
+
     for (unsigned i = 0; i < RING_UNITS; ++i) {
         ring_ch[i] = conn_open(ctx);
     }
