@@ -2357,17 +2357,30 @@ fn unroll_divisors(b: ir.Body, f: PrFlow, s: Sums, q: Turning, u: Turned) -> Opt
     if hits < 2 || !list.is_empty(unroll_exit_uses(b, f, q, u, q.inside, true)) {
         return None
     }
+    let n = order.min(UNROLL_GENERAL_TRIP, UNROLL_MAX_INSTS / cost)
+    unroll_repetitions(b, q, u, q.into[0], n, b.blocks[q.head].term)
+}
+
+fn unroll_repetitions(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    entry: u64,
+    copies: u64,
+    test: ir.Terminator,
+) -> Option[ir.Body] {
     let mut w = ir.dup(b)
     let mut k = Copied(value: [], address: [], block: [], out: [], flushes: PR_NONE)
     pr_grow(mut k.value, int.widen(b.values))
     pr_grow(mut k.address, list.len(b.addresses))
     pr_grow(mut k.block, list.len(b.blocks))
-    let mut back = q.into[0]
-    for _ in 0u64 .. order.min(UNROLL_GENERAL_TRIP, UNROLL_MAX_INSTS / cost) {
+    let mut back = entry
+    for _ in 0u64 .. copies {
         let copied_head = unroll_start(b, q, u, q.head, back, mut k, mut w)
         let made = list.len(w.edges)
         for t in q.blocks {
-            unroll_block(b, t, b.blocks[t].term, mut k, mut w)
+            let term = if t == q.head { test } else { b.blocks[t].term }
+            unroll_block(b, t, term, mut k, mut w)
         }
         back = unroll_continue(mut w, copied_head, q.head, made)?
     }
@@ -2636,4 +2649,450 @@ fn expand_loops(
         }
     }
     Some(take next)
+}
+
+fn shift_base_limit(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    head: u64,
+    v: ir.ValueId,
+    depth: u64,
+) -> Option[u64] {
+    if depth == 0 { return None }
+    if let Some(bits) = word_const(b, defs, v) { return Some(bits) }
+    let mut t = head
+    for _ in 0u64 .. 32 {
+        if t == 0 { break }
+        if let Some(test) = entry_order(b, f, defs, t) && test.low == ir.value_name(v) {
+            if let Some(bits) = bits_made(b, defs, test.high) {
+                return Some(bits)
+            }
+        }
+        t = f.idom[t]
+    }
+    let ir.Binary(op: op, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..) =
+        crc_def(b, defs, v)? else { return None }
+    if op == ir.BitAnd { return word_const(b, defs, r) }
+    if op != ir.Mul && op != ir.Add { return None }
+    let x = shift_base_limit(b, f, defs, head, l, depth - 1)?
+    let y = shift_base_limit(b, f, defs, head, r, depth - 1)?
+    if op == ir.Add { int.checked_add(x, y) } else { int.checked_mul(x, y) }
+}
+
+fn shift_multiple(
+    b: ir.Body,
+    defs: List[u64],
+    v: ir.ValueId,
+    count: ir.ValueId,
+    depth: u64,
+) -> Option[(u64, u64)] {
+    if v == count { return Some((1, 0)) }
+    if depth == 0 { return None }
+    let ir.Binary(op: op, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..) =
+        crc_def(b, defs, v)? else { return None }
+    let (a, c) = shift_multiple(b, defs, l, count, depth - 1)?
+    if op == ir.Add && l == r { return Some((int.checked_add(a, a)?, int.checked_add(c, c)?)) }
+    let x = word_const(b, defs, r)?
+    if op == ir.Add { return Some((a, int.checked_add(c, x)?)) }
+    if op != ir.Mul { return None }
+    Some((int.checked_mul(a, x)?, int.checked_mul(c, x)?))
+}
+
+type ShiftStep: plain {
+    base: ir.ValueId,
+    shift: u64,
+    step: u64,
+    bias: u64,
+    site: u64,
+}
+
+fn shift_step(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    defs: List[u64],
+    count: ir.ValueId,
+    limit: u64,
+    i: u64,
+) -> Option[ShiftStep] {
+    let ir.Binary(op: ir.Shr, ty: ir.U64, left: x, right: y, fail: None, ..) = b.insts[i]
+        else { return None }
+    let shift = word_const(b, defs, y)?
+    if shift == 0 || shift >= 64 { return None }
+    let ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..) =
+        crc_def(b, defs, x)? else { return None }
+    let (base, index) = if made_in(u, ir.value_name(l)) { (r, l) } else { (l, r) }
+    if made_in(u, ir.value_name(base)) { return None }
+    let (scale, offset) = shift_multiple(b, defs, index, count, 4)?
+    let mask = (1u64 << shift) - 1
+    if (scale | offset) & mask != 0 || scale == 0 || scale > SCALED_REACH { return None }
+    let high = shift_base_limit(b, f, defs, q.head, base, 5)?
+    let _ = int.checked_add(high, int.checked_add(offset, scale * limit)?)?
+    Some(ShiftStep(base, shift, step: scale >> shift, bias: offset >> shift, site: i))
+}
+
+fn field_origin(
+    b: ir.Body,
+    u: Turned,
+    v: ir.ValueId,
+) -> Option[(ir.ValueId, ir.ValueId)] {
+    let k = def_in(u, ir.value_name(v))
+    if k == PR_NONE { return None }
+    let sum = wrapping_sum(b, k)?
+    let a = made_in(u, ir.value_name(sum.left))
+    let c = made_in(u, ir.value_name(sum.right))
+    if a == c { return None }
+    if a { Some((sum.right, sum.left)) } else { Some((sum.left, sum.right)) }
+}
+
+fn field_bases(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    defs: List[u64],
+    count: ir.ValueId,
+    shifted: Option[ir.ValueId],
+    origin: ir.ValueId,
+    mut ready: List[ir.Inst],
+    mut w: ir.Body,
+) {
+    let mut read = false
+    let mut written = false
+    for t in q.blocks {
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            let a = match b.insts[i] {
+                ir.Read(address: a, ..) if !read && shifted != None => a,
+                ir.Store(address: a, ..) if !written => a,
+                ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Place(..)
+                    | ir.Read(..) | ir.Locate(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..)
+                    | ir.Call(..) => continue,
+            }
+            let ir.ValueBase(ptr) = b.addresses[int.widen(a.id)].base else { continue }
+            let Some((data, index)) = field_origin(b, u, ptr) else { continue }
+            if let ir.Read(..) = b.insts[i] {
+                if Some(index) == shifted {
+                    let first = fresh_value(mut w)
+                    ir.push(mut ready, word_op(ir.Add, first, data, origin))
+                    w.insts[defs[ir.value_name(ptr)]] = word_op(ir.Add, ptr, first, count)
+                    read = true
+                }
+                continue
+            }
+            let Some((base, tail)) = field_origin(b, u, index) else { continue }
+            let mut fixed = base
+            let mut varying = tail
+            if let Some((next, offset)) = field_origin(b, u, tail) {
+                if shift_multiple(b, defs, offset, count, 3) != None {
+                    fixed = fresh_value(mut w)
+                    ir.push(mut ready, word_op(ir.Add, fixed, base, next))
+                    varying = offset
+                }
+            }
+            if shift_multiple(b, defs, varying, count, 3) == None { continue }
+            let first = fresh_value(mut w)
+            ir.push(mut ready, word_op(ir.Add, first, data, fixed))
+            w.insts[defs[ir.value_name(ptr)]] = word_op(ir.Add, ptr, first, varying)
+            written = true
+        }
+    }
+}
+
+fn field_bias(
+    b: ir.Body,
+    defs: List[u64],
+    term: ir.ValueId,
+) -> Option[(ir.ValueId, u64)] {
+    let ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, left: part, right: c, fail: None, ..) =
+        crc_def(b, defs, term)? else { return None }
+    let ir.Binary(op: ir.BitAnd | ir.Shr | ir.BitXor, ..) = crc_def(b, defs, part)?
+        else { return None }
+    Some((part, word_const(b, defs, c)?))
+}
+
+fn signed_pairs(
+    b: ir.Body,
+    defs: List[u64],
+    term: ir.ValueId,
+    depth: u64,
+) -> Option[(ir.ValueId, u64)] {
+    if depth == 0 { return None }
+    if let Some(ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..)) =
+        crc_def(b, defs, term) {
+        let (x, a) = signed_pairs(b, defs, l, depth - 1)?
+        let (y, d) = signed_pairs(b, defs, r, depth - 1)?
+        if x != y || a & d != 0 { return None }
+        return Some((x, a | d))
+    }
+    let (flipped, 2) = field_bias(b, defs, term)? else { return None }
+    let ir.Binary(op: ir.BitXor, left: raw, right: sign, ..) =
+        crc_def(b, defs, flipped)? else { return None }
+    if word_const(b, defs, sign) != Some(2) { return None }
+    let mut source = raw
+    let mut masked = false
+    if let Some(ir.Binary(op: ir.BitAnd, left: x, right: mask, ..)) = crc_def(b, defs, raw) {
+        if word_const(b, defs, mask) != Some(3) { return None }
+        source = x
+        masked = true
+    }
+    let mut shift = 0u64
+    if let Some(ir.Binary(op: ir.Shr, ty: ir.U32 | ir.I32 | ir.U64 | ir.I64, left: x, right: n, ..)) =
+        crc_def(b, defs, source) {
+        shift = word_const(b, defs, n)?
+        source = x
+    }
+    let ir.Read(address: address, ..) = crc_def(b, defs, source)? else { return None }
+    if !reads_within(b, address, 255) || shift > 6 || !masked && shift != 6 { return None }
+    Some((source, 1u64 << shift))
+}
+
+fn pair_count(
+    mut w: ir.Body,
+    mut ops: List[ir.Inst],
+    x: ir.ValueId,
+    mask: u64,
+) -> ir.ValueId {
+    let c = fresh_value(mut w)
+    let selected = fresh_value(mut w)
+    let count = fresh_value(mut w)
+    let callee = intrinsic_name(mut w, "u64_count_ones")
+    ir.push(mut ops, ir.Const(result: c, bits: mask))
+    ir.push(mut ops, word_op(ir.BitAnd, selected, x, c))
+    ir.push(mut ops, pk_call(mut w, callee, [selected], count))
+    count
+}
+
+fn field_scale(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    defs: List[u64],
+    pos: u64,
+    limit: u64,
+    mut advance: List[ir.Inst],
+    mut uses: List[u64],
+    mut w: ir.Body,
+) {
+    if b.blocks[q.head].params.len != 2 || list.len(b.raises) != list.len(b.blocks) { return }
+    let ir.Branch(condition: v, yes: yes, no: exit) = b.blocks[q.head].term else { return }
+    let at = 1 - pos
+    let total = ir.param(b, q.head, at)
+    let next = block_arg(b, q.back[0], at)
+    let Some(ir.Binary(op: op, ty: ir.I64 | ir.U64, left: a, right: delta, fail: None, ..)) =
+        lane_def(b, u, next) else { return }
+    if a != total || (op != ir.Sub && op != ir.Add) { return }
+    let Some(ir.Binary(op: ir.Mul, ty: ir.I64 | ir.U64, left: sum, right: by, fail: None, ..)) =
+        lane_def(b, u, ir.value_name(delta)) else { return }
+    let Some(scale) = word_const(b, defs, by) else { return }
+    let Some(ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..)) =
+        lane_def(b, u, ir.value_name(sum)) else { return }
+    let edge = b.edges[int.widen(exit.id)]
+    let mut slot = PR_NONE
+    for i in 0u64 .. int.widen(edge.args.len) {
+        if b.pool[int.widen(edge.args.start) + i] == total { slot = i }
+    }
+    if slot == PR_NONE { return }
+    if list.is_empty(uses) { uses = pr_uses(b) }
+    if uses[ir.value_name(total)] != 2 || uses[next] != 1
+        || uses[ir.value_name(sum)] != 1 || uses[ir.value_name(delta)] != 1 {
+        return
+    }
+    let adjust = if let (Some((x, left)), Some((y, right))) =
+        (field_bias(b, defs, l), field_bias(b, defs, r)) {
+        w.insts[defs[ir.value_name(sum)]] = word_op(ir.Add, sum, x, y)
+        w.insts[defs[next]] = word_op(ir.Add, value_of(next), total, sum)
+        int.wrapping_mul(limit, int.wrapping_add(left, right))
+    } else {
+        let Some((byte, mask)) = signed_pairs(b, defs, sum, 5) else { return }
+        if int.count_ones(mask) < 3 { return }
+        let low = pair_count(mut w, mut advance, byte, mask)
+        let high = pair_count(mut w, mut advance, byte, mask << 1)
+        let twice = fresh_value(mut w)
+        let value = fresh_value(mut w)
+        let updated = fresh_value(mut w)
+        ir.push(mut advance, word_op(ir.Add, twice, high, high))
+        ir.push(mut advance, word_op(ir.Sub, value, low, twice))
+        ir.push(mut advance, word_op(ir.Add, updated, total, value))
+        let tail = w.edges[q.back[0]].args
+        let mut args = clone(ir.slice_list(w.pool, int.widen(tail.start), ir.end(tail)))
+        args[at] = updated
+        let next_args = pk_pool(mut w, args)
+        w.edges[q.back[0]].args = next_args
+        0u64
+    }
+    let from = w.edges[q.into[0]].args
+    let mut entry = clone(ir.slice_list(w.pool, int.widen(from.start), ir.end(from)))
+    let seed = entry[at]
+    entry[at] = entry[pos]
+    let start = pk_pool(mut w, entry)
+    w.edges[q.into[0]].args = start
+    let bias = fresh_value(mut w)
+    let weight = fresh_value(mut w)
+    let centered = fresh_value(mut w)
+    let product = fresh_value(mut w)
+    let answer = fresh_value(mut w)
+    let mut values = clone(ir.slice_list(b.pool, int.widen(edge.args.start), ir.end(edge.args)))
+    values[slot] = answer
+    let result = fresh_edge(mut w, int.widen(edge.target.id), values)
+    let finish = fresh_edge(mut w, list.len(w.blocks), [])
+    w.blocks[q.head].term = ir.Branch(condition: v, yes, no: finish)
+    row_block(mut w, [
+        ir.Const(result: bias, bits: adjust),
+        word_op(ir.Sub, centered, total, bias),
+        ir.Const(result: weight, bits: scale),
+        word_op(ir.Mul, product, centered, weight),
+        word_op(op, answer, seed, product),
+    ], b.origins[defs[next]], ir.Jump(result))
+}
+
+fn field_groups(b: ir.Body, q: Turning, turns: u64) -> Option[ir.Body] {
+    if turns < 8 || turns % 4 != 0 || list.len(q.blocks) * 4 > UNROLL_MAX_INSTS
+        || loop_size(b, q) * 4 > UNROLL_MAX_INSTS || list.len(b.raises) != list.len(b.blocks) {
+        return None
+    }
+    let ir.Branch(yes: yes, ..) = b.blocks[q.head].term else { return None }
+    let mut raw = 0u64
+    for t in q.blocks {
+        let block = b.blocks[t]
+        if t != q.head {
+            let ir.Jump(_) = block.term else { return None }
+        }
+        raw += int.widen::[u32, u64](block.insts.len)
+        if raw * 4 > UNROLL_MAX_RAW_INSTS { return None }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Tick(..) | ir.Drop(..) = b.insts[i] { return None }
+            if let ir.Call(call: call) = b.insts[i] {
+                let row = b.calls[int.widen(call.id)]
+                let ir.Runtime(name) = row.callee else { return None }
+                if !ir.spelled(b, name, "u64_count_ones") { return None }
+            }
+        }
+    }
+    let u = turn_defs(b, q, None)
+    unroll_repetitions(b, q, u, q.back[0], 3, ir.Jump(yes))
+}
+
+fn shifted_steps(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    defs: List[u64],
+    mut uses: List[u64],
+    mut owned: Option[ir.Body],
+) {
+    if list.len(q.into) != 1 || list.len(q.back) != 1 || !natural_loop(f, q) { return }
+    let before = f.src[q.into[0]]
+    let back = f.src[q.back[0]]
+    let ir.Jump(_) = b.blocks[before].term else { return }
+    let ir.Branch(condition: v, yes: yes, no: no) = b.blocks[q.head].term else { return }
+    let stay = lane_target(b, yes)
+    if !q.inside[stay] || q.inside[lane_target(b, no)] || f.exc[stay]
+        || list.len(f.preds[stay]) != 1 || !pr_dominates(f.idom, stay, back) { return }
+    let Some(ir.Compare(op: ir.Lt, ty: ir.U64, left: count, right: n, ..)) =
+        crc_def(b, defs, v) else { return }
+    let pos = pr_param_index(b, q.head, count)
+    let Some(limit) = word_const(b, defs, n) else { return }
+    if pos == PR_NONE || limit < 4 || limit > SCALED_REACH { return }
+    let Some(ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: a, right: one, fail: None, ..)) =
+        crc_def(b, defs, value_of(block_arg(b, q.back[0], pos))) else { return }
+    if a != count || word_const(b, defs, one) != Some(1) { return }
+    let mut steps: List[ShiftStep] = []
+    for t in q.blocks {
+        if t == q.head { continue }
+        if !pr_dominates(f.idom, stay, t) { return }
+        let span = b.blocks[t].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            if let Some(s) = shift_step(b, f, q, u, defs, count, limit, i) {
+                if list.is_empty(steps) || steps[0].base == s.base && steps[0].shift == s.shift
+                    && steps[0].step == s.step {
+                    list.push(mut steps, s)
+                }
+            }
+        }
+    }
+    if list.is_empty(steps) || handed_const(b, f, defs, q.into[0], pos) != Some(0) { return }
+    let first = steps[0]
+    let origin = b.origins[first.site]
+    if option.is_none(view owned) { owned = Some(ir.dup(b)) }
+    if let Some(mut w) = owned {
+        let shift = fresh_value(mut w)
+        let base = fresh_value(mut w)
+        let mut ready: List[ir.Inst] = [
+            ir.Const(result: shift, bits: first.shift),
+            ir.Binary(op: ir.Shr, ty: ir.U64, result: base, left: first.base, right: shift, fail: None),
+        ]
+        let mut current = count
+        let mut advance: List[ir.Inst] = []
+        if first.step != 1 {
+            current = fresh_value(mut w)
+            let step = fresh_value(mut w)
+            let next = fresh_value(mut w)
+            let params = retain_append_pool(mut w, b.blocks[q.head].params, [ir.value_name(current)])
+            w.blocks[q.head].params = params
+            let input = retain_append_pool(mut w, b.edges[q.into[0]].args, [ir.value_name(base)])
+            w.edges[q.into[0]].args = input
+            let output = retain_append_pool(mut w, b.edges[q.back[0]].args, [ir.value_name(next)])
+            w.edges[q.back[0]].args = output
+            advance = [ir.Const(result: step, bits: first.step), word_op(ir.Add, next, current, step)]
+        }
+        for s in steps {
+            let ir.Binary(result: result, ..) = b.insts[s.site] else { continue }
+            let mut delta = base
+            if first.step != 1 || s.bias != 0 {
+                delta = fresh_value(mut w)
+                ir.push(mut ready, ir.Const(result: delta, bits: s.bias))
+                if first.step == 1 {
+                    let sum = fresh_value(mut w)
+                    ir.push(mut ready, word_op(ir.Add, sum, base, delta))
+                    delta = sum
+                }
+            }
+            w.insts[s.site] = word_op(ir.Add, result, current, delta)
+        }
+        let shifted = if first.step == 1 && first.bias == 0 {
+            Some(value_of(word_result(b, b.insts[first.site])))
+        } else { None }
+        field_bases(b, q, u, defs, count, shifted, base, mut ready, mut w)
+        field_scale(b, q, u, defs, pos, limit, mut advance, mut uses, mut w)
+        crc_append(mut w, before, ready, origin)
+        if !list.is_empty(advance) { crc_append(mut w, back, advance, origin) }
+        if unroll_leaves_alone(b, f, q, u, q.inside) {
+            if let Some(take grouped) = field_groups(w, q, limit) { w = take grouped }
+        }
+    }
+}
+
+fn stepped_fields(b: ir.Body, f: PrFlow, loops: List[Turning], mut words: GroupWords) -> Option[ir.Body] {
+    if list.len(b.origins) != list.len(b.insts) || b.task_base != 0 { return None }
+    let mut defs: List[u64] = []
+    let mut uses: List[u64] = []
+    let mut owned: Option[ir.Body] = None
+    for q in view loops {
+        if !holds_no_loop(f, q.head, q.blocks) { continue }
+        let mut shifts = false
+        let mut writes = false
+        for t in q.blocks {
+            let span = b.blocks[t].insts
+            for i in int.widen(span.start) .. ir.end(span) {
+                if let ir.Binary(op: ir.Shr, ty: ir.U64, fail: None, ..) = b.insts[i] {
+                    shifts = true
+                } else if let ir.Store(..) = b.insts[i] {
+                    writes = true
+                }
+            }
+            if shifts && writes { break }
+        }
+        if !shifts || !writes { continue }
+        if list.is_empty(defs) { defs = made_at(b) }
+        group_defs(b, q, mut words)
+        shifted_steps(b, f, q, words.table, defs, mut uses, mut owned)
+    }
+    let Some(take w) = take owned else { return None }
+    let mut out = keep_reached(w, reached_blocks(w))
+    let flow = pr_flow(pr_exits(out))?
+    let _ = drop_unused(mut out, flow)
+    Some(take out)
 }
