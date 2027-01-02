@@ -79,17 +79,25 @@ fn map_affords(
 }
 
 fn map_byte_stride(b: ir.Body, q: Turning) -> bool {
+    let mut has_byte = false
+    let mut reads = 0u64
     for t in q.blocks {
         let span = b.blocks[t].insts
         for k in int.widen(span.start) .. ir.end(span) {
+            if let ir.Read(..) = b.insts[k] {
+                reads += 1
+                if reads > TREE_GROUP_NODES {
+                    return false
+                }
+            }
             if let ir.Read(address: a, ..) | ir.Store(address: a, ..) = b.insts[k] {
                 if let Some(at) = address_word(b, None, a) && at.width == 1 {
-                    return map_candidate(b, q, loop_size(b, q))
+                    has_byte = true
                 }
             }
         }
     }
-    false
+    has_byte && map_candidate(b, q, loop_size(b, q))
 }
 
 fn map_candidate(b: ir.Body, q: Turning, size: u64) -> bool {
@@ -881,9 +889,14 @@ fn map_zip(
     dst: LaneStream,
     results: List[LanePair],
     pairs: u64,
+    transpose: bool,
 ) {
     let chunk = 16 / dst.step
     let table = map_zip_table(mut w, mut g, dst)
+    let mut ordered: List[LanePair] = []
+    if transpose {
+        ir.fill(mut ordered, list.len(results), results[0])
+    }
     for i in 0u64 .. pairs {
         let start = i * dst.step
         let mut group = clone(list.slice(results, start, start + dst.step))
@@ -913,8 +926,15 @@ fn map_zip(
             } else {
                 lane_binary(mut w, mut g, "pick_i8", group[j], table)
             }
-            lane_memory(mut w, mut g, base, ir.narrow((start + j) * 16), value, true)
+            if transpose {
+                ordered[j * pairs + i] = value
+            } else {
+                lane_memory(mut w, mut g, base, ir.narrow((start + j) * 16), value, true)
+            }
         }
+    }
+    for i in 0u64 .. list.len(ordered) {
+        lane_memory(mut w, mut g, base, ir.narrow(i * 16), ordered[i], true)
     }
 }
 
@@ -930,7 +950,7 @@ fn map_interleave(
     let blocks = list.len(results) / pairs
     if (blocks == 2 || blocks == 4)
         && dst.width * blocks <= 16 && list.len(taps) == blocks {
-        map_zip(mut w, mut g, base, dst, results, pairs)
+        map_zip(mut w, mut g, base, dst, results, pairs, false)
         return
     }
     for i in 0u64 .. pairs {
@@ -1019,6 +1039,58 @@ fn map_permute(
     }
 }
 
+fn map_word_pairs(nodes: List[LaneNode]) -> Option[List[(u64, u64)]] {
+    let mut matched: List[bool] = []
+    ir.fill(mut matched, list.len(nodes), false)
+    let mut inputs: List[(u64, u64)] = []
+    for j in 0u64 .. list.len(nodes) {
+        if let HeldLane | InvariantLane(..) | LaneMath(math: IntegerMap(..), checked: false, ..) = nodes[j].made {
+            continue
+        }
+        let LoadedLane(src) = nodes[j].made else { return None }
+        if src.step != 2 || src.by != PR_NONE || src.reverse || src.width != 2 {
+            return None
+        }
+        if matched[j] || src.offset == int.I64_MAX {
+            continue
+        }
+        for k in 0u64 .. list.len(nodes) {
+            if let LoadedLane(other) = nodes[k].made && next_stream(src, other, 1) && !matched[k] {
+                matched[j] = true
+                matched[k] = true
+                ir.push(mut inputs, (j, k))
+                break
+            }
+        }
+    }
+    for j in 0u64 .. list.len(nodes) {
+        if let LoadedLane(_) = nodes[j].made && !matched[j] { return None }
+    }
+    Some(take inputs)
+}
+
+fn map_unzip(
+    mut w: ir.Body,
+    mut g: Front,
+    base: u64,
+    first: u64,
+    second: u64,
+    pairs: u64,
+    mut lanes: List[LanePair],
+) {
+    let pick = lane_table(mut w, mut g, 0x0d0c090805040100, 0x0f0e0b0a07060302)
+    for i in 0u64 .. pairs {
+        let x = lane_pair(mut w)
+        let y = lane_pair(mut w)
+        lane_memory(mut w, mut g, base, ir.narrow(i * 16), x, false)
+        lane_memory(mut w, mut g, base, ir.narrow(i * 16 + 32), y, false)
+        let a = lane_binary(mut w, mut g, "pick_i8", x, pick)
+        let b = lane_binary(mut w, mut g, "pick_i8", y, pick)
+        lanes[first * pairs + i] = lane_binary(mut w, mut g, "low_low", a, b)
+        lanes[second * pairs + i] = lane_binary(mut w, mut g, "high_high", a, b)
+    }
+}
+
 fn map_load(
     mut w: ir.Body,
     mut g: Front,
@@ -1048,6 +1120,16 @@ fn map_load(
         || src.step > 1 && src.width == 8
     if gather {
         result = map_gather(mut w, mut g, base, src, width, i)
+    } else if src.step == 3 && width == 4 * src.width && tap < 3 && i < pairs && pairs % 2 == 0 {
+        // Two picks consume 24 bytes. Read 16 from each end, with four leading
+        // bytes to skip on the second pick, so neither load crosses the group.
+        let start = i / 2 * 24 + i % 2 * 8
+        let channel = tap + i % 2 * (4 / src.width)
+        let skip = if src.signed && width < 8 { width - src.width } else { 0u64 }
+        let table = map_pick(mut w, mut g, src, width, 0, 0, channel, skip, false)
+        let pair = lane_pair(mut w)
+        lane_memory(mut w, mut g, base, ir.narrow(start), pair, false)
+        result = lane_binary(mut w, mut g, "pick_i8", pair, table)
     } else {
         let first = i * stride / width
         let end = ((i + 1) * stride + width - 1) / width
