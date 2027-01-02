@@ -561,6 +561,13 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     assert(!created && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
     args[0] = 3;
     assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
+    Outcome limited = hirsel_core_host_io(ctx, 98, 10, 3, 1, 11);
+    assert(!limited.error && !limited.status && limited.value != 10);
+    assert(hirsel_core_host_io(ctx, 98, limited.value, 0, 0, 11).value == 3);
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        args[0] = limited.value ^ ((Word)1 << bit);
+        assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
+    }
     args[0] = 10;
     args[2] = 0;
     assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
@@ -588,6 +595,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     assert(r.value && !r.error && budget(ctx) == initial - 128);
     Word child = r.value;
     unit.bridge = exclusive;
+    args[0] = limited.value;
     args[2] = (Word)&root;
     r = cores(ctx, child, 3, (Word)args);
     assert(r.value && !r.status && !r.error && created == 2);
