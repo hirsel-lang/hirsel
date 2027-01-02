@@ -100,11 +100,13 @@ extern uint8_t bounded_entry(Context *, void *, void *);
 extern uint8_t large_entry(Context *, void *, void *);
 extern uint8_t unknown_entry(Context *, void *, void *);
 extern uint8_t turns_entry(Context *, void *, void *);
+extern uint8_t turns_child(Context *, void *, void *);
 __asm__(".pushsection .text\n"
         ".long 520128; .byte 0x48, 0xba; .quad 8; bounded_entry: jmp bounded_owner\n"
         ".long 520129; .byte 0x48, 0xba; .quad 8; large_entry: jmp bounded_owner\n"
         ".long 0; .byte 0x48, 0xba; .quad 8; unknown_entry: jmp bounded_owner\n"
         ".long 520128; .byte 0x48, 0xba; .quad 8; turns_entry: jmp turns_owner\n"
+        ".long 16384; .byte 0x48, 0xba; .quad 8; turns_child: jmp turns_below\n"
         ".popsection\n");
 
 uint8_t bounded_owner(Context *ctx, void *result, void *input) {
@@ -136,11 +138,21 @@ static void bounded_stacks(Context *ctx) {
 }
 
 // More parked tasks than get a stack each. Every one finds its frame, and pointers into it, as it
-// left them, whatever order they wake in, and always runs above a guard.
+// left them, whatever order they wake in, and always runs above a guard. Most first join a child
+// that parks below them on the same stack.
 enum { Turns = 1511, Doors = 37 }; // Primes, so the strides below reach every task.
 static HirselCoreChannelNew door[2 * Doors];
 static Word turn_tops[Turns];
-static unsigned turns_parked;
+static unsigned turns_parked, turns_nested;
+
+uint8_t turns_below(Context *ctx, void *result, void *input) {
+    Word id = *(Word *)input;
+    volatile Word mark = id ^ 0x5a5a, *volatile self = &mark;
+    turns_nested += (Word)__builtin_frame_address(0) >> 19 == turn_tops[id];
+    bool received = hirsel_core_receive(ctx, door[id % Doors].receiver, result, 0).transferred;
+    assert(self == &mark && mark == (id ^ 0x5a5a));
+    return !received;
+}
 
 uint8_t turns_owner(Context *ctx, void *result, void *input) {
     Word id = *(Word *)input, n = id % 7 == 0 ? 900 : 4 + id % 60, got = 0;
@@ -151,7 +163,18 @@ uint8_t turns_owner(Context *ctx, void *result, void *input) {
     ++turns_parked;
     for (Word round = 0; round < 3; ++round) {
         if (round == 1) assert(hirsel_core_direct_yield(ctx));
-        else if (!hirsel_core_receive(ctx, door[id % Doors + (round ? Doors : 0)].receiver, &got, 0).transferred) return 1;
+        else if (round == 0 && id % 3) {
+            HirselCoreValueLayout in = {8, 8, 8, (HirselCoreDropRecipe)2}, word = {8, 8, 8, NULL};
+            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 1024, &id, turns_child,
+                                                   (HirselCoreTaskLayout){in, word}, 0);
+            assert(s.task && !s.status);
+            HirselCoreJoin j = hirsel_core_join(ctx, s.task, &got, 0);
+            assert(!j.causes);
+            if (j.status) {
+                assert(!hirsel_core_task_drop(ctx, s.task));
+                return 1;
+            }
+        } else if (!hirsel_core_receive(ctx, door[id % Doors + (round ? Doors : 0)].receiver, &got, 0).transferred) return 1;
         assert(self == words && (Word)__builtin_frame_address(0) >> 19 == turn_tops[id]);
         for (Word i = 0; i < n; ++i) assert(words[i] == (i % 3 ? id * 1000 + i : 0));
         if (round != 1) assert(got == id % Doors + round);
@@ -178,7 +201,7 @@ static void stack_turns(Context *ctx) {
     for (Word pass = 0; pass < 6; ++pass) {
         turns_parked = 0;
         for (Word id = 0; id < Turns; ++id) {
-            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 1024, &id, turns_entry,
+            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 8192, &id, turns_entry,
                                                    (HirselCoreTaskLayout){in, word}, 0);
             assert(s.task && !s.status);
             tasks[id] = s.task;
@@ -209,7 +232,7 @@ static void stack_turns(Context *ctx) {
         assert(stacks < Turns / 2);
         if (pass == 1) pages = mapped_pages();
     }
-    assert(mapped_pages() < pages + 200);
+    assert(mapped_pages() < pages + 200 && turns_nested > Turns);
     for (Word i = 0; i < 2 * Doors; ++i) {
         hirsel_core_sender_drop(door[i].sender);
         assert(!hirsel_core_receiver_drop(ctx, door[i].receiver));
