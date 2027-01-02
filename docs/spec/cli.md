@@ -8,7 +8,8 @@ the options accepted by a command.
 A finite command that supports JSON writes exactly one newline-terminated
 `Envelope<R>` to stdout, on success or refusal. The envelope has `v: 2`,
 `command`, `contract`, `exit`, `exit_class`, `outcome`, `result`, `diagnostics`,
-`error`, and `next`; `target`, `operation` and, on a plan, `digests` are optional. `contract` is `read`,
+`error`, and `next`. Optional fields include `target`, `operation`, `source_tree` for
+a pinned source request and `digests` on a plan. `contract` is `read`,
 `plan`, `submit`, `execute`, or `wait`. `exit` matches the process status.
 Read command-specific data under `result`. `next` contains typed follow-up
 commands with their arguments. `config export --json` and `sdk json` wrap their

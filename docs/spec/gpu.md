@@ -38,6 +38,10 @@ Run `hirsel check MEMBER --gpu PLAN` to validate the selected product without wr
 
 For local edits, `hirsel check MEMBER --gpu PLAN --watch --json` emits one check reply per stable input revision. It follows changes to the plan, including a new file list, and retries when a missing source appears. The session drops superseded replies, keeps the compiler executable ready, and exits 130 on Ctrl-C. Use `dev --gpu` to publish an output file for a running application. A watch requires local files and a local compiler.
 
+Each watched check identifies the saved files in `target`, including on a shader error. `member` and `gpu` name the directory and plan. `compiler` is the shader compiler digest. `plan_sha256` hashes the exact plan bytes, including whitespace. `inputs` lists each captured source as `[member-relative path, module, SHA-256]` in plan order. If capture fails, `inputs` is null. An unreadable plan also has a null `plan_sha256`. A refusal before watching any file may omit `target`.
+
+An editor can therefore watch a saved plan without creating a temporary output in the project. Compare the plan and source hashes before showing diagnostics. Suppress stale results while a relevant buffer has unsaved changes. Pass `--report-phases` for timings and use the same compiler digest for `inspect --gpu`.
+
 Save the plan as `triple.gpu.json` next to the function.
 
 ```json
