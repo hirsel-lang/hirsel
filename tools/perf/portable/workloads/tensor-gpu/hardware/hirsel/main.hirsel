@@ -4,51 +4,65 @@ const WARM: u64 = 4
 
 const ITERS: u64 = 16
 
-type Step {
+type Call {
     results: List[List[f32]],
     traffic: Option[gpu.Transfers]
 }
 
 fn carry_row(row: String) -> bool noalloc {
-    row == "carry-each" || row == "carry-final"
+    row == "carry-each" || row == "carry-final" || row == "carry-batch"
 }
 
-fn observe(row: String, step: u64) -> bool noalloc {
-    row != "carry-final" || step + 1 == ITERS
+fn batch_size(row: String) -> u64 noalloc {
+    if row == "carry-batch" {
+        ITERS
+    } else {
+        1
+    }
+}
+
+fn observe(row: String, completed: u64) -> bool noalloc {
+    !carry_row(row) || row == "carry-each" || completed == ITERS
 }
 
 fn verify(
     row: String,
-    steps: List[Step],
+    calls: List[Call],
+    device: bool,
     elements: u64,
     expected: f32,
 ) -> Result[(u64, u64, u64), String] {
-    if list.len(steps) != ITERS {
+    let width = batch_size(row)
+    if list.len(calls) != ITERS / width {
         return Error("incomplete step sequence")
     }
     let mut submitted = 0u64
     let mut downloaded = 0u64
     let mut observed = 0u64
-    for i in 0u64 .. ITERS {
-        let step = view steps[i]
-        let n = if observe(row, i) {
+    for i in 0u64 .. list.len(calls) {
+        let step = view calls[i]
+        let completed = (i + 1) * width
+        let n = if observe(row, completed) {
             1u64
         } else {
             0u64
         }
         if list.len(step.results) != n {
-            return Error("unexpected result count at step \(i)")
+            return Error("unexpected result count at step \(completed)")
         }
         if let Some(stats) = step.traffic {
-            if stats.generation != WARM + i + 1
+            if !device
+                || stats.generation != WARM + completed
                 || stats.submissions == 0
                 || stats.upload_bytes != 0
                 || stats.download_bytes != 4 * n * elements
-                || (stats.download_chunks == 0) != (n == 0) {
-                return Error("unexpected transfer at step \(i)")
+                || stats.download_chunks != n {
+                return Error("unexpected transfer at step \(completed)")
             }
             submitted += stats.submissions
             downloaded += stats.download_bytes
+        } else if device {
+            return Error("missing transfer at step \(completed)")
         }
         if n == 0 {
             continue
@@ -60,13 +74,13 @@ fn verify(
         }
         for j in 0u64 .. elements {
             let want = if carry_row(row) {
-                let v: f32 = float.from_int(j + (WARM + i + 1) * (1 + j % 7))
+                let v: f32 = float.from_int(j + (WARM + completed) * (1 + j % 7))
                 v * 0.00006103515625f32
             } else {
                 expected
             }
             if !float.eq(result[j], want) {
-                return Error("step \(i) element \(j) expected \(want), found \(result[j])")
+                return Error("step \(completed) element \(j) expected \(want), found \(result[j])")
             }
         }
     }
@@ -98,7 +112,8 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
     let (a, b) = inputs(row, N * N)
     let mut vendor = 0u32
     let mut driver = 0u32
-    let mut steps: List[Step] = list.with_capacity(ITERS)
+    let width = batch_size(row)
+    let mut calls: List[Call] = list.with_capacity(ITERS / width)
     let elapsed = if engine == "gpu" {
         let device = gpu.adapter(f, true)?
         vendor = device.vendor_id
@@ -116,16 +131,16 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
             let _ = gpu.run(mut p, clock, [0])?
         }
         let start = host.mono_ns(clock)
-        for i in 0u64 .. ITERS {
-            let requested: List[u64] = if observe(row, i) {
+        for i in 0u64 .. ITERS / width {
+            let requested: List[u64] = if observe(row, (i + 1) * width) {
                 [0]
             } else {
                 []
             }
-            let batch = gpu.run(mut p, clock, requested)?
+            let batch = gpu.run_steps(mut p, clock, width, requested)?
             let stats = gpu.transfers(batch)
             let results = gpu.into_values(p, take batch)?
-            list.push(mut steps, Step(results: take results, traffic: Some(stats)))
+            list.push(mut calls, Call(results: take results, traffic: Some(stats)))
         }
         host.mono_ns(clock) - start
     } else if engine == "cpu" {
@@ -141,20 +156,26 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
             tensor.run(mut p)?
         }
         let start = host.mono_ns(clock)
-        for i in 0u64 .. ITERS {
-            tensor.run(mut p)?
-            let results: List[List[f32]] = if observe(row, i) {
+        for i in 0u64 .. ITERS / width {
+            for _ in 0u64 .. width {
+                tensor.run(mut p)?
+            }
+            let results: List[List[f32]] = if observe(row, (i + 1) * width) {
                 [tensor.output(p, 0)?]
             } else {
                 []
             }
-            list.push(mut steps, Step(results: take results, traffic: None))
+            list.push(mut calls, Call(results: take results, traffic: None))
         }
         host.mono_ns(clock) - start
     } else {
         return Error("unknown engine")
     }
-    let (observations, submissions, downloaded) = verify(row, steps, elements, expected)?
+    let (
+        observations,
+        submissions,
+        downloaded,
+    ) = verify(row, calls, engine == "gpu", elements, expected)?
     stdout.write_line(
         out, "{\"row\":\"\(row)\",\"iters\":\(ITERS),\"run_ns\":\(elapsed),\"vendor\":\(vendor),\"driver\":\(driver),\"elements\":\(elements),\"observations\":\(observations),\"submissions\":\(submissions),\"download_bytes\":\(downloaded)}",
     )
