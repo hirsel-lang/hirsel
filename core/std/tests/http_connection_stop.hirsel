@@ -658,13 +658,7 @@ fn http_pipeline_order(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
 // the idle socket still reserves its only HTTP slot. A refusal worker stays
 // occupied until its peer writes EOF or its own deadline expires. A socket refused meanwhile
 // gets the same reply.
-fn socket_caps(
-    n: Net,
-    c: Clock,
-    tasks: Tasks,
-    take base: std.http.Config,
-    limit_ms: u64,
-) -> bool {
+fn socket_caps(n: Net, c: Clock, tasks: Tasks, take base: std.http.Config, limit_ms: u64) -> bool {
     let mut cfg = take base
     cfg.http_max = 1
     cfg.conns_max = 1
@@ -2511,12 +2505,7 @@ fn parse_u64_ascii(raw: Bytes) -> Option[u64] {
     Some(v)
 }
 
-fn read_response_body(
-    mut r: ReadHalf,
-    mut buf: Bytes,
-    c: Clock,
-    deadline: u64,
-) -> (u16, Bytes) {
+fn read_response_body(mut r: ReadHalf, mut buf: Bytes, c: Clock, deadline: u64) -> (u16, Bytes) {
     let mut h = std.http1.head()
     loop {
         match std.http1.response(buf, mut h) {
@@ -3498,11 +3487,24 @@ fn nothing() {}
 // One client of the crowd: it asks every millisecond, however often it is refused.
 // The server looks at its queue once per millisecond, at whole ones here. It has to find requests
 // there, so every client asks at those instants, and once more when every ready task has run.
+fn pace_crowd(c: Clock, take pokes: List[Sender[()]], take done: Latest[StopFlag]) {
+    while !latest.read(done).stopped {
+        host.sleep_until(c, (host.mono_ns(c) / 1000000 + 1) * 1000000)
+        if latest.read(done).stopped {
+            break
+        }
+        for i in 0u64 .. list.len(pokes) {
+            let _ = channel.try_send(pokes[i], ())
+        }
+    }
+}
+
 fn drive_crowd_client(
     tasks: Tasks,
     n: Net,
     addr: Addr,
     c: Clock,
+    take ticks: Receiver[()],
     take done: Latest[StopFlag],
 ) {
     while !latest.read(done).stopped {
@@ -3511,7 +3513,10 @@ fn drive_crowd_client(
             let mut rd = take r
             let mut wr = take w
             let mut buf: Bytes = list.with_capacity(512)
-            while !latest.read(done).stopped {
+            while let Ok(_) = channel.receive(ticks) {
+                if latest.read(done).stopped {
+                    break
+                }
                 if ask_fast(mut rd, mut wr, mut buf, c) == 0 {
                     break
                 }
@@ -3519,10 +3524,11 @@ fn drive_crowd_client(
                 if ask_fast(mut rd, mut wr, mut buf, c) == 0 {
                     break
                 }
-                host.sleep_until(c, (host.mono_ns(c) / 1000000 + 1) * 1000000)
             }
         }
-        host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+        if !latest.read(done).stopped {
+            host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+        }
     }
 }
 
@@ -3553,8 +3559,10 @@ fn refused_batch(
     batch: Bytes,
     first: String,
 ) -> (ReadHalf, WriteHalf, Bytes) {
-    for _ in 0u64 .. 200 {
-        host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+    for attempt in 0u64 .. 200 {
+        if attempt != 0 {
+            host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+        }
         let until = after_ms(host.mono_ns(c), 100)
         let Ok(take sock) = host.connect(n, addr, At(c, until)) else {
             continue
@@ -3569,7 +3577,10 @@ fn refused_batch(
                 st = ask_fast(mut rd, mut wr, mut buf, c)
             }
         }
-        if st != 200 || !client_send(mut wr, batch, At(c, until)) {
+        if st != 200 {
+            continue
+        }
+        if !client_send(mut wr, batch, At(c, until)) {
             continue
         }
         let (
@@ -3587,10 +3598,10 @@ fn refused_batch(
 
 fn shedding_matrix(n: Net, c: Clock, tasks: Tasks) -> bool {
     let mut cfg = test_config()
-    cfg.http_max = 63
-    cfg.sockets_max = 64
-    cfg.conns_max = 64
-    cfg.ip_sockets_max = 64
+    cfg.http_max = 127
+    cfg.sockets_max = 128
+    cfg.conns_max = 128
+    cfg.ip_sockets_max = 128
     cfg.refuse_max = 8
     cfg.refuse_ms = 500
     cfg.first_head_ms = 10000
@@ -3599,10 +3610,9 @@ fn shedding_matrix(n: Net, c: Clock, tasks: Tasks) -> bool {
     cfg.write_ms = 10000
     cfg.idle_ms = 20000
     let fewer = echo_supervisor_bytes(cfg)
-    cfg.http_max = 64
+    cfg.http_max = 128
     let all = echo_supervisor_bytes(cfg)
-    // Room for about 40 connections.
-    let budget = all - 24 * (all - fewer) + 20000
+    let budget = all - 68 * (all - fewer) + 20000
     let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 256))
     let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
@@ -3623,36 +3633,68 @@ fn shedding_matrix(n: Net, c: Clock, tasks: Tasks) -> bool {
     let mut pulse_out = take pulse_w
     let mut pulse_got: Bytes = list.with_capacity(512)
     assert(ask_fast(mut pulse_in, mut pulse_out, mut pulse_got, c) == 200)
-    let mut holders: List[Task[()]] = list.with_capacity(48)
-    for _ in 0u64 .. 48 {
+    host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+    let mut holders: List[Task[()]] = list.with_capacity(64)
+    for _ in 0u64 .. 64 {
         list.push(mut holders, task.spawn(tasks, bytes 65536, n, addr, c, hold_and_leave))
     }
     host.sleep_until(c, after_ms(host.mono_ns(c), 2))
     assert(ask_fast(mut pulse_in, mut pulse_out, mut pulse_got, c) == 200)
 
     let stop_load = latest.new(arc.new(StopFlag(stopped: false)))
-    let mut drivers: List[Task[()]] = list.with_capacity(20)
-    for _ in 0u64 .. 20 {
-        list.push(
-            mut drivers,
-            task.spawn(
-                tasks,
-                bytes 65536,
-                tasks,
-                n,
-                addr,
-                c,
-                latest.handle(stop_load),
-                drive_crowd_client,
-            ),
-        )
+    let mut pacer_pokes: List[List[Sender[()]]] = list.with_capacity(6)
+    let mut drivers: List[Task[()]] = list.with_capacity(48)
+    for _ in 0u64 .. 6 {
+        let mut pokes: List[Sender[()]] = list.with_capacity(8)
+        for _ in 0u64 .. 8 {
+            let (take poke, take ticks): (Sender[()], Receiver[()]) = channel.new(1)
+            list.push(mut pokes, take poke)
+            list.push(
+                mut drivers,
+                task.spawn(
+                    tasks,
+                    bytes 65536,
+                    tasks,
+                    n,
+                    addr,
+                    c,
+                    take ticks,
+                    latest.handle(stop_load),
+                    drive_crowd_client,
+                ),
+            )
+        }
+        list.push(mut pacer_pokes, take pokes)
         host.sleep_until(c, after_ms(host.mono_ns(c), 1))
     }
     while let Some(take holder) = list.pop(mut holders) {
         assert(result.is_ok(task.join(take holder)))
     }
+    let mut pacers: List[Task[()]] = list.with_capacity(6)
+    while let Some(take pokes) = list.pop(mut pacer_pokes) {
+        list.push(
+            mut pacers,
+            task.spawn(tasks, bytes 65536, c, take pokes, latest.handle(stop_load), pace_crowd),
+        )
+    }
+    host.sleep_until(c, after_ms(host.mono_ns(c), 15))
+    let mut crowd_fill: List[Socket] = list.with_capacity(14)
+    for _ in 0u64 .. 14 {
+        list.push(mut crowd_fill, result.unwrap(host.connect(n, addr, Never)))
+    }
     // The crowd's connections wake hundreds of times before the next new client comes.
-    host.sleep_until(c, after_ms(host.mono_ns(c), 100))
+    host.sleep_until(c, after_ms(host.mono_ns(c), 25))
+    drop(take crowd_fill)
+    host.sleep_until(c, after_ms(host.mono_ns(c), 30))
+    let mut armed = false
+    for _ in 0u64 .. 200 {
+        if ask_fast(mut pulse_in, mut pulse_out, mut pulse_got, c) == 503 {
+            armed = true
+            break
+        }
+        host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+    }
+    assert(armed)
 
     let kept_cases: List[
         Bytes,
@@ -3737,6 +3779,9 @@ fn shedding_matrix(n: Net, c: Clock, tasks: Tasks) -> bool {
     }
 
     latest.publish(stop_load, arc.new(StopFlag(stopped: true)))
+    for take p in take pacers {
+        let _ = task.join(take p)
+    }
     for take d in take drivers {
         let _ = task.join(take d)
     }
