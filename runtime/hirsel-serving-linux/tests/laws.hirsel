@@ -1831,7 +1831,34 @@ fn held_memory_law(root: u64) noalloc {
 @private_kernel
 fn assembly_filter_live_laws() noalloc {
     let status = rt.stack_alloc(8, 8)
-    let x86 = [41, 42, 43, 49, 50, 101, 288, 310, 311, 425, 438]
+    let denied_x86 = [
+        41, // socket
+        42, // connect
+        43, // accept
+        49, // bind
+        50, // listen
+        101, // ptrace
+        135, // personality
+        165, // mount
+        248, // add_key
+        249, // request_key
+        250, // keyctl
+        272, // unshare
+        288, // accept4
+        304, // open_by_handle_at
+        308, // setns
+        310, // process_vm_readv
+        311, // process_vm_writev
+        312, // kcmp
+        317, // seccomp
+        319, // memfd_create
+        321, // bpf
+        323, // userfaultfd
+        425, // io_uring_setup
+        426, // io_uring_enter
+        427, // io_uring_register
+        438, // pidfd_getfd
+    ]
     let x32_probe = [
         0x40000000,
         0x40000000 | 39,
@@ -1851,9 +1878,34 @@ fn assembly_filter_live_laws() noalloc {
         if bad(own) || own == 0 {
             let done = rt.syscall(231, 2)
         }
+        // AF_UNIX socketpair is allowed; non-AF_UNIX socketpair is denied EPERM.
+        let pair = rt.stack_alloc(8, 4)
+        if rt.syscall(53, 1, 1 | 0x80000, 0, pair) != 0 {
+            let done = rt.syscall(231, 6)
+        }
+        close_fd(rt.load32(pair))
+        close_fd(rt.load32(pair + 4))
+        if rt.syscall(53, 2, 1, 0, pair) != 0 - 1 {
+            let done = rt.syscall(231, 7)
+        }
+        // clone3 returns ENOSYS; namespace clone flags are denied EPERM.
+        if rt.syscall(435, 0, 0, 0, 0, 0, 0) != 0 - 38 {
+            let done = rt.syscall(231, 8)
+        }
+        if rt.syscall(56, 0x10000000 | 17, 0, 0, 0, 0, 0) != 0 - 1 {
+            let done = rt.syscall(231, 9)
+        }
+        // prctl allows PR_GET_NO_NEW_PRIVS (39), denies PR_SET_SECCOMP (22).
+        if rt.syscall(157, 39, 0, 0, 0, 0) != 1 || rt.syscall(157, 22, 1, 0, 0, 0) != 0 - 1 {
+            let done = rt.syscall(231, 10)
+        }
+        // ioctl denies TIOCSTI (0x5412).
+        if rt.syscall(16, 0, 0x5412, 0, 0, 0) != 0 - 1 {
+            let done = rt.syscall(231, 11)
+        }
         let mut i = 0
-        while i < 11 {
-            let nr = rt.load64(rt.ptr(x86) + i * 8)
+        while i < 26 {
+            let nr = rt.load64(rt.ptr(denied_x86) + i * 8)
             if rt.syscall(nr, 0, 0, 0, 0, 0, 0) != 0 - 1 {
                 let done = rt.syscall(231, 3)
             }
@@ -1881,9 +1933,18 @@ fn assembly_filter_live_laws() noalloc {
 }
 
 @private_kernel
-fn filter_action(code: u64, count: u64, arch: u64, nr: u64) -> u64 noalloc {
+fn filter_action_args(
+    code: u64,
+    count: u64,
+    arch: u64,
+    nr: u64,
+    arg0: u64,
+    arg1: u64,
+) -> u64 noalloc {
     let mut pc = 0
     let mut acc = 0
+    let mut x = 0
+    let mut mem0 = 0
     let mut action = 0 - 1
     while pc < count {
         let insn = rt.load64(code + pc * bytes[u64])
@@ -1891,17 +1952,45 @@ fn filter_action(code: u64, count: u64, arch: u64, nr: u64) -> u64 noalloc {
         let k = insn >> 32
         pc = pc + 1
         if op == 0x20 {
-            check(k == 0 || k == 4, 188)
-            acc = if k == 0 {
-                nr
+            if k == 0 {
+                acc = nr & 0xffffffff
+            } else if k == 4 {
+                acc = arch & 0xffffffff
+            } else if k == 16 {
+                acc = arg0 & 0xffffffff
+            } else if k == 20 {
+                acc = (arg0 >> 32) & 0xffffffff
+            } else if k == 24 {
+                acc = arg1 & 0xffffffff
             } else {
-                arch
+                check(k == 28, 188)
+                acc = (arg1 >> 32) & 0xffffffff
             }
-        } else if op == 0x15 || op == 0x35 {
+        } else if op == 0x00 {
+            acc = k & 0xffffffff
+        } else if op == 0x02 {
+            check(k == 0, 188)
+            mem0 = acc
+        } else if op == 0x60 {
+            check(k == 0, 188)
+            acc = mem0
+        } else if op == 0x07 {
+            x = acc
+        } else if op == 0x54 {
+            acc = (acc & k) & 0xffffffff
+        } else if op == 0x6c {
+            acc = (acc << (x & 31)) & 0xffffffff
+        } else if op == 0x74 {
+            acc = (acc >> (k & 31)) & 0xffffffff
+        } else if op == 0x15 || op == 0x25 || op == 0x35 || op == 0x45 {
             let yes = if op == 0x15 {
                 acc == k
-            } else {
+            } else if op == 0x25 {
+                acc > k
+            } else if op == 0x35 {
                 acc >= k
+            } else {
+                (acc & k) != 0
             }
             let shift = if yes {
                 16
@@ -1919,38 +2008,52 @@ fn filter_action(code: u64, count: u64, arch: u64, nr: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn filter_table_laws(arm64: bool, arch: u64, other: u64, blocked: u64) noalloc {
-    let code = rt.stack_alloc(bytes[AssemblyFilter], 8)
-    let count = assembly_filter_program(arm64, code)
-    check(count == 29, 180)
-    let table = rt.borrow(AssemblyFilter, code)
-    check(
-        table.load_arch == 0x400000020
-            && table.check_arch == ((arch << 32) | 0x10015)
-            && table.kill == 0x8000000000000006
-            && table.load_number == 0x20
-            && table.check_x32 == 0x4000000001000035
-            && table.deny_x32 == 0x5002600000006
-            && table.allow == 0x7fff000000000006,
-        193,
-    )
-    let rules = code + rt.offset_of(AssemblyFilter, rules)
-    let mut index = 0
-    while index < 11 {
-        let rule = rt.borrow(AssemblyRule, rules + index * bytes[AssemblyRule])
-        let syscall = rt.load64(blocked + index * bytes[u64])
-        check(rule.compare == ((syscall << 32) | 0x1000015) && rule.deny == 0x5000100000006, 194)
-        index = index + 1
+fn filter_action(code: u64, count: u64, arch: u64, nr: u64) -> u64 noalloc {
+    filter_action_args(code, count, arch, nr, 0, 0)
+}
+
+@private_kernel
+fn filter_table_laws(arm64: bool, arch: u64, other: u64, blocked: u64, blocked_len: u64) noalloc {
+    let filter = rt.stack_alloc(bytes[AssemblyFilter], 8)
+    let count = assembly_filter_program(arm64, filter)
+    let code = filter + rt.offset_of(AssemblyFilter, instructions)
+    check(count > 0 && count <= 160 && rt.borrow(AssemblyFilter, filter).count == count, 180)
+    let arch_slot = if arm64 {
+        1
+    } else {
+        0
     }
+    let clone_nr = assembly_filter_pick(arm64, 56, 220)
+    let pair_nr = assembly_filter_pick(arm64, 53, 199)
+    let ioctl_nr = assembly_filter_pick(arm64, 16, 29)
+    let prctl_nr = assembly_filter_pick(arm64, 157, 167)
+    let pairs = rt.global_size(assembly_open_calls) / 16
+    // Verify fail-closed semantics across 0..1023 for both architectures.
     let mut nr = 0
     while nr < 1024 {
-        let mut i = 0
-        let mut expected = 0x7fff0000
-        while i < 11 {
-            if nr == rt.load64(blocked + i * bytes[u64]) {
-                expected = 0x50001
+        let mut expected = if nr > 462 || nr == 435 {
+            0x50026
+        } else if nr == clone_nr {
+            // arg0 == 0 has no forbidden clone flags -> allow
+            0x7fff0000
+        } else if nr == pair_nr || nr == ioctl_nr || nr == prctl_nr {
+            // arg0/arg1 == 0 is not in the conditional allowlist -> EPERM
+            0x50001
+        } else {
+            let mut allowed = false
+            let mut r = 0
+            while r < pairs {
+                if rt.load64(rt.global(assembly_open_calls) + (r * 2 + arch_slot) * bytes[u64])
+                    == nr {
+                    allowed = true
+                }
+                r = r + 1
             }
-            i = i + 1
+            if allowed {
+                0x7fff0000
+            } else {
+                0x50001
+            }
         }
         check(filter_action(code, count, arch, nr) == expected, 181)
         check(filter_action(code, count, arch, nr | 0x40000000) == 0x50026, 182)
@@ -1958,7 +2061,32 @@ fn filter_table_laws(arm64: bool, arch: u64, other: u64, blocked: u64) noalloc {
         check(filter_action(code, count, other, nr | 0x40000000) == 0x80000000, 184)
         nr = nr + 1
     }
-    check(filter_action(code, count, arch, 0x3fffffff) == 0x7fff0000, 185)
+    // Every explicitly dangerous syscall must be denied EPERM (never allowed).
+    let mut b = 0
+    while b < blocked_len {
+        let bad_nr = rt.load64(blocked + b * bytes[u64])
+        check(filter_action(code, count, arch, bad_nr) == 0x50001, 194)
+        b = b + 1
+    }
+    // Conditional argument rules: clone, socketpair, ioctl, prctl.
+    check(filter_action_args(code, count, arch, clone_nr, 17, 0) == 0x7fff0000, 195)
+    check(filter_action_args(code, count, arch, clone_nr, 0x10f00, 0) == 0x7fff0000, 195)
+    check(filter_action_args(code, count, arch, clone_nr, 0x10000000 | 17, 0) == 0x50001, 195)
+    check(filter_action_args(code, count, arch, clone_nr, 0x00020000 | 17, 0) == 0x50001, 195)
+    check(filter_action_args(code, count, arch, clone_nr, 0x00002000 | 17, 0) == 0x50001, 195)
+    check(filter_action_args(code, count, arch, clone_nr, (1 << 32) | 17, 0) == 0x50001, 195)
+    check(filter_action_args(code, count, arch, pair_nr, 1, 0) == 0x7fff0000, 196)
+    check(filter_action_args(code, count, arch, pair_nr, 2, 0) == 0x50001, 196)
+    check(filter_action_args(code, count, arch, pair_nr, (1 << 32) | 1, 0) == 0x50001, 196)
+    check(filter_action_args(code, count, arch, ioctl_nr, 0, 0x5401) == 0x7fff0000, 197)
+    check(filter_action_args(code, count, arch, ioctl_nr, 0, 0x5412) == 0x50001, 197)
+    check(filter_action_args(code, count, arch, ioctl_nr, 0, (1 << 32) | 0x5401) == 0x50001, 197)
+    check(filter_action_args(code, count, arch, prctl_nr, 39, 0) == 0x7fff0000, 198)
+    check(filter_action_args(code, count, arch, prctl_nr, 22, 0) == 0x50001, 198)
+    check(filter_action_args(code, count, arch, prctl_nr, 0x59616d61, 0) == 0x50001, 198)
+    check(filter_action_args(code, count, arch, prctl_nr, (1 << 32) | 39, 0) == 0x50001, 198)
+    // Out-of-range and x32 syscall numbers fail closed with ENOSYS; wrong arch kills.
+    check(filter_action(code, count, arch, 0x3fffffff) == 0x50026, 185)
     check(filter_action(code, count, arch, 0x80000000) == 0x50026, 190)
     check(filter_action(code, count, arch, 0xffffffff) == 0x50026, 191)
     check(filter_action(code, count, 0x40000003, 0) == 0x80000000, 192)
@@ -1966,10 +2094,16 @@ fn filter_table_laws(arm64: bool, arch: u64, other: u64, blocked: u64) noalloc {
 
 @private_kernel
 fn assembly_filter_laws() noalloc {
-    let x86 = [41, 42, 43, 49, 50, 101, 288, 310, 311, 425, 438]
-    let arm = [198, 203, 202, 200, 201, 117, 242, 270, 271, 425, 438]
-    filter_table_laws(false, 0xc000003e, 0xc00000b7, rt.ptr(x86))
-    filter_table_laws(true, 0xc00000b7, 0xc000003e, rt.ptr(arm))
+    let x86 = [
+        29, 30, 31, 41, 42, 43, 49, 50, 67, 101, 135, 155, 161, 165, 166, 248, 249, 250, 272, 288,
+        303, 304, 308, 310, 311, 312, 317, 319, 321, 323, 425, 426, 427, 438, 444, 445, 446,
+    ]
+    let arm = [
+        39, 40, 41, 51, 92, 97, 117, 194, 195, 196, 197, 198, 200, 201, 202, 203, 217, 218, 219,
+        242, 264, 265, 268, 270, 271, 272, 277, 279, 280, 282, 425, 426, 427, 438, 444, 445, 446,
+    ]
+    filter_table_laws(false, 0xc000003e, 0xc00000b7, rt.ptr(x86), 37)
+    filter_table_laws(true, 0xc00000b7, 0xc000003e, rt.ptr(arm), 37)
     assembly_filter_live_laws()
 }
 
@@ -2970,44 +3104,16 @@ fn serving_layout_laws() noalloc {
         bytes[Inline[u8, 8]],
     ]
     serving_spans(rt.ptr(assembly_envelope), 3, bytes[AssemblyEnvelope], 233)
-    check(bytes[AssemblyRule] == 16 && rt.align_of(AssemblyRule) == 8, 234)
-    let assembly_rule = [
-        rt.offset_of(AssemblyRule, compare),
-        0,
-        bytes[u64],
-        rt.offset_of(AssemblyRule, deny),
-        8,
-        bytes[u64],
-    ]
-    serving_spans(rt.ptr(assembly_rule), 2, bytes[AssemblyRule], 234)
-    check(bytes[AssemblyFilter] == 232 && rt.align_of(AssemblyFilter) == 8, 235)
+    check(bytes[AssemblyFilter] == 1288 && rt.align_of(AssemblyFilter) == 8, 235)
     let assembly_filter = [
-        rt.offset_of(AssemblyFilter, load_arch),
+        rt.offset_of(AssemblyFilter, count),
         0,
         bytes[u64],
-        rt.offset_of(AssemblyFilter, check_arch),
+        rt.offset_of(AssemblyFilter, instructions),
         8,
-        bytes[u64],
-        rt.offset_of(AssemblyFilter, kill),
-        16,
-        bytes[u64],
-        rt.offset_of(AssemblyFilter, load_number),
-        24,
-        bytes[u64],
-        rt.offset_of(AssemblyFilter, check_x32),
-        32,
-        bytes[u64],
-        rt.offset_of(AssemblyFilter, deny_x32),
-        40,
-        bytes[u64],
-        rt.offset_of(AssemblyFilter, rules),
-        48,
-        bytes[Inline[AssemblyRule, 11]],
-        rt.offset_of(AssemblyFilter, allow),
-        224,
-        bytes[u64],
+        bytes[Inline[u64, 160]],
     ]
-    serving_spans(rt.ptr(assembly_filter), 8, bytes[AssemblyFilter], 235)
+    serving_spans(rt.ptr(assembly_filter), 2, bytes[AssemblyFilter], 235)
     check(bytes[ServingVault] == 65552 && rt.align_of(ServingVault) == 8, 236)
     let serving_vault = [
         rt.offset_of(ServingVault, length),

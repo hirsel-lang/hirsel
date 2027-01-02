@@ -123,9 +123,12 @@ static int worker(int argc, char **argv) {
     extern char **environ;
     for (int i = 0; i < 3; ++i) if (!environ[i] || strcmp(environ[i], names[i])) return 92;
     char cwd[8];
-    struct rlimit files;
+    struct rlimit files, mem_data, mem_stack, mem_as;
     if (environ[3] || !getcwd(cwd, sizeof cwd) || strcmp(cwd, "/")) return 93;
     if (getrlimit(RLIMIT_FSIZE, &files) || files.rlim_max || fcntl(3, F_GETFD) != -1) return 94;
+    if (getrlimit(RLIMIT_DATA, &mem_data) || mem_data.rlim_cur != mem_data.rlim_max || mem_data.rlim_max > 268435456) return 94;
+    if (getrlimit(RLIMIT_STACK, &mem_stack) || mem_stack.rlim_max > 8 * 1024 * 1024) return 94;
+    if (getrlimit(RLIMIT_AS, &mem_as) || mem_as.rlim_max > 536870912) return 94;
     Word head[15];
     int reads = argc == 2 && !strcmp(argv[1], "__read-source");
     if (!reads) {
@@ -146,7 +149,12 @@ static int worker(int argc, char **argv) {
     case 'c': raise(SIGKILL); break;
     case 'w': pause(); break;
     case 's': for (volatile unsigned i = 0;; ++i) {}
-    case 'g': for (;;) memset(malloc(1 << 20), 1, 1 << 20);
+    case 'g':
+        for (;;) {
+            void *chunk = malloc(1 << 20);
+            if (!chunk) return 71;
+            memset(chunk, 1, 1 << 20);
+        }
     case 'f': return fork() < 0 ? respond(0, "alone", 5) : 0;
     case 'm': return 71;
     case 'h': put(2, "guest run stop: HostMemory\n", 27); return 102;
@@ -682,8 +690,8 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
     check(ctx, "spin", CPU, "");
     check(ctx, "memory", MEMORY, "");
     check(ctx, "host memory", MEMORY, "");
+    check(ctx, "grow", MEMORY, "");
     if (group) {
-        check(ctx, "grow", MEMORY, "");
         check(ctx, "fork", 0, "alone");
     }
     check(ctx, "output", OUTPUT, "");
