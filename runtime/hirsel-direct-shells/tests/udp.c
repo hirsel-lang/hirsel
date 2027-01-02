@@ -26,6 +26,9 @@ extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 extern Outcome hirsel_core_provide_net(Word, Word, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
 extern Address hirsel_core_host_udp_bind(Word, Word, uint8_t, Word, Word, uint16_t, Word *, Word);
+extern Address hirsel_core_host_udp_bind_group(Word, Word, uint8_t, Word, Word, uint16_t, Word *, uint16_t, uint32_t, Buffer *, Word);
+extern Word hirsel_core_socket_waits(Word, Word);
+extern Word hirsel_core_shared_poll(Word, Word);
 extern Address hirsel_core_host_udp_local_addr(Word, Word, Word);
 extern Outcome hirsel_core_host_udp_open(Word, Word, bool, Word *, Word);
 extern Outcome hirsel_core_host_udp_send(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
@@ -548,6 +551,25 @@ static uint8_t named_packets(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t group_waits_clean(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word opts[4] = {4UL | (1536UL << 32), 0, 0, 0};
+    Word members[2] = {0, 0};
+    Buffer keys = {members, 0, 2};
+    Address a = hirsel_core_host_udp_bind_group(ctx, 2, 0, 0, 0x7f000001, 0, opts, 2, 0, &keys, 0);
+    assert(!a.status && !a.error && a.port && keys.len == 2);
+    Word r0 = hirsel_core_socket_waits(ctx, members[0]);
+    Word r1 = hirsel_core_socket_waits(ctx, members[1]);
+    assert(r0 && r1 && *(Word *)r0 == 0 && *(Word *)r1 == 0);
+    hirsel_core_socket_drop(ctx, members[0]);
+    assert(*(Word *)r0 == 0);
+    hirsel_core_socket_drop(ctx, members[1]);
+    assert(*(Word *)r1 == 0);
+    hirsel_core_shared_poll(ctx, 0);
+    return 0;
+}
+
 int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input, 0, run));
@@ -557,6 +579,7 @@ int main(void) {
     assert(!hirsel_core_os_run(live, 0, restricted));
     live[10] = 2;
     assert(!hirsel_core_os_run(live, 0, dscp));
+    assert(!hirsel_core_os_run(live, 0, group_waits_clean));
     Word timed[] = {9, 0, 1, 0, 2, 0};
     live[5] |= 4;
     live[7] = (Word)timed;
