@@ -138,7 +138,10 @@ browser bundle (`dist/client.js`, `dist/client.js.br`, `dist/client.js.gz`,
 `dist/client.js.map`, `dist/client.d.ts`, plus the opt-in `dist/tap.browser.js`
 and its `.br`/`.gz` copies). For a source change, install the pinned tools in
 `package.json` (`npm ci` or `npm install`), run `node emit-runtime.mjs`, and
-regenerate the embedded Hirsel modules with `node emit-web.mjs`. Regenerate the
+regenerate the embedded Hirsel modules with `node emit-web.mjs`. This also
+writes the Compute codec and declarations in
+`compiler/hirsel-guest-eval/sdk_compute_codec.hirsel` from the shared part
+of `protocol/codec.js` and `protocol/codec.d.ts`. Regenerate the
 shared protocol with `hirsel sdk ts-protocol --output protocol` from the
 matching toolchain.
 

@@ -1,6 +1,7 @@
 import {readFileSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {transform} from 'esbuild';
 import ts from 'typescript';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -313,10 +314,26 @@ const clientEntries = [
   [86, 'http-subscribe.d.ts', readFileSync(path.join(root, 'http-subscribe.d.ts')), false],
 ];
 
+const codecTypes = readFileSync(path.join(protocolDir, 'codec.d.ts'));
+const codecJs = readFileSync(path.join(protocolDir, 'codec.js'));
+function sharedCodec(source) {
+  const text = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(source);
+  const frames = text.indexOf('export const frameDefinitions');
+  if (frames < 0) throw new Error('codec source has no Place frames');
+  return text.slice(0, frames);
+}
+const computeJs = await transform(sharedCodec(codecJs), {
+  target: 'es2022',
+  minifyWhitespace: true,
+  banner: '// @ts-nocheck',
+});
+const computeOut = emitBytesFn('compute_codec_js', Buffer.from(computeJs.code), false) + '\n' +
+  emitBytesFn('compute_codec_types', Buffer.from(sharedCodec(codecTypes)), false);
+
 // Build web.hirsel
 let webOut = '';
-webOut += emitBytesFn('ts_file_0', readFileSync(path.join(protocolDir, 'codec.d.ts')));
-webOut += emitBytesFn('ts_file_1', readFileSync(path.join(protocolDir, 'codec.js')));
+webOut += emitBytesFn('ts_file_0', codecTypes);
+webOut += emitBytesFn('ts_file_1', codecJs);
 webOut += emitBytesFn('ts_file_2', readFileSync(path.join(protocolDir, 'frame.d.ts')));
 webOut += emitBytesFn('ts_file_3', readFileSync(path.join(protocolDir, 'frame.js')));
 webOut += emitBytesFn('package_info', readFileSync(path.join(protocolDir, 'package.json')));
@@ -430,6 +447,8 @@ pubOut += `    take out
 writeFileSync(path.join(bindingsDir, 'web.hirsel'), webOut);
 writeFileSync(path.join(bindingsDir, 'web_kernel.hirsel'), kernelOut);
 writeFileSync(path.join(bindingsDir, 'web_publication.hirsel'), pubOut);
+writeFileSync(path.resolve(root, '../../../compiler/hirsel-guest-eval/sdk_compute_codec.hirsel'), computeOut);
+console.log(`sdk_compute_codec.hirsel: ${Buffer.byteLength(computeJs.code)} B codec.js`);
 
 for (const file of ['web.hirsel', 'web_kernel.hirsel', 'web_publication.hirsel']) {
   const full = path.join(bindingsDir, file);
