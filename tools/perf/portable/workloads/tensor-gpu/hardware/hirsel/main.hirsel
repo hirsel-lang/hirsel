@@ -9,12 +9,18 @@ type Call {
     traffic: Option[gpu.Transfers]
 }
 
+type Operation = Forward(tensor.Value) | Train(tensor.Updates)
+
+fn training(row: String) -> bool noalloc {
+    row == "adamw-final" || row == "adamw-batch"
+}
+
 fn carry_row(row: String) -> bool noalloc {
     row == "carry-each" || row == "carry-final" || row == "carry-batch"
 }
 
 fn batch_size(row: String) -> u64 noalloc {
-    if row == "carry-batch" {
+    if row == "carry-batch" || row == "adamw-batch" {
         ITERS
     } else {
         1
@@ -22,7 +28,21 @@ fn batch_size(row: String) -> u64 noalloc {
 }
 
 fn observe(row: String, completed: u64) -> bool noalloc {
-    !carry_row(row) || row == "carry-each" || completed == ITERS
+    (!carry_row(row) && !training(row)) || row == "carry-each" || completed == ITERS
+}
+
+fn trained_weight(index: u64, steps: u64) -> f32 {
+    let start: f32 = float.from_int(index)
+    let mut weight = start / 16384.0f32
+    let delta = if index % 2 == 0 {
+        0.03125f32
+    } else {
+        -0.03125f32
+    }
+    for _ in 0u64 .. steps {
+        weight = weight * 0.9921875f32 - delta
+    }
+    weight
 }
 
 fn verify(
@@ -31,12 +51,18 @@ fn verify(
     device: bool,
     elements: u64,
     expected: f32,
-) -> Result[(u64, u64, u64), String] {
+) -> Result[(u64, u64, u64, u64), String] {
     let width = batch_size(row)
     if list.len(calls) != ITERS / width {
         return Error("incomplete step sequence")
     }
     let mut submitted = 0u64
+    let upload_per_call = if training(row) {
+        8 * width
+    } else {
+        0
+    }
+    let mut uploaded = 0u64
     let mut downloaded = 0u64
     let mut observed = 0u64
     for i in 0u64 .. list.len(calls) {
@@ -54,12 +80,13 @@ fn verify(
             if !device
                 || stats.generation != WARM + completed
                 || stats.submissions == 0
-                || stats.upload_bytes != 0
+                || stats.upload_bytes != upload_per_call
                 || stats.download_bytes != 4 * n * elements
                 || stats.download_chunks != n {
                 return Error("unexpected transfer at step \(completed)")
             }
             submitted += stats.submissions
+            uploaded += stats.upload_bytes
             downloaded += stats.download_bytes
         } else if device {
             return Error("missing transfer at step \(completed)")
@@ -73,29 +100,44 @@ fn verify(
             return Error("output size mismatch")
         }
         for j in 0u64 .. elements {
-            let want = if carry_row(row) {
+            let want = if training(row) {
+                trained_weight(j, WARM + completed)
+            } else if carry_row(row) {
                 let v: f32 = float.from_int(j + (WARM + completed) * (1 + j % 7))
                 v * 0.00006103515625f32
             } else {
                 expected
             }
-            if !float.eq(result[j], want) {
+            let matches = if training(row) {
+                float.abs(result[j] - want) <= 0.000002f32
+            } else {
+                float.eq(result[j], want)
+            }
+            if !matches {
                 return Error("step \(completed) element \(j) expected \(want), found \(result[j])")
             }
         }
     }
-    Ok((observed, submitted, downloaded))
+    Ok((observed, submitted, uploaded, downloaded))
 }
 
 fn inputs(row: String, n: u64) -> (List[f32], List[f32]) {
     let mut a = list.filled(n, 0.25f32)
     let mut b = list.filled(n, 0.5f32)
-    if carry_row(row) {
+    if carry_row(row) || training(row) {
         for j in 0u64 .. n {
             let state: f32 = float.from_int(j)
             let delta: f32 = float.from_int(1 + j % 7)
             a[j] = state / 16384.0f32
-            b[j] = delta / 16384.0f32
+            b[j] = if training(row) {
+                if j % 2 == 0 {
+                    1.0f32
+                } else {
+                    -1.0f32
+                }
+            } else {
+                delta / 16384.0f32
+            }
         }
     }
     (take a, take b)
@@ -108,7 +150,7 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
     let Some(engine) = args.get(argv, 1) else {
         return Error("missing engine")
     }
-    let (g, z, pair, expected, elements) = graph(row, N)?
+    let (g, work, pair, expected, elements) = graph(row, N)?
     let (a, b) = inputs(row, N * N)
     let mut vendor = 0u32
     let mut driver = 0u32
@@ -119,7 +161,10 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
         vendor = device.vendor_id
         driver = device.driver_version
         let config = gpu.Config(require_gpu: true, timeout_ns: 0)
-        let mut p = gpu.plan(f, g, [z], config)?
+        let mut p = match work {
+            Forward(z) => gpu.plan(f, g, [z], config)?,
+            Train(updates) => gpu.training_plan(f, g, updates, [], config)?,
+        }
         if carry_row(row) {
             gpu.carry(mut p, "x", 0)?
         }
@@ -143,7 +188,33 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
             list.push(mut calls, Call(results: take results, traffic: Some(stats)))
         }
         host.mono_ns(clock) - start
+    } else if engine == "cpu" && training(row) {
+        let Train(updates) = work else {
+            return Error("missing optimizer")
+        }
+        let mut p = tensor.training_plan(g, updates, [])?
+        tensor.supply(mut p, "x", a)?
+        tensor.supply(mut p, "y", b)?
+        for _ in 0u64 .. WARM {
+            tensor.train(mut p)?
+        }
+        let start = host.mono_ns(clock)
+        for i in 0u64 .. ITERS / width {
+            for _ in 0u64 .. width {
+                tensor.train(mut p)?
+            }
+            let results: List[List[f32]] = if observe(row, (i + 1) * width) {
+                [tensor.state(p, "x")?]
+            } else {
+                []
+            }
+            list.push(mut calls, Call(results: take results, traffic: None))
+        }
+        host.mono_ns(clock) - start
     } else if engine == "cpu" {
+        let Forward(z) = work else {
+            return Error("missing forward result")
+        }
         let mut p = tensor.plan(g, [z])?
         if carry_row(row) {
             tensor.carry(mut p, "x", 0)?
@@ -174,18 +245,31 @@ pub fn main(argv: Args, out: Stdout, clock: Clock, f: Foreign[gfx.Gfx]) -> Resul
     let (
         observations,
         submissions,
+        uploaded,
         downloaded,
     ) = verify(row, calls, engine == "gpu", elements, expected)?
     stdout.write_line(
-        out, "{\"row\":\"\(row)\",\"iters\":\(ITERS),\"run_ns\":\(elapsed),\"vendor\":\(vendor),\"driver\":\(driver),\"elements\":\(elements),\"observations\":\(observations),\"submissions\":\(submissions),\"download_bytes\":\(downloaded)}",
+        out, "{\"row\":\"\(row)\",\"iters\":\(ITERS),\"run_ns\":\(elapsed),\"vendor\":\(vendor),\"driver\":\(driver),\"elements\":\(elements),\"observations\":\(observations),\"submissions\":\(submissions),\"upload_bytes\":\(uploaded),\"download_bytes\":\(downloaded)}",
     )
         ?=> |_| "stdout failed"
     Ok(())
 }
 
-fn graph(row: String, side: u64) -> Result[(tensor.Graph, tensor.Value, bool, f32, u64), String] {
+fn graph(row: String, side: u64) -> Result[(tensor.Graph, Operation, bool, f32, u64), String] {
     let mut g = tensor.new()
     let x = tensor.input(mut g, "x", [side, side])?
+    if training(row) {
+        let gradient = tensor.input(mut g, "y", [side, side])?
+        let params = tensor.AdamConfig(
+            rate: 0.0625f32,
+            beta1: 0.5,
+            beta2: 0.75,
+            epsilon: 1.0f32,
+            decay: 0.125f32,
+        )
+        let updates = tensor.updates(mut g, [x], [gradient], tensor.AdamW(params))?
+        return Ok((take g, Train(take updates), true, 0.0f32, side * side))
+    }
     let pair = row == "matmul" || row == "chain" || carry_row(row)
     let n: f32 = float.from_int(side)
     let (z, expected, elements) = if pair {
@@ -207,5 +291,5 @@ fn graph(row: String, side: u64) -> Result[(tensor.Graph, tensor.Value, bool, f3
         }
         (tensor.reduce(mut g, tensor.Sum, x, [axis], false)?, n * 0.25f32, side)
     }
-    Ok((take g, z, pair, expected, elements))
+    Ok((take g, Forward(z), pair, expected, elements))
 }
