@@ -1797,10 +1797,15 @@ fn pr_place(b: ir.Body, a: ir.AddressId, top: List[u64], past: List[u64]) -> Opt
 // The slots an address leaves the plain whole-slot accesses through.
 fn exposed_slots(b: ir.Body) -> List[bool] {
     let mut slot_of: List[u64] = []
-    pr_exposed(b, mut slot_of, false)
+    pr_exposed(b, mut slot_of, false, true)
 }
 
-fn pr_exposed(b: ir.Body, mut slot_of: List[u64], candidates: bool) -> List[bool] {
+fn pr_exposed(
+    b: ir.Body,
+    mut slot_of: List[u64],
+    candidates: bool,
+    located: bool,
+) -> List[bool] {
     let mut out: List[bool] = []
     let slots = pr_slots(b)
     ir.fill(mut slot_of, list.len(b.addresses), PR_NONE)
@@ -1836,7 +1841,10 @@ fn pr_exposed(b: ir.Body, mut slot_of: List[u64], candidates: bool) -> List[bool
             ir.Place(address: a, fail: f) => if f != None {
                 pr_taint(mut out, slot_of, a)
             },
-            ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => pr_taint(mut out, slot_of, a),
+            ir.Locate(address: a, ..) => if located {
+                pr_taint(mut out, slot_of, a)
+            },
+            ir.Drop(address: a, ..) => pr_taint(mut out, slot_of, a),
             ir.Call(call: c) => {
                 let row = b.calls[int.widen(c.id)]
                 if let ir.Closure(a) = row.callee {
@@ -1889,7 +1897,7 @@ fn pr_taint(mut out: List[bool], slot_of: List[u64], a: ir.AddressId) {
 // Fields of a slot lie in the slots below it, so an exposed slot exposes every lower one.
 fn pr_candidates(b: ir.Body, mut slot_of: List[u64]) -> List[bool] {
     let mut good: List[bool] = ir.empty_list()
-    let exposed = pr_exposed(b, mut slot_of, true)
+    let exposed = pr_exposed(b, mut slot_of, true, true)
     ir.fill(mut good, list.len(exposed), true)
     let mut above = false
     let mut s = list.len(exposed)
@@ -2064,12 +2072,351 @@ fn pr_marks(w: ir.Body, slot_of: List[u64], n: u64) -> List[u64] {
     marks
 }
 
+// Clears the slots below a located one that none of its addresses gets as far as.
+fn pr_past_located(b: ir.Body, f: PrFlow, slot_of: List[u64], mut good: List[bool]) {
+    if !list.is_empty(b.slot_words) {
+        return
+    }
+    let mut behind = false
+    for s in slot_of {
+        behind = behind || s != PR_NONE && !good[s]
+    }
+    if !behind || !pr_locates(b) || !single_words(b) {
+        return
+    }
+    let mut again: List[u64] = []
+    let exposed = pr_exposed(b, mut again, true, false)
+    if list.is_empty(exposed) {
+        return
+    }
+    let PrLocated(ends: ends, ..) = pr_located(b, f, slot_of, list.len(exposed))
+    let mut floor = list.len(exposed)
+    let mut s = list.len(exposed)
+    while s > 0 {
+        s -= 1
+        if exposed[s] || ends[s] == PR_NONE {
+            return
+        }
+        floor = order.min(floor, int.saturating_sub(s + 1, (ends[s] + 7) / 8))
+        good[s] = s < floor
+    }
+}
+
+// The slot each value is an address in, at most how many bytes past it, and whether exactly so.
+// `ends` is how many bytes from each slot these addresses reach, or `PR_NONE` when one goes where
+// that is not known.
+type PrLocated {
+    home: List[u64],
+    past: List[u64],
+    exact: List[bool],
+    ends: List[u64]
+}
+
+fn pr_located(b: ir.Body, f: PrFlow, slot_of: List[u64], slots: u64) -> PrLocated {
+    let mut ends: List[u64] = []
+    ir.fill(mut ends, slots, 0)
+    let mut home: List[u64] = []
+    ir.fill(mut home, ir.names(b), PR_NONE)
+    let mut past: List[u64] = []
+    ir.fill(mut past, ir.names(b), 0)
+    let mut exact: List[bool] = []
+    ir.fill(mut exact, ir.names(b), true)
+    let made = made_at(b)
+    for t in f.order {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Locate(result: r, address: a) = b.insts[i] {
+                home[ir.value_name(r)] = slot_of[int.widen(a.id)]
+            } else if let ir.Binary(
+                op: ir.Add,
+                result: r,
+                left: l,
+                right: x,
+                fail: None,
+                ..,
+            ) = b.insts[i] {
+                let (from, by) = if home[ir.value_name(l)] == PR_NONE {
+                    (ir.value_name(x), l)
+                } else {
+                    (ir.value_name(l), x)
+                }
+                if home[from] != PR_NONE {
+                    if let Some(most) = pr_at_most(b, f, made, t, by) {
+                        home[ir.value_name(r)] = home[from]
+                        past[ir.value_name(r)] = past[from] + most
+                        exact[ir.value_name(r)] = exact[from] && pr_known(b, made, by) != None
+                    }
+                }
+            }
+        }
+    }
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for inst in view b.insts {
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        let (access, wide) = match inst {
+            ir.Binary(op: ir.Add, result: r, left: l, right: x, ..) => {
+                let to = home[ir.value_name(r)]
+                let sole = home[ir.value_name(l)] == PR_NONE || home[ir.value_name(x)] == PR_NONE
+                if to != PR_NONE && sole {
+                    continue
+                }
+                (PR_NONE, false)
+            }
+            ir.Read(address: a, result: v) => (int.widen(a.id), machine.is_wide(b, v)),
+            ir.Store(address: a, value: v) => {
+                list.push(mut uses, ir.value_name(v))
+                (int.widen(a.id), machine.is_wide(b, v))
+            }
+            ir.Place(address: a, fail: None) => (int.widen(a.id), false),
+            ir.Locate(result: r, address: a) => {
+                if slot_of[int.widen(a.id)] != PR_NONE && home[ir.value_name(r)] == PR_NONE {
+                    ends[slot_of[int.widen(a.id)]] = PR_NONE
+                }
+                (PR_NONE, false)
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => (PR_NONE, false),
+        }
+        if access == PR_NONE {
+            ir.operands(b, inst, mut uses, mut defs)
+        } else {
+            let row = b.addresses[access]
+            let reach = pr_lane_end(b, row)
+            if let ir.ValueBase(v) = row.base {
+                let s = home[ir.value_name(v)]
+                if s != PR_NONE && reach != PR_NONE && ends[s] != PR_NONE {
+                    let end = past[ir.value_name(v)] + if wide { reach + 8 } else { reach }
+                    ends[s] = order.max(ends[s], end)
+                } else if s != PR_NONE {
+                    ends[s] = PR_NONE
+                }
+            } else if let ir.BaseAddress(_) = row.base {
+                list.push(mut uses, int.widen::[u32, u64](b.values) + access)
+            }
+            for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+                if let ir.Index(v) | ir.Element(v) | ir.Byte(v) = b.steps[i] {
+                    list.push(mut uses, ir.value_name(v))
+                }
+            }
+        }
+        for u in uses {
+            pr_lost(b, home, u, mut ends)
+        }
+    }
+    let mut given: List[u64] = []
+    ir.fill(mut given, ir.names(b), 0)
+    for t in 0u64 .. list.len(b.blocks) {
+        pr_term_direct_uses(b, t, mut given)
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        pr_edge_arg_uses(b, ir.EdgeId(id: ir.narrow(e)), mut given)
+    }
+    for u in 0u64 .. list.len(given) {
+        if given[u] != 0 {
+            pr_lost(b, home, u, mut ends)
+        }
+    }
+    PrLocated(home: take home, past: take past, exact: take exact, ends: take ends)
+}
+
+// Reads what a frame word holds from the one constant stored in it, where the address of the word
+// is only read through.
+fn pr_settled_reads(mut w: ir.Body, mut k: Known) -> bool {
+    if !list.is_empty(w.slot_words) || !pr_locates(w) || !single_words(w) || !know_flow(w, mut k) {
+        return false
+    }
+    let Some(f) = view k.flow else {
+        return false
+    }
+    let mut slot_of: List[u64] = []
+    let exposed = pr_exposed(w, mut slot_of, true, false)
+    if list.is_empty(exposed) {
+        return false
+    }
+    let found = pr_located(w, f, slot_of, list.len(exposed))
+    let made = made_at(w)
+    let mut held: List[Option[u64]] = []
+    let mut stores: List[u64] = []
+    ir.fill(mut held, list.len(exposed), None)
+    ir.fill(mut stores, list.len(exposed), 0)
+    for t in 0u64 .. list.len(w.blocks) {
+        for i in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            let ir.Store(address: a, value: v) = w.insts[i] else {
+                continue
+            }
+            let s = slot_of[int.widen(a.id)]
+            if s != PR_NONE {
+                stores[s] += 1
+                if machine.is_wide(w, v) {
+                    stores[s] += 1
+                    if s > 0 {
+                        stores[s - 1] += 2
+                    }
+                }
+                held[s] = if t == 0 { pr_known(w, made, v) } else { None }
+            } else if let ir.ValueBase(x) = w.addresses[int.widen(a.id)].base {
+                let from = found.home[ir.value_name(x)]
+                if from != PR_NONE && found.ends[from] != PR_NONE {
+                    for n in 0u64 .. order.min(from + 1, (found.ends[from] + 7) / 8) {
+                        stores[from - n] += 2
+                    }
+                }
+            }
+        }
+    }
+    let mut lost = false
+    let mut s = list.len(exposed)
+    while s > 0 {
+        s -= 1
+        lost = lost || exposed[s] || found.ends[s] == PR_NONE
+        if lost || stores[s] != 1 {
+            held[s] = None
+        }
+    }
+    let mut changed = false
+    for i in 0u64 .. list.len(w.insts) {
+        let ir.Read(result: r, address: a) = w.insts[i] else {
+            continue
+        }
+        let row = w.addresses[int.widen(a.id)]
+        let ir.ValueBase(v) = row.base else {
+            continue
+        }
+        let from = found.home[ir.value_name(v)]
+        let end = pr_lane_end(w, row)
+        if from == PR_NONE
+            || end == PR_NONE
+            || !found.exact[ir.value_name(v)]
+            || machine.is_wide(w, r) {
+            continue
+        }
+        let (width, signed) = if row.steps.len == 0 {
+            (8u64, false)
+        } else if let ir.Lane(width: n, signed: signed, ..) = w.steps[int.widen(row.steps.start)] {
+            (int.widen(n), signed)
+        } else {
+            (8, false)
+        }
+        let at = found.past[ir.value_name(v)] + end - width
+        if at / 8 > from || at % 8 + width > 8 || signed {
+            continue
+        }
+        if let Some(bits) = held[from - at / 8] {
+            let down = 64 - 8 * width
+            w.insts[i] = ir.Const(result: r, bits: bits >> 8 * (at % 8) << down >> down)
+            changed = true
+        }
+    }
+    changed
+}
+
+fn pr_lost(b: ir.Body, home: List[u64], name: u64, mut ends: List[u64]) {
+    let values: u64 = int.widen(b.values)
+    let mut u = name
+    while u >= values {
+        let row = b.addresses[u - values]
+        for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+            if let ir.Index(v) | ir.Element(v) | ir.Byte(v) = b.steps[i] {
+                if home[ir.value_name(v)] != PR_NONE {
+                    ends[home[ir.value_name(v)]] = PR_NONE
+                }
+            }
+        }
+        u = match row.base {
+            ir.ValueBase(v) => ir.value_name(v),
+            ir.BaseAddress(x) => ir.address_name(b, x),
+            ir.SlotBase(..)
+                | ir.FunctionBase(..)
+                | ir.DataBase(..)
+                | ir.StackBase
+                | ir.ContextBase => return,
+        }
+    }
+    if home[u] != PR_NONE {
+        ends[home[u]] = PR_NONE
+    }
+}
+
+// Where an access of up to one word ends, counted from the base of its address.
+fn pr_lane_end(b: ir.Body, row: ir.AddressRow) -> u64 {
+    if row.steps.len == 0 {
+        return 8
+    }
+    if row.steps.len != 1 {
+        return PR_NONE
+    }
+    match b.steps[int.widen(row.steps.start)] {
+        ir.Field(n) => int.widen::[u32, u64](n) * 8 + 8,
+        ir.Lane(offset: o, width: w, ..) => int.widen::[u32, u64](o) + int.widen(w),
+        ir.Index(..) | ir.Element(..) | ir.Byte(..) | ir.Deref => PR_NONE,
+    }
+}
+
+// A bound on a distance in block `t`: a constant, or a loop's count times one.
+fn pr_at_most(b: ir.Body, f: PrFlow, made: List[u64], t: u64, v: ir.ValueId) -> Option[u64] {
+    let most = 1048576u64
+    let k = made[ir.value_name(v)]
+    if k == PR_NONE {
+        return None
+    }
+    if let ir.Const(bits: n, ..) = b.insts[k] {
+        return if n <= most { Some(n) } else { None }
+    }
+    let ir.Binary(op: ir.Mul, left: l, right: x, ..) = b.insts[k] else {
+        return None
+    }
+    let by = pr_known(b, made, x)?
+    for h in 0u64 .. list.len(f.headers) {
+        if !f.headers[h] || pr_param_index(b, h, l) == PR_NONE {
+            continue
+        }
+        let ir.Branch(condition: c, yes: y, ..) = b.blocks[h].term else {
+            return None
+        }
+        let test = made[ir.value_name(c)]
+        let stay: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+        if test == PR_NONE || list.len(f.preds[stay]) != 1 || !pr_dominates(f.idom, stay, t) {
+            return None
+        }
+        let ir.Compare(op: ir.Lt, ty: ir.U64, left: count, right: n, ..) = b.insts[test] else {
+            return None
+        }
+        let turns = pr_known(b, made, n)?
+        return if count == l && turns != 0 && turns <= most && by <= most {
+            Some((turns - 1) * by)
+        } else {
+            None
+        }
+    }
+    None
+}
+
+fn pr_known(b: ir.Body, made: List[u64], v: ir.ValueId) -> Option[u64] {
+    let k = made[ir.value_name(v)]
+    if k == PR_NONE {
+        return None
+    }
+    if let ir.Const(bits: n, ..) = b.insts[k] {
+        Some(n)
+    } else {
+        None
+    }
+}
+
 // Whether some slot needs no frame word, and whether that changed an access. `refused` has the
 // mark of each slot an earlier run over the same flow kept in the frame. Slots do not decide
 // about each other, so one with that mark still is refused again.
 fn pr_promote(mut w: ir.Body, f: PrFlow, mut refused: List[u64]) -> (bool, bool) {
     let mut slot_of: List[u64] = ir.empty_list()
     let mut good = pr_candidates(w, mut slot_of)
+    pr_past_located(w, f, slot_of, mut good)
     if !list.contains(good, true) {
         return (false, false)
     }

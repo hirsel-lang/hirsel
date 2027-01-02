@@ -5041,7 +5041,7 @@ fn tested_input(b: ir.Body, mut known: Known, take input: LoopInput) -> Option[i
 }
 
 fn tested_round(b: ir.Body, mut known: Known, take input: LoopInput) -> Option[ir.Body] {
-    let short = short_loops(b, mut known, mut input)
+    let short = short_loops(b, false, mut known, mut input)
     if option.is_some(view short) {
         input = NeedFlow
     }
@@ -5165,9 +5165,10 @@ const SHORT_WRITTEN: u64 = 384
 
 // The values each copy of a turn knows once its count does, and addresses in the frame that far.
 // A table that only constants went into, before the loop, gives constants.
-fn unrolled_words(b: ir.Body, q: Turning, count: u64) -> List[bool] {
+fn unrolled_words(b: ir.Body, s: Sums, q: Turning, u: Turned, count: u64) -> List[bool] {
     let mut settled: List[bool] = []
     ir.fill(mut settled, int.widen(b.values), false)
+    counted_words(b, s, q, mut settled)
     let mut slot: List[u64] = []
     ir.fill(mut slot, int.widen(b.values), PR_NONE)
     settled[count] = true
@@ -5221,48 +5222,95 @@ fn unrolled_words(b: ir.Body, q: Turning, count: u64) -> List[bool] {
             }
         }
     }
-    // A value joined from several ways is known when each way passes a known one.
-    let mut joined: List[bool] = []
-    ir.fill(mut joined, int.widen(b.values), false)
-    let mut vague = clone(joined)
-    let mut edges: List[u64] = []
-    for t in q.blocks {
-        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
-            let x = ir.value_name(ir.param(b, t, i))
-            if t != q.head && joined[x] && !vague[x] {
-                settled[x] = true
-            }
+    let mut based: List[bool] = []
+    ir.fill(mut based, int.widen(b.values), false)
+    for a in b.addresses {
+        if let ir.ValueBase(v) = a.base {
+            based[ir.value_name(v)] = true
         }
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Binary(result: r, left: l, right: x, ..)
-                | ir.Compare(result: r, left: l, right: x, ..) = b.insts[i] {
-                settled[ir.value_name(r)] = settled[ir.value_name(l)] && settled[ir.value_name(x)]
-            } else if let ir.Read(result: r, address: a) = b.insts[i] {
-                let v = address_value(b, a)
-                let from = settled_slot(b, slot, a)
-                settled[
-                    ir.value_name(r)
-                ] = from != PR_NONE && table[from] && (v == PR_NONE || settled[v])
-            } else if let ir.Call(call: c) = b.insts[i] && settled_call(b, i, settled) {
-                let made = b.calls[int.widen(c.id)].results
-                settled[ir.value_name(b.pool[int.widen(made.start)])] = true
-            }
-        }
-        ir.clear(mut edges)
-        rw_term_edges(b, t, mut edges)
-        for e in edges {
-            let to: u64 = int.widen(b.edges[e].target.id)
-            let args = b.edges[e].args
-            for i in 0u64 .. int.widen(args.len) {
-                let x = ir.value_name(ir.param(b, to, i))
-                joined[x] = true
-                if !settled[ir.value_name(b.pool[int.widen(args.start) + i])] {
-                    vague[x] = true
+    }
+    let mut more = true
+    while more {
+        more = settle_params(b, q, mut settled)
+        for t in q.blocks {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                let (r, known) = if let ir.Binary(
+                    op: op,
+                    result: r,
+                    left: l,
+                    right: x,
+                    ..,
+                ) = b.insts[i] {
+                    let (left, right) = (ir.value_name(l), ir.value_name(x))
+                    let near = op == ir.Add && based[ir.value_name(r)]
+                    let from = near && !made_in(u, left)
+                    let by = near && !made_in(u, right)
+                    (r, (settled[left] || from) && (settled[right] || by))
+                } else if let ir.Compare(result: r, left: l, right: x, ..) = b.insts[i] {
+                    (r, settled[ir.value_name(l)] && settled[ir.value_name(x)])
+                } else if let ir.Read(result: r, address: a) = b.insts[i] {
+                    let v = address_value(b, a)
+                    let from = settled_slot(b, slot, a)
+                    (r, from != PR_NONE && table[from] && (v == PR_NONE || settled[v]))
+                } else if let ir.Call(call: c) = b.insts[i] && settled_call(b, i, settled) {
+                    (b.pool[int.widen(b.calls[int.widen(c.id)].results.start)], true)
+                } else {
+                    continue
+                }
+                if known && !settled[ir.value_name(r)] {
+                    settled[ir.value_name(r)] = true
+                    more = true
                 }
             }
         }
     }
     settled
+}
+
+// The words a loop carries from a constant by a constant step.
+fn counted_words(b: ir.Body, s: Sums, q: Turning, mut settled: List[bool]) {
+    if list.len(q.back) != 1 {
+        return
+    }
+    let args = b.edges[q.back[0]].args
+    for i in 0u64 .. int.widen(args.len) {
+        let param = ir.param(b, q.head, i)
+        let next = ir.value_name(b.pool[int.widen(args.start) + i])
+        if s.root[next] == ir.value_name(param) && entry_word(b, s, q, param) != None {
+            settled[ir.value_name(param)] = true
+        }
+    }
+}
+
+// A block inside the turn knows what every way into it hands over already known.
+fn settle_params(b: ir.Body, q: Turning, mut settled: List[bool]) -> bool {
+    let mut open: List[bool] = []
+    ir.fill(mut open, int.widen(b.values), false)
+    for e in b.edges {
+        let t: u64 = int.widen(e.target.id)
+        if !q.inside[t] || t == q.head {
+            continue
+        }
+        for i in 0u64 .. int.widen(e.args.len) {
+            if !settled[ir.value_name(b.pool[int.widen(e.args.start) + i])] {
+                open[ir.value_name(ir.param(b, t, i))] = true
+            }
+        }
+    }
+    let mut more = false
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let v = ir.value_name(ir.param(b, t, i))
+            if !open[v] && !settled[v] {
+                settled[v] = true
+                more = true
+            }
+        }
+    }
+    more
 }
 
 // The first slot of the frame array an address lies in.
@@ -5311,7 +5359,13 @@ fn short_turn(b: ir.Body, q: Turning, leaf_exits: List[u64]) -> Option[(u64, u64
 
 // `unroll_loops` for the loops it had to leave: one around a loop it unrolled, and one whose
 // turns work on vectors. Longer ones stay, since those gain more from whole vectors.
-fn short_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.Body] {
+// `nested` only takes one around a loop it unrolled, where knowing the count removes half the work.
+fn short_loops(
+    b: ir.Body,
+    nested: bool,
+    mut known: Known,
+    mut input: LoopInput,
+) -> Option[ir.Body] {
     if b.packed.len != 0 {
         return None
     }
@@ -5343,12 +5397,18 @@ fn short_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.
         let Some((size, packs)) = short_turn(b, q, leaf_exits) else {
             continue
         }
-        if packs * plan.trip > SHORT_PACKS || size * plan.trip > SHORT_WRITTEN {
+        let (most, written) = if nested {
+            (UNROLL_MAX_INSTS, UNROLL_MAX_RAW_INSTS)
+        } else {
+            (SHORT_INSTS, SHORT_WRITTEN)
+        }
+        if packs * plan.trip > SHORT_PACKS || size * plan.trip > written || nested && packs != 0 {
             continue
         }
-        if size * plan.trip > SHORT_INSTS {
-            let left = size - loop_size(b, q) + turn_size(b, q, unrolled_words(b, q, plan.count))
-            if left * plan.trip > SHORT_INSTS {
+        if nested || size * plan.trip > most {
+            let settled = unrolled_words(b, s, q, u, plan.count)
+            let left = size - loop_size(b, q) + turn_size(b, q, settled)
+            if left * plan.trip > most || nested && left * 2 > size {
                 continue
             }
             // What a table holds is only known once the first round read it.
@@ -5362,8 +5422,15 @@ fn short_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.
         }
     }
     let mut w = owned?
-    if let Some(take kept) = without_unreached(w, mut known) {
+    let mut shared: List[bool] = []
+    ir.fill(mut shared, list.len(w.blocks), false)
+    if let Some(take kept) = prune_blocks(w, mut shared) {
         w = take kept
+    }
+    if nested {
+        if let Some(take joined) = joined_blocks(w, shared, AnyWork) {
+            w = take joined
+        }
     }
     for _ in 0u64 .. rounds {
         let Ok(Simplified(body: take simple, ..)) = rw_simplify(w) else {
@@ -5371,6 +5438,9 @@ fn short_loops(b: ir.Body, mut known: Known, mut input: LoopInput) -> Option[ir.
         }
         if let Some(take next) = simple {
             w = take next
+        }
+        if nested {
+            let _ = pr_settled_reads(mut w, mut known)
         }
         if let Some(take kept) = promote(w, mut known) {
             w = take kept
