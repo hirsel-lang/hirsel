@@ -32,7 +32,8 @@ type Worker {
     handoff_moved: u32,
     ext: WorkerExt,
     registry: TaskShard,
-    registry_padding: Inline[u64, 5],
+    handoff_run: u64,
+    registry_padding: Inline[u64, 4],
     pages: Inline[WorkerPages, 7]
 }
 
@@ -486,10 +487,53 @@ fn link_unit(q: u64, t: u64) noalloc {
     rt.store64(q + 8, t)
 }
 
+// Units that one owner spawned in a row form runs of at most run_limit. The
+// first unit of a run names the last one in its low bits and their number in the high byte,
+// so a thief moves the run without a look at the units in it. A unit that has not started
+// has no timer, so the word is free.
+@private_kernel
+fn run_limit() -> u64 noalloc {
+    64
+}
+
+@private_kernel
+fn run_slot(t: u64) -> u64 noalloc {
+    unit_timer(t) + rt.offset_of(TimerNode, at)
+}
+
+@private_kernel
+fn fresh_run(t: u64) -> u64 noalloc {
+    if rt.borrow(DirectTask, t).sp == 0 {
+        rt.load64(run_slot(t))
+    } else {
+        0
+    }
+}
+
+// The caller holds the lock of `w` and has not linked `t` yet.
+@private_kernel
+fn extend_run(w: u64, t: u64) noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let run = if a.handoff_run == 0 { 0 } else { rt.load64(run_slot(a.handoff_run)) }
+    if run != 0
+        && (run & 0xffffffffffffff) == a.handoff_tail
+        && (run >> 56) < run_limit() {
+        rt.store64(run_slot(a.handoff_run), (run - a.handoff_tail) + t + (1 << 56))
+        rt.store64(run_slot(t), 0)
+    } else {
+        a.handoff_run = t
+        rt.store64(run_slot(t), (1 << 56) | t)
+    }
+}
+
 @private_kernel
 fn unlink_head(q: u64) -> u64 noalloc {
     let t = rt.load64(q)
     let next = rt.borrow(DirectTask, t).waiter
+    let run = fresh_run(t)
+    if (run >> 56) > 1 {
+        rt.store64(run_slot(next), run - (1 << 56))
+    }
     rt.atomic_store64(q, next, Release)
     if next == 0 {
         rt.store64(q + 8, 0)
@@ -532,10 +576,12 @@ fn schedule_spawn(pool: u64, unit: u64, t: u64) noalloc {
         if shared {
             spin_lock(owner)
         }
-        let claim = handoff_claim(0, a.index, shared)
+        // A claim in transit names no queue that a thief would have to correct.
+        let claim = handoff_claim(0, a.index, false)
         let slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
         rt.atomic_store64(slot, claim, Release)
         rt.atomic_store64(owner + handoff_last_slot(), 0, Relaxed)
+        extend_run(owner, t)
         link_unit(owner + rt.offset_of(Worker, handoffs), t)
         a.handoff_depth = a.handoff_depth + 1u32
         trace_handoff_post(owner, t, claim, shared)
@@ -787,6 +833,7 @@ fn publish_handoffs(w: u64) -> u64 noalloc {
         rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + count, Release)
         rt.atomic_store64(w + rt.offset_of(Worker, handoffs), 0, Release)
         a.handoff_tail = 0
+        a.handoff_run = 0
         a.handoff_depth = 0u32
         if empty {
             mark_ready(a.pool, a.index, true)
@@ -1468,6 +1515,9 @@ fn take_handoff(w: u64, shared: bool) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
     a.handoff_budget = a.handoff_budget + 1u32
     let slot = unlink_head(w + rt.offset_of(Worker, handoffs))
+    if a.handoff_run == slot {
+        a.handoff_run = if (fresh_run(slot) >> 56) > 1 { a.handoffs } else { 0 }
+    }
     rt.atomic_store64(w + handoff_last_slot(), 0, Relaxed)
     if a.handoff_moved != 0u32 {
         a.handoff_moved = a.handoff_moved - 1u32
