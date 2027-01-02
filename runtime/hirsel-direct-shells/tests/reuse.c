@@ -769,7 +769,7 @@ static uint8_t ring(Context *ctx, void *result, void *input) {
     return 0;
 }
 
-// Woken fibers run before a ready sibling, in the order they woke.
+// Fibers that a sibling wakes first in a chain run behind a ready sibling, in the order they woke.
 static void wake_order(Context *ctx) {
     ran = 0;
     HirselCoreValueLayout word = {8, 8, 8, NULL};
@@ -788,7 +788,8 @@ static void wake_order(Context *ctx) {
         assert(!hirsel_core_receiver_drop(ctx, bell[i].receiver));
     }
     assert(ran == Bells + 1);
-    for (unsigned i = 0; i <= Bells; ++i) assert(order[i] == i);
+    assert(order[0] == Bells);
+    for (unsigned i = 0; i < Bells; ++i) assert(order[i + 1] == i);
 }
 
 static unsigned joined_before_peer;
@@ -1362,10 +1363,30 @@ static Word mapped_pages(void) {
     return pages;
 }
 
+#if defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include "held.c"
+
+// A large list grows by moving its pages, with a recording of the tasks as without.
+static void moved_growth(Context *ctx) {
+    enum { Size = 4 << 20 };
+    unsigned char *old = hirsel_core_alloc(ctx, NULL, Size, 8, Size, false, 0).pointer;
+    assert(old);
+    memset(old, 0x5a, Size);
+    Word carrier[] = {(Word)old, Size, Size}, *block = (Word *)old;
+    assert(!madvise((void *)block[-4], block[-3], MADV_DONTDUMP));
+    unsigned char *data = hirsel_core_grow_cold(ctx, carrier, 2 * Size, 8, 1, 2 * Size, 2 * Size, Size,
+                                                Size, false, 0).pointer;
+    assert(data && (Word)data == carrier[0] && carrier[2] == 2 * Size && still_held(data));
+    assert(data[0] == 0x5a && data[Size - 1] == 0x5a);
+    unsigned char *last = data + 2 * Size - 1;
+    mark_held(last);
+    hirsel_core_free(data, 2 * Size);
+    assert(!still_held(data) && !still_held(last));
+}
+
 // Keep a slab and two buffers live while the address space is full. A larger
 // request needs the unused tail of the batch back. At idle even an unrelated
 // mapping must fit without having to ask the allocator to reclaim it.
-#if defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 static enum { HostPressure, GrantPressure, Idle } batch_release;
 static uint8_t batch_room(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     assert(cfg && out);
@@ -1407,6 +1428,8 @@ static uint8_t batch_room(Context *ctx, const HirselCoreProcessConfig *cfg, Hirs
     assert(remaining(ctx) == room);
     hirsel_core_client_drop(ctx, c.sender);
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    // A recording covers the first run of a process, which is this one.
+    if (batch_release == HostPressure) moved_growth(ctx);
     return 0;
 }
 #endif
