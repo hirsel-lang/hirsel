@@ -1,0 +1,623 @@
+type Job {
+    root: Dir,
+    shell: HostExec,
+    shard: String,
+    out: String,
+    cpus: List[String],
+    scale: u64,
+    repeats: u64,
+}
+
+type CaseSpec {
+    name: String,
+    rounds: u64,
+    cores: u64,
+    has_latency: u64,
+}
+
+type Sample {
+    elapsed_ns: u64,
+    ops: u64,
+    digest: String,
+    p50_ns: u64,
+    p99_ns: u64,
+    p999_ns: u64,
+    cycles_u: u64,
+    cycles_k: u64,
+    insn_u: u64,
+    insn_k: u64,
+    csw: u64,
+    rss_kib: u64,
+    futex: u64,
+}
+
+type GapRow {
+    name: String,
+    cores: u64,
+    held_out: bool,
+    valid: bool,
+    time_ratio: f64,
+    cycles_ratio: f64,
+    line: String,
+}
+
+type Mean {
+    sum: f64,
+    count: u64,
+}
+
+fn rel_path(s: String) -> Result[String, String] {
+    let Some(rest) = string.strip_prefix(s, "/") else {
+        return Error("use an absolute path for \(s)")
+    }
+    Ok(string.from(rest))
+}
+
+fn read_all(d: Dir, file: String) -> Result[String, String] {
+    let mut s = ""
+    std.file.read_string(d, mut s, rel_path(file)?) ?=> |_| "cannot read \(file)"
+    Ok(take s)
+}
+
+fn write_out(j: Job, name: String, data: String) -> Result[(), String] {
+    std.file.write(j.root, rel_path("\(j.out)/\(name)")?, string.as_bytes(data))
+        ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn split_sep(line: String, sep: String) -> List[String] {
+    let mut cells: List[String] = []
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(line, at, sep) {
+        at = next
+        list.push(mut cells, string.from(part))
+    }
+    take cells
+}
+
+fn parse_u64(s: String) -> Result[u64, String] {
+    let trimmed = string.trim(s)
+    let n: u64 = int.parse(trimmed) ?=> |_| "invalid integer: \(trimmed)"
+    Ok(n)
+}
+
+fn parse_u64_or_zero(s: String) -> u64 {
+    let trimmed = string.trim(s)
+    match int.parse::[u64](trimmed) {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
+}
+
+fn exec_cmd(
+    j: Job,
+    cwd: String,
+    log_name: String,
+    env_set: List[(String, Bytes)],
+    words: List[String],
+) -> Result[String, String] {
+    let file = "\(j.out)/\(log_name)"
+    let mut argv: List[Bytes] = [clone(string.as_bytes(file))]
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let mut env_pairs: List[(String, Bytes)] = [("LC_ALL", b"C")]
+    for (k, v) in env_set {
+        list.push(mut env_pairs, (clone(k), clone(v)))
+    }
+    let cmd = HostCommand(
+        args: take argv,
+        inherit_env: true,
+        set: take env_pairs,
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Null,
+        stdout: Null,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let Spawned(
+        take child,
+        _,
+        _,
+        _,
+    ) = exec.host_shell(j.shell, "exec \"$@\" >\"$0\"", cmd) ?=> |_| "cannot launch \(words[0])"
+    let mut p = take child
+    match exec.wait(mut p, Never) {
+        Ok(Exited(0)) => read_all(j.root, file),
+        Ok(Exited(n)) => Error("\(words[0]) exited \(n) (\(file))"),
+        Ok(Signalled(n)) => Error("\(words[0]) signalled \(n) (\(file))"),
+        Error(_) => Error("cannot wait for \(words[0])"),
+    }
+}
+
+fn is_held_out(name: String) -> bool {
+    let digest = std.sha256.hash(string.as_bytes(name))
+    (digest[31] & 1u8) == 0u8
+}
+
+fn cpu_slice(cpus: List[String], cores: u64) -> Result[String, String] {
+    if list.len(cpus) < cores || cores == 0 {
+        return Error("need \(cores) CPUs, only \(list.len(cpus)) provided")
+    }
+    let mut s = ""
+    for i in 0u64 .. cores {
+        if i > 0 {
+            string.push(mut s, ",")
+        }
+        string.push(mut s, cpus[i])
+    }
+    Ok(take s)
+}
+
+fn parse_catalog(text: String) -> Result[List[CaseSpec], String] {
+    let mut out: List[CaseSpec] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let trimmed = string.trim(line)
+        if trimmed == "" {
+            continue
+        }
+        let f = split_sep(string.from(trimmed), "\t")
+        if list.len(f) != 4 || f[0] == "" {
+            return Error("invalid list row: \(trimmed)")
+        }
+        list.push(
+            mut out,
+            CaseSpec(
+                name: clone(f[0]),
+                rounds: parse_u64(f[1])?,
+                cores: parse_u64(f[2])?,
+                has_latency: parse_u64(f[3])?,
+            ),
+        )
+    }
+    if list.len(out) == 0 {
+        return Error("empty list")
+    }
+    Ok(take out)
+}
+
+fn check_catalogs(a: List[CaseSpec], b: List[CaseSpec], label: String) -> Result[(), String] {
+    if list.len(a) != list.len(b) {
+        return Error("\(label) list length mismatch")
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].name != b[i].name
+            || a[i].rounds != b[i].rounds
+            || a[i].cores != b[i].cores
+            || a[i].has_latency != b[i].has_latency {
+            return Error("\(label) list mismatch at \(a[i].name)")
+        }
+    }
+    Ok(())
+}
+
+fn parse_perf(text: String) -> (u64, u64, u64, u64, u64) {
+    let mut cyc_u = 0u64
+    let mut cyc_k = 0u64
+    let mut insn_u = 0u64
+    let mut insn_k = 0u64
+    let mut csw = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let f = split_sep(string.from(line), ",")
+        if list.len(f) < 3 {
+            continue
+        }
+        let val = parse_u64_or_zero(f[0])
+        let ev = string.trim(f[2])
+        if string.contains(ev, "cycles") && string.contains(ev, ":u") {
+            cyc_u += val
+        } else if string.contains(ev, "cycles") && string.contains(ev, "/u") {
+            cyc_u += val
+        } else if string.contains(ev, "cycles") && string.contains(ev, ":k") {
+            cyc_k += val
+        } else if string.contains(ev, "cycles") && string.contains(ev, "/k") {
+            cyc_k += val
+        } else if string.contains(ev, "instructions") && string.contains(ev, ":u") {
+            insn_u += val
+        } else if string.contains(ev, "instructions") && string.contains(ev, "/u") {
+            insn_u += val
+        } else if string.contains(ev, "instructions") && string.contains(ev, ":k") {
+            insn_k += val
+        } else if string.contains(ev, "instructions") && string.contains(ev, "/k") {
+            insn_k += val
+        } else if string.contains(ev, "context-switches") {
+            csw += val
+        }
+    }
+    (cyc_u, cyc_k, insn_u, insn_k, csw)
+}
+
+fn parse_futex(text: String) -> u64 {
+    let mut total = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let trimmed = string.trim(line)
+        if !string.contains(trimmed, "futex") {
+            continue
+        }
+        let mut toks: List[String] = []
+        let mut p = 0u64
+        while let Some((part, nxt)) = string.next_split(string.from(trimmed), p, " ") {
+            p = nxt
+            if part != "" {
+                list.push(mut toks, string.from(part))
+            }
+        }
+        if list.len(toks) >= 5 && toks[list.len(toks) - 1] == "futex" {
+            total += parse_u64_or_zero(toks[3])
+        }
+    }
+    total
+}
+
+fn run_one(
+    j: Job,
+    bin: String,
+    cpu_mask: String,
+    rounds: u64,
+    name: String,
+    cores: u64,
+) -> Result[Sample, String] {
+    let perf_file = "\(j.out)/perf.csv"
+    let rss_file = "\(j.out)/rss.txt"
+    let out_text = exec_cmd(
+        j,
+        clone(j.shard),
+        "sample.out",
+        [],
+        [
+            "taskset",
+            "-c",
+            clone(cpu_mask),
+            "perf",
+            "stat",
+            "-x,",
+            "-o",
+            clone(perf_file),
+            "-e",
+            "cycles:u,cycles:k,instructions:u,instructions:k,context-switches",
+            "--",
+            "/usr/bin/time",
+            "-f",
+            "%M",
+            "-o",
+            clone(rss_file),
+            clone(bin),
+            "\(rounds)",
+            clone(name),
+            "\(cores)",
+        ],
+    )?
+    let f = split_sep(string.from(string.trim(out_text)), "\t")
+    if list.len(f) != 7 || f[0] != name {
+        return Error("bad sample line for \(name): \(out_text)")
+    }
+    let perf_text = read_all(j.root, perf_file)?
+    let rss_text = read_all(j.root, rss_file)?
+    let (cyc_u, cyc_k, insn_u, insn_k, csw) = parse_perf(perf_text)
+    Ok(Sample(
+        elapsed_ns: parse_u64(f[1])?,
+        ops: parse_u64(f[2])?,
+        digest: clone(f[3]),
+        p50_ns: parse_u64(f[4])?,
+        p99_ns: parse_u64(f[5])?,
+        p999_ns: parse_u64(f[6])?,
+        cycles_u: cyc_u,
+        cycles_k: cyc_k,
+        insn_u: insn_u,
+        insn_k: insn_k,
+        csw: csw,
+        rss_kib: parse_u64_or_zero(rss_text),
+        futex: 0u64,
+    ))
+}
+
+fn count_futex(
+    j: Job,
+    bin: String,
+    cpu_mask: String,
+    rounds: u64,
+    name: String,
+    cores: u64,
+) -> Result[u64, String] {
+    let f_file = "\(j.out)/futex.txt"
+    let _ = exec_cmd(
+        j,
+        clone(j.shard),
+        "futex.out",
+        [],
+        [
+            "taskset",
+            "-c",
+            clone(cpu_mask),
+            "strace",
+            "-f",
+            "-c",
+            "-e",
+            "trace=futex",
+            "-o",
+            clone(f_file),
+            clone(bin),
+            "\(rounds)",
+            clone(name),
+            "\(cores)",
+        ],
+    )?
+    let text = read_all(j.root, f_file)?
+    Ok(parse_futex(text))
+}
+
+fn fmt_f64(v: f64, prec: u64) -> String {
+    let mut s = ""
+    std.float.push_fixed64(mut s, v, prec)
+    take s
+}
+
+fn geomean(m: Mean) -> String {
+    if m.count == 0 {
+        return "-"
+    }
+    let denom: f64 = float.from_int(m.count)
+    fmt_f64(std.float.exp(m.sum / denom), 3)
+}
+
+fn empty_sample() -> Sample {
+    Sample(
+        elapsed_ns: 0,
+        ops: 0,
+        digest: "",
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+        cycles_u: 0,
+        cycles_k: 0,
+        insn_u: 0,
+        insn_k: 0,
+        csw: 0,
+        rss_kib: 0,
+        futex: 0,
+    )
+}
+
+fn worse_first(a: GapRow, b: GapRow) -> Order {
+    order.compare(order.key_f64(b.time_ratio), order.key_f64(a.time_ratio))
+}
+
+fn run(root: Dir, shell: HostExec, out: Stdout, a: List[String]) -> Result[(), String] {
+    if list.len(a) < 6 {
+        return Error("usage: run HIRSEL CARGO GO CPUS OUT SHARD [--long] [--repeats N]")
+    }
+    let hirsel_bin = clone(a[0])
+    let cargo_bin = clone(a[1])
+    let go_bin = clone(a[2])
+    let cpus = split_sep(clone(a[3]), ",")
+    let out_dir = clone(a[4])
+    let shard_dir = clone(a[5])
+    let mut scale = 1u64
+    let mut repeats = 3u64
+    let mut idx = 6u64
+    while idx < list.len(a) {
+        if a[idx] == "--long" {
+            scale = 4u64
+        } else if a[idx] == "--repeats" && idx + 1 < list.len(a) {
+            idx += 1
+            repeats = parse_u64(a[idx])?
+        }
+        idx += 1
+    }
+    let j = Job(
+        root: root,
+        shell: shell,
+        shard: clone(shard_dir),
+        out: clone(out_dir),
+        cpus: take cpus,
+        scale: scale,
+        repeats: repeats,
+    )
+    let _ = std.dir.create_dir_all(j.root, rel_path(j.out)?) ?=> |_| "cannot create \(j.out)"
+
+    let _ = exec_cmd(
+        j,
+        clone(j.shard),
+        "build_hi.log",
+        [],
+        [
+            take hirsel_bin,
+            "build",
+            ".",
+            "--target-cpu",
+            "x86-64-v3",
+            "-o",
+            "\(j.out)/hi",
+        ],
+    )?
+    let _ = exec_cmd(
+        j,
+        "\(j.shard)/tokio",
+        "build_tokio.log",
+        [("RUSTFLAGS", b"-C target-cpu=x86-64-v3")],
+        [
+            take cargo_bin,
+            "build",
+            "--release",
+            "--offline",
+            "--target-dir",
+            "\(j.out)/cargo-target",
+        ],
+    )?
+    let _ = exec_cmd(
+        j,
+        clone(j.shard),
+        "copy_tokio.log",
+        [],
+        ["cp", "\(j.out)/cargo-target/release/corpus-async-sync-tokio", "\(j.out)/tokio"],
+    )?
+    let _ = exec_cmd(
+        j,
+        "\(j.shard)/go",
+        "build_go.log",
+        [],
+        [take go_bin, "build", "-o", "\(j.out)/go", "."],
+    )?
+
+    let hi_list = parse_catalog(exec_cmd(j, clone(j.shard), "hi.list", [], ["\(j.out)/hi", "list"])?)?
+    let tokio_list = parse_catalog(
+        exec_cmd(j, clone(j.shard), "tokio.list", [], ["\(j.out)/tokio", "list"])?,
+    )?
+    let go_list = parse_catalog(exec_cmd(j, clone(j.shard), "go.list", [], ["\(j.out)/go", "list"])?)?
+    check_catalogs(hi_list, tokio_list, "tokio")?
+    check_catalogs(hi_list, go_list, "go")?
+
+    let bins = ["\(j.out)/hi", "\(j.out)/tokio", "\(j.out)/go"]
+    let eng_names = ["hirsel", "tokio", "go"]
+    let mut raw = "engine\tkernel\tcores\theld_out\telapsed_ns\tops\tns_per_op\tdigest\tcycles_u\tcycles_k\ttotal_cycles\tinsn_u\tinsn_k\tcsw\tfutex\trss_kib\tp50_ns\tp99_ns\tp999_ns\n"
+    let mut full = "row\tcores\theld_out\tours_ns_op\ttokio_ns_op\tgo_ns_op\ttime_ratio\tcycles_ratio\tours_cyc_u\tours_cyc_k\ttokio_tot_cyc\tgo_tot_cyc\tours_insn\tours_csw\tours_futex\ttokio_futex\tgo_futex\tours_rss_kib\ttokio_rss_kib\tgo_rss_kib\tp50_ns\tp99_ns\tp999_ns\tdigest_ok\n"
+    let mut gap_rows: List[GapRow] = []
+    let mut mined_time = Mean(sum: 0.0, count: 0)
+    let mut mined_cyc = Mean(sum: 0.0, count: 0)
+    let mut held_time = Mean(sum: 0.0, count: 0)
+    let mut held_cyc = Mean(sum: 0.0, count: 0)
+    let mut all_ok = true
+
+    for c in hi_list {
+        let rounds = c.rounds * j.scale
+        let mask = cpu_slice(j.cpus, c.cores)?
+        let held = is_held_out(c.name)
+        let mut best = [empty_sample(), empty_sample(), empty_sample()]
+        let mut digest = ""
+        let mut ops_ref = 0u64
+        let mut valid = true
+
+        for rep in 0u64 .. j.repeats {
+            for k in 0u64 .. 3 {
+                let ei = (rep + k) % 3
+                let s = run_one(j, bins[ei], mask, rounds, c.name, c.cores)?
+                if digest == "" {
+                    digest = clone(s.digest)
+                    ops_ref = s.ops
+                } else if s.digest != digest || s.ops != ops_ref {
+                    valid = false
+                }
+                let ns_op: f64 = float.from_int(s.elapsed_ns) / float.from_int(s.ops)
+                let tot_c = s.cycles_u + s.cycles_k
+                string.push(
+                    mut raw,
+                    "\(eng_names[ei])\t\(c.name)\t\(c.cores)\t\(held)\t\(s.elapsed_ns)\t\(s.ops)\t\(fmt_f64(ns_op, 2))\t\(s.digest)\t\(s.cycles_u)\t\(s.cycles_k)\t\(tot_c)\t\(s.insn_u)\t\(s.insn_k)\t\(s.csw)\t0\t\(s.rss_kib)\t\(s.p50_ns)\t\(s.p99_ns)\t\(s.p999_ns)\n",
+                )
+                if best[ei].elapsed_ns == 0 || s.elapsed_ns < best[ei].elapsed_ns {
+                    best[ei] = take s
+                }
+            }
+        }
+        for ei in 0u64 .. 3 {
+            best[ei].futex = count_futex(j, bins[ei], mask, rounds, c.name, c.cores)?
+        }
+
+        let hi_ns: f64 = float.from_int(best[0].elapsed_ns) / float.from_int(best[0].ops)
+        let tk_ns: f64 = float.from_int(best[1].elapsed_ns) / float.from_int(best[1].ops)
+        let go_ns: f64 = float.from_int(best[2].elapsed_ns) / float.from_int(best[2].ops)
+        let peer_ns = if tk_ns < go_ns { tk_ns } else { go_ns }
+        let time_ratio = hi_ns / peer_ns
+
+        let hi_cyc = best[0].cycles_u + best[0].cycles_k
+        let tk_cyc = best[1].cycles_u + best[1].cycles_k
+        let go_cyc = best[2].cycles_u + best[2].cycles_k
+        let peer_cyc = if tk_cyc < go_cyc { tk_cyc } else { go_cyc }
+        let cyc_ratio: f64 = if peer_cyc > 0 {
+            float.from_int(hi_cyc) / float.from_int(peer_cyc)
+        } else {
+            0.0
+        }
+
+        let faster_peer = if tk_ns < go_ns { "vs Tokio" } else { "vs Go" }
+        let note = if c.has_latency != 0 {
+            "\(faster_peer); p50/p99/p99.9=\(best[0].p50_ns)/\(best[0].p99_ns)/\(best[0].p999_ns)ns; futex=\(best[0].futex)/\(best[1].futex)/\(best[2].futex); rss=\(best[0].rss_kib)KiB"
+        } else {
+            "\(faster_peer); csw=\(best[0].csw); futex=\(best[0].futex)/\(best[1].futex)/\(best[2].futex); rss=\(best[0].rss_kib)KiB"
+        }
+
+        let hi_insn = best[0].insn_u + best[0].insn_k
+        string.push(
+            mut full,
+            "\(c.name)\t\(c.cores)\t\(held)\t\(fmt_f64(hi_ns, 2))\t\(fmt_f64(tk_ns, 2))\t\(fmt_f64(go_ns, 2))\t\(fmt_f64(time_ratio, 3))\t\(fmt_f64(cyc_ratio, 3))\t\(best[0].cycles_u)\t\(best[0].cycles_k)\t\(tk_cyc)\t\(go_cyc)\t\(hi_insn)\t\(best[0].csw)\t\(best[0].futex)\t\(best[1].futex)\t\(best[2].futex)\t\(best[0].rss_kib)\t\(best[1].rss_kib)\t\(best[2].rss_kib)\t\(best[0].p50_ns)\t\(best[0].p99_ns)\t\(best[0].p999_ns)\t\(valid)\n",
+        )
+        let gap_line = "\(c.name)\t\(c.cores)\t\(fmt_f64(hi_ns, 2))\t\(fmt_f64(tk_ns, 2))\t\(fmt_f64(go_ns, 2))\t\(fmt_f64(time_ratio, 3))x\t\(fmt_f64(cyc_ratio, 3))x\t\(note)\n"
+
+        if valid {
+            if held {
+                held_time.sum += std.float.ln(time_ratio)
+                held_time.count += 1
+                if cyc_ratio > 0.0 {
+                    held_cyc.sum += std.float.ln(cyc_ratio)
+                    held_cyc.count += 1
+                }
+            } else {
+                mined_time.sum += std.float.ln(time_ratio)
+                mined_time.count += 1
+                if cyc_ratio > 0.0 {
+                    mined_cyc.sum += std.float.ln(cyc_ratio)
+                    mined_cyc.count += 1
+                }
+            }
+        } else {
+            all_ok = false
+        }
+
+        list.push(
+            mut gap_rows,
+            GapRow(
+                name: clone(c.name),
+                cores: c.cores,
+                held_out: held,
+                valid: valid,
+                time_ratio: time_ratio,
+                cycles_ratio: cyc_ratio,
+                line: take gap_line,
+            ),
+        )
+    }
+
+    list.sort_stable(mut gap_rows, worse_first)
+    let mut gaps = "row\tcores\tours\tTokio\tGo\ttime\ttotal cycles\tnote\n"
+    for r in gap_rows {
+        if !r.held_out {
+            string.push(mut gaps, r.line)
+        }
+    }
+    string.push(
+        mut gaps,
+        "held-out-geomean\t-\t-\t-\t-\t\(geomean(held_time))x\t\(geomean(held_cyc))x\t\(held_time.count) held-out kernels (names omitted)\n",
+    )
+
+    write_out(j, "raw.tsv", raw)?
+    write_out(j, "full.tsv", full)?
+    write_out(j, "gaps.tsv", gaps)?
+    stdout.write(
+        out,
+        "mined(\(mined_time.count)) time=\(geomean(mined_time))x cycles=\(geomean(mined_cyc))x  held-out(\(held_time.count)) time=\(geomean(held_time))x cycles=\(geomean(held_cyc))x\n",
+    ) ?=> |_| "stdout failed"
+    if !all_ok {
+        return Error("digest mismatch detected, see raw.tsv")
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, root: Dir, shell: HostExec, out: Stdout, err: Stderr) -> Result[(), Exit] {
+    let mut a: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut a, string.from(option.unwrap(args.get(argv, i))))
+    }
+    match run(root, shell, out, a) {
+        Ok(()) => Ok(()),
+        Error(e) => {
+            let _ = stderr.write(err, "async-sync-run: \(e)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
