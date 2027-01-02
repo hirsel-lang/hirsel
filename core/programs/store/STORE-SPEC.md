@@ -2903,9 +2903,7 @@ AP21 defines the open order, including step 8 for recovered resident rows, in [t
 
 ### 11.12a Maintenance: `store.tend` (TEND-1–TEND-9)
 
-Maintenance belongs to Store. It covers the cut (AP16) and projector work (§1.14). The application neither paces it nor yields for it. The models are `proofs/store/README.md` "The tended cut".
-
-The listing below replaced `Limits` (§1.5 "Keyset pages") and `Fold.apply` (§1.14), and deleted `project_step` and `project_fold_step`.
+Store schedules cuts (AP16), removals and projector work (§1.14). Runner drives maintenance between writes and on idle turns. A direct Db owner supplies those turns. See “The tended cut” in `proofs/store/README.md`.
 
 ```hirsel signatures store/store
 pub type Limits: shareable + send { rows: u64, byte_limit: u64, postings: u64 }
@@ -2913,26 +2911,28 @@ pub type Fold[E: inert + send, K, V, A]: send { env: E,
         apply: StaticFn[fn(mut Tx, E, mut FoldPage[K, V]) -> Result[(), A] nowait],   // one page; reports its postings to `next_change`
         merge: StaticFn[fn(mut Tx, E, Merge, Limits) -> Result[Option[Bytes], A] nowait],
         drop: StaticFn[fn(mut Tx, E, u32, Limits) -> Result[bool, A] nowait] }
-pub type CutStage = Pin | Participants | Staging | Account | Lineage | Closure | Frames | Layout | Lists | Emit | Retire | Publish | Install | Remove
+pub type CutStage = Pin | Hydrate | Load | IndexTables | IndexDirectory | Participants | Staging | Account | Lineage | Closure | Frames | Layout | Lists | Emit | Retire | Publish | Install | Remove
 pub type Tended = Cut(CutStage) | Removed(u64) | Projected(String, Stepped) | Idle   // what this call did
 pub type Debt { did: Tended, cut: Option[CutStage], journal: u64, tail: u64, merges: u64, retiring: u64, removals: u64 }
 pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]]
-pub fn idle(d: Debt) -> bool                                                     // every count 0 and `cut` None
+pub fn tend_one(mut db: Db, limits: Limits) -> Result[Tended, ProjectError[Error]]
+pub fn head_cut_waiting(db: Db) -> bool
+pub fn idle(d: Debt) -> bool
 ```
 
-<a id="tend-1"></a>**TEND-1. One entry point.** `tend(mut db, limits)` runs at most one quantum (TEND-2) of the debt class TEND-9 selects. It then yields its task to the scheduler once before returning. It returns what it did (`did`) and the debt that remains. The owner's loop is: serve urgent work, call `tend`, and block on its own input while `idle(debt)`. Debt grows only through the owner's own calls on `db`, or a Follower projector's source. A Follower projector that has stepped `Idle` owes no debt, but its source advances with no call on `db`, so `tend` lets it look: it is served in its projector round-robin turn (TEND-9), and a `tend` with no class owed steps the next such projector, which reads its follower and returns `Idle` or takes up the new versions. So Store needs no channel of its own, and an owner that follows a source calls `tend` on its own cadence even while `idle(debt)`. `tend` is the only maintenance entry point:
-- `project_step` and `project_fold_step` are deleted. `rebuild` and `projector_names` stay.
-- No commit, read or call runs a quantum, except as TEND-5 and TEND-6 say.
+<a id="tend-1"></a>**TEND-1. One scheduler.** `tend(mut db, limits)` runs at most one quantum (TEND-2) of the class TEND-9 selects. It returns control to the owner's loop with the work done (`did`) and the debt that remains. `tend_one` runs the same quantum and returns only `did`, avoiding the walk over projectors for a debt report. A quantum can wait for I/O. Commits, reads and calls run no quantum except as TEND-5 and TEND-6 specify.
 
-`Debt`'s counts are these:
-- `cut`: the stage of the cut in flight, or None.
-- `journal`: U, the uncovered journal bytes (AP15).
-- `tail`: over every registered projector, the source versions past its image.
-- `merges`: open or due merges.
-- `retiring`: generations in `retiring`.
-- `removals`: names in published removal plans not yet unlinked.
+When serving ready calls, the owner can interleave maintenance. `head_cut_waiting(db)` is true when the cut would wait for a worker or for the pinned frames and rotation at Retire, journal room exceeds the largest observed gap, and dirty images still have room. In that case the owner can serve another ready call first. A false result can also mean pressure requires progress. A Head with unreleased writes observes `tend_gate` before the quantum (TEND-6).
 
-A `tend` with no debt makes no commit and no cut, yields, and returns an idle `Debt`; with a Follower projector registered, its `did` is that projector's look.
+When ready work runs out, call `tend` even if the cut is waiting. Handle any error. Otherwise continue until `idle(debt)` or new input. An idle owner can wait for input unless it follows a source that can advance independently. Schedule another turn for Followers even while idle. A quiet Follower gets its round-robin turn and a call with no class owed lets one such Follower look for new versions. With no such Follower and no class owed, the call returns `Idle` without a commit or cut.
+
+`idle(debt)` holds when `cut` is None and `tail`, `merges`, `retiring` and `removals` are zero. Neither `did` nor `journal` enters that test. Use `durable` to wait for a commit.
+
+- `cut` reports the stage in flight, `Pin` when a cut is ready to start, or `Remove` for pending location releases.
+- `journal` reports U, the uncovered journal bytes (AP15). U can stay positive between cuts.
+- `tail` estimates work over projectors that owe a step. Each contributes at least one, or the main head version minus its last observed published position if greater. An unobserved projector contributes one. A missing published image counts from position zero.
+- `merges` and `retiring` count open merges and retiring generations in those observed rows. Projectors paused by an export lease contribute nothing to these three counts.
+- `removals` counts names left to visit in published removal plans (TEND-7).
 
 <a id="tend-2"></a>**TEND-2. A quantum is bounded in deterministic steps, Q.** Q is metered by MEM-30 steps on the Db task and charged to no call (§13.11). Wall-clock appears only in the end-to-end tripwire. Q is a formula with no new setting:
 - **A cut quantum** does at most `limits.rows` units and at most one sync, and writes at most max(`limits.byte_limit`, one frame) bytes. A unit is one of the following:

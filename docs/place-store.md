@@ -130,9 +130,17 @@ A projector keeps derived tables current with a source `Table[K, V]`, either `Lo
 
 1. Declare the reserved cursor table with `store.projection(mut d, "search_index")?` and register the projector with `store.projector(mut d, decl, source, Local, fold, store.cadence(), steps)?`.
 2. Each `Fold` supplies three capture-free `StaticFn` callbacks (`apply`, `merge`, `drop`) over an `inert + send` environment.
-3. `store.tend(mut db, limits)` advances cuts, removals and projectors in bounded quanta. Runner calls `tend` automatically on idle turns.
-4. Readers inspect `store.live(store.projection_row(tx, decl)?, store.binding(source, branch))` for published generations and overlay `store.read_tail(tx, decl, source, resume, limits)` for uncommitted-to-projector head changes.
+3. Runner advances cuts, removals and projectors between writes and on idle turns. If you own the Db directly, [drive maintenance](#driving-maintenance) yourself.
+4. Read published generations with `store.live(store.projection_row(tx, decl)?, store.binding(source, branch))`. For a Local source, overlay changes since publication with `store.read_tail(tx, decl, source, resume, limits)` in the same transaction. Follow `next` until the last page. If the image or tail is `None`, read the source directly.
 5. Projectors deliver **net** changes between versions in key order. Consumers needing every individual event should tail a `Log[V]` or `SeqTable[V]`.
+
+### Driving maintenance
+
+Each `store.tend(mut db, limits)` call advances at most one step and returns the remaining debt. A step can wait for I/O.
+
+- **Between writes** offer one step when `!store.head_cut_waiting(db)`. If the hint is true, serve ready work first. Store still enforces backpressure. Owners that batch unreleased writes must also observe `store.tend_gate(mut db)` before the step.
+- **When ready work runs out** call `tend` even if the cut is waiting. Continue until `store.idle(debt)` or an error. Handle errors as they occur. An idle Store can have uncovered journal bytes, and `store.durable` is the way to wait for a commit.
+- **With a Follower** schedule another turn even when idle. Its source can advance independently.
 
 ### Live Runner queries
 
