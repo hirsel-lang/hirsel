@@ -4181,10 +4181,72 @@ fn read_formula(a: &[usize], s: usize) -> usize {
     h
 }
 
+struct Version {
+    key: usize,
+    left: Option<std::rc::Rc<Version>>,
+    right: Option<std::rc::Rc<Version>>,
+}
+fn with_key(at: &Option<std::rc::Rc<Version>>, key: usize) -> std::rc::Rc<Version> {
+    use std::rc::Rc;
+    let Some(v) = at else {
+        return Rc::new(Version { key, left: None, right: None });
+    };
+    if key < v.key {
+        let left = with_key(&v.left, key);
+        Rc::new(Version { key: v.key, left: Some(left), right: v.right.clone() })
+    } else if key > v.key {
+        let right = with_key(&v.right, key);
+        Rc::new(Version { key: v.key, left: v.left.clone(), right: Some(right) })
+    } else {
+        v.clone()
+    }
+}
+fn nearest(v: &Version, key: usize) -> usize {
+    if v.key == key {
+        key
+    } else if key < v.key {
+        below(&v.left, key, v.key)
+    } else {
+        below(&v.right, key, v.key)
+    }
+}
+fn below(at: &Option<std::rc::Rc<Version>>, key: usize, last: usize) -> usize {
+    match at {
+        Some(v) => nearest(v, key),
+        None => last,
+    }
+}
+fn path_copies(a: &[usize], s: usize) -> usize {
+    let mut versions = Vec::with_capacity(1024);
+    let mut tree = None;
+    for i in 0..1024 {
+        let next = with_key(&tree, a[s + i] & 65535);
+        versions.push(next.clone());
+        tree = Some(next);
+    }
+    let mut h = 0;
+    for i in 0..1024 {
+        h = mix(h, nearest(&versions[a[i] & 1023], a[s + i + 1024] & 65535));
+    }
+    h
+}
+fn window_index(a: &[usize], s: usize) -> usize {
+    let mut places = std::collections::HashMap::with_capacity(512);
+    let mut h = 0;
+    for i in 0..4096 {
+        if i >= 512 {
+            places.remove(&(a[s + i - 512] & 16383));
+        }
+        let key = a[s + i] & 16383;
+        h = mix(h, places.get(&key).copied().unwrap_or(4096));
+        places.insert(key, i);
+    }
+    mix(h, places.len())
+}
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args[0] == "list" {
-        print!("reconstruct_audio\t28\npredict_audio\t27\nreconstruct_video\t95\nencode_video\t11\nwindowed_spectrum\t16\nregister_histogram\t11\nstack_expressions\t13\nbeta_reduce\t43\nlexical_eval\t22\nread_formula\t50\nitem_closure\t94\nparser_tables\t51\ntree_cover\t29\ndispatch_coverage\t21\npattern_scan\t20\ntext_extensions\t15\nterm_queries\t11\nrewrite_predicates\t35\ntolerant_diff\t8\nbinary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\n");
+        print!("reconstruct_audio\t28\npredict_audio\t27\nreconstruct_video\t95\nencode_video\t11\nwindowed_spectrum\t16\nregister_histogram\t11\nstack_expressions\t13\nbeta_reduce\t43\nlexical_eval\t22\nread_formula\t50\nitem_closure\t94\nparser_tables\t51\ntree_cover\t29\ndispatch_coverage\t21\npattern_scan\t20\ntext_extensions\t15\nterm_queries\t11\nrewrite_predicates\t35\ntolerant_diff\t8\nbinary_sum\t76\ntree_sort\t20\nquick_sort\t26\nbitonic_sort\t20\ngravity_walk\t32\npath_match\t15\nackermann\t28\nfibonacci\t51\ntakeuchi\t15\nprefix_flips\t14\ntilings\t76\nexpressions\t45\nheap_sort\t20\nbubble_sort\t21\nconnect_four\t17\ndomino_game\t684\nmove_search\t23\nanagram_count\t8\nblock_sort\t14\nquad_edges\t62\ninsertion_tour\t12\nspanning_tree\t11\nfield_gather\t74\npatient_queues\t18\nepoch_stalls\t27\nassociative_recall\t98\ntrellis\t29\npair_force\t10\npole_sum\t59\nenergy_grid\t20\nsturm_roots\t11\npolynomial_roots\t54\nlimb_fibonacci\t90\nlist_reverse\t195\nlist_filter\t207\nhash_probe\t67\nhash_merge\t92\nword_frequency\t33\ntoggle_calls\t51\ntoggle_alloc\t93\ncongruential\t111\nsix_loops\t60\nreverse_copy\t120\nreverse_accumulate\t347\nconcatenate\t210\nreversed_lines\t192\ncolumn_sum\t97\nword_count\t122\ndictionary\t127\nmoments\t328\nskip_search\t419\napprox_match\t312\nlowercase\t165\nduplicate_xor\t646\ncount_bits\t49\nbit_reverse\t111\nfeedback_register\t371\nreflected_crc\t84\npivot_lu\t244\nstencil_product\t48\nneighbor_average\t167\nred_black\t138\npressure_step\t124\nflux_sweep\t124\nhomogeneous_points\t111\nedge_gradient\t197\nsimilar_area\t4\ninteger_root\t13\nsphere_hits\t44\ncircumcenter\t125\nconstrained_load\t15\nblocked_product\t75\ninteger_product\t85\nsingle_product\t70\nmatrix_four\t159\nspectral_power\t28\nrepeated_divide\t126\nwidened_dot\t347\ngradient_noise\t26\ncircle_fraction\t305\npartial_series\t54\norbit_anomaly\t31\nlens_trace\t35\nrational_integral\t362\nalternating_integral\t454\nsine_integral\t157\ncosine_integral\t87\ntangent_integral\t47\nsine_cosine\t74\nreciprocal_integral\t165\nweighted_sine\t66\ninstruction_search\t37\njump_moves\t20\nstream_stats\t46\nplacement_cost\t31\nsymbol_addresses\t37\ngrammar_closure\t386\ndeclarators\t24\nlexical_tokens\t37\ntoken_classes\t84\ncommon_opponents\t31\ngroup_liberties\t48\nrelocations\t217\nplot_transform\t347\nregister_machine\t39\nalias_expand\t31\ncolumn_widths\t177\ndecimal_multiply\t38\nsparse_prim\t15\npartition_gains\t105\nmaze_wave\t44\nfloat_sort\t19\nunrolled_hash\t151\nconstant_sum\t340\ninvariant_sum\t233\nfloat_sum\t416\nweighted_bases\t34\nprefix_code\t14\nrecord_update\t132\nfloating_records\t112\npoisoned_board\t153\nmaximum\t467\nsort_unique\t21\nopcode_dispatch\t109\nparameter_update\t32\naudio_transform\t20\nline_breaks\t57\ncomplex_fft\t96\nadaptive_decode\t37\nadaptive_encode\t33\npredictor_taps\t13\npitch_lag\t10\nbeam_sum\t59\ninverse_blocks\t40\ndisparity_codes\t73\nstream_permutation\t126\nword_feedback\t33\nfeistel_boxes\t47\nfeistel_words\t106\nmessage_schedule\t25\nrotating_add\t97\ncolumn_rounds\t54\npath_copies\t24\nwindow_index\t60\n");
         return;
     }
     let reps: usize = args[0].parse().unwrap();
@@ -4352,6 +4414,8 @@ fn main() {
         "message_schedule" => (512, message_schedule),
         "rotating_add" => (512, rotating_add),
         "column_rounds" => (128, column_rounds),
+        "path_copies" => (1024, path_copies),
+        "window_index" => (4096, window_index),
         _ => std::process::exit(2),
     };
     let mut state = 594143usize;
