@@ -2733,6 +2733,42 @@ type FoldInputs {
     doubles: Option[DoubleParts]
 }
 
+// The product of even 32-bit lanes that gives all 64 bits of a product of words in these ranges.
+fn wide_product(a: Option[(i64, i64)], d: Option[(i64, i64)]) -> Option[String] {
+    let (Some((al, ah)), Some((dl, dh))) = (a, d) else {
+        return None
+    }
+    let (low, high) = (order.min(al, dl), order.max(ah, dh))
+    if low >= -2147483648 && high <= 2147483647 {
+        Some("wide_i32")
+    } else if low >= 0 && high <= 4294967295 {
+        Some("wide_u32")
+    } else {
+        None
+    }
+}
+
+fn fold_word_range(nodes: List[FoldNode], at: u64) -> Option[(i64, i64)] {
+    if let FoldBits(n) = nodes[at].atom {
+        let word = rw_as_signed(n)
+        return Some((word, word))
+    }
+    let FoldCast(x, signed) = nodes[at].atom else {
+        return None
+    }
+    let top: i64 = match nodes[x].ty {
+        ir.I8 | ir.U8 => 255,
+        ir.I16 | ir.U16 => 65535,
+        ir.I32 | ir.U32 => 4294967295,
+        ir.I64 | ir.U64 => return None,
+    }
+    if signed {
+        Some((-(top / 2) - 1, top / 2))
+    } else {
+        Some((0i64, top))
+    }
+}
+
 fn fold_values(
     mut w: ir.Body,
     mut g: Front,
@@ -2805,12 +2841,9 @@ fn fold_values(
                 FoldUnary(op, l) => map_transform(mut w, mut g, op, width, data[l][i], false),
                 FoldSquare(l, by) => {
                     let x = data[l][i / 2]
-                    let zero = lane_op2(mut w, mut g, "zero", [])
-                    let neg = lane_binary(mut w, mut g, "sub_i32", zero, x)
-                    let magnitude = lane_binary(mut w, mut g, "max_i32", x, neg)
                     let part = if i % 2 == 0 { "low_i32" } else { "high_i32" }
-                    let word = lane_binary(mut w, mut g, part, magnitude, zero)
-                    let square = fold_binary(mut w, mut g, ir.Mul, ir.U64, word, word)
+                    let word = lane_binary(mut w, mut g, part, x, x)
+                    let square = lane_binary(mut w, mut g, "wide_i32", word, word)
                     width_shifted(mut w, mut g, "shr_i64", square, by)
                 }
                 FoldShift(
@@ -2825,7 +2858,18 @@ fn fold_values(
                     let table = swap_table(mut w, mut g, width)
                     lane_binary(mut w, mut g, "pick_i8", data[l][i], table)
                 }
-                FoldOp(op, l, r) => fold_binary(mut w, mut g, op, node.ty, data[l][i], data[r][i]),
+                FoldOp(op, l, r) => {
+                    let short = if op == ir.Mul && width == 8 {
+                        wide_product(fold_word_range(plan.nodes, l), fold_word_range(plan.nodes, r))
+                    } else {
+                        None
+                    }
+                    if let Some(name) = short {
+                        lane_binary(mut w, mut g, name, data[l][i], data[r][i])
+                    } else {
+                        fold_binary(mut w, mut g, op, node.ty, data[l][i], data[r][i])
+                    }
+                }
                 FoldChoice(
                     mask,
                     x,
@@ -3596,25 +3640,19 @@ fn fold_pieces(
             x = lane_binary(mut w, mut g, "sad_i8", x, identity)
         } else if let WordProducts(_, r, signed) = input {
             let y = data[r][i]
-            for name in ["low_i32", "high_i32"] {
-                let a = lane_binary(mut w, mut g, name, x, identity)
-                let d = lane_binary(mut w, mut g, name, y, identity)
-                let product = fold_binary(mut w, mut g, ir.Mul, ir.U64, a, d)
-                ir.push(mut pieces, product)
+            let name = if signed {
+                "wide_i32"
+            } else {
+                "wide_u32"
             }
-            if signed {
-                let sx = width_shifted(mut w, mut g, "sar_i32", x, 31)
-                let sy = width_shifted(mut w, mut g, "sar_i32", y, 31)
-                let a = lane_binary(mut w, mut g, "and", sx, y)
-                let b = lane_binary(mut w, mut g, "and", sy, x)
-                let adjust = lane_binary(mut w, mut g, "add_i32", a, b)
-                let lo = width_shifted(mut w, mut g, "shl_i64", adjust, 32)
-                let mask = fold_splat(mut w, mut g, 0xffffffff00000000, 8)
-                let hi = lane_binary(mut w, mut g, "and", adjust, mask)
-                let delta = lane_binary(mut w, mut g, "add_i64", lo, hi)
-                let last = list.len(pieces) - 1
-                pieces[last] = lane_binary(mut w, mut g, "sub_i64", pieces[last], delta)
+            let high = width_shifted(mut w, mut g, "shr_i64", x, 32)
+            let other = if x.lo == y.lo && x.hi == y.hi {
+                high
+            } else {
+                width_shifted(mut w, mut g, "shr_i64", y, 32)
             }
+            ir.push(mut pieces, lane_binary(mut w, mut g, name, x, y))
+            ir.push(mut pieces, lane_binary(mut w, mut g, name, high, other))
             continue
         } else if let PairProducts(l, r) = input {
             if width < 4 {
