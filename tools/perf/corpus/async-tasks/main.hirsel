@@ -1,0 +1,642 @@
+const STOP: u64 = 18446744073709551615
+
+const UNIT_BUDGET: u64 = 65536
+
+const LOCAL_BUDGET: u64 = 4096
+
+type Packet64: cross + plain {
+    w: Inline[u64, 8]
+}
+
+type BenchOut {
+    ops: u64,
+    digest: u64,
+    elapsed_ns: u64,
+    has_latency: bool,
+    p50_ns: u64,
+    p99_ns: u64,
+    p999_ns: u64,
+}
+
+fn mix64(x: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(x, 6364136223846793005u64), 1442695040888963407u64) ^ (x >> 17)
+}
+
+fn fnv_work(seed: u64, iters: u64) -> u64 {
+    let mut h = seed ^ 14695981039346656037u64
+    for i in 0u64 .. iters {
+        h = int.wrapping_mul(h ^ (i + 1), 1099511628211u64)
+    }
+    h
+}
+
+fn percentile_stats(mut lat: List[u64]) -> (u64, u64, u64) {
+    let n = list.len(lat)
+    if n == 0 {
+        return (0, 0, 0)
+    }
+    list.sort_ordered(mut lat)
+    let p50 = lat[(n * 50) / 100]
+    let p99 = lat[(n * 99) / 100]
+    let p999 = lat[(n * 999) / 1000]
+    (p50, p99, p999)
+}
+
+fn skynet_budget(size: u64) -> u64 {
+    if size <= 1 {
+        return 1024u64
+    }
+    let child = skynet_budget(size / 10)
+    10 * (child + 768) + 2048
+}
+
+fn skynet_node(tasks: Tasks, num: u64, size: u64) -> u64 {
+    if size <= 1 {
+        return num
+    }
+    let sub = size / 10
+    let cb = skynet_budget(sub)
+    let mut children: List[Task[u64]] = list.with_capacity(10)
+    for i in 0u64 .. 10 {
+        list.push(
+            mut children,
+            task.spawn(tasks, bytes cb, tasks, num + i * sub, sub, skynet_node),
+        )
+    }
+    let mut sum = 0u64
+    while let Some(take h) = list.pop(mut children) {
+        sum += result.unwrap(task.join(take h))
+    }
+    sum
+}
+
+fn skynet_100k_1c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t1 = provide.tasks(tasks, 1)
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let got = skynet_node(t1, 0, 100000)
+        if got != 4999950000u64 {
+            fail("skynet_100k_1c mismatch: \(got)")
+        }
+        digest = int.wrapping_add(digest, got)
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * 111110,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn fib_budget(n: u64) -> u64 {
+    if n < 2 {
+        return 1024u64
+    }
+    let mut a = 1024u64
+    let mut b = 1024u64
+    for _ in 2u64 .. n + 1 {
+        let next = a + b + 1536u64
+        a = b
+        b = next
+    }
+    b
+}
+
+fn fib_node(tasks: Tasks, n: u64) -> u64 {
+    if n < 2 {
+        return n
+    }
+    let cb = fib_budget(n - 1)
+    let h = task.spawn(tasks, bytes cb, tasks, n - 1, fib_node)
+    let y = fib_node(tasks, n - 2)
+    let x = result.unwrap(task.join(take h))
+    x + y
+}
+
+fn fib_fork_join_1c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t1 = provide.tasks(tasks, 1)
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let got = fib_node(t1, 21)
+        if got != 10946u64 {
+            fail("fib_fork_join_1c mismatch: \(got)")
+        }
+        digest = int.wrapping_add(digest, got)
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * 17710,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn batch_leaf(take x: u64) -> u64 {
+    mix64(x)
+}
+
+fn spawn_many_batch_4c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t4 = provide.tasks(tasks, 4)
+    let count = 4096u64
+    let mut digest = 0u64
+    let mut jobs: List[Task[u64]] = list.with_capacity(count)
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let base = r * count
+        for i in 0u64 .. count {
+            list.push(mut jobs, task.spawn_unit(t4, bytes UNIT_BUDGET, base + i, batch_leaf))
+        }
+        while let Some(take h) = list.pop(mut jobs) {
+            digest = int.wrapping_add(digest, result.unwrap(task.join(take h)))
+        }
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * count,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn pong_local(take rx: Receiver[u64], take tx: Sender[u64], count: u64) -> u64 {
+    let mut seen = 0u64
+    for _ in 0u64 .. count {
+        let v = result.unwrap(channel.receive(rx))
+        result.unwrap(channel.send(tx, v + 1))
+        seen += 1
+    }
+    seen
+}
+
+fn actor_ping_pong_1c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t1 = provide.tasks(tasks, 1)
+    let iters = 20000u64
+    let mut lat: List[u64] = list.with_capacity(rounds * iters)
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let (ping_tx, ping_rx) = channel.new::[u64](1)
+        let (pong_tx, pong_rx) = channel.new::[u64](1)
+        let peer = task.spawn(t1, bytes LOCAL_BUDGET, take ping_rx, take pong_tx, iters, pong_local)
+        let base = r * iters
+        for i in 0u64 .. iters {
+            let t0 = host.mono_ns(c)
+            result.unwrap(channel.send(ping_tx, base + i))
+            let reply = result.unwrap(channel.receive(pong_rx))
+            list.push(mut lat, host.mono_ns(c) - t0)
+            digest = int.wrapping_add(digest, reply)
+        }
+        let done = result.unwrap(task.join(take peer))
+        if done != iters {
+            fail("actor_ping_pong_1c count mismatch")
+        }
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    let (p50_ns, p99_ns, p999_ns) = percentile_stats(mut lat)
+    BenchOut(ops: rounds * iters, digest, elapsed_ns, has_latency: true, p50_ns, p99_ns, p999_ns)
+}
+
+fn pong_unit(take setup: Client[Client[u64]], take tx: Client[u64], count: u64) -> u64 {
+    let (ping_tx, ping_rx) = result.unwrap(conn.new::[u64](1, bytes 0))
+    result.unwrap(conn.send(setup, take ping_tx))
+    let mut seen = 0u64
+    for _ in 0u64 .. count {
+        let v = result.unwrap(conn.receive(ping_rx))
+        result.unwrap(conn.send(tx, v + 1))
+        seen += 1
+    }
+    seen
+}
+
+fn actor_ping_pong_2c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t2 = provide.tasks(tasks, 2)
+    let iters = 10000u64
+    let mut lat: List[u64] = list.with_capacity(rounds * iters)
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let (setup_tx, setup_rx) = result.unwrap(conn.new::[Client[u64]](1, bytes 0))
+        let (pong_tx, pong_rx) = result.unwrap(conn.new::[u64](1, bytes 0))
+        let peer = task.spawn_unit(t2, bytes UNIT_BUDGET, take setup_tx, take pong_tx, iters, pong_unit)
+        let ping_tx = result.unwrap(conn.receive(setup_rx))
+        let base = r * iters
+        for i in 0u64 .. iters {
+            let t0 = host.mono_ns(c)
+            result.unwrap(conn.send(ping_tx, base + i))
+            let reply = result.unwrap(conn.receive(pong_rx))
+            list.push(mut lat, host.mono_ns(c) - t0)
+            digest = int.wrapping_add(digest, reply)
+        }
+        drop(take ping_tx)
+        let done = result.unwrap(task.join(take peer))
+        if done != iters {
+            fail("actor_ping_pong_2c count mismatch")
+        }
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    let (p50_ns, p99_ns, p999_ns) = percentile_stats(mut lat)
+    BenchOut(ops: rounds * iters, digest, elapsed_ns, has_latency: true, p50_ns, p99_ns, p999_ns)
+}
+
+fn ring_node(id: u64, take rx: Receiver[u64], take next: Sender[u64]) -> u64 {
+    loop {
+        let v = result.unwrap(channel.receive(rx))
+        if v == STOP {
+            let _ = channel.send(next, STOP)
+            return 0
+        }
+        if v == 0 {
+            let _ = channel.send(next, STOP)
+            return id + 1
+        }
+        result.unwrap(channel.send(next, v - 1))
+    }
+}
+
+fn actor_thread_ring_1c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t1 = provide.tasks(tasks, 1)
+    let ring_size = 503u64
+    let hops = 50307u64
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let mut txs: List[Sender[u64]] = list.with_capacity(ring_size)
+        let mut rxs: List[Receiver[u64]] = list.with_capacity(ring_size)
+        for _ in 0u64 .. ring_size {
+            let (tx, rx) = channel.new::[u64](1)
+            list.push(mut txs, take tx)
+            list.push(mut rxs, take rx)
+        }
+        let entry = channel.sender(txs[0])
+        let mut first_tx = list.remove(mut txs, 0)
+        list.push(mut txs, take first_tx)
+        let mut nodes: List[Task[u64]] = list.with_capacity(ring_size)
+        let mut idx = ring_size
+        while idx > 0 {
+            idx -= 1
+            let rx = option.unwrap(list.pop(mut rxs))
+            let next = option.unwrap(list.pop(mut txs))
+            list.push(mut nodes, task.spawn(t1, bytes LOCAL_BUDGET, idx, take rx, take next, ring_node))
+        }
+        result.unwrap(channel.send(entry, hops))
+        let mut winner = 0u64
+        while let Some(take h) = list.pop(mut nodes) {
+            winner += result.unwrap(task.join(take h))
+        }
+        let want = (hops % ring_size) + 1
+        if winner != want {
+            fail("actor_thread_ring_1c winner mismatch: got \(winner), want \(want)")
+        }
+        digest = int.wrapping_add(digest, (winner << 32) ^ hops)
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * hops,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn counting_producer(p: u64, per_prod: u64, take tx: Client[u64]) {
+    let base = p * 100000u64
+    for i in 0u64 .. per_prod {
+        result.unwrap(conn.send(tx, base + i + 1))
+    }
+}
+
+fn counting_actor(total: u64, take setup: Client[Client[u64]]) -> u64 {
+    let (tx, rx) = result.unwrap(conn.new::[u64](64, bytes 0))
+    result.unwrap(conn.send(setup, take tx))
+    let mut sum = 0u64
+    for _ in 0u64 .. total {
+        sum = int.wrapping_add(sum, result.unwrap(conn.receive(rx)))
+    }
+    sum
+}
+
+fn actor_counting_4c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t4 = provide.tasks(tasks, 4)
+    let producers = 4u64
+    let per_prod = 25000u64
+    let total = producers * per_prod
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let (setup_tx, setup_rx) = result.unwrap(conn.new::[Client[u64]](1, bytes 0))
+        let counter = task.spawn_unit(t4, bytes UNIT_BUDGET, total, take setup_tx, counting_actor)
+        let tx = result.unwrap(conn.receive(setup_rx))
+        let mut prods: List[Task[()]] = list.with_capacity(producers)
+        for p in 0u64 .. producers {
+            list.push(
+                mut prods,
+                task.spawn_unit(
+                    t4,
+                    bytes UNIT_BUDGET,
+                    p,
+                    per_prod,
+                    conn.client(tx),
+                    counting_producer,
+                ),
+            )
+        }
+        drop(take tx)
+        while let Some(take h) = list.pop(mut prods) {
+            result.unwrap(task.join(take h))
+        }
+        let sum = result.unwrap(task.join(take counter))
+        digest = int.wrapping_add(digest, sum)
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * total,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn map_worker(take seed: u64) -> u64 {
+    fnv_work(seed, 64)
+}
+
+fn par_map_bounded_4c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t4 = provide.tasks(tasks, 4)
+    let count = 4096u64
+    let width = 32u64
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let base = r * count
+        let mut inputs: List[u64] = list.with_capacity(count)
+        for i in 0u64 .. count {
+            list.push(mut inputs, base + i)
+        }
+        let out = std.task.map(
+            width,
+            take inputs,
+            scoped fn(take x: u64) -> Task[u64] {
+                task.spawn_unit(t4, bytes UNIT_BUDGET, x, map_worker)
+            },
+        )
+        for v in out {
+            digest = int.wrapping_add(int.wrapping_mul(digest, 1315423911u64), v)
+        }
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * count,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn pipe_stage1(count: u64, take setup: Client[Client[Packet64]], take tx: Client[Packet64]) {
+    let (in_tx, in_rx) = result.unwrap(conn.new::[Packet64](16, bytes 0))
+    result.unwrap(conn.send(setup, take in_tx))
+    for _ in 0u64 .. count {
+        let mut pkt = result.unwrap(conn.receive(in_rx))
+        for j in 0u64 .. 8 {
+            pkt.w[j] = int.wrapping_add(pkt.w[j], j + 1) ^ (pkt.w[j] >> 7)
+        }
+        result.unwrap(conn.send(tx, pkt))
+    }
+}
+
+fn pipe_stage2(count: u64, take setup: Client[Client[Packet64]], take tx: Client[Packet64]) {
+    let (in_tx, in_rx) = result.unwrap(conn.new::[Packet64](16, bytes 0))
+    result.unwrap(conn.send(setup, take in_tx))
+    for _ in 0u64 .. count {
+        let mut pkt = result.unwrap(conn.receive(in_rx))
+        let first = pkt.w[0]
+        for j in 0u64 .. 7 {
+            pkt.w[j] = int.wrapping_add(pkt.w[j], pkt.w[j + 1])
+        }
+        pkt.w[7] = pkt.w[7] ^ first
+        result.unwrap(conn.send(tx, pkt))
+    }
+}
+
+fn pipe_sink(count: u64, take setup: Client[Client[Packet64]]) -> u64 {
+    let (in_tx, in_rx) = result.unwrap(conn.new::[Packet64](16, bytes 0))
+    result.unwrap(conn.send(setup, take in_tx))
+    let mut sum = 0u64
+    for _ in 0u64 .. count {
+        let pkt = result.unwrap(conn.receive(in_rx))
+        sum = int.wrapping_add(sum, pkt.w[0] ^ pkt.w[7])
+    }
+    sum
+}
+
+fn pipeline_linear_4c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t4 = provide.tasks(tasks, 4)
+    let count = 20000u64
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let (st2_tx, st2_rx) = result.unwrap(conn.new::[Client[Packet64]](1, bytes 0))
+        let sink = task.spawn_unit(t4, bytes UNIT_BUDGET, count, take st2_tx, pipe_sink)
+        let tx2 = result.unwrap(conn.receive(st2_rx))
+        let (st1_tx, st1_rx) = result.unwrap(conn.new::[Client[Packet64]](1, bytes 0))
+        let s2 = task.spawn_unit(t4, bytes UNIT_BUDGET, count, take st1_tx, take tx2, pipe_stage2)
+        let tx1 = result.unwrap(conn.receive(st1_rx))
+        let (st0_tx, st0_rx) = result.unwrap(conn.new::[Client[Packet64]](1, bytes 0))
+        let s1 = task.spawn_unit(t4, bytes UNIT_BUDGET, count, take st0_tx, take tx1, pipe_stage1)
+        let tx0 = result.unwrap(conn.receive(st0_rx))
+        let base = r * count
+        for i in 0u64 .. count {
+            let v = base + i + 1
+            let pkt = Packet64(
+                w: [
+                    v,
+                    int.wrapping_mul(v, 3),
+                    int.wrapping_mul(v, 5),
+                    int.wrapping_mul(v, 7),
+                    int.wrapping_mul(v, 11),
+                    int.wrapping_mul(v, 13),
+                    int.wrapping_mul(v, 17),
+                    int.wrapping_mul(v, 19),
+                ],
+            )
+            result.unwrap(conn.send(tx0, pkt))
+        }
+        drop(take tx0)
+        result.unwrap(task.join(take s1))
+        result.unwrap(task.join(take s2))
+        digest = int.wrapping_add(digest, result.unwrap(task.join(take sink)))
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * count,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn parked_worker(id: u64, take ready: Sender[u64], take gate: Sender[u64]) -> u64 {
+    result.unwrap(channel.send(ready, 1u64))
+    result.unwrap(channel.send(gate, id))
+    id
+}
+
+fn parked_tasks_10k_1c(tasks: Tasks, c: Clock, rounds: u64) -> BenchOut {
+    let t1 = provide.tasks(tasks, 1)
+    let count = 10000u64
+    let mut digest = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let (ready_tx, ready_rx) = channel.new::[u64](count)
+        let (gate_tx, gate_rx) = channel.new::[u64](1)
+        result.unwrap(channel.send(gate_tx, 0u64))
+        let mut jobs: List[Task[u64]] = list.with_capacity(count)
+        for i in 0u64 .. count {
+            list.push(
+                mut jobs,
+                task.spawn(
+                    t1,
+                    bytes LOCAL_BUDGET,
+                    i + 1,
+                    channel.sender(ready_tx),
+                    channel.sender(gate_tx),
+                    parked_worker,
+                ),
+            )
+        }
+        drop(take ready_tx)
+        drop(take gate_tx)
+        for _ in 0u64 .. count {
+            let _ = result.unwrap(channel.receive(ready_rx))
+        }
+        let dummy = result.unwrap(channel.receive(gate_rx))
+        if dummy != 0 {
+            fail("parked_tasks_10k_1c dummy mismatch")
+        }
+        let mut sum = 0u64
+        for _ in 0u64 .. count {
+            sum = int.wrapping_add(sum, result.unwrap(channel.receive(gate_rx)))
+        }
+        let mut joined_sum = 0u64
+        while let Some(take h) = list.pop(mut jobs) {
+            joined_sum = int.wrapping_add(joined_sum, result.unwrap(task.join(take h)))
+        }
+        if sum != 50005000u64 || joined_sum != 50005000u64 {
+            fail("parked_tasks_10k_1c sum mismatch: \(sum) / \(joined_sum)")
+        }
+        digest = int.wrapping_add(digest, sum)
+    }
+    let elapsed_ns = host.mono_ns(c) - start
+    BenchOut(
+        ops: rounds * count,
+        digest,
+        elapsed_ns,
+        has_latency: false,
+        p50_ns: 0,
+        p99_ns: 0,
+        p999_ns: 0,
+    )
+}
+
+fn number(s: View[String]) -> Option[u64] {
+    let b = string.as_bytes(s)
+    match std.int.parse_decimal_span(b, 0, list.len(b), int.U64_MAX) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn write_list(out: Stdout) -> Result[(), Exit] {
+    let text = "skynet_100k_1c\t1\t2\nfib_fork_join_1c\t1\t3\nspawn_many_batch_4c\t4\t20\nactor_ping_pong_1c\t1\t15\nactor_ping_pong_2c\t2\t15\nactor_thread_ring_1c\t1\t10\nactor_counting_4c\t4\t25\npar_map_bounded_4c\t4\t20\npipeline_linear_4c\t4\t25\nparked_tasks_10k_1c\t1\t2\n"
+    stdout.write(out, text) ?=> |_| Exit(status: 74u8)
+    Ok(())
+}
+
+fn run_kernel(tasks: Tasks, c: Clock, name: String, rounds: u64) -> Option[(u64, BenchOut)] {
+    if name == "skynet_100k_1c" {
+        return Some((1, skynet_100k_1c(tasks, c, rounds)))
+    }
+    if name == "fib_fork_join_1c" {
+        return Some((1, fib_fork_join_1c(tasks, c, rounds)))
+    }
+    if name == "spawn_many_batch_4c" {
+        return Some((4, spawn_many_batch_4c(tasks, c, rounds)))
+    }
+    if name == "actor_ping_pong_1c" {
+        return Some((1, actor_ping_pong_1c(tasks, c, rounds)))
+    }
+    if name == "actor_ping_pong_2c" {
+        return Some((2, actor_ping_pong_2c(tasks, c, rounds)))
+    }
+    if name == "actor_thread_ring_1c" {
+        return Some((1, actor_thread_ring_1c(tasks, c, rounds)))
+    }
+    if name == "actor_counting_4c" {
+        return Some((4, actor_counting_4c(tasks, c, rounds)))
+    }
+    if name == "par_map_bounded_4c" {
+        return Some((4, par_map_bounded_4c(tasks, c, rounds)))
+    }
+    if name == "pipeline_linear_4c" {
+        return Some((4, pipeline_linear_4c(tasks, c, rounds)))
+    }
+    if name == "parked_tasks_10k_1c" {
+        return Some((1, parked_tasks_10k_1c(tasks, c, rounds)))
+    }
+    None
+}
+
+pub fn main(argv: Args, tasks: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] {
+    let Some(first) = args.get(argv, 0) else {
+        return Error(Exit(status: 2u8))
+    }
+    if first == "list" {
+        return write_list(out)
+    }
+    let Some(rounds) = number(first) else {
+        return Error(Exit(status: 2u8))
+    }
+    if rounds == 0 {
+        return Error(Exit(status: 2u8))
+    }
+    let Some(kname) = args.get(argv, 1) else {
+        return Error(Exit(status: 2u8))
+    }
+    let name = string.from(kname)
+    let Some((cores, res)) = run_kernel(tasks, c, clone(name), rounds) else {
+        return Error(Exit(status: 2u8))
+    }
+    let line = if res.has_latency {
+        "\(name)\t\(cores)\t\(res.elapsed_ns)\t\(res.ops)\t\(res.digest)\t\(res.p50_ns)\t\(res.p99_ns)\t\(res.p999_ns)\n"
+    } else {
+        "\(name)\t\(cores)\t\(res.elapsed_ns)\t\(res.ops)\t\(res.digest)\t-\t-\t-\n"
+    }
+    stdout.write(out, line) ?=> |_| Exit(status: 74u8)
+    Ok(())
+}
