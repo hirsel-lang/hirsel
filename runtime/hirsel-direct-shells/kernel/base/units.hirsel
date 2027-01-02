@@ -487,13 +487,20 @@ fn link_unit(q: u64, t: u64) noalloc {
     rt.store64(q + 8, t)
 }
 
-// Units that one owner spawned in a row form runs of at most run_limit. The
+// Units that one owner spawned in a row form runs, short at the head of the FIFO and longer
+// behind it, so a thief that takes one leaves about as much as it takes. The
 // first unit of a run names the last one in its low bits and their number in the high byte,
 // so a thief moves the run without a look at the units in it. A unit that has not started
 // has no timer, so the word is free.
 @private_kernel
-fn run_limit() -> u64 noalloc {
-    64
+fn run_limit(ahead: u64) -> u64 noalloc {
+    if ahead < 8 {
+        8
+    } else if ahead > 64 {
+        64
+    } else {
+        ahead
+    }
 }
 
 @private_kernel
@@ -517,7 +524,7 @@ fn extend_run(w: u64, t: u64) noalloc {
     let run = if a.handoff_run == 0 { 0 } else { rt.load64(run_slot(a.handoff_run)) }
     if run != 0
         && (run & 0xffffffffffffff) == a.handoff_tail
-        && (run >> 56) < run_limit() {
+        && (run >> 56) < run_limit(rt.u64(a.handoff_depth) - (run >> 56)) {
         rt.store64(run_slot(a.handoff_run), (run - a.handoff_tail) + t + (1 << 56))
         rt.store64(run_slot(t), 0)
     } else {
@@ -548,9 +555,16 @@ fn watch_queue(w: u64, pool: u64) -> bool noalloc {
     if rt.atomic_load64(check, Relaxed) == 0 {
         let a = rt.borrow_mut(Worker, w)
         let now = host_nanos(1)
+        // An owner that fills its FIFO again right away feeds more workers than it can keep
+        // busy. Let the units gather, so each of those takes a run instead of one unit.
+        let grace = if now - a.handoff_since < 2 * handoff_interval() {
+            handoff_interval()
+        } else {
+            singleton_grace()
+        }
         a.handoff_since = now
         a.handoff_seen = a.handoff_claims
-        rt.atomic_store64(check, now + singleton_grace(), Release)
+        rt.atomic_store64(check, now + grace, Release)
         let slot = pool + rt.offset_of(Pool, handoff_watch)
         wake = rt.atomic_fetch_add64(slot, 2, SeqCst) == 0
     }
@@ -1375,7 +1389,19 @@ fn release_timer(timers: u64, w: u64) noalloc {
 
 @private_kernel
 fn steal_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
-    let peer = donor(pool, w)
+    let mut peer = donor(pool, w)
+    let mut pauses = 1
+    // Every thief that tries the lock takes its line from the owner, so look first and
+    // stay away for longer each time. Queue for it once that has taken a few microseconds.
+    while peer != 0 && pauses < 128 && rt.atomic_load64(peer, Relaxed) != 0 {
+        let mut i = 0
+        while i < pauses {
+            rt.spin_hint()
+            i = i + 1
+        }
+        pauses = pauses * 2
+        peer = donor(pool, w)
+    }
     if peer != 0 {
         next_unit(peer, index)
     } else {
