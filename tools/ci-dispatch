@@ -9,6 +9,7 @@
     tools/ci-dispatch release-macos.yml REF -f candidate_tag=TAG -f candidate_commit=SHA
     tools/ci-dispatch WORKFLOW REF -R hirsel-lang/NAME [-f KEY=VALUE ...] [--dry-run]
     tools/ci-dispatch laws.yml vX.Y.Z -R hirsel-lang/NAME --push-tag [--dry-run]
+    tools/ci-dispatch seed-build.yml bootstrap-XXXXXXXX --delete-seed [--dry-run]
 
 A prerelease tag does not start a hosted build. `tools/toolchain-dist/cut pre TAG
 --commit SHA` on the signing host qualifies SHA first and then runs the --push-tag form
@@ -51,6 +52,12 @@ It also refuses when a workflow that the tag or its release would start can publ
 with id-token, packages or contents write, or the release environment, also in the
 workflows it calls. Anything it cannot read is a refusal. It creates only the tag and never moves one; make the release
 afterwards with `gh release create TAG --verify-tag -R hirsel-lang/NAME`.
+
+With --delete-seed it deletes a bootstrap-* seed release and tag in hirsel-lang/hirsel
+only after scanning every non-archived hirsel-lang/* repository's default-branch
+`.github/workflows/*.{yml,yaml}`, `.github/actions/*/*.{yml,yaml}`, and
+`hirsel-lang/hirsel`'s `tools/compiler_cycle/seed.py`. Any match or unreadable
+GitHub response refuses the deletion.
 """
 import argparse
 import json
@@ -75,12 +82,71 @@ EDITOR_WORKFLOW = 'editor-release.yml'
 EDITOR_TAG = re.compile(rf'editor-v{CORE}')
 IN_FLIGHT = {'queued', 'in_progress', 'waiting', 'requested', 'pending'}
 HOME_REPO = 'hirsel-lang/hirsel'
+ORG_NAME = 'hirsel-lang'
 ORG_REPO = re.compile(r'hirsel-lang/[A-Za-z0-9._-]+')
 HELD_REPOS = {'hirsel-lang/git', 'hirsel-lang/codecs'}
 LIBRARY_TAG = re.compile(rf'v({CORE})')
+SEED_WORKFLOW = 'seed-build.yml'
+SEED_TAG = re.compile(r'bootstrap-[0-9a-f]{7,40}')
+SEED_REF = re.compile(r'(?<![A-Za-z0-9_-])bootstrap-[0-9a-f]+(?![A-Za-z0-9_-])')
 PUBLISH_RIGHTS = ('id-token', 'packages', 'contents')
 WORKFLOW_PATH = r'(\.github/workflows/[A-Za-z0-9._-]+)'
 UNREADABLE = (AttributeError, ImportError, KeyError, RecursionError, TypeError, ValueError)
+
+ORG_SEED_SCAN_QUERY = """query($endCursor: String) {
+  organization(login: "hirsel-lang") {
+    repositories(first: 25, after: $endCursor) {
+      nodes {
+        nameWithOwner
+        isArchived
+        defaultBranchRef { name }
+        workflows: object(expression: "HEAD:.github/workflows") {
+          ... on Tree {
+            entries {
+              name
+              type
+              object {
+                ... on Blob {
+                  text
+                  isTruncated
+                }
+              }
+            }
+          }
+        }
+        actions: object(expression: "HEAD:.github/actions") {
+          ... on Tree {
+            entries {
+              name
+              type
+              object {
+                ... on Tree {
+                  entries {
+                    name
+                    type
+                    object {
+                      ... on Blob {
+                        text
+                        isTruncated
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        seedPy: object(expression: "HEAD:tools/compiler_cycle/seed.py") {
+          ... on Blob {
+            text
+            isTruncated
+          }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}"""
 
 
 def git(*args, check=True):
@@ -163,6 +229,15 @@ def gh_api(path, *options):
     if found.returncode:
         raise ValueError(f'gh api {path} failed: {found.stderr.strip()}')
     return found.stdout
+
+
+def gh_api_optional(path, *options):
+    found = subprocess.run(['gh', 'api', *options, path], cwd=ROOT, capture_output=True, text=True)
+    if found.returncode == 0:
+        return found.stdout
+    if 'HTTP 404' in found.stderr:
+        return None
+    raise ValueError(f'gh api {path} failed: {found.stderr.strip()}')
 
 
 def repo_file(repo, path, commit):
@@ -569,6 +644,135 @@ def dispatch_home(args, workflow):
     return 0
 
 
+def _blob_text(repo, branch, path, obj):
+    if isinstance(obj, dict) and isinstance(obj.get('text'), str) and not obj.get('isTruncated'):
+        return obj['text']
+    if not branch:
+        raise ValueError(f'{repo}:{path} has no default branch to read full text')
+    return repo_file(repo, path, branch)
+
+
+def find_seed_pins(tag):
+    """Return (repo_count, sorted pinning 'repo:path' refs) across all non-archived hirsel-lang repos."""
+    raw = gh_api('graphql', '--paginate', '--slurp', '-f', f'query={ORG_SEED_SCAN_QUERY}')
+    parsed = json.loads(raw)
+    pages = parsed if isinstance(parsed, list) else [parsed]
+    if not pages:
+        raise ValueError('org scan returned no pages')
+    repos = []
+    for page in pages:
+        if not isinstance(page, dict):
+            raise ValueError('org scan returned a non-object page')
+        if page.get('errors'):
+            raise ValueError(f"org scan GraphQL errors: {page['errors']}")
+        nodes = page['data']['organization']['repositories']['nodes']
+        if not isinstance(nodes, list):
+            raise ValueError('org scan repositories.nodes is not a list')
+        repos.extend(nodes)
+    seen_home = False
+    scanned = 0
+    pinned = []
+    for repo in repos:
+        if not isinstance(repo, dict):
+            raise ValueError('org scan returned a malformed repository entry')
+        name = repo['nameWithOwner']
+        if not isinstance(name, str) or not ORG_REPO.fullmatch(name):
+            raise ValueError(f'unexpected repository name in org scan: {name!r}')
+        if name == HOME_REPO:
+            seen_home = True
+        if repo.get('isArchived') is True:
+            continue
+        scanned += 1
+        branch_ref = repo.get('defaultBranchRef')
+        branch = branch_ref.get('name') if isinstance(branch_ref, dict) else None
+        workflows = repo.get('workflows')
+        if workflows is not None:
+            if not isinstance(workflows, dict) or not isinstance(workflows.get('entries'), list):
+                raise ValueError(f'{name}:.github/workflows is not a readable tree')
+            for entry in workflows['entries']:
+                wf_name = entry['name']
+                if not wf_name.endswith(('.yml', '.yaml')):
+                    continue
+                if entry.get('type') != 'blob':
+                    raise ValueError(f'{name}:.github/workflows/{wf_name} is not a regular file')
+                text = _blob_text(name, branch, f'.github/workflows/{wf_name}', entry.get('object'))
+                if tag in SEED_REF.findall(text):
+                    pinned.append(f'{name}:.github/workflows/{wf_name}')
+        actions = repo.get('actions')
+        if actions is not None:
+            if not isinstance(actions, dict) or not isinstance(actions.get('entries'), list):
+                raise ValueError(f'{name}:.github/actions is not a readable tree')
+            for subdir in actions['entries']:
+                if subdir.get('type') != 'tree':
+                    continue
+                sub_entries = (subdir.get('object') or {}).get('entries')
+                if not isinstance(sub_entries, list):
+                    raise ValueError(f"{name}:.github/actions/{subdir['name']} is not a readable tree")
+                for entry in sub_entries:
+                    act_name = entry['name']
+                    if not act_name.endswith(('.yml', '.yaml')):
+                        continue
+                    if entry.get('type') != 'blob':
+                        raise ValueError(
+                            f"{name}:.github/actions/{subdir['name']}/{act_name} is not a regular file")
+                    path = f".github/actions/{subdir['name']}/{act_name}"
+                    text = _blob_text(name, branch, path, entry.get('object'))
+                    if tag in SEED_REF.findall(text):
+                        pinned.append(f'{name}:{path}')
+        if name == HOME_REPO:
+            seed_py = repo.get('seedPy')
+            if seed_py is None and not branch:
+                raise ValueError(f'{HOME_REPO}:tools/compiler_cycle/seed.py is unreadable')
+            text = _blob_text(name, branch, 'tools/compiler_cycle/seed.py', seed_py)
+            if tag in SEED_REF.findall(text):
+                pinned.append(f'{HOME_REPO}:tools/compiler_cycle/seed.py')
+    if not seen_home:
+        raise ValueError(f'org scan did not include {HOME_REPO}')
+    return scanned, sorted(set(pinned))
+
+
+def delete_seed(args, workflow):
+    """Delete a bootstrap-* seed release and tag only when zero hirsel-lang/* repos pin it."""
+    if args.push_tag:
+        return refuse('--push-tag and --delete-seed are mutually exclusive')
+    if args.repo not in (None, HOME_REPO):
+        return refuse(f'--delete-seed operates only on {HOME_REPO}')
+    if workflow != SEED_WORKFLOW:
+        return refuse(f'--delete-seed takes {SEED_WORKFLOW}')
+    if args.field:
+        return refuse('--delete-seed takes no workflow inputs')
+    tag = args.ref
+    if not SEED_TAG.fullmatch(tag):
+        return refuse(f'a seed tag is bootstrap-<hex>, not {tag}')
+    try:
+        scanned, pinned = find_seed_pins(tag)
+        if pinned:
+            shown = ', '.join(pinned[:10])
+            more = f' (+{len(pinned) - 10} more)' if len(pinned) > 10 else ''
+            return refuse(f'seed {tag} is still pinned by {len(pinned)} file(s): {shown}{more}')
+        release_raw = gh_api_optional(f'repos/{HOME_REPO}/releases/tags/{quote(tag, safe="")}')
+        release = json.loads(release_raw) if release_raw is not None else None
+        if release is not None and not isinstance(release.get('id'), int):
+            raise ValueError(f'unexpected release payload for {tag}')
+        refs = json.loads(gh_api(f'repos/{HOME_REPO}/git/matching-refs/tags/{quote(tag, safe="")}'))
+        has_tag = any(row.get('ref') == f'refs/tags/{tag}' for row in refs)
+        if release is None and not has_tag:
+            return refuse(f'seed {tag} does not exist in {HOME_REPO}')
+        if args.dry_run:
+            print(f'ci-dispatch: seed {tag} is unpinned across {scanned} {ORG_NAME} repos; '
+                  '--dry-run, nothing deleted', flush=True)
+            return 0
+        if release is not None:
+            gh_api(f"repos/{HOME_REPO}/releases/{release['id']}", '--method', 'DELETE')
+        if has_tag:
+            gh_api(f'repos/{HOME_REPO}/git/refs/tags/{quote(tag, safe="")}', '--method', 'DELETE')
+    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError,
+            subprocess.SubprocessError) as error:
+        return refuse(f'{type(error).__name__}: {error}')
+    print(f'ci-dispatch: deleted seed {tag} from {HOME_REPO} (verified unpinned across {scanned} repos)', flush=True)
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('workflow', help='a file under .github/workflows, such as release.yml')
@@ -577,6 +781,8 @@ def main(argv):
                         help='a workflow_dispatch input, passed to gh workflow run')
     parser.add_argument('--push-tag', action='store_true',
                         help="create release tag REF from origin/main, or with -R at the library's main")
+    parser.add_argument('--delete-seed', action='store_true',
+                        help=f'delete an unpinned bootstrap-* seed release and tag from {HOME_REPO}')
     parser.add_argument('--dry-run', action='store_true', help='run every gate, then stop before dispatching')
     parser.add_argument('-R', '--repo', metavar='hirsel-lang/NAME',
                         help=f'dispatch in, or with --push-tag tag, another hirsel-lang repository (default {HOME_REPO})')
@@ -584,6 +790,8 @@ def main(argv):
     workflow = Path(args.workflow).name
     if args.repo is not None and not ORG_REPO.fullmatch(args.repo):
         return refuse(f'-R takes hirsel-lang/NAME, not {args.repo}')
+    if args.delete_seed:
+        return delete_seed(args, workflow)
     if args.repo not in (None, HOME_REPO):
         return (tag_library if args.push_tag else dispatch_sibling)(args, workflow)
     if not (ROOT / '.github/workflows' / workflow).is_file():
