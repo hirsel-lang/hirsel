@@ -2,29 +2,11 @@
 
 Language and host contract · 2 January 2027
 
-## Contract
+Use `hirsel check --gpu` and `hirsel build --gpu` to compile ordinary Hirsel functions for Vulkan, Metal or WebGPU. The compiler runs on the CPU. You can produce shaders on a machine without a graphics driver. Only the host application chooses a device and submits work.
 
-A pure value helper can have one Hirsel definition, called normally by the CPU and specialized into vertex, fragment or compute code. Submission is explicit and host-authorized. Only device entry builds provide the GPU operation declarations. A line-index experiment below exercises one compiler workload. The installed compiler runs on the CPU.
+Start with [a shared CPU and GPU function](#a-shared-cpu-and-gpu-function) or [a pair of graphics stages](#a-pair-of-graphics-stages). See also [resource bindings](#entry-points-and-resources), [compute](#writing-a-compute-entry), [editing](#editing-and-replay), [cache and profiling](#source-cache-and-profiling) and [device diagnostics](#mapping-a-device-diagnostic).
 
-The separately built `tools/hirsel-gpu` consumes `source.syntax.Module` and `hcompiler.check.Checked` before host lowering, and pins the independent std-only `hirsel.ai/gfx/shader`. Ordinary CPU builds keep their grammar, checker tables, native layouts, optimizations, target list and dependency closure. They never scan shader roots, probe a driver, load emitters or link GPU libraries. Compare identical CPU inputs with the same kit and flags. Investigate any artifact change, added CPU work or measurable regression.
-
-## Authoring
-
-Explicit build requests select typed functions by name, stage and compute dimensions. Use existing Hirsel syntax. Check actual resolved calls, inline concrete helpers, retain source origins and reject recursive, unresolved, waiting, allocating, host-only or unsupported operations with their call path. Preserve control flow including lazy loads. Shared code defaults to strict arithmetic. Refuse unproved trapping integer operations and unchecked dynamic indexing. Spell wrapping and device-specific operations explicitly. Floating-point comparisons respect documented target precision.
-
-## One device representation
-
-Static lowering and Math’s runtime generator construct the same structured shader program. Validate resource classes, stage ports, lexical lifetimes, scoped uniformity across branches and loop exits, workgroup geometry and shared bytes. Recheck after specialization. A divergent helper may reconverge. A varying path bypassing a required barrier or derivative fails. Check bounds separately from write exclusivity. Admit indexed and tiled disjoint outputs and atomics. Use a library collective for bounded compaction. Require capacity, zeroed counter, non-overflowing scaled count and unique first writer. No general scatter proof is assumed.
-
-Generate one matching host layout and per-entry resource use information. Derive named packers, stage linking, group counts, device checks and graph accesses from this data. Vulkan uses SPIR-V, Metal uses MSL or a compiled library, WebGPU uses explicit bindings and feature-specialized WGSL. Refuse unsupported profiles. Gfx owns device identity, alias checks, barriers and retirement through actual completion. Compatible reload swaps only after success. Math retains fusion, tiling and strict versus contracted choices.
-
-## Consumer evidence
-
-Replace displaced builders, duplicate decoding, raw offsets and target rewrites together with their callers. Exercise the post-processing pair and its brightness oracle, then culling at 0/1/63/64/65 inputs. Compare unordered visible records, 4,160 instances for 65 survivors, and a shared CPU predicate against independent fixtures. Change group width independently of 64 instances per block. Exercise actual Metal packaging, browser bindings without derivative suppression, and Math’s generated 8/64-lane kernels and 255/256/257 by 520 reductions. Reject swapped bindings, premature collective exits, overlapping writes and stale completion. Report software execution, hardware execution, validation and source evidence separately.
-
-## Implemented command and source profile
-
-Use `hirsel build MEMBER --gpu PLAN -o OUTPUT`. The member is a directory relative to the invocation, defaulting to the current directory. The plan and its ordered source paths are relative to the member. Outputs are relative to the invocation. This request compiles only the declared sources and requires no package, lock, host grants, graphics driver or device. A shader file can also belong to a host package. Each file is a separate parser input. A path string belongs to the root module `scene`. An entry such as `["common/visibility.hirsel","visibility"]` puts the file in the named module. Multiple files can declare into the same module. Use a public declaration for a helper called from another module, for example `visibility.intersects_plane(...)`. Put stage entries in `scene`. The reserved device module is `gpu`. Only the files explicitly listed are available. An unterminated declaration or comment cannot flow into the following file.
+## A shared CPU and GPU function
 
 A map takes an ordinary function with a leading unsigned index and a single u32 result. For example, save this in `triple.hirsel`. A CPU program can also call this definition directly.
 
@@ -33,14 +15,6 @@ pub fn triple(i: u32) -> u32 {
     int.wrapping_mul(i, 3u32)
 }
 ```
-
-Run `hirsel check MEMBER --gpu PLAN` to validate the selected product without writing an artifact. Checking runs the same target-specific work as a build, including linking and emission. With `--json`, a successful check returns an `Observed` result with `accepted: true`, `artifact: null`, and the `sha256` and `bytes` of the product. A later build can reuse those bytes. A check accepts neither `-o` nor the capture-only `--emit job`.
-
-For local edits, `hirsel check MEMBER --gpu PLAN --watch --json` emits one check reply per stable input revision. It follows changes to the plan, including a new file list, and retries when a missing source appears. The session drops superseded replies, keeps the compiler executable ready, and exits 130 on Ctrl-C. Use `dev --gpu` to publish an output file for a running application. A watch requires local files and a local compiler.
-
-Each watched check identifies the saved files in `target`, including on a shader error. `member` and `gpu` name the directory and plan. `compiler` is the shader compiler digest. `plan_sha256` hashes the exact plan bytes, including whitespace. `inputs` lists each captured source as `[member-relative path, module, SHA-256]` in plan order. If capture fails, `inputs` is null. An unreadable plan also has a null `plan_sha256`. A refusal before watching any file may omit `target`.
-
-An editor can therefore watch a saved plan without creating a temporary output in the project. Compare the plan and source hashes before showing diagnostics. Suppress stale results while a relevant buffer has unsaved changes. Pass `--report-phases` for timings and use the same compiler digest for `inspect --gpu`.
 
 Save the plan as `triple.gpu.json` next to the function.
 
@@ -54,7 +28,36 @@ hirsel build . --gpu triple.gpu.json -o triple.spv --metrics second.json
 hirsel prof builds first.json second.json
 ```
 
-The plan names a default product. Pass `--emit native` for a single Hirsel file with host argument records and target code or `--emit wgsl` for a WebGPU compute module. The plan stays unchanged. A graphics pair uses a fragment entry instead of a workgroup.
+The plan names a default product. Pass `--emit native` for a single Hirsel file with host argument records and target code or `--emit wgsl` for a WebGPU compute module. The plan stays unchanged.
+
+The generated kernel writes one result per active lane. For a count of 10 the host supplies space for 10 words and dispatches two groups of eight. Six excess lanes skip the body. The output is 0, 3, 6, …, 27. The commands above compile the kernel. See [the host interface](#entry-points-and-resources) for dispatch.
+
+## A pair of graphics stages
+
+Put this helper in `geometry.hirsel`. A CPU program can use the same function for a reference image.
+
+```hirsel
+pub fn fade(u: f32) -> f32 {
+    u * (1.0f32 - u)
+}
+```
+
+Save the stages in `post.hirsel`. Draw a triangle with three vertices starting at zero and culling disabled. The vertex stage covers the viewport and provides the coordinates for a red and green gradient. The host chooses the viewport orientation.
+
+```hirsel
+pub fn vs_main(id: u32) -> gpu.F4 {
+    let x = if id == 1u32 { 2.0f32 } else { 0.0f32 }
+    let y = if id == 2u32 { 2.0f32 } else { 0.0f32 }
+    gpu.uv_out(gpu.vec2(x, y))
+    gpu.vec4(x * 2.0f32 - 1.0f32, 1.0f32 - y * 2.0f32, 0.0f32, 1.0f32)
+}
+
+pub fn fs_main(uv: gpu.F2) -> gpu.F4 {
+    gpu.vec4(4.0f32 * geometry.fade(uv.x), uv.y, 0.0f32, 1.0f32)
+}
+```
+
+A graphics plan names the vertex and fragment entries and assigns the helper to the `geometry` module.
 
 ```json
 {"product":"web","stage":"graphics","entry":"vs_main","fragment":"fs_main","sources":["post.hirsel",["geometry.hirsel","geometry"]]}
@@ -69,6 +72,18 @@ hirsel build . --gpu post.gpu.json --emit vulkan -o post.vulkan.json
 hirsel build . --gpu post.gpu.json --emit metal -o post.metal.json
 hirsel dev . --gpu post.gpu.json --emit native -o post_gpu.hirsel --json
 ```
+
+## Plans and command behavior
+
+Use `hirsel build MEMBER --gpu PLAN -o OUTPUT`. The member is a directory relative to the invocation, defaulting to the current directory. The plan and its ordered source paths are relative to the member. Outputs are relative to the invocation. This request compiles only the declared sources and requires no package, lock, host grants, graphics driver or device. A shader file can also belong to a host package. Each file is a separate parser input. A path string belongs to the root module `scene`. An entry such as `["common/visibility.hirsel","visibility"]` puts the file in the named module. Multiple files can declare into the same module. Use a public declaration for a helper called from another module, for example `visibility.intersects_plane(...)`. Put stage entries in `scene`. The reserved device module is `gpu`. Only the files explicitly listed are available. An unterminated declaration or comment cannot flow into the following file.
+
+Run `hirsel check MEMBER --gpu PLAN` to validate the selected product without writing an artifact. Checking runs the same target-specific work as a build, including linking and emission. With `--json`, a successful check returns an `Observed` result with `accepted: true`, `artifact: null`, and the `sha256` and `bytes` of the product. A later build can reuse those bytes. A check accepts neither `-o` nor the capture-only `--emit job`.
+
+For local edits, `hirsel check MEMBER --gpu PLAN --watch --json` emits one check reply per stable input revision. It follows changes to the plan, including a new file list, and retries when a missing source appears. The session drops superseded replies, keeps the compiler executable ready, and exits 130 on Ctrl-C. Use `dev --gpu` to publish an output file for a running application. A watch requires local files and a local compiler.
+
+Each watched check identifies the saved files in `target`, including on a shader error. `member` and `gpu` name the directory and plan. `compiler` is the shader compiler digest. `plan_sha256` hashes the exact plan bytes, including whitespace. `inputs` lists each captured source as `[member-relative path, module, SHA-256]` in plan order. If capture fails, `inputs` is null. An unreadable plan also has a null `plan_sha256`. A refusal before watching any file may omit `target`.
+
+An editor can therefore watch a saved plan without creating a temporary output in the project. Compare the plan and source hashes before showing diagnostics. Suppress stale results while a relevant buffer has unsaved changes. Pass `--report-phases` for timings and use the same compiler digest for `inspect --gpu`.
 
 Both the default and the selected product must be valid for the stage. Graphics pairs, maps and compute entries accept `metal`, `vulkan`, `web` and `web-immediate`. Any single stage accepts `spirv`, `wgsl` and `wgsl-immediate`. All stages accept `native` and `msl`. The selection applies to every watched revision. The compiler puts the selected product in the canonical job before computing the edition and cache key. The same selection in the plan or on the command line therefore shares an edition. A different product gets a distinct job even if its sources are identical. The build-only `--emit job` captures the plan's default product for replay.
 
@@ -133,6 +148,14 @@ hirsel inspect --gpu --json
 
 The [inspection command](cli.md) reads declarations from the installed shader compiler. The digest in `result.compiler` identifies that executable. An editor can use its signatures in captured files while that digest matches the watch. The compiler still checks whether each call is valid for the selected stage. A missing or mismatched executable fails inspection.
 
+## Language and host contract
+
+Ordinary CPU builds keep their grammar, checker tables, native layouts, optimizations, target list and dependency closure. They never scan shader roots, probe a driver, load emitters or link GPU libraries. Only explicit GPU requests supply the device declarations. The separate [GPU compiler](../../tools/hirsel-gpu/program/main.hirsel) consumes `source.syntax.Module` and `hcompiler.check.Checked` before host lowering. It pins the std-only `hirsel.ai/gfx/shader` package.
+
+The GPU compiler resolves calls and inlines concrete helpers. It preserves source locations, short-circuit evaluation and guarded loads. Recursive, unresolved, waiting, allocating and host-only calls are ineligible. Spell wrapping integer operations explicitly. The compiler rejects unproved trapping integer operations and general source indexing. Shared arithmetic defaults to strict evaluation subject to the target precision rules.
+
+Gfx validates the same structured program for static shaders and Math's runtime generator. This includes resource classes, stage ports, lexical lifetimes, uniformity across branches and loop exits, workgroup geometry and shared bytes. A varying path bypassing a required barrier or derivative fails. Gfx exposes device submission, alias checks, barriers and completion. Math chooses fusion, tiling and strict or contracted arithmetic. The application owns the lifetime of submitted resources and the policy for replacing a live pipeline.
+
 ### Entry points and resources
 
 The map adds `map_output` and `map_count` after the ordinary parameters. Each invocation with global x less than the count evaluates the body and stores exactly one word at x. The tail does no reads. Dispatch in x only. Pass the output capacity in bytes to `groups_triple(args, capacity)`, reject `None` and skip a zero result. Validate the returned group count against the device before dispatch. One group has eight invocations in this example. Additional parameters can supply read-only buffers and scalar values. A map cannot supply extra writable buffers or atomic targets.
@@ -145,7 +168,7 @@ The other stages are `vertex`, `fragment`, `graphics` and `compute`. Only `graph
 | `msl` | Metal source for the Gfx argument buffer, suitable for offline library compilation |
 | `metal` | JSON with Metal source per stage, host fields, direct encoder bindings and source maps |
 | `spirv` | A single binary Vulkan shader module for the Gfx descriptor heap |
-| `vulkan` | JSON with a SPIR-V module per stage, host fields and direct descriptor bindings |
+| `vulkan` | JSON with a SPIR-V module per stage, host fields, direct descriptor bindings and source maps |
 | `wgsl` | A single WebGPU module with storage-backed parameters |
 | `wgsl-immediate` | A single WebGPU module for a device supporting immediate data |
 | `web` or `web-immediate` | JSON with one WGSL module per stage, host fields, resource uses and source maps, using storage or immediate data |
@@ -293,15 +316,19 @@ A map supplies its lane count in `map_count`. A general compute dispatch takes t
 
 ### Mapping a device diagnostic
 
-Each linked Metal and WebGPU stage has three tables. Indices start at zero. Byte intervals are half-open in the exact UTF-8 bytes of the input or target. Source lines and Unicode scalar columns start at one.
+Every linked Metal, Vulkan or WebGPU stage carries three tables. Indices start at zero. Intervals are half-open byte ranges in the exact UTF-8 source or the decoded SPIR-V module. Source lines and Unicode scalar columns start at one.
 
 | Table | Row | Meaning |
 |---|---|---|
 | `frames` | `[stack, parent, declaration, call]` | The entry has a null parent and call. Each inlined helper points to an earlier frame and the invocation in its caller. The stack is a display name. |
 | `sites` | `[frame, input, start, end, line, column, generated]` | A source expression or the source position responsible for a generated operation. The input index identifies a path, module and digest in the enclosing product. |
-| `origins` | `[start, end, site]` | A nonempty interval in the emitted MSL or WGSL and the index of its source site. Intervals are disjoint and ordered by start. |
+| `origins` | `[start, end, site]` | A nonempty interval in the emitted code and the index of its source site. Intervals are disjoint and ordered by start. |
 
-A declaration or call is `[input, start, end, line, column]`. For a Metal compiler location, find the indicated line and column in the exact stage source. If stages share a file, subtract the byte length of any preceding source and separators. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset. Use the first overlapping interval, follow its site, and walk the parent frames to recover the call sites. An unmapped message belongs to generated code. Do not assign it to the previous expression. For a mapped site with `generated` set, label the operation as generated. Use the input digest to avoid highlighting a range in a newer file. A link mismatch identifies both source entries.
+A declaration or call is `[input, start, end, line, column]`. For a Metal compiler location, find the indicated line and column in the exact stage source. If stages share a file, subtract the byte length of any preceding source and separators. Convert WebGPU message offsets from UTF-16 code units to UTF-8 bytes before intersecting target intervals. A zero-length message selects the byte at its offset.
+
+For Vulkan, decode `spirv` first. Byte zero is the first byte of the magic word. Each mapped range covers one complete instruction. The five-word header, shared declarations and control-flow scaffolding can have no mapping. An instruction ordinal from `spirv-val` starts at one at byte 20. Advance by four times the high 16 bits of the little-endian instruction word for each preceding instruction. Reject a zero length, an out-of-bounds step or a missing ordinal. A driver reporting word offsets from the module start needs only a multiplication by four. Use the coordinate convention of the actual diagnostic.
+
+Use the first overlapping interval, follow its site, and walk the parent frames to recover the call sites. An unmapped message belongs to generated code. Do not assign it to the previous expression. For a mapped site with `generated` set, label the operation as generated. Use the input digest to avoid highlighting a range in a newer file. A link mismatch identifies both source entries.
 
 ## Example of GPU-assisted source indexing
 

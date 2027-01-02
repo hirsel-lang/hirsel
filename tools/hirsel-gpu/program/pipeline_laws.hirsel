@@ -297,13 +297,41 @@ fn sliced_site(row: std.json.Json, skip: u64, files: List[String]) -> View[Strin
     string.slice(text, start, end)
 }
 
-fn check_mapped_calls(stage: std.json.Json, files: List[String], factor: String) -> u64 {
+// A SPIR-V range may contain multiple whole instructions. Identify the
+// GLSL.std.450 Exp instruction by opcode and operand, independently of IDs.
+fn mapped_exp(binary: Bytes, start: u64, end: u64) -> bool {
+    assert(start >= 20 && start % 4 == 0 && end <= list.len(binary))
+    let mut at = start
+    let mut found = false
+    while at < end {
+        let word: u32 = list.word_le(binary, at)
+        let width: u64 = int.widen(word >> 16) * 4
+        assert(width > 0 && at + width <= end)
+        if (word & 65535u32) == 12 && width == 24 && list.word_le(binary, at + 16) == 27u32 {
+            found = true
+        }
+        at += width
+    }
+    found
+}
+
+fn check_mapped_calls(
+    stage: std.json.Json,
+    files: List[String],
+    factor: String,
+    code: String,
+    vulkan: bool,
+) -> u64 {
     let frames = result.unwrap(std.json.array_field(stage, "frames"))
     let sites = result.unwrap(std.json.array_field(stage, "sites"))
     let std.json.Arr(rows) = result.unwrap(std.json.array_field(stage, "origins")) else {
         fail("missing shader origins")
     }
-    let code = result.unwrap(std.json.text_field(stage, "source"))
+    let binary = if vulkan {
+        result.unwrap(std.base64.decode_to_bytes(code))
+    } else {
+        []
+    }
     let root = cell(frames, 0)
     let (std.json.Null, std.json.Null) = (cell(root, 1), cell(root, 3)) else {
         fail("root frame has a caller")
@@ -318,14 +346,20 @@ fn check_mapped_calls(stage: std.json.Json, files: List[String], factor: String)
         assert(std.json.array_len(row) == Some(3))
         let at = number(row, 0)
         let end = number(row, 1)
-        assert(last <= at && at < end && end <= string.byte_len(code))
+        assert(last <= at && at < end)
         last = end
         let site = cell(sites, number(row, 2))
         assert(std.json.array_len(site) == Some(7))
         let source = sliced_site(site, 1, files)
         let synthetic = option.unwrap(std.json.as_bool(cell(site, 6)))
         generated = generated || synthetic
-        if !string.contains(string.slice(code, at, end), "exp(") {
+        let exp = if vulkan {
+            mapped_exp(binary, at, end)
+        } else {
+            assert(end <= string.byte_len(code))
+            string.contains(string.slice(code, at, end), "exp(")
+        }
+        if !exp {
             continue
         }
         assert(!synthetic && source == "gpu.exp(x * \(factor)f32)")
@@ -377,18 +411,22 @@ fn mapped_edition(
         assert(edition == std.sha256.hex(job) && string.byte_len(layout) == 64)
         let vs = option.unwrap(std.json.field(pair, "vertex"))
         let fs = option.unwrap(std.json.field(pair, "fragment"))
-        let code = result.unwrap(std.json.text_field(fs, "source"))
-        let instance = if product == "metal" {
-            "[[instance_id]]"
+        let vulkan = product == "vulkan"
+        let code = if vulkan {
+            result.unwrap(std.json.text_field(fs, "spirv"))
         } else {
-            "@builtin(instance_index)"
+            let instance = if product == "metal" {
+                "[[instance_id]]"
+            } else {
+                "@builtin(instance_index)"
+            }
+            assert(string.contains(result.unwrap(std.json.text_field(vs, "source")), instance))
+            let source = result.unwrap(std.json.text_field(fs, "source"))
+            assert(string.contains(source, "discard"))
+            source
         }
-        assert(string.contains(result.unwrap(std.json.text_field(vs, "source")), instance))
-        assert(
-            string.contains(code, "discard")
-                && std.json.as_u64(option.unwrap(std.json.field(fs, "push_bytes"))) == Some(8),
-        )
-        let site = check_mapped_calls(fs, [take main_source, take helper], factor)
+        assert(std.json.as_u64(option.unwrap(std.json.field(fs, "push_bytes"))) == Some(8))
+        let site = check_mapped_calls(fs, [take main_source, take helper], factor, code, vulkan)
         Ok((clone(edition), clone(layout), clone(code), site))
     }
 }
@@ -397,7 +435,7 @@ fn mapped_edition(
 fn mapped_edits_keep_layout_while_field_swaps_invalidate_it() -> Result[(), String] {
     let fields = "a: f32, b: f32"
     let prefix = "// 🌿\r\n// café\n"
-    for product in ["web", "web-immediate", "metal"] {
+    for product in ["web", "web-immediate", "metal", "vulkan"] {
         let (a, abi, source_a, site) = mapped_edition(product, fields, "", "2.0")?
         let (b, moved_abi, source_b, moved_site) = mapped_edition(product, fields, prefix, "2.0")?
         assert(a != b && moved_abi == abi && source_a == source_b)
