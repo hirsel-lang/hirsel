@@ -239,6 +239,54 @@ static uint8_t live_control_entry(Word ctx, Word config, Word out) {
     return 0;
 }
 
+// A task that gathers answers resumes behind the siblings that are ready to answer.
+static unsigned answered;
+
+static uint8_t answer(Word ctx, Word *res, Word *arg) {
+    ++answered;
+    return live_sender(ctx, res, arg);
+}
+
+static uint8_t gather(Word ctx, Word *res, Word *arg) {
+    (void)res;
+    (void)arg;
+    Value v = {8, 8, 8, 0};
+    Layout lay = {{8, 8, 8, 0}, {8, 8, 8, 0}};
+    Channel ch[4];
+    Spawn sp[4];
+    for (int i = 0; i < 4; ++i) {
+        ch[i] = hirsel_core_channel_new(ctx, 1, v, 0);
+        assert(ch[i].sender && ch[i].receiver);
+        Word tx = ch[i].sender;
+        sp[i] = hirsel_core_spawn(ctx, 10, 65536, &tx, answer, lay, 0);
+        assert(sp[i].task);
+    }
+    for (int i = 0; i < 4; ++i) {
+        Word got = 0;
+        Transfer r = hirsel_core_receive(ctx, ch[i].receiver, &got, 0);
+        assert(r.kind == 1 && got == 42 && answered == 4);
+    }
+    for (int i = 0; i < 4; ++i) {
+        Word out = 0;
+        Join j = hirsel_core_join(ctx, sp[i].task, &out, 0);
+        assert(!j.kind && !j.status);
+        assert(!hirsel_core_receiver_drop(ctx, ch[i].receiver));
+    }
+    return 0;
+}
+
+static uint8_t gather_entry(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Layout lay = {{8, 8, 8, 0}, {8, 8, 8, 0}};
+    Word arg = 0, res = 0;
+    Spawn sp = hirsel_core_spawn(ctx, 10, 1048576, &arg, gather, lay, 0);
+    assert(sp.task);
+    Join j = hirsel_core_join(ctx, sp.task, &res, 0);
+    assert(!j.kind && !j.status);
+    return 0;
+}
+
 // --- 06-F2: Virtual listener / socket half crossing into another unit ---
 
 static Word sock_row[] = {0, 4, 0, 0};
@@ -465,6 +513,7 @@ int main(void) {
 
     // 06-F1: Live control (must not false-positive)
     expect_ok("live_control", live_control_entry);
+    expect_ok("gather", gather_entry);
 
     // 06-F2: Virtual listener & socket half unit crossing
     expect_stop("cross_virtual_listener", cross_virtual_listener_entry, false, "run stop: UnitSocket\n");
