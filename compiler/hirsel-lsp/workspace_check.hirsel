@@ -1,96 +1,9 @@
-fn put_u32_le(mut out: Bytes, n: u64) {
-    analysis.workspace.put_u32_le(mut out, n)
-}
-
-fn record_file(mut out: Bytes, path: String, data: Bytes) {
-    analysis.workspace.record_capture_file(mut out, path, data)
-}
-
-fn compute_revision(
-    ws: compiler.Workspace,
-    root_manifest: Option[Bytes],
-    root_lock: Option[Bytes],
-    test_lock: Option[Bytes],
-) -> String {
-    let mut buf: Bytes = list.new()
-    list.push(
-        mut buf,
-        if ws.include_tests {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    if let Some(m) = view root_manifest {
-        record_file(mut buf, "hirsel.hdata", m)
-    }
-    if let Some(l) = view root_lock {
-        record_file(mut buf, "hirsel.lock", l)
-    }
-    if let Some(l) = view test_lock {
-        record_file(mut buf, "hirsel.test.lock", l)
-    }
-    let mut dirs: List[String] = list.new()
-    for m in ws.members {
-        list.push(mut dirs, clone(m.directory))
-    }
-    list.sort_ordered(mut dirs)
-    for dir in dirs {
-        for m in ws.members {
-            if m.directory != dir {
-                continue
-            }
-            let mut paths: List[String] = list.new()
-            for f in m.files {
-                list.push(mut paths, clone(f.path))
-            }
-            list.sort_ordered(mut paths)
-            for path in paths {
-                for f in m.files {
-                    if f.path == path {
-                        record_file(mut buf, "\(dir)/\(path)", f.content)
-                        break
-                    }
-                }
-            }
-        }
-    }
-    std.digest.sha256_hex(buf)
-}
-
 fn strip_prefix_dir(path: String, prefix: String) -> Option[String] {
     analysis.workspace.strip_prefix_dir(path, prefix)
 }
 
-fn member_bytes(files: List[compiler.WorkspaceFile], path: String) -> Option[View[Bytes]] in files {
-    for f in files {
-        if f.path == path {
-            return Some(view f.content)
-        }
-    }
-    None
-}
-
-fn find_member_file(files: List[compiler.WorkspaceFile], path: String) -> Option[Bytes] {
-    Some(clone(member_bytes(files, path)?))
-}
-
-fn capture_bytes(ws: compiler.Workspace, path: String, single: bool) -> Option[View[Bytes]] in ws {
-    if single {
-        return member_bytes(ws.members[0].files, path)
-    }
-    for m in ws.members {
-        if let Some(inner) = strip_prefix_dir(path, m.directory) {
-            if let Some(data) = member_bytes(m.files, inner) {
-                return Some(data)
-            }
-        }
-    }
-    None
-}
-
 fn located_member(
-    directory: String,
+    directory: analysis.workspace.MemberDir,
     data: Bytes,
     issue: hcompiler.check.ManifestIssue,
 ) -> CachedMember {
@@ -106,7 +19,7 @@ fn located_member(
 }
 
 fn capture_error(
-    directory: String,
+    directory: analysis.workspace.MemberDir,
     cap: Bytes,
     issue: Option[hcompiler.check.ManifestIssue],
     why: String,
@@ -119,167 +32,49 @@ fn capture_error(
     manifest_error_member(directory, why)
 }
 
-fn capture_ws_globs(
-    ws: compiler.Workspace,
-    is_single_root: bool,
-    capture_dir: String,
-    include_tests: bool,
-    mut cap: Bytes,
-) -> Result[(), String] {
-    for i in 0u64 .. list.len(ws.members) {
-        let m = view ws.members[i]
-        let mdir = if is_single_root {
-            "."
-        } else {
-            clone(m.directory)
-        }
-        let mut manifest_bytes: Option[Bytes] = None
-        let mut paths: List[String] = []
-        let mut by_path: Map[String, u64] = map.new()
-        for j in 0u64 .. list.len(m.files) {
-            let f = view m.files[j]
-            if f.path == "hirsel.hdata" {
-                manifest_bytes = Some(clone(f.content))
-            }
-            list.push(mut paths, clone(f.path))
-            map.insert(mut by_path, clone(f.path), j)
-        }
-        let Some(raw) = manifest_bytes else {
-            continue
-        }
-        let want_tests = include_tests && mdir == capture_dir
-        let Some((src_specs, test_specs)) = source.glob.manifest_glob_specs(raw, want_tests) else {
-            continue
-        }
-        let read_ignore = scoped fn(path: String) -> Option[Bytes] {
-            if let Some(j) = option.copied(map.get(by_path, path)) {
-                return Some(clone(m.files[j].content))
-            }
-            None
-        }
-        let manifest_path = if mdir == "." {
-            "hirsel.hdata"
-        } else {
-            "\(mdir)/hirsel.hdata"
-        }
-        if let Some(specs) = src_specs {
-            let res = source.glob.expand_from_paths(specs, false, "sources", paths, read_ignore)
-                ?=> |why| "\(manifest_path):1: \(why)"
-            record_file(
-                mut cap,
-                source.glob.sources_capture_key(mdir),
-                source.glob.encode_expanded(source.glob.expanded_pairs(res.sources)),
-            )
-        }
-        if let Some(specs) = test_specs {
-            let res = source.glob.expand_from_paths(
-                specs,
-                true,
-                "tests.sources",
-                paths,
-                read_ignore,
-            ) ?=> |why| "\(manifest_path):1: \(why)"
-            record_file(
-                mut cap,
-                source.glob.test_sources_capture_key(mdir),
-                source.glob.encode_expanded(source.glob.expanded_pairs(res.sources)),
-            )
-        }
-    }
-    Ok(())
-}
-
 fn capture_member(
     p: Provider,
-    ws: compiler.Workspace,
-    member_dir: String,
+    snap: analysis.workspace.WorkspaceSnapshot,
+    member_dir: analysis.workspace.MemberDir,
     capture_dir: String,
     is_single_root: bool,
     root_manifest_bytes: Bytes,
     lock_bytes: Bytes,
-    metas: List[analysis.workspace.ParsedPkgMeta],
+    test_lock_bytes: Option[Bytes],
     overlay: Map[String, Bytes],
     mut reads: hcompiler.check.SourceReads,
 ) -> Result[(Bytes, hcompiler.check.MemberInput), CachedMember] {
-    let mut cap: Bytes = list.new()
-    record_file(mut cap, "hirsel.hdata", root_manifest_bytes)
-    let mut issue: Option[hcompiler.check.ManifestIssue] = None
-    let plan1 = match hcompiler.check.capture_located(
-        cap,
+    let mut files: Map[String, (u64, u64)] = map.new()
+    let analysis.workspace.MemberCaptureData(
+        capture: take cap,
+        needs_std: mut needs_std,
+        archives: take archives,
+    ) = match analysis.workspace.build_member_capture(
+        mut files,
+        snap,
         capture_dir,
-        ws.include_tests,
-        false,
-        false,
-        false,
-        false,
-        mut issue,
+        is_single_root,
+        root_manifest_bytes,
+        lock_bytes,
+        test_lock_bytes,
+        overlay,
     ) {
-        Ok(take s) => take s,
-        Error(why) => return Error(capture_error(member_dir, cap, issue, why)),
+        Ok(take data) => take data,
+        Error(
+            analysis.workspace.MemberCaptureFailure(
+                capture: take cap,
+                issue: take issue,
+                message: take why,
+            ),
+        ) => return Error(capture_error(member_dir, cap, issue, why)),
     }
-    if is_single_root && list.is_empty(plan1.paths) && option.is_some(view p.root_lock) {
-        record_file(mut cap, "hirsel.lock", lock_bytes)
-    }
-    for wanted in plan1.paths {
-        if wanted == "hirsel.lock" {
-            record_file(mut cap, "hirsel.lock", lock_bytes)
-        } else {
-            let Some(data) = capture_bytes(ws, wanted, false) else {
-                return Error(manifest_error_member(member_dir, "missing \(wanted)"))
-            }
-            record_file(mut cap, wanted, data)
-        }
-    }
-    if let Error(why) = capture_ws_globs(ws, is_single_root, capture_dir, ws.include_tests, mut cap) {
-        return Error(manifest_error_member(member_dir, why))
-    }
-    let plan2 = match hcompiler.check.capture_located(
-        cap,
-        capture_dir,
-        ws.include_tests,
-        true,
-        false,
-        false,
-        true,
-        mut issue,
-    ) {
-        Ok(take pair) => take pair,
-        Error(why) => return Error(capture_error(member_dir, cap, issue, why)),
-    }
-    let needs_std = plan2.standard
-    for wanted in plan2.paths {
-        if wanted == "hirsel.test.lock" {
-            if let Some(lock) = view p.root_test_lock {
-                record_file(mut cap, wanted, lock)
-            } else if option.is_some(view p.root_lock) {
-                return Error(manifest_error_member(
-                    member_dir,
-                    "missing captured file hirsel.test.lock",
-                ))
-            } else {
-                record_file(
-                    mut cap,
-                    wanted,
-                    analysis.workspace.synthesize_member_lock(metas, true, p.published),
-                )
-            }
-            continue
-        }
-        if !map.is_empty(overlay) {
-            let path = if is_single_root {
-                "\(diagnostics.ROOT_MEMBER)/\(wanted)"
-            } else {
-                clone(wanted)
-            }
-            if let Some(replacement) = map.get(overlay, path) {
-                record_file(mut cap, wanted, replacement)
-                continue
+    let needed_published = analysis.workspace.select_published_closure(archives, p.published)
+    for a in needed_published {
+        for (_, tgt) in a.aliases {
+            if tgt == "std@1" {
+                needs_std = true
             }
         }
-        let Some(data) = capture_bytes(ws, wanted, is_single_root) else {
-            return Error(manifest_error_member(member_dir, "missing \(wanted)"))
-        }
-        record_file(mut cap, wanted, data)
     }
     let std_bytes = if needs_std {
         match view p.std_capture {
@@ -289,13 +84,12 @@ fn capture_member(
     } else {
         list.new()
     }
-    let needed_published = select_published_closure(plan2.archives, p.published)
     let captured = hcompiler.check.member_editor_input(
         mut reads,
         cap,
         capture_dir,
         std_bytes,
-        ws.include_tests,
+        snap.include_tests,
         needed_published,
     )
     let input = match take captured {
@@ -330,7 +124,7 @@ type Phase =
 
 fn parse_member(
     before: Option[View[CachedMember]],
-    member_dir: String,
+    member_dir: analysis.workspace.MemberDir,
     is_single_root: bool,
     include_tests: bool,
     take input: hcompiler.check.MemberInput,
@@ -397,7 +191,7 @@ fn finish_member(
     mut session: hcompiler.check.Session,
     mut checks: u64,
     mut hits: u64,
-    member_dir: String,
+    member_dir: analysis.workspace.MemberDir,
     capture_dir: String,
     is_single_root: bool,
     cap: Bytes,
@@ -586,23 +380,19 @@ pub fn ownership_at(
         )
     }
     let before = cached_member(p, dir)
-    let capture_dir = if inputs.single {
-        "."
-    } else {
-        clone(dir)
-    }
+    let capture_dir = analysis.workspace.member_dir_capture(dir)
     let mut reads = editor_reads(before)
     let Ok(
         (_, take input),
     ) = capture_member(
         p,
-        p.workspace,
+        p.snapshot,
         dir,
         capture_dir,
         inputs.single,
         inputs.root,
         inputs.lock,
-        inputs.metas,
+        inputs.test_lock,
         map.new(),
         mut reads,
     ) else {
@@ -615,7 +405,7 @@ pub fn ownership_at(
         before,
         dir,
         inputs.single,
-        p.workspace.include_tests,
+        p.snapshot.include_tests,
         take input,
         take reads,
     ) else {
@@ -625,11 +415,7 @@ pub fn ownership_at(
         Some(s) => clone(s),
         None => hcompiler.check.session(),
     }
-    let file = if inputs.single {
-        clone(inner)
-    } else {
-        "\(dir)/\(inner)"
-    }
+    let file = analysis.workspace.member_dir_file_path(dir, inner)
     hcompiler.driver.ownership(
         take session,
         take tree,
@@ -639,7 +425,10 @@ pub fn ownership_at(
     )
 }
 
-fn cached_member(p: Provider, dir: String) -> Option[View[CachedMember]] in p {
+fn cached_member(
+    p: Provider,
+    dir: analysis.workspace.MemberDir,
+) -> Option[View[CachedMember]] in p {
     for i in 0u64 .. list.len(p.cached) {
         if p.cached[i].directory == dir {
             return Some(view p.cached[i])
@@ -665,62 +454,84 @@ type Inputs {
     single: bool,
     root: Bytes,
     lock: Bytes,
+    test_lock: Option[Bytes],
     metas: List[analysis.workspace.ParsedPkgMeta],
 }
 
-fn collect_inputs(p: Provider, ws: compiler.Workspace) -> Result[Inputs, List[CachedMember]] {
+fn collect_inputs(
+    p: Provider,
+    snap: analysis.workspace.WorkspaceSnapshot,
+) -> Result[Inputs, List[CachedMember]] {
     let mut next_cached: List[CachedMember] = list.new()
-    if list.len(ws.members) == 1 && ws.members[0].directory == diagnostics.ROOT_MEMBER {
-        let Some(pkg_bytes) = find_member_file(ws.members[0].files, "hirsel.hdata") else {
+    if list.len(snap.members) == 1
+        && analysis.workspace.member_dir_is_root(snap.members[0].directory) {
+        let Some(
+            pkg_bytes,
+        ) = analysis.workspace.find_member_file(snap.members[0].files, "hirsel.hdata") else {
             list.push(
                 mut next_cached,
-                manifest_error_member(clone(diagnostics.ROOT_MEMBER), "missing hirsel.hdata"),
+                manifest_error_member(analysis.workspace.Root, "missing hirsel.hdata"),
             )
             return Error(take next_cached)
         }
         let meta = match analysis.workspace.parse_pkg_meta(
-            ".",
+            analysis.workspace.Root,
             clone(pkg_bytes),
             None,
-            ws.include_tests,
+            snap.include_tests,
         ) {
             Ok(take meta) => meta,
             Error(why) => {
                 if let Some(f) = hcompiler.check.manifest_issue(pkg_bytes, "hirsel.hdata") {
                     list.push(
                         mut next_cached,
-                        located_member(diagnostics.ROOT_MEMBER, pkg_bytes, f),
+                        located_member(analysis.workspace.Root, pkg_bytes, f),
                     )
                 } else {
-                    list.push(
-                        mut next_cached,
-                        manifest_error_member(clone(diagnostics.ROOT_MEMBER), why),
-                    )
+                    list.push(mut next_cached, manifest_error_member(analysis.workspace.Root, why))
                 }
                 return Error(take next_cached)
             },
         }
-        if let Some(lock_bytes) = view p.root_lock {
+        if let Some(lock_bytes) = view snap.root_lock {
             if !lock_matches_metas(lock_bytes, [clone(meta)], true) {
-                list.push(mut next_cached, stale_lock_member(clone(ws.members[0])))
+                list.push(mut next_cached, stale_lock_member(clone(snap.members[0])))
                 return Error(take next_cached)
             }
         }
-        let lock = match view p.root_lock {
+        let lock = match view snap.root_lock {
             Some(data) => clone(data),
             None => analysis.workspace.synthesize_member_lock([clone(meta)], false, p.published),
         }
-        return Ok(Inputs(single: true, root: take pkg_bytes, lock: take lock, metas: [take meta]))
+        let test_lock = match view snap.root_test_lock {
+            Some(data) => Some(clone(data)),
+            None if option.is_some(view snap.root_lock) => None,
+            None => Some(analysis.workspace.synthesize_member_lock(
+                [clone(meta)],
+                true,
+                p.published,
+            )),
+        }
+        return Ok(Inputs(
+            single: true,
+            root: take pkg_bytes,
+            lock: take lock,
+            test_lock: take test_lock,
+            metas: [take meta],
+        ))
     }
-    let root_bytes = match view p.root_manifest {
+    let root_bytes = match view snap.root_manifest {
         Some(b) => clone(b),
         None => {
             let mut txt = "pkg_v1.Workspace(members: ["
-            for i in 0u64 .. list.len(ws.members) {
+            for i in 0u64 .. list.len(snap.members) {
                 if i > 0 {
                     string.push(mut txt, ", ")
                 }
-                std.json.push_quoted(mut txt, ws.members[i].directory)
+                std.json.push_quoted(
+                    mut txt,
+                    analysis.workspace.member_dir_capture(snap.members[i].directory),
+                )
             }
             string.push(mut txt, "])\n")
             string.into_bytes(take txt)
@@ -728,15 +539,15 @@ fn collect_inputs(p: Provider, ws: compiler.Workspace) -> Result[Inputs, List[Ca
     }
     let mut parsed_metas: List[analysis.workspace.ParsedPkgMeta] = list.new()
     let mut all_metas_ok = true
-    for m in ws.members {
-        if let Some(pkg_bytes) = find_member_file(m.files, "hirsel.hdata") {
+    for m in snap.members {
+        if let Some(pkg_bytes) = analysis.workspace.find_member_file(m.files, "hirsel.hdata") {
             if let Ok(
                 take meta,
             ) = analysis.workspace.parse_pkg_meta(
                 m.directory,
                 take pkg_bytes,
-                p.root_manifest,
-                ws.include_tests,
+                snap.root_manifest,
+                snap.include_tests,
             ) {
                 list.push(mut parsed_metas, take meta)
             } else {
@@ -747,23 +558,29 @@ fn collect_inputs(p: Provider, ws: compiler.Workspace) -> Result[Inputs, List[Ca
         }
     }
     if all_metas_ok {
-        if let Some(lock_bytes) = view p.root_lock {
+        if let Some(lock_bytes) = view snap.root_lock {
             if !lock_matches_metas(lock_bytes, parsed_metas, false) {
-                for m in ws.members {
+                for m in snap.members {
                     list.push(mut next_cached, stale_lock_member(clone(m)))
                 }
                 return Error(take next_cached)
             }
         }
     }
-    let lock_bytes = match view p.root_lock {
+    let lock_bytes = match view snap.root_lock {
         Some(b) => clone(b),
         None => analysis.workspace.synthesize_member_lock(parsed_metas, false, p.published),
+    }
+    let test_lock_bytes = match view snap.root_test_lock {
+        Some(b) => Some(clone(b)),
+        None if option.is_some(view snap.root_lock) => None,
+        None => Some(analysis.workspace.synthesize_member_lock(parsed_metas, true, p.published)),
     }
     Ok(Inputs(
         single: false,
         root: take root_bytes,
         lock: take lock_bytes,
+        test_lock: take test_lock_bytes,
         metas: take parsed_metas,
     ))
 }
@@ -781,11 +598,11 @@ pub fn idle() -> Check {
 
 pub fn begin(mut p: Provider, depth: analysis.workspace.Depth) -> Check {
     p.inputs = None
-    p.revision = compute_revision(p.workspace, p.root_manifest, p.root_lock, p.root_test_lock)
+    p.revision = analysis.workspace.compute_snapshot_revision(p.snapshot)
     p.last_body_checks = 0
     p.last_body_hits = 0
     p.schema_inputs = map.new()
-    match collect_inputs(p, p.workspace) {
+    match collect_inputs(p, p.snapshot) {
         Error(take issues) => Check(depth: depth, inputs: None, phase: Capture, next: take issues),
         Ok(take inputs) => Check(depth: depth, inputs: Some(take inputs), phase: Capture, next: []),
     }
@@ -795,7 +612,7 @@ pub fn begin(mut p: Provider, depth: analysis.workspace.Depth) -> Check {
 // until every member and configuration has finished.
 pub fn advance(mut p: Provider, mut job: Check) -> bool {
     let i = list.len(job.next)
-    if i == list.len(p.workspace.members) || option.is_none(view job.inputs) {
+    if i == list.len(p.snapshot.members) || option.is_none(view job.inputs) {
         carry_last_checked(replace(mut p.cached, []), mut job.next)
         p.cached = replace(mut job.next, [])
         p.depth = job.depth
@@ -809,26 +626,22 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
     let Some(inputs) = view job.inputs else {
         fail("missing check inputs")
     }
-    let dir = clone(p.workspace.members[i].directory)
-    let capture_dir = if inputs.single {
-        "."
-    } else {
-        clone(dir)
-    }
+    let dir = clone(p.snapshot.members[i].directory)
+    let capture_dir = analysis.workspace.member_dir_capture(dir)
     let single = inputs.single
-    let tests = p.workspace.include_tests
+    let tests = p.snapshot.include_tests
     match replace(mut job.phase, Capture) {
         Capture => {
             let mut reads = editor_reads(cached_member(p, dir))
             match capture_member(
                 p,
-                p.workspace,
+                p.snapshot,
                 dir,
                 capture_dir,
                 single,
                 inputs.root,
                 inputs.lock,
-                inputs.metas,
+                inputs.test_lock,
                 map.new(),
                 mut reads,
             ) {
@@ -885,7 +698,12 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
             )
             map.insert(mut p.sessions, clone(dir), take active)
             if option.is_some(current_check(item)) && list.is_empty(item.diagnostics.rows) {
-                if let Some(raw) = find_member_file(p.workspace.members[i].files, "hirsel.hdata") {
+                if let Some(
+                    raw,
+                ) = analysis.workspace.find_member_file(
+                    p.snapshot.members[i].files,
+                    "hirsel.hdata",
+                ) {
                     if let Ok(manifest) = string.from_utf8(take raw) {
                         if string.contains(manifest, "schemas") {
                             map.insert(mut p.schema_inputs, clone(dir), std.digest.sha256_hex(cap))
@@ -899,148 +717,34 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
     false
 }
 
-pub fn open(
-    mut p: Provider,
-    take ws: compiler.Workspace,
-    take root_manifest: Option[Bytes],
-    take root_lock: Option[Bytes],
-    take root_test_lock: Option[Bytes],
-) {
-    load(mut p, take ws, take root_manifest, take root_lock, take root_test_lock)
+pub fn open(mut p: Provider, take snap: analysis.workspace.WorkspaceSnapshot) {
+    load(mut p, take snap)
     check_all(mut p)
 }
 
-pub fn load(
-    mut p: Provider,
-    take ws: compiler.Workspace,
-    take root_manifest: Option[Bytes],
-    take root_lock: Option[Bytes],
-    take root_test_lock: Option[Bytes],
-) {
+pub fn load(mut p: Provider, take snap: analysis.workspace.WorkspaceSnapshot) {
     p.inputs = None
     p.watch_revision = ""
     p.watch_cache = map.new()
-    p.workspace = take ws
-    p.root_manifest = take root_manifest
-    p.root_lock = take root_lock
-    p.root_test_lock = take root_test_lock
+    p.snapshot = take snap
 }
 
 pub fn to_analysis_workspace(p: Provider) -> analysis.workspace.Workspace {
-    analysis_workspace_of(
-        analysis.workspace.new(),
-        p.workspace,
-        p.std_capture,
-        p.published,
-        p.root_manifest,
-        p.root_lock,
-        p.root_test_lock,
-    )
-}
-
-// Opens checked analysis state for one workspace tree without an editor provider.
-pub fn analysis_workspace_of(
-    take state: analysis.workspace.Workspace,
-    ws: compiler.Workspace,
-    standard: Result[Bytes, String],
-    published: List[hcompiler.check.VerifiedArchive],
-    root_manifest: Option[Bytes],
-    root_lock: Option[Bytes],
-    root_test_lock: Option[Bytes],
-) -> analysis.workspace.Workspace {
-    let mut members: List[analysis.workspace.WorkspaceMember] = list.new()
-    for m in ws.members {
-        let mut files: List[analysis.workspace.WorkspaceFile] = list.new()
-        for f in m.files {
-            list.push(
-                mut files,
-                analysis.workspace.WorkspaceFile(path: clone(f.path), content: clone(f.content)),
-            )
-        }
-        list.push(
-            mut members,
-            analysis.workspace.WorkspaceMember(directory: clone(m.directory), files: take files),
-        )
-    }
-    let mut aw = take state
-    analysis.workspace.set_std(mut aw, clone(standard))
-    analysis.workspace.set_published(mut aw, clone(published))
-    analysis.workspace.open(
-        mut aw,
-        analysis.workspace.WorkspaceSnapshot(
-            members: take members,
-            root_manifest: clone(root_manifest),
-            root_lock: clone(root_lock),
-            root_test_lock: clone(root_test_lock),
-            include_tests: ws.include_tests,
-        ),
-    )
+    let mut aw = analysis.workspace.new()
+    analysis.workspace.set_std(mut aw, clone(p.std_capture))
+    analysis.workspace.set_published(mut aw, clone(p.published))
+    analysis.workspace.open(mut aw, clone(p.snapshot))
     take aw
 }
 
-pub fn edit(mut p: Provider, edits: List[compiler.WorkspaceEdit]) {
+pub fn edit(mut p: Provider, edits: List[analysis.workspace.WorkspaceEdit]) {
     apply(mut p, edits)
     check_all(mut p)
 }
 
-pub fn apply(mut p: Provider, edits: List[compiler.WorkspaceEdit]) {
+pub fn apply(mut p: Provider, edits: List[analysis.workspace.WorkspaceEdit]) {
     p.inputs = None
     p.watch_revision = ""
     p.watch_cache = map.new()
-    for ev in edits {
-        match ev {
-            Put(directory: dir, file: wf) => {
-                let mut found_member = false
-                for i in 0u64 .. list.len(p.workspace.members) {
-                    if p.workspace.members[i].directory == dir {
-                        found_member = true
-                        let mut found_file = false
-                        for j in 0u64 .. list.len(p.workspace.members[i].files) {
-                            if p.workspace.members[i].files[j].path == wf.path {
-                                p.workspace.members[i].files[j].content = clone(wf.content)
-                                found_file = true
-                                break
-                            }
-                        }
-                        if !found_file {
-                            list.push(
-                                mut p.workspace.members[i].files,
-                                compiler.WorkspaceFile(
-                                    path: clone(wf.path),
-                                    content: clone(wf.content),
-                                ),
-                            )
-                        }
-                        break
-                    }
-                }
-                if !found_member {
-                    let mut files: List[compiler.WorkspaceFile] = list.new()
-                    list.push(
-                        mut files,
-                        compiler.WorkspaceFile(path: clone(wf.path), content: clone(wf.content)),
-                    )
-                    list.push(
-                        mut p.workspace.members,
-                        compiler.WorkspaceMember(directory: clone(dir), files: take files),
-                    )
-                }
-            },
-            Delete(directory: dir, path: target_path) => {
-                for i in 0u64 .. list.len(p.workspace.members) {
-                    if p.workspace.members[i].directory == dir {
-                        let old = replace(mut p.workspace.members[i].files, list.new())
-                        let mut kept: List[compiler.WorkspaceFile] = list.new()
-                        for f in old {
-                            if f.path != target_path {
-                                list.push(mut kept, clone(f))
-                            }
-                        }
-                        p.workspace.members[i].files = take kept
-                        break
-                    }
-                }
-            },
-        }
-    }
+    let _ = analysis.workspace.apply_snapshot_edits(mut p.snapshot, edits, false)
 }

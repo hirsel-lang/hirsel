@@ -74,16 +74,9 @@ pub fn strip_prefix_dir(path: String, prefix: String) -> Option[String] {
 
 pub fn snapshot_unit_path(unit_name: String, is_single_root: bool) -> String {
     if is_single_root {
-        if string.starts_with(unit_name, "std@1/")
-            || string.starts_with(unit_name, "published@")
-            || string.starts_with(unit_name, "core.")
-            || string.starts_with(unit_name, "\(ROOT_MEMBER)/") {
-            return clone(unit_name)
-        }
         if let Some(inner) = strip_prefix_dir(unit_name, VIRTUAL_ROOT) {
-            return "\(ROOT_MEMBER)/\(inner)"
+            return take inner
         }
-        return "\(ROOT_MEMBER)/\(unit_name)"
     }
     clone(unit_name)
 }
@@ -114,17 +107,13 @@ fn hash_file(mut hash: std.sha256.Sha256, path: String, data: Bytes) {
 }
 
 fn sorted_file_indices(files: List[WorkspaceFile]) -> List[u64] {
-    let mut first: Map[String, u64] = map.new()
+    let mut seen: Map[String, bool] = map.new()
     let mut indices: List[u64] = list.with_capacity(list.len(files))
     for i in 0u64 .. list.len(files) {
-        let index = match option.copied(map.get(first, files[i].path)) {
-            Some(j) => j,
-            None => {
-                map.insert(mut first, clone(files[i].path), i)
-                i
-            },
+        if !map.contains(seen, files[i].path) {
+            map.insert(mut seen, clone(files[i].path), true)
+            list.push(mut indices, i)
         }
-        list.push(mut indices, index)
     }
     list.sort_stable(
         mut indices,
@@ -135,14 +124,24 @@ fn sorted_file_indices(files: List[WorkspaceFile]) -> List[u64] {
     take indices
 }
 
-fn member_indices(snap: WorkspaceSnapshot) -> Map[String, u64] {
-    let mut first: Map[String, u64] = map.new()
+fn member_indices(snap: WorkspaceSnapshot) -> Map[MemberDir, u64] {
+    let mut first: Map[MemberDir, u64] = map.new()
     for i in 0u64 .. list.len(snap.members) {
         if !map.contains(first, snap.members[i].directory) {
             map.insert(mut first, clone(snap.members[i].directory), i)
         }
     }
     take first
+}
+
+fn hash_member_dir(mut hash: std.sha256.Sha256, dir: MemberDir) {
+    match dir {
+        Root => std.sha256.add(mut hash, [0u8], 0, 1),
+        Subdir(name) => {
+            std.sha256.add(mut hash, [1u8], 0, 1)
+            hash_field(mut hash, string.as_bytes(name))
+        },
+    }
 }
 
 fn snapshot_hash(snap: WorkspaceSnapshot, tests: bool) -> String {
@@ -168,28 +167,18 @@ fn snapshot_hash(snap: WorkspaceSnapshot, tests: bool) -> String {
     if let Some(tl) = view snap.root_test_lock {
         hash_file(mut hash, "hirsel.test.lock", tl)
     }
-    let mut dirs: List[String] = []
-    let mut members: Map[String, List[u64]] = map.new()
-    for i in 0u64 .. list.len(snap.members) {
-        let dir = view snap.members[i].directory
+    let first = member_indices(snap)
+    let mut dirs: List[MemberDir] = list.with_capacity(map.len(first))
+    for (dir, _) in first {
         list.push(mut dirs, clone(dir))
-        map.update_or_insert(
-            mut members,
-            clone(dir),
-            [],
-            fn(mut indices: List[u64]) {
-                list.push(mut indices, i)
-            },
-        )
     }
-    list.sort_ordered(mut dirs)
+    list.sort_stable(mut dirs, member_dir_order)
     for dir in dirs {
-        if let Some(indices) = map.get(members, dir) {
-            for i in indices {
-                let files = view snap.members[i].files
-                for j in sorted_file_indices(files) {
-                    hash_file(mut hash, "\(dir)/\(files[j].path)", files[j].content)
-                }
+        if let Some(i) = option.copied(map.get(first, dir)) {
+            hash_member_dir(mut hash, dir)
+            let files = view snap.members[i].files
+            for j in sorted_file_indices(files) {
+                hash_file(mut hash, files[j].path, files[j].content)
             }
         }
     }
@@ -208,7 +197,7 @@ pub fn source_revision(ws: Workspace) -> String {
     }
 }
 
-fn find_member_file(files: List[WorkspaceFile], path: String) -> Option[Bytes] {
+pub fn find_member_file(files: List[WorkspaceFile], path: String) -> Option[Bytes] {
     for f in files {
         if f.path == path {
             return Some(clone(f.content))
@@ -245,7 +234,7 @@ fn cfg_text(doc: source.hdata.Document, id: source.hdata.NodeId) -> Result[Strin
 }
 
 pub fn parse_pkg_meta(
-    dir: String,
+    dir: MemberDir,
     take data: Bytes,
     root: Option[Bytes],
     tests: bool,
@@ -257,51 +246,13 @@ pub fn parse_pkg_meta(
         edges: take bindings,
         test_paths: take paths,
         test_span: span,
-    ) = hcompiler.check.member_metadata(dir, take data, root, tests)?
-    let mut edges: List[ParsedPkgEdge] = []
-    for edge in bindings {
-        let (
-            kind,
-            base,
-            path,
-            pin,
-            locator,
-        ): (
-            DependencyKind,
-            String,
-            String,
-            String,
-            Option[source.lock.LockSource],
-        ) = match edge.binding {
-            LocalBinding(base: from, path: rel) => (PathDep, clone(from), clone(rel), "", None),
-            PublishedBinding(root: digest, archive: arc, locator: loc) => {
-                (PublishedDep, ".", clone(arc), clone(digest), clone(loc))
-            },
-            ToolchainBinding => (ToolchainDep, "", "", "", None),
-            OpenBinding => (OpenDep, "", "", "", None),
-        }
-        list.push(
-            mut edges,
-            ParsedPkgEdge(
-                alias: clone(edge.alias),
-                name: clone(edge.name),
-                id: clone(edge.id),
-                kind: kind,
-                test_only: edge.test_only,
-                authority: edge.authority,
-                base: take base,
-                path: take path,
-                root: take pin,
-                locator: take locator,
-            ),
-        )
-    }
+    ) = hcompiler.check.member_metadata(member_dir_capture(dir), take data, root, tests)?
     Ok(ParsedPkgMeta(
         dir: clone(dir),
         name: take name,
         version: take version,
         id: take id,
-        edges: take edges,
+        edges: take bindings,
         test_paths: take paths,
         test_span: span,
     ))
@@ -340,18 +291,23 @@ pub fn synthesize_member_lock(
         let mut edges: List[String] = []
         let mut edge_set: Map[String, bool] = map.new()
         for e in row.edges {
-            if e.test_only && !include_tests || e.kind == OpenDep {
+            if e.test_only && !include_tests {
                 continue
             }
-            if e.kind == PublishedDep && !map.contains(sources, e.id) {
-                if let Some(loc) = view e.locator {
-                    map.insert(mut sources, clone(e.id), clone(loc))
-                } else if !string.is_empty(e.path) {
-                    map.insert(mut sources, clone(e.id), source.lock.Archive(clone(e.path)))
-                }
-            }
-            if e.kind == ToolchainDep || e.kind == PublishedDep {
-                push_unique_str(mut pending, mut seen, e.id)
+            match view e.binding {
+                OpenBinding => continue,
+                PublishedBinding(archive: arc, locator: loc, ..) => {
+                    if !map.contains(sources, e.id) {
+                        if let Some(source_loc) = view loc {
+                            map.insert(mut sources, clone(e.id), clone(source_loc))
+                        } else if !string.is_empty(arc) {
+                            map.insert(mut sources, clone(e.id), source.lock.Archive(clone(arc)))
+                        }
+                    }
+                    push_unique_str(mut pending, mut seen, e.id)
+                },
+                ToolchainBinding => push_unique_str(mut pending, mut seen, e.id),
+                LocalBinding(..) => (),
             }
             push_unique_str(mut edges, mut edge_set, e.id)
         }
@@ -364,7 +320,7 @@ pub fn synthesize_member_lock(
                 id: clone(row.id),
                 kind: source.lock.Member,
                 version: clone(row.version),
-                dir: clone(row.dir),
+                dir: member_dir_capture(row.dir),
                 root: None,
                 edges: take edges,
                 tested: [],
@@ -487,7 +443,7 @@ pub fn lock_matches_metas(
         let want_dir = if is_single_root {
             "."
         } else {
-            clone(meta.dir)
+            member_dir_capture(meta.dir)
         }
         if !map.contains(lock_members, (clone(meta.id), clone(meta.version), take want_dir)) {
             return false
@@ -1491,7 +1447,7 @@ pub fn append_refusal_unique(
     list.push(mut rows, take d)
 }
 
-pub fn split_manifest_error(directory: String, message: String) -> (String, String) {
+pub fn split_manifest_error(directory: MemberDir, message: String) -> (String, String) {
     let b = string.as_bytes(message)
     let mut colon: Option[u64] = None
     for i in 0u64 .. list.len(b) {
@@ -1519,14 +1475,7 @@ pub fn split_manifest_error(directory: String, message: String) -> (String, Stri
                 if rest_start < list.len(b) && b[rest_start] == b' ' {
                     rest_start += 1
                 }
-                let path = if directory == ROOT_MEMBER {
-                    match strip_prefix_dir(head, VIRTUAL_ROOT) {
-                        Some(inner) => "\(ROOT_MEMBER)/\(inner)",
-                        None => "\(ROOT_MEMBER)/\(head)",
-                    }
-                } else {
-                    take head
-                }
+                let path = snapshot_unit_path(head, member_dir_is_root(directory))
                 let raw_detail = clone(string.slice(message, rest_start, list.len(b)))
                 let mapped = if raw_detail == "frozen member lock mismatch" {
                     let lock = if string.ends_with(path, "hirsel.test.lock") {
@@ -1542,12 +1491,12 @@ pub fn split_manifest_error(directory: String, message: String) -> (String, Stri
             }
         }
     }
-    ("\(directory)/hirsel.hdata", clone(message))
+    (member_dir_file_path(directory, "hirsel.hdata"), clone(message))
 }
 
 pub fn project_manifest_finding(
     cap: Bytes,
-    member_dir: String,
+    member_dir: MemberDir,
     mut rows: List[DiagnosticRow],
     r: hcompiler.check.Refusal,
 ) -> bool {
@@ -1587,11 +1536,11 @@ pub fn project_manifest_finding(
 // The same half-open HDATA offsets drive CLI sites, analysis origins and LSP
 // encoding negotiation. Keep both occurrences of a repeated field.
 pub fn manifest_row(
-    directory: String,
+    directory: MemberDir,
     data: Bytes,
     issue: hcompiler.check.ManifestIssue,
 ) -> DiagnosticRow {
-    let path = snapshot_unit_path(issue.path, directory == ROOT_MEMBER)
+    let path = snapshot_unit_path(issue.path, member_dir_is_root(directory))
     let start: u64 = int.widen(issue.at.start)
     let end = source.lex.end(issue.at)
     let ((l0, c0), (l1, c1)) = span_positions(data, start, end)
@@ -1623,7 +1572,7 @@ pub fn manifest_row(
     )
 }
 
-pub fn manifest_error_diagnostics(directory: String, message: String) -> MemberDiagnostics {
+pub fn manifest_error_diagnostics(directory: MemberDir, message: String) -> MemberDiagnostics {
     let (path, detail) = split_manifest_error(directory, message)
     let coverage = if string.starts_with(detail, "hirsel.lock is stale")
         || string.starts_with(detail, "hirsel.test.lock is stale") {
@@ -1653,7 +1602,7 @@ pub fn manifest_error_diagnostics(directory: String, message: String) -> MemberD
     )
 }
 
-pub fn stale_lock_diagnostics(directory: String) -> MemberDiagnostics {
+pub fn stale_lock_diagnostics(directory: MemberDir) -> MemberDiagnostics {
     let message =
         "hirsel.lock is stale under --frozen. Run hirsel lock . to refresh package analysis."
     let row = DiagnosticRow(
