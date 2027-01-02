@@ -377,7 +377,9 @@ value applies only to the interrupted frame.
 `contradictory` or `unknown`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
 A task's own stack ends at the runtime routine that entered the task, with
-the root `fiber` and the status `fiber_root`. The runtime calls a C function on another stack than
+the root `fiber` and the status `fiber_root`. The stack of a task that runs below its joiner continues
+with the joiner's frames and ends where the first task on that stack does. The sample is the
+running task's. The runtime calls a C function on another stack than
 its caller's. In a program that `prof run` or `prof exec` started, it also copies up to 16
 addresses from above the call to that stack, and the sample continues with those callers after
 `enter_foreign`. The start of the caller's stack takes one of the 16, so a stack with more than 15

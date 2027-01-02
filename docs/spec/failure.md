@@ -585,10 +585,13 @@ functions.
   written in one would mean something different on each build.
 
 **The native layout.** Not observable, and listed so the engines and the runtime agree.
-A native task stack reserves 16 MiB of virtual address space above a 64 KiB guard.
+A native task stack reserves 17 MiB of virtual address space above a 64 KiB guard. A task needs
+16 MiB of it. The other 1 MiB holds the frames of tasks that wait in a join while the child they
+wait for runs below them on the same stack. A child runs there only when nothing but its end can
+wake the joiner and 16 MiB remain below the joiner's frames. Otherwise it gets its own stack.
 The whole reservation counts against `RLIMIT_AS` from the moment it is mapped, although
 pages become writable only when first touched, so an unused reservation costs neither
-memory nor the data limit. From the top: the allowance, 7.5 MiB; the cleanup margin,
+memory nor the data limit. From where the task starts: the allowance, 7.5 MiB; the cleanup margin,
 256 KiB, room for 64 activations of a 4 KiB frame (HotSpot's reserved zone plays the same
 part); and the engine reserve, the rest. A finalizer lowers the limit by 4,390,912 bytes: a frame at
 the 3.75 MiB ceiling, 192 KiB for the chain from that frame to the finalizer, and the margin. The

@@ -55,6 +55,9 @@ static Word join(Context *ctx, HirselCoreTask *task) {
     return result;
 }
 
+// One task's 16 MiB, and room above it for the frames of its joiners.
+enum { Stack = 17 << 20 };
+
 static Word check_guard(void) {
     FILE *maps = fopen("/proc/self/maps", "r");
     assert(maps);
@@ -63,7 +66,7 @@ static Word check_guard(void) {
     while (fgets(line, sizeof line, maps)) {
         if (sscanf(line, "%lx-%lx %4s", &start, &end, mode) != 3) continue;
         if (start <= here && here < end) {
-            assert(start == guard_end && !strcmp(mode, "rw-p") && end - start == 16UL << 20);
+            assert(start == guard_end && !strcmp(mode, "rw-p") && end - start == Stack);
             assert(!fclose(maps));
             return end;
         }
@@ -289,7 +292,7 @@ static uint8_t batch_fail_all_main(Context *ctx, const HirselCoreProcessConfig *
 // Another mapping may lie right below a stack's guard.
 static uint8_t overstep(Context *ctx, void *result, void *input) {
     (void)ctx;
-    Word low = check_guard() - (16UL << 20);
+    Word low = check_guard() - Stack;
     for (Word at = low - 65536; at < low; at += 4096)
         mmap((void *)at, 4096, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -855,6 +858,91 @@ static uint8_t nested_joins(Context *ctx, void *result, void *input) {
     }
     *(Word *)result = join(ctx, peer);
     return 0;
+}
+
+enum { Rungs = 40, Wide = 1200000 };
+static Word rung_frame[Rungs + 1], rung_stack[Rungs + 1], steps_beside;
+
+static uint8_t climb(Context *ctx, void *result, void *input);
+
+static __attribute__((noinline)) Word climb_wide(Context *ctx, Word n) {
+    volatile unsigned char room[Wide];
+    room[0] = room[Wide - 1] = (unsigned char)n;
+    Word r = join(ctx, spawn_limited(ctx, climb, n - 1, 262144 / Rungs * n));
+    assert(room[0] == n && room[Wide - 1] == n);
+    return r;
+}
+
+static uint8_t climb(Context *ctx, void *result, void *input) {
+    volatile Word kept[16];
+    Word n = *(Word *)input, value = 0;
+    for (unsigned i = 0; i < 16; ++i) kept[i] = n * 16 + i;
+    rung_frame[n] = (Word)__builtin_frame_address(0);
+    rung_stack[n] = check_guard();
+    assert(rung_frame[n] - (rung_stack[n] - Stack) >= (16UL << 20) - 4096);
+    if (n == Rungs / 2) value = climb_wide(ctx, n);
+    else if (n) value = join(ctx, spawn_limited(ctx, climb, n - 1, 262144 / Rungs * n));
+    else assert(hirsel_core_receive(ctx, bell[0].receiver, &value, 0).transferred);
+    Word before = steps_beside;
+    assert(hirsel_core_direct_yield(ctx));
+    assert(steps_beside > before);
+    for (unsigned i = 0; i < 16; ++i) assert(kept[i] == n * 16 + i);
+    *(Word *)result = value + 1;
+    return 0;
+}
+
+static uint8_t ring_beside(Context *ctx, void *result, void *input) {
+    Word value = *(Word *)input;
+    for (; steps_beside < 64; ++steps_beside) assert(hirsel_core_direct_yield(ctx));
+    assert(!hirsel_core_send(ctx, bell[0].sender, &value, 0).status);
+    for (; steps_beside < 256; ++steps_beside) assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = value;
+    return 0;
+}
+
+static uint8_t await_bell(Context *ctx, void *result, void *input) {
+    return !hirsel_core_receive(ctx, (Channel *)*(Word *)input, result, 0).transferred;
+}
+
+static uint8_t hold_child(Context *ctx, void *result, void *input) {
+    Word value = 0;
+    HirselCoreTask *child = spawn_limited(ctx, await_bell, *(Word *)input, 4096);
+    HirselCoreJoin j = hirsel_core_join(ctx, child, &value, 0);
+    assert(j.status == 1 && !j.causes);
+    assert(!hirsel_core_task_drop(ctx, child));
+    *(Word *)result = 0;
+    return 1;
+}
+
+static uint8_t cancel_joiner(Context *ctx, void *result, void *input) {
+    Word value = 0;
+    HirselCoreTask *joiner = spawn_limited(ctx, hold_child, *(Word *)input, 65536);
+    for (unsigned i = 0; i < 4; ++i) assert(hirsel_core_direct_yield(ctx));
+    hirsel_core_cancel(ctx, joiner);
+    HirselCoreJoin j = hirsel_core_join(ctx, joiner, &value, 0);
+    assert(j.kind == 2);
+    if (j.causes) hirsel_core_causes_drop(j.causes);
+    *(Word *)result = 1;
+    return 0;
+}
+
+// A chain of joins parks on its last task and comes back one task at a time
+// beside a running sibling. Each keeps its frames and has a whole stack below
+// it, so the child of a wide frame gets another mapping. A joiner that can
+// still be cancelled must wake while its child stays parked.
+static void shared_joins(Context *ctx) {
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    bell[0] = hirsel_core_channel_new(ctx, 1, word, 0);
+    assert(bell[0].sender && !bell[0].status);
+    steps_beside = 0;
+    HirselCoreTask *beside = spawn(ctx, ring_beside, 7);
+    assert(join(ctx, spawn_limited(ctx, climb, Rungs, 1 << 20)) == 7 + Rungs + 1);
+    assert(join(ctx, beside) == 7);
+    for (unsigned n = 0; n < Rungs; ++n)
+        assert((rung_stack[n] == rung_stack[n + 1]) == (n + 1 != Rungs / 2));
+    assert(join(ctx, spawn(ctx, cancel_joiner, (Word)bell[0].receiver)) == 1);
+    hirsel_core_sender_drop(bell[0].sender);
+    assert(!hirsel_core_receiver_drop(ctx, bell[0].receiver));
 }
 
 enum { ChainTurns = 4096, ChainBound = 1024 };
@@ -1509,6 +1597,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     busy_siblings(ctx);
     wake_order(ctx);
     assert(join(ctx, spawn(ctx, nested_joins, 7)) < 7 + ChainBound);
+    shared_joins(ctx);
     chain_gives_way(ctx);
     staggered_timers(ctx);
     busy_descriptors(ctx);
@@ -1583,10 +1672,10 @@ int main(int argc, char **argv) {
     Word stack_maps = report_field(report, report_len, "stack_maps");
     Word stack_reuses = report_field(report, report_len, "stack_reuses");
     assert(stack_maps > 0 && stack_maps <= 512);
-    assert(stack_maps + stack_reuses == total_tasks);
-    assert(report_field(report, report_len, "stack_retires") == total_tasks);
+    Word stacks = stack_maps + stack_reuses;
+    assert(stacks <= total_tasks && report_field(report, report_len, "stack_retires") == stacks);
     Word stack_discards = report_field(report, report_len, "stack_discards");
-    assert(stack_discards > 0 && stack_discards <= total_tasks);
+    assert(stack_discards > 0 && stack_discards <= stacks);
 #ifdef __linux__
     {
         void *probe = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
@@ -1601,7 +1690,7 @@ int main(int argc, char **argv) {
     }
 #endif
     assert(report_field(report, report_len, "stack_unmaps") == 0);
-    assert(report_field(report, report_len, "stack_warm_bytes") == total_tasks * page_size);
+    assert(report_field(report, report_len, "stack_warm_bytes") >= stacks * page_size);
     Word slab_opens = report_field(report, report_len, "slab_opens");
     assert(slab_opens > 0 && report_field(report, report_len, "slab_closes") == slab_opens);
     assert(report_field(report, report_len, "slab_batch_maps") <= 4);

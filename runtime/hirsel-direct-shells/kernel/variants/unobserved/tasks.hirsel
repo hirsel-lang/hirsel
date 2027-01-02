@@ -19,8 +19,7 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
     let unit_ptr = idle_task(cx.unit_root)
     let unit = rt.borrow_mut(IdleTask, unit_ptr)
     let head = t == rt.borrow(TaskQueue, q).head
-    let promoted = head
-        && (unit.front != 0 || (unit.compute_head != 0 && t != unit.compute_head))
+    let promoted = head && (unit.front != 0 || (unit.compute_head != 0 && t != unit.compute_head))
     if single {
         // Until the first local spawn the running task has no siblings.
         // Leave an empty queue for that spawn and mark the task off-list.
@@ -48,6 +47,10 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
     rt.tls_set(ctx)
     hirsel_core_refunds_drain(ctx)
     let window = cx.step_window + cx.step_tail
+    let plain = q != t + rt.offset_of(DirectTask, unit_queue)
+    if plain {
+        rt.store64(turn_window(t), window)
+    }
     // Replay numbers each cancellation poll, so only a live run can read the
     // flag here. The flag stays set, so the body's own poll sees it too.
     let borrowed = tv.sp == 0 && tv.clean_fn != 0 && hirsel_core_cancel_visible(ctx) != 0u8
@@ -62,18 +65,29 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
         }
         rt.switch_stack(q + rt.offset_of(TaskQueue, return_sp), tv.sp)
     }
+    // Joined tasks can share the stack, so another of them may have stopped
+    // here and the one that was resumed may be gone.
+    let last = rt.tls_get()
     rt.tls_set(current)
-    let raw = cx.step_tail
+    let lx = rt.borrow(DirectContext, last)
+    let lt = lx.task
+    let lv = rt.borrow_mut(DirectTask, lt)
+    let began = if plain {
+        rt.load64(turn_window(lt))
+    } else {
+        window
+    }
+    let raw = lx.step_tail
     let full_window = (raw & (1 << 63)) != 0
     let left = if full_window {
-        rt.store64(ctx + rt.offset_of(DirectContext, step_tail), raw ^ (1 << 63))
+        rt.store64(last + rt.offset_of(DirectContext, step_tail), raw ^ (1 << 63))
         0
     } else {
         raw
     }
-    let streak = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
-    let used = if left < window {
-        window - left
+    let streak = rt.borrow_mut(IdleTask, unit_ptr)
+    let used = if left < began {
+        began - left
     } else {
         0
     }
@@ -82,40 +96,40 @@ fn run_task(q: u64, t: u64, single: bool, sim: u64) noalloc {
     if promoted {
         streak.spent = streak.spent + used
     }
-    if tv.state == 0 {
-        let obs = cx.block_observer
+    if lv.state == 0 {
+        let obs = lx.block_observer
         if obs != 0 {
             observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_suspends), 1)
         }
-        note_depth(t)
+        note_depth(lt)
         // A local spawn during the turn switches the queue to indexed.
-        if single && !indexed_queue(ctx) {
-            streak.clocks = if clock_child(t) {
-                t
+        if single && !indexed_queue(last) {
+            streak.clocks = if clock_child(lt) {
+                lt
             } else {
                 0
             }
             let queue = rt.borrow_mut(TaskQueue, q)
-            queue.head = t
-            queue.tail = t
-            tv.prev = q
+            queue.head = lt
+            queue.tail = lt
+            lv.prev = q
         } else if full_window {
-            enqueue_compute(q, t)
+            enqueue_compute(q, lt)
         } else {
-            if tv.wait_deadline != 0 && child_ready(t) {
-                tv.wait_deadline = 0
+            if lv.wait_deadline != 0 && child_ready(lt) {
+                lv.wait_deadline = 0
             }
-            enqueue(q, t)
+            enqueue(q, lt)
         }
     } else {
         // The entry thread retains the root stack through reporting.
-        if tv.stack != 0 {
-            retire_stack(tv.child, t)
+        if lv.stack != 0 {
+            retire_stack(last, lt)
         }
-        if q != t + rt.offset_of(DirectTask, unit_queue) {
-            complete_task(t)
-            let waiter = tv.waiter
-            if waiter != 0 && indexed_queue(ctx) {
+        if plain {
+            complete_task(lt)
+            let waiter = lv.waiter
+            if waiter != 0 && indexed_queue(last) {
                 post_join(q, waiter, current)
             }
         }
@@ -335,6 +349,7 @@ fn spawn(
         ch.task = t
         if !unit {
             ch.unit_root = cx.unit_root
+            rt.store64(spawned_by(t), ctx)
             if packed {
                 ch.plain_blocks = 1
                 rt.store64(ch.payer + rt.offset_of(DirectPayer, unit), cx.unit_root)
