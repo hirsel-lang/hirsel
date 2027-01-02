@@ -95,8 +95,7 @@ type PostedRoot {
     closed: u64,
     waiters: u64,
     refs: u64,
-    newest: u64,
-    padding: Inline[u64, 3],
+    newest_or_pair: Inline[u64, 4],
     kept: u64,
     slots: u64,
     stride: u64,
@@ -119,6 +118,7 @@ type PostedReader {
     head: u64,
     pace: u64,
     slot: u64,
+    pair_width_plus_one: u64,
 }
 
 @private_kernel
@@ -131,13 +131,21 @@ fn posted_item_fixed() -> u64 noalloc {
     8
 }
 
-// A plain slot holds its version and the value. One slot more than the kept values leaves them
-// whole while the next one is written. The publisher clears the version of a value before it
-// stops being kept, so a slot that still has its version needs no look at `head`. That slot
-// comes right after the one that the publisher writes, on a line that it mostly has already. A
-// root that keeps one value clears a version only before it writes that slot again, and its
-// readers look at `head` each time. A Shared slot is one counted word, which is replaced in one
-// step, so there as many slots as kept values are enough. Their number is a power of two.
+// A plain register keeping one value alternates two copies, using head as their only version.
+// The publisher writes the other copy, then advances head once. A reader that sees even one word
+// from a later reuse also sees the intervening head store on recheck (release/acquire). Small
+// pairs fit in the line with head, in place of the history cursor. The reader keeps their width.
+@private_kernel
+fn posted_pair_at(root: u64, version: u64, width: u64) -> u64 noalloc {
+    if width <= 16 {
+        root + rt.offset_of(PostedRoot, newest_or_pair) + (version & 1) * 16
+    } else {
+        root + bytes[PostedRoot] + (version & 1) * aligned(width, 8)
+    }
+}
+
+// Longer plain histories keep a spare slot. Clearing the version of a retiring slot lets a
+// reader that is behind use its cached head. Shared slots are replaced in one counted exchange.
 @private_kernel
 fn posted_shift(kept: u64) -> u64 noalloc {
     let mut shift = 0
@@ -186,8 +194,7 @@ fn posted_lap(root: u64, version: u64) -> u64 noalloc {
     version >> rt.load64(root + rt.offset_of(PostedRoot, shift))
 }
 
-// A reader may load these words while they change. Each store is a release, so a reader that
-// sees one of them also sees the cleared version stored before it.
+// A reader that sees a replacement word must also see the retirement of the previous value.
 @private_kernel
 fn posted_put(to: u64, from: u64, n: u64) noalloc {
     let mut i = 0
@@ -203,11 +210,8 @@ fn posted_put(to: u64, from: u64, n: u64) noalloc {
     }
 }
 
-// The version whose value is now at `dest`, or 0 when the slot changed under the copy.
 @private_kernel
-fn posted_copy(slot: u64, dest: u64, n: u64) -> u64 noalloc {
-    let version = rt.atomic_load64(slot, Acquire)
-    let from = slot + 8
+fn posted_get(from: u64, dest: u64, n: u64) noalloc {
     let mut i = 0
     while i + 8 <= n {
         rt.store64(dest + i, rt.atomic_load64(from + i, Acquire))
@@ -218,6 +222,12 @@ fn posted_copy(slot: u64, dest: u64, n: u64) -> u64 noalloc {
         rt.store64(word, rt.atomic_load64(from + i, Acquire))
         rt.copy(dest + i, word, n - i)
     }
+}
+
+@private_kernel
+fn posted_copy(slot: u64, dest: u64, n: u64) -> u64 noalloc {
+    let version = rt.atomic_load64(slot, Acquire)
+    posted_get(slot + 8, dest, n)
     if rt.atomic_load64(slot, Acquire) == version {
         version
     } else {
@@ -281,23 +291,23 @@ pub fn hirsel_core_posted_new(
     let shared = shape & 1
     let width = shape >> 1
     let each = item + posted_item_fixed()
+    let pair = shared == 0 && kept == 1
     let stride = if shared != 0 {
         8
-    } else if kept == 1 {
-        aligned(8 + width, core_line())
+    } else if pair {
+        0
     } else {
         8 + aligned(width, 8)
     }
-    let fixed = bytes[PostedRoot] + core_line()
+    let extra = if pair && width > 16 { 2 * aligned(width, 8) } else { 0 }
+    let fixed = bytes[PostedRoot] + core_line() + extra
     let mut answer = PostedNew(publisher: 0, reader: 0, available: 0)
     if kept <= 0x3fffff
         && !product_overflows(kept, each, fixed)
-        && !product_overflows(kept * 4, stride, fixed) {
+        && !product_overflows(kept * 2, stride, fixed) {
         let shift = posted_shift(kept)
         let slots = if shared != 0 {
             1 << shift
-        } else if kept == 1 {
-            4
         } else {
             kept + 1
         }
@@ -330,8 +340,13 @@ pub fn hirsel_core_posted_new(
                 at.block = r.ptr
                 at.charge = charge
                 let start = posted_wrap(slots, 1)
-                at.newest = start
-                let _ = posted_fill(root, start, 1, first)
+                if pair {
+                    posted_put(posted_pair_at(root, 1, width), first, width)
+                    rt.store64(cell.ptr + rt.offset_of(PostedReader, pair_width_plus_one), width + 1)
+                } else {
+                    rt.store64(root + rt.offset_of(PostedRoot, newest_or_pair), start)
+                    let _ = posted_fill(root, start, 1, first)
+                }
                 rt.store64(root, 1)
                 rt.store64(cell.ptr, root)
                 rt.store64(cell.ptr + rt.offset_of(PostedReader, seen), 1)
@@ -354,9 +369,6 @@ fn posted_fill(root: u64, i: u64, version: u64, src: u64) -> u64 noalloc {
         lend_reads(node)
         rt.atomic_exchange64(slot, node | (posted_lap(root, version) & 7), SeqCst)
     } else {
-        if rt.load64(root + rt.offset_of(PostedRoot, kept)) == 1 {
-            rt.atomic_store64(slot, 0, Release)
-        }
         posted_put(slot + 8, src, rt.load64(root + rt.offset_of(PostedRoot, width)))
         rt.atomic_store64(slot, version, Release)
         0
@@ -376,6 +388,10 @@ pub fn hirsel_core_posted_reader(ctx: u64, reader: u64) -> Pair noalloc {
         rt.store64(r.ptr + rt.offset_of(PostedReader, head), head)
         rt.store64(r.ptr + rt.offset_of(PostedReader, pace), 4)
         rt.store64(r.ptr + rt.offset_of(PostedReader, slot), posted_index(reader, head))
+        rt.store64(
+            r.ptr + rt.offset_of(PostedReader, pair_width_plus_one),
+            rt.borrow(PostedReader, reader).pair_width_plus_one,
+        )
     }
     Pair(first: r.ptr, second: r.available)
 }
@@ -389,26 +405,39 @@ pub fn hirsel_core_posted_publish(ctx: u64, root: u64, src: u64) -> u64 noalloc 
     if version == 0 {
         stop(102)
     }
-    let kept = rt.load64(root + rt.offset_of(PostedRoot, kept))
-    let slots = rt.load64(root + rt.offset_of(PostedRoot, slots))
-    let at = posted_wrap(slots, rt.load64(root + rt.offset_of(PostedRoot, newest)) + 1)
-    let old = posted_fill(root, at, version, src)
-    if rt.load64(root + rt.offset_of(PostedRoot, shared)) == 0 {
-        if kept != 1 && version > kept {
-            rt.atomic_store64(posted_at(root, posted_wrap(slots, at + 1)), 0, Release)
+    if rt.load64(root + rt.offset_of(PostedRoot, stride)) == 0 {
+        let width = rt.load64(root + rt.offset_of(PostedRoot, width))
+        let dest = posted_pair_at(root, version, width)
+        if width == 8 || width == 16 {
+            rt.atomic_store64(dest, rt.load64(src), Release)
+            if width == 16 {
+                rt.atomic_store64(dest + 8, rt.load64(src + 8), Release)
+            }
+        } else {
+            posted_put(dest, src, width)
         }
         rt.atomic_store64(root, version, SeqCst)
     } else {
-        rt.atomic_store64(root, version, SeqCst)
-        if counted_node(old) != 0 {
-            release_posted(ctx, old)
+        let kept = rt.load64(root + rt.offset_of(PostedRoot, kept))
+        let slots = rt.load64(root + rt.offset_of(PostedRoot, slots))
+        let cursor = root + rt.offset_of(PostedRoot, newest_or_pair)
+        let at = posted_wrap(slots, rt.load64(cursor) + 1)
+        let old = posted_fill(root, at, version, src)
+        let shared = rt.load64(root + rt.offset_of(PostedRoot, shared)) != 0
+        if !shared && version > kept {
+            rt.atomic_store64(posted_at(root, posted_wrap(slots, at + 1)), 0, Release)
         }
-        if slots != kept && version > kept {
-            retire_posted(ctx, root, version - kept, posted_wrap(slots, at + slots - kept))
+        rt.store64(cursor, at)
+        rt.atomic_store64(root, version, SeqCst)
+        if shared {
+            if counted_node(old) != 0 {
+                release_posted(ctx, old)
+            }
+            if slots != kept && version > kept {
+                retire_posted(ctx, root, version - kept, posted_wrap(slots, at + slots - kept))
+            }
         }
     }
-    // Readers take this line for `head`, so it is only written while it is here for that store.
-    rt.store64(root + rt.offset_of(PostedRoot, newest), at)
     if rt.atomic_load64(root + rt.offset_of(PostedRoot, waiters), SeqCst) != 0 {
         wake_readers(ctx, root)
     }
@@ -540,19 +569,41 @@ fn release_posted(ctx: u64, word: u64) noalloc {
 pub fn hirsel_core_posted_read(reader: u64, dest: u64) -> u64 noalloc {
     let root = rt.load64(reader)
     let mut version = 0
-    while version == 0 {
-        let head = rt.atomic_load64(root, SeqCst)
-        version = posted_take(root, posted_at(root, posted_index(reader, head)), head, dest)
-        if version == 0 && rt.load64(root + rt.offset_of(PostedRoot, shared)) == 0 {
-            let _ = posted_newest(root, head)
-        }
-        if version > head && version > rt.atomic_load64(root, SeqCst) {
-            if rt.load64(root + rt.offset_of(PostedRoot, slots)) == 1 {
-                // The publisher is between its two stores. Its second one stores the same.
-                let _ = rt.atomic_cas64(root, version - 1, version, SeqCst)
+    let pair = rt.borrow(PostedReader, reader).pair_width_plus_one
+    if pair != 0 {
+        let width = pair - 1
+        let mut head = rt.atomic_load64(root, SeqCst)
+        while version == 0 {
+            let from = posted_pair_at(root, head, width)
+            if width == 8 || width == 16 {
+                rt.store64(dest, rt.atomic_load64(from, Acquire))
+                if width == 16 {
+                    rt.store64(dest + 8, rt.atomic_load64(from + 8, Acquire))
+                }
             } else {
-                posted_untake(root, dest)
-                version = 0
+                posted_get(from, dest, width)
+            }
+            let now = rt.atomic_load64(root, SeqCst)
+            if now == head {
+                version = head
+            }
+            head = now
+        }
+    } else {
+        while version == 0 {
+            let head = rt.atomic_load64(root, SeqCst)
+            version = posted_take(root, posted_at(root, posted_index(reader, head)), head, dest)
+            if version == 0 && rt.load64(root + rt.offset_of(PostedRoot, shared)) == 0 {
+                let _ = posted_newest(root, head)
+            }
+            if version > head && version > rt.atomic_load64(root, SeqCst) {
+                if rt.load64(root + rt.offset_of(PostedRoot, slots)) == 1 {
+                    // The publisher is between its two stores. Its second one stores the same.
+                    let _ = rt.atomic_cas64(root, version - 1, version, SeqCst)
+                } else {
+                    posted_untake(root, dest)
+                    version = 0
+                }
             }
         }
     }
@@ -582,8 +633,16 @@ pub fn hirsel_core_posted_try_next(reader: u64, dest: u64) -> Pair noalloc {
         number = seen + 1
         let mut got = 0
         if head - seen <= kept {
-            got = posted_take(root, posted_at(root, posted_index(reader, number)), number, dest)
-            if got != number {
+            if cell.pair_width_plus_one != 0 {
+                let width = cell.pair_width_plus_one - 1
+                posted_get(posted_pair_at(root, head, width), dest, width)
+                head = rt.atomic_load64(root, SeqCst)
+                got = head
+                cell.head = head
+            } else {
+                got = posted_take(root, posted_at(root, posted_index(reader, number)), number, dest)
+            }
+            if got != number && cell.pair_width_plus_one == 0 {
                 if shared {
                     if got != 0 {
                         posted_untake(root, dest)
